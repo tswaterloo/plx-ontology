@@ -600,16 +600,30 @@ class _GatesMixin:
         (unchanged)."""
         allows = getattr(self.runtime, "full_read_stale_allows", None)
         acls = (view.get("source_acl"), view.get("item_source_acl"))
-        if not callable(allows) or not all(isinstance(a, Mapping) and isinstance(
-                a.get("identities"), list) for a in acls):
+        if not callable(allows) or not all(isinstance(a, Mapping) for a in acls):
+            return False
+        combined: list[str] = []
+        for a in acls:
+            ids = a.get("identities")
+            if not isinstance(ids, list):
+                return False
+            for entry in ids:
+                if not isinstance(entry, str):
+                    return False
+                if entry.strip():
+                    combined.append(entry.strip())
+        if not combined:
             return False
         row = view.get("row") if isinstance(view.get("row"), Mapping) else {}
-        listed = {"identities": [*acls[0]["identities"], *acls[1]["identities"]]}
+        listed = {"identities": combined}
+        raw_mod = row.get("last_modified_by")
+        modifier = (None if isinstance(raw_mod, str) and not raw_mod.strip()
+                    else raw_mod.strip() if isinstance(raw_mod, str) else raw_mod)
         # A file in a personal OneDrive: its site path segment names the owner.
         url = row.get("original_url")
         owner = re.search(r"/personal/([^/?#]+)", url) if isinstance(url, str) else None
         return allows(gated, "sharepoint", listed, view.get("last_seen_at"),
-                      modifier=row.get("last_modified_by"),
+                      modifier=modifier,
                       onedrive_owner=owner.group(1) if owner else None)
 
     def _direct_sharepoint_allows(self, gated: Any, view: Mapping[str, Any]) -> bool:

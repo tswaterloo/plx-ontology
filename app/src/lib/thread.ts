@@ -5,7 +5,7 @@ import type { Turn } from "@/components/answer-card";
 import * as apiClient from "./api";
 import { stripPortedContextPrefix } from "./ask-port";
 import type { Attachment } from "./attachments";
-import { noticeKind, plainError } from "./errors";
+import { ApiError, noticeKind, plainError } from "./errors";
 import { onSessionReset } from "./session-cache";
 import type { Answer, AskActiveRun, AskEvent, AskRequest, HistoryTurn } from "./types";
 
@@ -18,6 +18,14 @@ export const MAX_INACTIVE_THREADS = 20;
 const ACTIVE_STORAGE_KEY = "plx.ask.active";
 const REATTACH_ATTEMPTS = 2;
 const REATTACH_DELAY_MS = 1200;
+
+export const RUN_INTERRUPTED_ERROR =
+  "This answer was interrupted (the app restarted while it was running) — please resend your question.";
+
+function isStream404Error(err: unknown): boolean {
+  if (err instanceof ApiError) return err.status === 404;
+  return Boolean(err && typeof err === "object" && "status" in err && (err as { status?: unknown }).status === 404);
+}
 
 function optionalApi<K extends keyof typeof apiClient>(name: K): (typeof apiClient)[K] | undefined {
   try {
@@ -435,44 +443,64 @@ class ThreadStore {
     }
 
     // Transient drop while server run may still be alive: try reattaching to the server run,
-    // then check work_log in case the run finished while disconnected.
+    // then check work_log in case the run finished while disconnected (or right before a restart).
     const attachFn = allowReattach ? optionalApi("attachAskRun") : undefined;
+    let streamMissing404 = allowReattach && isStream404Error(caught);
     if (outcome === "interrupted" && !c.signal.aborted && isCurrent() && attachFn) {
-      for (let attempt = 0; attempt < REATTACH_ATTEMPTS && !c.signal.aborted && isCurrent(); attempt++) {
-        await new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, REATTACH_DELAY_MS);
-          c.signal.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
-        });
-        if (c.signal.aborted || !isCurrent()) break;
-        try {
-          outcome = await drain(attachFn(cid, c.signal));
-          caught = null;
-          if (outcome !== "interrupted") break;
-        } catch (e) {
-          caught = e;
+      if (!streamMissing404) {
+        for (let attempt = 0; attempt < REATTACH_ATTEMPTS && !c.signal.aborted && isCurrent(); attempt++) {
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, REATTACH_DELAY_MS);
+            c.signal.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
+          });
+          if (c.signal.aborted || !isCurrent()) break;
+          try {
+            outcome = await drain(attachFn(cid, c.signal));
+            caught = null;
+            streamMissing404 = false;
+            if (outcome !== "interrupted") break;
+          } catch (e) {
+            caught = e;
+            if (isStream404Error(e)) {
+              streamMissing404 = true;
+              break;
+            }
+          }
         }
       }
       const getThreadFn = optionalApi("getWorkThread");
       if (outcome === "interrupted" && !c.signal.aborted && isCurrent() && getThreadFn) {
         try {
-          const wt = await getThreadFn(`ask:${cid}`, c.signal);
+          const wt = await getThreadFn(`ask:${cid}`, c.signal, true);
+          if (c.signal.aborted || !isCurrent()) return;
           const turns = wt.resume?.turns ?? [];
           const rec = this.threads.get(cid);
           const turn = rec?.turns.find((t) => t.id === turnId);
           const matched = turns.length > 0 ? turns[turns.length - 1] : null;
           const wireQuestion = turn?.request?.promptPrefix ? `${turn.request.promptPrefix}\n${turn.question}` : turn?.question;
           const matchedClean = matched?.question ? stripPortedContextPrefix(matched.question).cleanQuestion : undefined;
+          const turnQ = turn?.question.trim();
+          const wireQ = wireQuestion?.trim();
+          const matchedQ = matched?.question?.trim();
+          const matchedCleanQ = matchedClean?.trim();
+          const matchedAnswerId = matched?.answer?.answer_id;
+          const alreadyOwned = Boolean(
+            matchedAnswerId &&
+              rec?.turns.some((t) => t.id !== turnId && t.answer?.answer_id && t.answer.answer_id === matchedAnswerId),
+          );
           if (
             turn &&
             matched?.answer &&
-            (matched.question === turn.question || matched.question === wireQuestion || matchedClean === turn.question)
+            !alreadyOwned &&
+            (matchedQ === turnQ || matchedQ === wireQ || matchedCleanQ === turnQ)
           ) {
             this.updateTurn(cid, turnId, (t) => applyEvent(t, { event: "answer", data: matched.answer as unknown as Answer }));
             outcome = "done";
             caught = null;
+            streamMissing404 = false;
           }
         } catch {
-          // fall through to show the original error
+          // fall through to show the interrupted / original error
         }
       }
     }
@@ -482,6 +510,12 @@ class ThreadStore {
       if (c.signal.aborted) {
         this.updateTurn(cid, turnId, (t) =>
           t.phase === "done" ? t : { ...t, phase: "error", error: "Stopped. Ask again whenever you're ready." },
+        );
+      } else if (streamMissing404) {
+        this.updateTurn(cid, turnId, (t) =>
+          t.phase === "done"
+            ? t
+            : { ...t, phase: "error", error: RUN_INTERRUPTED_ERROR, notice: undefined, retryLabel: "Resend" },
         );
       } else if (caught !== null) {
         this.updateTurn(cid, turnId, (t) =>

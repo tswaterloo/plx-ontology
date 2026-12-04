@@ -20,7 +20,7 @@ import { rememberOpened, toggleSaved, useSaved } from "@/lib/saved";
 import { viewingAs } from "@/lib/view-as";
 import { lateness, recordState, type Shown } from "@/lib/status";
 import type { ActionResult, BizPage, BizTable, Conflict, CustomerAmount, CustomerSummary, LandedCost, LateLine, KnownRecord, LinkedItem, LinkGroup, LinkRef, ObjectPage, ObjectSection, PersonKnows, ProductFormula, MaterialCost, ObjectRef, OrderRow, Person, ProactiveSuggestion, Profitability, SectionName, Source, TimelineEvent, Tone } from "@/lib/types";
-import { conflictSentence, ConflictCard, HiddenNotice, missingText, SourceLine } from "./answer-parts";
+import { conflictSentence, ConflictCard, HiddenNotice, isRealConflict, missingText, SourceLine } from "./answer-parts";
 import { CustodyRail } from "./custody-rail";
 import { usePoLifecycle } from "./po/use-po-lifecycle";
 import { EtaCard } from "./eta-confirmed";
@@ -2544,7 +2544,7 @@ export function ObjectView({
   const isParty = isCustomer || isSupplier;
   // only the core read is in: the record's own details; its walk is still read
   const walking = obj.core === true;
-  const conflicts = obj.conflicts ?? [];
+  const conflicts = (obj.conflicts ?? []).filter(isRealConflict);
   const salesOrders = (obj.related ?? []).filter((r) => r.type === "SalesOrder");
   // an order's customer is its customer link's (wherever the hop came), else the related list's
   const customerRef = isSalesOrder ? ((obj.links ?? []).find((g) => g.role === "customer")?.records?.[0] ?? (obj.related ?? []).find((r) => r.type === "Customer") ?? null) : null;
@@ -2908,6 +2908,9 @@ export function ObjectView({
             daysLate={isPo && !isClosedOrder && trail?.state === "late" ? trail.days_late : null}
             saidAbove={isPo && badges.some((b) => b.status === "late")}
             closed={isClosedOrder}
+            openState={f.get("open_state")?.value ?? obj.status?.state ?? trail?.state ?? null}
+            receivedPct={got?.pct ?? null}
+            stale={Boolean(custody?.historical)}
           />
         </div>
       )}

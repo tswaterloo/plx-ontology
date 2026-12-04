@@ -44,7 +44,10 @@ class _TieredReader:
             self._memos[key] = fn()
         return self._memos[key]
 
-    def records(self, object_type: str, props: Any = None) -> dict[str, bv.Rec]:
+    def records(
+        self, object_type: str, props: Any = None, include_empty: bool = False
+    ) -> dict[str, bv.Rec]:
+        del props, include_empty
         return dict(self._records.get(object_type, {}))
 
     def clusters(self, object_type: str, recs: dict[str, bv.Rec]) -> list[bv.Thing]:

@@ -313,6 +313,7 @@ class Census(unittest.TestCase):
         "operating.purchasing_events": "reads readings' message keys, record numbers and times only",
         "operator_api.schedule_routes": "names assist.matters in prose; reads matters through assist_matters (opens)",
         "operating.assist_routines": "a routine's matter ids and kinds only",
+        "operating.pg.comms_indexes": "index definitions only (mentions assist.readings in a comment)",
     }
 
     def test_every_reader_of_a_sealed_relation_opens_or_is_listed(self):

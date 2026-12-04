@@ -481,8 +481,10 @@ def receivables_to_chase(ctx: Ctx):
     def truth(col: str) -> dict[str, Any]:
         got = ctx.db.q(
             "/* numbers_check:receivables_by_customer */ SELECT customer, amount_due_currency, "
-            "sum(amount_due) FILTER (WHERE days_overdue > 0), coalesce(sum(amount_due) FILTER "
-            "(WHERE days_overdue > 60 AND amount_due > 0), 0) FROM biz.customer_balances WHERE "
+            "sum(amount_due) FILTER (WHERE days_overdue > 0), "
+            "LEAST(sum(amount_due) FILTER (WHERE days_overdue > 0), "
+            "GREATEST(0, coalesce(sum(amount_due) FILTER (WHERE days_overdue > 60), 0))) "
+            "FROM biz.customer_balances WHERE "
             "amount_due IS NOT NULL AND coalesce(customer, '') !~* "
             "'\\m(do\\s+not\\s+use|don''?t\\s+use)\\M' GROUP BY 1, 2 "
             "HAVING sum(amount_due) FILTER (WHERE days_overdue > 0) > 0")

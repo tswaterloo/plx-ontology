@@ -82,7 +82,7 @@ class Bug4CatalogViewDiscoveryHintsTests(unittest.TestCase):
         self.assertIn("start_at", meetings_about)
         self.assertIn("end_at", meetings_about)
         self.assertIn("ical_uid", meetings_about)
-        self.assertIn("configured Exchange mailboxes", meetings_about)
+        self.assertIn("Exchange calendar", meetings_about)
 
         # 2. records (SharePointListItem)
         records_about = d["records"]["about"]
@@ -117,9 +117,10 @@ class Bug4CatalogViewDiscoveryHintsTests(unittest.TestCase):
 
         # 7. purchase_orders
         po_cols = d["purchase_orders"]["columns"]
-        self.assertIn("supplier_po_number", po_cols["po_number"])
+        self.assertIn("portal_po_number", po_cols["po_number"])
+        self.assertIn("supplier_po_number", po_cols)
         self.assertIn("po_number", po_cols["supplier_po_number"])
-        self.assertIn("full count", po_cols["pilot"])
+        self.assertIn("Include both pilot = true and pilot = false", po_cols["pilot"])
         self.assertIn("source_systems", po_cols["pilot"])
         self.assertNotIn("held in BC", po_cols["pilot"])
 

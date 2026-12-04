@@ -387,10 +387,11 @@ describe("RecordSheet Sage 300 executive cleanup & always-clickable exact links"
     expect(summary).toHaveTextContent("Paid");
     expect(summary).toHaveTextContent("No");
 
-    // Record key (Pk) is demoted below human fields, never #1
+    // Raw composite Record key (Pk) is extracted into Invoice # / Customer code and tucked in raw ERP fields
     const labels = Array.from(summary.querySelectorAll("dt")).map((el) => el.textContent);
     expect(labels[0]).toBe("Invoice #");
-    expect(labels.indexOf("Record key")).toBeGreaterThan(labels.indexOf("Invoice total"));
+    expect(labels).not.toContain("Record key");
+    expect(summary).not.toHaveTextContent("CUST01 | IN00000366");
 
     // 3. Zero-value secondary buckets (Amtbase2..5, Amtdisc) & internal audit/flag columns are hidden by default
     expect(summary).not.toHaveTextContent(/Amtbase2hc/i);
@@ -408,6 +409,7 @@ describe("RecordSheet Sage 300 executive cleanup & always-clickable exact links"
     // Expanding All raw ERP fields reveals the suppressed columns cleanly
     await userEvent.click(within(rawDetails).getByText(/All raw ERP fields/i));
     expect(rawDetails).toHaveAttribute("open");
+    expect(within(rawDetails).getByText("Pk")).toBeInTheDocument();
     expect(within(rawDetails).getByText("Amtbase2hc")).toBeInTheDocument();
     expect(within(rawDetails).getByText("Audtuser")).toBeInTheDocument();
 
@@ -461,6 +463,31 @@ describe("RecordSheet Sage 300 executive cleanup & always-clickable exact links"
     expect(pageHrefFromHandle("filemaker://orders/PO100109")).toBe("/po/PO100109");
     expect(pageHrefFromHandle("api://sage.oe_order_header/OR1000152752")).toBe("/ask?find=OR1000152752");
     expect(pageHrefFromHandle("sage://AROBL/opaque-row-7")).toBe("/source?handle=sage%3A%2F%2FAROBL%2Fopaque-row-7");
+  });
+
+  it("displays Invoice total prominently in summary for Sage 300 APOBL rows using amtinvchc/amtinvctc", () => {
+    const split = splitSummaryAndRawFields(
+      [
+        ["idinvc", "5099056"],
+        ["idvend", "ROBE11"],
+        ["codecurn", "USD"],
+        ["amtinvchc", "3781.50"],
+        ["amtinvctc", "2775.00"],
+        ["amtduehc", "0"],
+        ["amtduetc", "0"],
+        ["swpaid", "1"],
+      ],
+      { system: "Sage", handle: "sage://APOBL/ROBE11|5099056" },
+    );
+
+    expect(split.summary).toContainEqual(["Invoice #", "5099056"]);
+    expect(split.summary).toContainEqual(["Supplier code", "ROBE11"]);
+    expect(split.summary).toContainEqual(["Paid", "Yes"]);
+    expect(split.summary).toContainEqual(["Invoice total (CAD / functional)", "CAD $3,781.50"]);
+    expect(split.summary).toContainEqual(["Invoice total (doc currency)", "USD $2,775.00"]);
+    expect(split.summary).toContainEqual(["Amount due", "USD $0.00"]);
+    expect(split.raw.map(([k]) => k)).not.toContain("amtinvchc");
+    expect(split.raw.map(([k]) => k)).not.toContain("amtinvctc");
   });
 
   it("lists matching files beside records, each opening on its own, with no All-files list page", async () => {

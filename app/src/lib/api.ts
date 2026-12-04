@@ -2940,9 +2940,11 @@ export function getTimeSaved(everyone = false, signal?: AbortSignal): Promise<Ti
 
 const threadPath = (thread: string) => `/api/work-log/threads/${thread.split("/").map(encodeURIComponent).join("/")}`;
 
-/** One of your threads and what continuing it reopens. */
-export function getWorkThread(thread: string, signal?: AbortSignal): Promise<WorkLogThread> {
-  return getFresh<WorkLogThread>(threadPath(thread), 30_000, signal);
+/** One of your threads and what continuing it reopens. Pass `fresh = true` to bypass the 30s client cache. */
+export function getWorkThread(thread: string, signal?: AbortSignal, fresh = false): Promise<WorkLogThread> {
+  return fresh
+    ? getJson<WorkLogThread>(threadPath(thread), signal)
+    : getFresh<WorkLogThread>(threadPath(thread), 30_000, signal);
 }
 
 /** Hover-prefetch a conversation thread so switching chats in the Ask sidebar opens instantaneously. */

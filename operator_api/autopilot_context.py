@@ -620,13 +620,13 @@ class _SessionDocBackend:
     def _pw_file(self, _reader: Any, _file_id: str) -> None:
         return None
 
-    def _pw_doc_bytes(self, reader: Any, citation: str) -> Any:
+    def _pw_doc_bytes(self, reader: Any, citation: str, *args: Any, **kwargs: Any) -> Any:
         from .prepared_area import DocumentEditMixin
-        return DocumentEditMixin._pw_doc_bytes(self, reader, citation)  # type: ignore[arg-type]
+        return DocumentEditMixin._pw_doc_bytes(self, reader, citation, *args, **kwargs)  # type: ignore[arg-type]
 
-    def _pw_doc_text(self, reader: Any, citation: str) -> Any:
+    def _pw_doc_text(self, reader: Any, citation: str, *args: Any, **kwargs: Any) -> Any:
         from .prepared_area import DocumentEditMixin
-        return DocumentEditMixin._pw_doc_text(self, reader, citation)  # type: ignore[arg-type]
+        return DocumentEditMixin._pw_doc_text(self, reader, citation, *args, **kwargs)  # type: ignore[arg-type]
 
     def _pw_mail_attachment(self, reader: Any, citation: str) -> Any:
         from .prepared_area import DocumentEditMixin

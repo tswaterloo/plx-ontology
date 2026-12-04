@@ -126,7 +126,8 @@ def stamps_of(pg: Any, schema: str = "biz", quick: bool = False) -> dict[str, st
     return {**views,
             "ver": str(pg.execute(plan_sections.VER_SQL).fetchone()[0]),
             "link": str(pg.execute(plan_sections.LINK_SQL).fetchone()[0]),
-            "xmin": str(pg.execute(plan_sections.XMIN_SQL).fetchone()[0])}
+            "xmin": str(pg.execute(plan_sections.XMIN_SQL).fetchone()[0]),
+            "snapshot": str(pg.execute(plan_sections.SNAPSHOT_SQL).fetchone()[0])}
 
 
 def answer(view: Any, oid: str, family: str) -> dict[str, Any] | None:

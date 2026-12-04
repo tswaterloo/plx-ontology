@@ -46,13 +46,22 @@ def role_of(p: Any) -> str:
     return "No role"
 
 
-def figures(p: Any) -> dict[str, Optional[int]]:
-    d28 = getattr(p, "d28", None) or {}
+def figures(p: Any, *, days: int = 28) -> dict[str, Optional[int]]:
+    if days == 7:
+        d = getattr(p, "d7", None) or {}
+        closed = int(getattr(p, "alerts_closed_7", 0) or 0)
+        replies = int(getattr(p, "replies_7", 0) or 0)
+        reply_minutes = getattr(p, "reply_minutes_7", None)
+    else:
+        d = getattr(p, "d28", None) or {}
+        closed = int(getattr(p, "alerts_closed", 0) or 0)
+        replies = int(getattr(p, "replies_28", 0) or 0)
+        reply_minutes = getattr(p, "reply_minutes_28", None)
     return {
-        "closed": int(getattr(p, "alerts_closed", 0) or 0),
-        "replies": int(getattr(p, "replies_28", 0) or 0),
-        "handled": sum(int(d28.get(k, 0) or 0) for k in SYSTEM_WORK),
-        "reply_minutes": getattr(p, "reply_minutes_28", None),
+        "closed": closed,
+        "replies": replies,
+        "handled": sum(int(d.get(k, 0) or 0) for k in SYSTEM_WORK),
+        "reply_minutes": reply_minutes,
         "waiting": int(getattr(p, "awaiting_reply", 0) or 0) + int(getattr(p, "tasks", 0) or 0)
         + int(getattr(p, "alerts", 0) or 0),
     }
@@ -83,16 +92,23 @@ def _hours(minutes: Optional[int]) -> str:
     return f"median reply {minutes / 60:.1f} h"
 
 
-def standings(people: Sequence[Any]) -> dict[str, m.TeamStanding]:
-    """key -> the person's standing among the people of their role (see the module)."""
+def standings(people: Sequence[Any], *, days: int = 28) -> dict[str, m.TeamStanding]:
+    """key -> the person's standing among the people of their role over ``days`` (7 or 28)."""
+    window_days = 7 if days == 7 else 28
     groups: dict[str, list[Any]] = {}
     for p in people:
         groups.setdefault(role_of(p), []).append(p)
     out: dict[str, m.TeamStanding] = {}
     for role, members in groups.items():
         pool = members if len(members) > 1 else list(people)
-        compared = role if len(members) > 1 else "everyone (only one in this role)"
-        f = {p.key: figures(p) for p in pool}
+        is_unassigned = role.strip().lower() == "no role"
+        if len(members) > 1:
+            compared = "Unassigned" if is_unassigned else role
+            compared_prose = "unassigned staff" if is_unassigned else role
+        else:
+            compared = "everyone (only one in this role)"
+            compared_prose = compared
+        f = {p.key: figures(p, days=window_days) for p in pool}
         col = {k: [f[q.key][k] for q in pool] for k in ("closed", "replies", "handled",
                                                           "reply_minutes", "waiting")}
         has_system_work = any(int(v or 0) > 0 for v in col["handled"])
@@ -122,18 +138,18 @@ def standings(people: Sequence[Any]) -> dict[str, m.TeamStanding]:
             waiting_phrase = f"{waiting_n} currently waiting" if waiting_n > 0 else "none currently waiting"
             if has_system_work:
                 why = (f"closed {x['closed']} asks, replied to "
-                       f"{x['replies']} and handled {x['handled']} records in the systems in 28 "
+                       f"{x['replies']} and handled {x['handled']} records in the systems in {window_days} "
                        f"days, {_hours(x['reply_minutes'])}, {waiting_phrase}")
             else:
-                why = (f"closed {x['closed']} asks in 28 days, replied to "
+                why = (f"closed {x['closed']} asks in {window_days} days, replied to "
                        f"{x['replies']}, {_hours(x['reply_minutes'])}, {waiting_phrase} "
                        f"(system record actions not measured yet)")
             out[p.key] = m.TeamStanding(
-                role=role, compared_with=compared, of=len(pool),
+                role="Unassigned" if is_unassigned else role, compared_with=compared, of=len(pool),
                 output_rank=out_rank[p.key], need_rank=need_rank[p.key],
                 closed=x["closed"], replies=x["replies"], handled=x["handled"],
                 reply_minutes=x["reply_minutes"], waiting=x["waiting"],
                 why=why[:1].upper() + why[1:] + f" ({out_rank[p.key]} of "
                 f"{len(pool)} for output and {need_rank[p.key]} of {len(pool)} for support "
-                f"among {compared}).")
+                f"among {compared_prose}).")
     return out

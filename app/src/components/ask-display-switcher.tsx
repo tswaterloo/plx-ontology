@@ -39,12 +39,14 @@ import {
 import { isLookupMetadataTable } from "./ask-answer-helpers";
 import { EvidenceDrawer, SourceChip } from "./source-chip";
 import {
+  cleanEvidenceExcerpt,
   cleanEvidenceTitle,
   deduplicateEvidence,
   EvidenceList,
   groupLabelFor,
   resolveInternalRecordTarget,
 } from "./evidence-list";
+import { cleanSenderName } from "./comms/clean-message";
 import { exactRecordHref, extractRecordIdentity } from "./source-view-helpers";
 import { AnswerStateCards } from "./answer-state-cards";
 import { ChartView, type AskChart } from "./charts/chart-view";
@@ -64,6 +66,10 @@ export interface AskDisplaySwitcherProps {
   briefContent?: React.ReactNode;
   /** Hide duplicate Copy MD/CSV export controls while activeView === "brief" inside an existing footer card. */
   hideBriefExportActions?: boolean;
+  /** Steps executed on this turn (keeps Evidence tab available on follow-up turns with 0 direct citations). */
+  turnSteps?: string[];
+  /** Deduplicated sources from earlier turns in the same conversation (shown on follow-up turns). */
+  priorEvidence?: EvidenceItem[];
   className?: string;
 }
 
@@ -406,8 +412,8 @@ export function formatChartTitle(
   const cleanSeries = seriesName ? stripMarkdownEmphasis(seriesName).trim() : "";
   const cleanLabel = labelCol ? colLabel(stripMarkdownEmphasis(labelCol)).trim() : "";
   const derived = cleanSeries && cleanLabel ? `${cleanSeries} by ${cleanLabel}` : "";
-  if (!stripped || /^results$/i.test(stripped)) {
-    return capTitleAtWordBoundary(derived || stripped || "Chart", CHART_TITLE_MAX_LEN);
+  if (!stripped || /^(?:results|answer table(?:\s+\d+)?|table\s+\d+)$/i.test(stripped)) {
+    return capTitleAtWordBoundary(derived || "Chart", CHART_TITLE_MAX_LEN);
   }
   if (stripped.length <= CHART_TITLE_MAX_LEN) {
     return stripped;
@@ -777,6 +783,49 @@ function flattenWorkItems(answer: Answer | undefined): FlatWorkItem[] {
   return out;
 }
 
+/** Humanize raw snake_case key:value pairs inside timeline/ERP detail snippets (e.g. "po_number: 123 · ordered_quantity: 5"). */
+function humanizeTimelineDetail(raw: string): string {
+  if (!raw) return "";
+  return raw.replace(/\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\s*:/g, (_m, key: string) => `${colLabel(key)}:`);
+}
+
+function normalizeEmailDedupeSubject(title: string): string {
+  return title
+    .replace(/^(?:(?:re|fwd|fw)\s*:\s*)+/i, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function normalizeTimelineTitle(title: string): string {
+  return title.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function timelineEntryRichness(entry: TimelineEntry): number {
+  let score = 0;
+  if (entry.external && entry.openUrl) score += 4000;
+  else if (entry.openUrl) score += 2000;
+  if (entry.source) score += 1000;
+  if (entry.handle) score += 400;
+  if (entry.recordRef) score += 200;
+  return score + Math.min(entry.detail.length, 500);
+}
+
+function mergeTimelineEntries(existing: TimelineEntry, candidate: TimelineEntry): TimelineEntry {
+  const preferCandidate = timelineEntryRichness(candidate) > timelineEntryRichness(existing);
+  const primary = preferCandidate ? candidate : existing;
+  const secondary = preferCandidate ? existing : candidate;
+  return {
+    ...primary,
+    detail: primary.detail || secondary.detail,
+    source: primary.source || secondary.source,
+    openUrl: primary.openUrl || secondary.openUrl,
+    handle: primary.handle ?? secondary.handle,
+    recordRef: primary.recordRef ?? secondary.recordRef,
+    external: Boolean(primary.external || (!primary.openUrl && secondary.external)),
+  };
+}
+
 function extractTimeline(
   answer: Answer | undefined,
   table: NormalizedTable | null,
@@ -784,12 +833,76 @@ function extractTimeline(
   workItems: FlatWorkItem[],
 ): TimelineEntry[] {
   const entries: TimelineEntry[] = [];
-  const seen = new Set<string>();
-  const pushUnique = (entry: TimelineEntry) => {
+  const seen = new Map<string, number>();
+  const seenMail = new Map<string, number>();
+  const mailKeyByIdx = new Map<number, string>();
+  const seenMinuteTitle = new Map<string, number[]>();
+  const pushUnique = (entry: TimelineEntry, mailDedupeKey?: string) => {
+    const mergeAt = (idx: number) => {
+      entries[idx] = mergeTimelineEntries(entries[idx], entry);
+    };
+    if (mailDedupeKey) {
+      const existingMailIdx = seenMail.get(mailDedupeKey);
+      if (existingMailIdx !== undefined) {
+        mergeAt(existingMailIdx);
+        return;
+      }
+    }
     const key = `${(entry.handle || entry.title).toLowerCase()}::${entry.sortMs}`;
-    if (seen.has(key)) return;
-    seen.add(key);
+    const existingExactIdx = seen.get(key);
+    if (existingExactIdx !== undefined) {
+      mergeAt(existingExactIdx);
+      return;
+    }
+    const normTitle = normalizeTimelineTitle(entry.title);
+    const minuteTitleKey = normTitle ? `${Math.floor(entry.sortMs / 60000)}::${normTitle}` : "";
+    if (minuteTitleKey) {
+      const candidates = seenMinuteTitle.get(minuteTitleKey);
+      if (candidates) {
+        const matchIdx = candidates.find((idx) => {
+          const prev = entries[idx];
+          const prevMailKey = mailKeyByIdx.get(idx);
+          if (mailDedupeKey && prevMailKey && prevMailKey !== mailDedupeKey) {
+            return false;
+          }
+          if (
+            prev.handle &&
+            entry.handle &&
+            prev.handle.toLowerCase() !== entry.handle.toLowerCase()
+          ) {
+            return false;
+          }
+          if (
+            prev.recordRef?.value &&
+            entry.recordRef?.value &&
+            prev.recordRef.value.toLowerCase() !== entry.recordRef.value.toLowerCase()
+          ) {
+            return false;
+          }
+          return true;
+        });
+        if (matchIdx !== undefined) {
+          mergeAt(matchIdx);
+          if (mailDedupeKey) {
+            if (!seenMail.has(mailDedupeKey)) seenMail.set(mailDedupeKey, matchIdx);
+            if (!mailKeyByIdx.has(matchIdx)) mailKeyByIdx.set(matchIdx, mailDedupeKey);
+          }
+          return;
+        }
+      }
+    }
+    const newIdx = entries.length;
     entries.push(entry);
+    seen.set(key, newIdx);
+    if (mailDedupeKey) {
+      seenMail.set(mailDedupeKey, newIdx);
+      mailKeyByIdx.set(newIdx, mailDedupeKey);
+    }
+    if (minuteTitleKey) {
+      const list = seenMinuteTitle.get(minuteTitleKey);
+      if (list) list.push(newIdx);
+      else seenMinuteTitle.set(minuteTitleKey, [newIdx]);
+    }
   };
 
   if (table && table.rows.length > 0) {
@@ -891,18 +1004,28 @@ function extractTimeline(
           )
         : null;
     const openUrl = ext ?? safeHref(item.open_url) ?? safeHref(fallbackExact) ?? null;
-    const detailParts = [item.who, item.excerpt].filter((v): v is string => Boolean(v && v.trim()));
-    pushUnique({
-      id: `evidence-${ei}`,
-      dateRaw: extracted,
-      sortMs: ms,
-      title: cleanEvidenceTitle(item),
-      detail: detailParts.join(" · "),
-      source: groupLabelFor(item),
-      openUrl,
-      handle: item.handle,
-      external: Boolean(ext),
-    });
+    const cleanTitle = cleanEvidenceTitle(item);
+    const cleanWho = item.who ? cleanSenderName(item.who) || item.who : "";
+    const cleanExcerpt = item.system === "Email" ? cleanEvidenceExcerpt(item.excerpt) : humanizeTimelineDetail((item.excerpt ?? "").trim());
+    const detailParts = [cleanWho, cleanExcerpt].filter((v): v is string => Boolean(v && v.trim()));
+    const mailDedupeKey =
+      item.system === "Email"
+        ? `mail::${normalizeEmailDedupeSubject(cleanTitle)}::${cleanWho.toLowerCase()}::${Math.floor(ms / 60000)}`
+        : undefined;
+    pushUnique(
+      {
+        id: `evidence-${ei}`,
+        dateRaw: extracted,
+        sortMs: ms,
+        title: cleanTitle,
+        detail: detailParts.join(" · "),
+        source: groupLabelFor(item),
+        openUrl,
+        handle: item.handle,
+        external: Boolean(ext),
+      },
+      mailDedupeKey,
+    );
   });
 
   // Include dated work items.
@@ -1091,6 +1214,8 @@ export function AskDisplaySwitcher({
   view: controlledView,
   onViewChange,
   briefContent,
+  turnSteps,
+  priorEvidence,
   className,
 }: AskDisplaySwitcherProps) {
   const { openRecord } = useW();
@@ -1123,6 +1248,26 @@ export function AskDisplaySwitcher({
   const [showAllCards, setShowAllCards] = React.useState(false);
   const [expandedCards, setExpandedCards] = React.useState<Record<number, boolean>>({});
   const [inspectingEvidence, setInspectingEvidence] = React.useState<EvidenceItem | null>(null);
+  const [moreTablesOpen, setMoreTablesOpen] = React.useState(false);
+  const moreTablesRef = React.useRef<HTMLDivElement>(null);
+
+  React.useEffect(() => {
+    if (!moreTablesOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (moreTablesRef.current && !moreTablesRef.current.contains(e.target as Node)) {
+        setMoreTablesOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMoreTablesOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [moreTablesOpen]);
 
   React.useEffect(() => {
     if (!chartKindMenuOpen && !chartMetricMenuOpen) return;
@@ -1154,6 +1299,7 @@ export function AskDisplaySwitcher({
     setChartMetricCol(null);
     setChartKindMenuOpen(false);
     setChartMetricMenuOpen(false);
+    setMoreTablesOpen(false);
     setSortCol(null);
     setSortDir("asc");
     setTableFilter("");
@@ -1321,12 +1467,29 @@ export function AskDisplaySwitcher({
             ? subjects.length
             : 0);
 
+  const cleanTurnSteps = React.useMemo(
+    () =>
+      (turnSteps ?? [])
+        .map((s) => scrubProgressUuids(s).replace(/…$/, "").trim())
+        .filter((s) => s.length > 0 && s !== "Reading your question" && s !== "Writing the answer"),
+    [turnSteps],
+  );
+  const priorEv = React.useMemo(
+    () => (evidence.length === 0 ? deduplicateEvidence(priorEvidence ?? []) : []),
+    [evidence.length, priorEvidence],
+  );
+
   const canShowTable = tables.length > 0;
   const canShowChart = Boolean(activeChart || serverCharts.length > 0);
   const canShowCards = totalCardCount > 0;
   const canShowTimeline = timelineItems.length > 0;
   const canShowEvidence =
-    evidence.length > 0 || dataQueryTables.length > 0 || facts.length > 0 || subjects.length > 0;
+    evidence.length > 0 ||
+    dataQueryTables.length > 0 ||
+    facts.length > 0 ||
+    subjects.length > 0 ||
+    cleanTurnSteps.length > 0 ||
+    priorEv.length > 0;
 
   const visibleFormats = React.useMemo(
     () =>
@@ -1372,7 +1535,14 @@ export function AskDisplaySwitcher({
     chart: serverCharts.length > 1 ? serverCharts.length : undefined,
     cards: totalCardCount,
     timeline: timelineItems.length,
-    evidence: evidence.length > 0 ? evidence.length : (facts.length + dataQueryTables.length),
+    evidence:
+      evidence.length > 0
+        ? evidence.length
+        : facts.length + dataQueryTables.length > 0
+          ? facts.length + dataQueryTables.length
+          : priorEv.length > 0
+            ? priorEv.length
+            : cleanTurnSteps.length,
   };
 
   const embedded = briefContent !== undefined;
@@ -1405,6 +1575,15 @@ export function AskDisplaySwitcher({
 
   const renderTablePicker = (testIdPrefix: string) => {
     if (tables.length <= 1) return null;
+    // Keep at most 3 key tabs inline and collapse extra raw tool-call tables into a clean dropdown.
+    const MAX_INLINE = 3;
+    const inlineIndices =
+      tables.length <= MAX_INLINE
+        ? tables.map((_, idx) => idx)
+        : [0, 1, 2];
+    const overflowIndices = tables.length <= MAX_INLINE ? [] : tables.map((_, idx) => idx).slice(MAX_INLINE);
+    const activeInOverflow = overflowIndices.includes(safeTableIdx);
+    const activeOverflowLabel = activeInOverflow ? (tablePickerLabels[safeTableIdx] || `Table ${safeTableIdx + 1}`) : null;
     return (
       <div
         role="group"
@@ -1412,7 +1591,8 @@ export function AskDisplaySwitcher({
         data-testid={`${testIdPrefix}-table-picker`}
         className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-border/50 pb-1.5"
       >
-        {tables.map((t, idx) => {
+        {inlineIndices.map((idx) => {
+          const t = tables[idx];
           const active = idx === safeTableIdx;
           const label = tablePickerLabels[idx] || `Table ${idx + 1}`;
           return (
@@ -1421,7 +1601,10 @@ export function AskDisplaySwitcher({
               type="button"
               aria-pressed={active}
               data-testid={`${testIdPrefix}-table-pick-${idx}`}
-              onClick={() => selectTableIndex(idx)}
+              onClick={() => {
+                selectTableIndex(idx);
+                setMoreTablesOpen(false);
+              }}
               className={cn(
                 "inline-flex max-w-[220px] items-baseline gap-1.5 border-b-2 pb-1 text-[12px] transition-colors cursor-pointer",
                 active
@@ -1434,6 +1617,61 @@ export function AskDisplaySwitcher({
             </button>
           );
         })}
+        {overflowIndices.length > 0 && (
+          <div ref={moreTablesRef} className="relative">
+            <button
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded={moreTablesOpen}
+              data-testid={`${testIdPrefix}-more-tables-btn`}
+              onClick={() => setMoreTablesOpen((v) => !v)}
+              className={cn(
+                "inline-flex max-w-[240px] items-center gap-1 border-b-2 pb-1 text-[12px] transition-colors cursor-pointer",
+                activeInOverflow
+                  ? "border-fg font-medium text-fg"
+                  : "border-transparent font-normal text-muted hover:text-fg",
+              )}
+            >
+              <span className="truncate">
+                {activeOverflowLabel ? `${activeOverflowLabel}` : `More tables (${overflowIndices.length})`}
+              </span>
+              <ChevronDown className="size-3 shrink-0 text-faint" aria-hidden />
+            </button>
+            {moreTablesOpen && (
+              <div
+                role="menu"
+                data-testid={`${testIdPrefix}-more-tables-menu`}
+                className="absolute left-0 z-30 mt-1 flex max-h-64 w-64 flex-col gap-0.5 overflow-y-auto rounded-xl border border-border bg-raised p-1 shadow-pop"
+              >
+                {overflowIndices.map((idx) => {
+                  const t = tables[idx];
+                  const active = idx === safeTableIdx;
+                  const label = tablePickerLabels[idx] || `Table ${idx + 1}`;
+                  return (
+                    <button
+                      key={`${t.sourceKind ?? "t"}-${t.citedIndex ?? idx}-${idx}`}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={active}
+                      data-testid={`${testIdPrefix}-table-pick-${idx}`}
+                      onClick={() => {
+                        selectTableIndex(idx);
+                        setMoreTablesOpen(false);
+                      }}
+                      className={cn(
+                        "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors cursor-pointer",
+                        active ? "bg-surface-2 font-medium text-fg" : "text-muted hover:bg-hover hover:text-fg",
+                      )}
+                    >
+                      <span className="min-w-0 truncate">{label}</span>
+                      <span className="num shrink-0 text-[11px] text-faint tabular-nums">{t.rows.length}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     );
   };
@@ -2387,6 +2625,29 @@ export function AskDisplaySwitcher({
                   Original sources
                 </div>
                 <EvidenceList items={evidence} />
+              </div>
+            )}
+            {evidence.length === 0 && cleanTurnSteps.length > 0 && (
+              <div className="space-y-2" data-testid="evidence-turn-steps">
+                <div className="text-[11px] font-semibold uppercase tracking-[0.04em] text-muted">
+                  Steps checked on this turn
+                </div>
+                <ul className="space-y-1.5 rounded-xl border border-border/80 bg-surface/35 px-3.5 py-2.5 text-[12.5px] text-fg">
+                  {cleanTurnSteps.map((step, i) => (
+                    <li key={i} className="flex items-start gap-2">
+                      <Check className="mt-0.5 size-3.5 shrink-0 text-ok" strokeWidth={2.2} aria-hidden />
+                      <span className="min-w-0">{step}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {evidence.length === 0 && priorEv.length > 0 && (
+              <div className="space-y-2" data-testid="evidence-prior-sources">
+                <div className="text-[11px] font-semibold uppercase tracking-[0.04em] text-muted">
+                  Based on earlier sources in this conversation
+                </div>
+                <EvidenceList items={priorEv} />
               </div>
             )}
             {subjects.length > 0 && (

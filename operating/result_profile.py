@@ -17,6 +17,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import re
 import threading
 from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping, Optional, Sequence
@@ -421,6 +422,124 @@ def _additive(toks: Sequence[Any], tops: Sequence[tuple[int, str]]) -> set[str]:
 # ----------------------------------------------------------------------------- the scope line
 
 _EXCLUDES = ("<>", "!=")
+_PROBE_EXISTS_RX = re.compile(
+    r"EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+[A-Za-z_][A-Za-z0-9_]*\s+WHERE\b",
+    re.I,
+)
+_PROBE_MIN_RX = re.compile(
+    r"\(\s*SELECT\s+min\s*\([^()]+\)\s+FROM\s+[A-Za-z_][A-Za-z0-9_]*\s+WHERE\b",
+    re.I,
+)
+_PROBE_START_RX = re.compile(
+    rf"(?P<exists>{_PROBE_EXISTS_RX.pattern})|(?P<min>{_PROBE_MIN_RX.pattern})",
+    re.I,
+)
+_BOOL_CTX_BEFORE_RX = re.compile(r"\b(?:WHERE|AND|OR)(?:\s+NOT)?\s*$", re.I)
+_CASE_WHEN_BEFORE_RX = re.compile(r"\bCASE\s+WHEN\s+(?:NOT\s+)?$", re.I)
+_AS_COVERED_AFTER_RX = re.compile(r"^\s+AS\s+covered\b", re.I)
+_THEN_BEFORE_RX = re.compile(r"\bTHEN\s+$", re.I)
+_END_DATA_FROM_AFTER_RX = re.compile(r"^\s*END\s*\)\s*::date\s+AS\s+data_from\b", re.I)
+_FILTER_WHERE_RX = re.compile(r"FILTER\s*\(\s*WHERE\s+", re.I)
+
+
+def _close_paren(text: str, open_idx: int) -> int:
+    """Index of the matching ')' for '(' at ``open_idx`` (respecting single quotes), or -1."""
+    depth = 0
+    in_str = False
+    i, n = open_idx, len(text)
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_str = False
+        elif ch == "'":
+            in_str = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _strip_coverage_probes(sql: str) -> str:
+    """Remove ``measures.py`` SELECT-list coverage probes only:
+    - ``EXISTS (SELECT 1 FROM <v> WHERE ...)`` preceded by ``CASE WHEN [NOT]`` or followed
+      by ``AS covered`` (never after ``WHERE``/``AND``/``OR`` with optional ``NOT``);
+    - ``(SELECT min(...) FROM <v> WHERE ...)`` preceded by ``THEN`` or followed by
+      ``END)::date AS data_from`` (never in a boolean predicate)."""
+    if not sql:
+        return ""
+    out: list[str] = []
+    pos = 0
+    for m in _PROBE_START_RX.finditer(sql):
+        if m.start() < pos:
+            continue
+        open_idx = sql.find("(", m.start())
+        close_idx = _close_paren(sql, open_idx) if open_idx >= 0 else -1
+        if close_idx < 0:
+            continue
+        before = sql[max(0, m.start() - 48):m.start()]
+        after = sql[close_idx + 1:close_idx + 64]
+        if _BOOL_CTX_BEFORE_RX.search(before):
+            continue
+        if m.group("exists") is not None:
+            if not (_CASE_WHEN_BEFORE_RX.search(before) or _AS_COVERED_AFTER_RX.match(after)):
+                continue
+        else:
+            if not (_THEN_BEFORE_RX.search(before) or _END_DATA_FROM_AFTER_RX.match(after)):
+                continue
+        out.append(sql[pos:m.start()])
+        out.append(" ")
+        pos = close_idx + 1
+    if not out:
+        return sql
+    out.append(sql[pos:])
+    return "".join(out)
+
+
+def _split_top_level_or(cond: str) -> Optional[tuple[str, str]]:
+    """Split ``(<cur>) OR (<prev>)`` at top level into ``(cur, prev)`` with outer parens stripped."""
+    s = cond.strip()
+    if not s.startswith("("):
+        return None
+    end1 = _close_paren(s, 0)
+    if end1 < 0:
+        return None
+    rest = s[end1 + 1:].strip()
+    m_or = re.match(r"^OR\s+", rest, re.I)
+    if not m_or:
+        return None
+    tail = rest[m_or.end():].strip()
+    if not tail.startswith("("):
+        return None
+    end2 = _close_paren(tail, 0)
+    if end2 != len(tail) - 1:
+        return None
+    return s[1:end1].strip(), tail[1:end2].strip()
+
+
+def _extract_compare_filters(sql: str) -> tuple[Optional[str], Optional[str]]:
+    """Extract ``(cur, prev)`` predicates from ``FILTER (WHERE ...)`` clauses for current/previous."""
+    cur_pred: Optional[str] = None
+    prev_pred: Optional[str] = None
+    for m in _FILTER_WHERE_RX.finditer(sql):
+        open_idx = sql.find("(", m.start())
+        close_idx = _close_paren(sql, open_idx) if open_idx >= 0 else -1
+        if close_idx < 0:
+            continue
+        pred = sql[m.end():close_idx].strip()
+        after = sql[close_idx + 1:close_idx + 40]
+        if cur_pred is None and re.match(r"^\s*(?:END\s+)?AS\s+current\b", after, re.I):
+            cur_pred = pred
+        elif prev_pred is None and re.match(r"^\s*(?:END\s+)?AS\s+previous\b", after, re.I):
+            prev_pred = pred
+    return cur_pred, prev_pred
 
 
 def _excludes(condition: str) -> bool:
@@ -431,6 +550,41 @@ def _excludes(condition: str) -> bool:
     toks = sql_work.tokens(condition) or []
     return any(t.kind == "word" and t.text.lower() == "not" for t in toks) \
         or any(op in condition for op in _EXCLUDES)
+
+
+def _clean_scope_conditions(sql: str, raw_conds: Sequence[str]) -> tuple[list[str], Optional[str]]:
+    """Strip ``compare=true`` SELECT-list coverage-probe subqueries (``EXISTS (SELECT 1 ...
+    WHERE d <= start)`` / ``(SELECT min(d) ... WHERE d > start)``) that otherwise produce
+    contradictory ``d <= X AND d > X`` scope lines, deduplicate repeated conditions, and
+    render compare date ranges cleanly as ``prior: ... vs current: ...``."""
+    stripped_sql = _strip_coverage_probes(sql or "")
+    has_probes = stripped_sql != (sql or "")
+    rolling_cur, rolling_prev = _extract_compare_filters(stripped_sql)
+
+    kept: list[str] = []
+    seen: set[str] = set()
+    compare_range: Optional[str] = None
+    for cond in raw_conds:
+        c = cond.strip()
+        if not c or c in seen:
+            continue
+        if has_probes and c not in stripped_sql:
+            continue
+        pair = _split_top_level_or(c)
+        if pair is not None and (has_probes or (rolling_cur and rolling_prev)):
+            cur_s, prev_s = pair
+            if (">=" in cur_s or "<" in cur_s) and (">=" in prev_s or "<" in prev_s):
+                compare_range = f"prior: {prev_s} vs current: {cur_s}"
+                seen.add(c)
+                continue
+        if (rolling_cur and rolling_prev and compare_range is None
+                and ">=" in c and "interval" in c.lower() and "now()" in c.lower()):
+            compare_range = f"prior: {c} AND {rolling_prev} vs current: {rolling_cur}"
+            seen.add(c)
+            continue
+        seen.add(c)
+        kept.append(c)
+    return kept, compare_range
 
 
 def scope_line(sql: str, views: Sequence[str], profile: Mapping[str, Any], shown: int
@@ -447,8 +601,13 @@ def scope_line(sql: str, views: Sequence[str], profile: Mapping[str, Any], shown
                              ", ".join(views) or "no named view"))
     if work is None:
         return "; ".join(parts + ["the statement could not be read for its conditions"])
-    conds = [f["text"] for f in work["filters"]]
-    parts.append("where " + " AND ".join(conds) if conds else "no WHERE condition")
+    conds, compare_range = _clean_scope_conditions(sql, [f["text"] for f in work["filters"]])
+    if conds:
+        parts.append("where " + " AND ".join(conds))
+    elif not compare_range:
+        parts.append("no WHERE condition")
+    if compare_range:
+        parts.append(compare_range)
     if work["more_filters"]:
         parts.append(f"{work['more_filters']} more conditions not listed here (see the statement)")
     out = [c for c in conds if _excludes(c)]

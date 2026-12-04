@@ -985,6 +985,7 @@ def _production_summary_sql_fallback(
     holds_holding = _as_int(ba.get("holds_holding"))
     late_active = _as_int(sa.get("late_active"))
 
+    holds_stale = max(0, holds_total - holds_active)
     return _masked({
         "ok": True,
         "as_of": today.isoformat(),
@@ -1002,9 +1003,13 @@ def _production_summary_sql_fallback(
             "batches_released_total": released_total,
         },
         "qc_holds": {
-            "total": holds_total,
+            "active_now": holds_active,
+            "stale_historical": holds_stale,
             "active": holds_active,
+            "total_including_stale": holds_total,
+            "total": holds_total,
             "holding_orders_or_runs": holds_holding,
+            "note": f"{holds_active} active now ({holds_stale} older/stale)",
         },
         "qc_released": {
             "total": released_total,
@@ -1409,14 +1414,24 @@ def production(backend: Any, reader: Any, args: Mapping[str, Any]) -> dict[str, 
         return _failed("production_unreadable", "The production overview could not be read now.")
     orders = sr._orders_for_page(ov)
     if section == "summary":
+        holds_total = len(ov.qc_holds)
+        holds_active = sum(1 for h in ov.qc_holds if not h.stale)
+        holds_stale = max(0, holds_total - holds_active)
+        holds_holding = sum(
+            1 for h in ov.qc_holds if not h.stale and (h.blocked_orders or h.waiting_runs)
+        )
         out: dict[str, Any] = {
             "ok": True, "as_of": ov.as_of.isoformat(), "section": section,
             "runs": asdict(ov.run_summary) if ov.run_summary else None,
-            "qc_holds": {"total": len(ov.qc_holds),
-                         "active": sum(1 for h in ov.qc_holds if not h.stale),
-                         "holding_orders_or_runs": sum(
-                             1 for h in ov.qc_holds if not h.stale and (h.blocked_orders or
-                                                                        h.waiting_runs))},
+            "qc_holds": {
+                "active_now": holds_active,
+                "stale_historical": holds_stale,
+                "active": holds_active,
+                "total_including_stale": holds_total,
+                "total": holds_total,
+                "holding_orders_or_runs": holds_holding,
+                "note": f"{holds_active} active now ({holds_stale} older/stale)",
+            },
             "orders_at_risk": {r: sum(1 for o in orders if o.risk == r)
                                for r in ("late", "due_soon", "undated")},
             "inbound": ({k: v for k, v in asdict(ov.inbound).items()
@@ -1467,24 +1482,63 @@ def production(backend: Any, reader: Any, args: Mapping[str, Any]) -> dict[str, 
 
 # --------------------------------------------------------------------------- plx.projects
 
-PROJECT_COLUMNS = ("title", "source", "stage", "owner", "ball_in_court", "waiting_on",
+PROJECT_COLUMNS = ("title", "source", "stage", "health", "owner", "ball_in_court", "waiting_on",
                    "progress_pct", "blocked", "last_activity")
 
 
 def _project_entry(i: Mapping[str, Any]) -> dict[str, Any]:
     blockers = [b.get("label") if isinstance(b, Mapping) else b for b in i.get("blockers") or ()]
-    return {"id": i.get("id"), "title": i.get("title"), "source": i.get("source"),
-            "stage": i.get("stage"), "owner": i.get("owner"),
-            "collaborators": i.get("collaborators") or [],
-            "ball_in_court": i.get("ball_in_court"), "waiting_on": i.get("waiting_on"),
-            "blockers": blockers, "blocked": len(blockers), "progress_pct": i.get("progress_pct"),
-            "measure": i.get("measure"), "measure_note": i.get("measure_note"),
-            "health": i.get("health"), "last_activity": i.get("last_activity"),
-            "notes": i.get("notes"), "open_url": i.get("open_url"),
-            "open_label": i.get("open_label"), "handle": i.get("open_url") or ""}
+    entry: dict[str, Any] = {
+        "id": i.get("id"), "title": i.get("title"), "source": i.get("source"),
+        "stage": i.get("stage"), "owner": i.get("owner"),
+        "collaborators": i.get("collaborators") or [],
+        "ball_in_court": i.get("ball_in_court"), "waiting_on": i.get("waiting_on"),
+        "blockers": blockers, "blocked": len(blockers), "progress_pct": i.get("progress_pct"),
+        "measure": i.get("measure"), "measure_note": i.get("measure_note"),
+        "health": i.get("health"), "last_activity": i.get("last_activity"),
+        "notes": i.get("notes"), "open_url": i.get("open_url"),
+        "open_label": i.get("open_label"), "handle": i.get("open_url") or "",
+    }
+    for extra_k in ("status", "target", "description"):
+        if i.get(extra_k) not in (None, ""):
+            entry[extra_k] = i.get(extra_k)
+    return entry
 
 
 _MC_DONE_STATUSES = frozenset({"done", "verified", "merged", "completed", "approved", "cancelled", "closed"})
+_MC_PROJECT_STAGES = frozenset({"active", "planned", "paused", "done", "archived"})
+
+
+def _is_mc_project_row(row: Mapping[str, Any]) -> bool:
+    return str(row.get("item_kind") or "").strip().lower() == "project"
+
+
+def _mc_extra_field(row: Mapping[str, Any], key: str) -> Any:
+    val = row.get(key)
+    if val not in (None, ""):
+        return val
+    fields = row.get("fields")
+    if isinstance(fields, str) and fields.strip().startswith("{"):
+        try:
+            fields = json.loads(fields)
+        except Exception:  # noqa: BLE001
+            fields = None
+    if isinstance(fields, Mapping):
+        val = fields.get(key)
+        if val not in (None, ""):
+            return val
+    return None
+
+
+def _mc_project_stage(task_count: int, open_count: int, meta_status: str) -> str:
+    if task_count > 0:
+        return "active" if open_count else "done"
+    low = meta_status.strip().lower()
+    if low in _MC_DONE_STATUSES:
+        return "done"
+    if low in _MC_PROJECT_STAGES:
+        return low
+    return "active"
 
 
 def _projects_sql_fallback(
@@ -1497,7 +1551,8 @@ def _projects_sql_fallback(
     offset: int,
 ) -> Optional[dict[str, Any]]:
     """Authorized live-SQL fallback for ``plx.projects`` when the roadmap store is
-    ``not_ready``. Queries ``mission_control_items`` strictly through the reader's own host."""
+    ``not_ready`` or a source failed with no items. Queries ``mission_control_items``
+    strictly through the reader's own host."""
     today = _today_et()
     with _LiveSqlSession(backend, reader) as sess:
         if not sess.available():
@@ -1507,7 +1562,9 @@ def _projects_sql_fallback(
             esc = _sql_escape(project_id)
             clauses.append(
                 f"(lower(coalesce(project, '')) = lower('{esc}') "
-                f"OR lower(coalesce(item_id, '')) = lower('{esc}'))"
+                f"OR lower(coalesce(item_id, '')) = lower('{esc}') "
+                f"OR (lower(coalesce(item_kind, '')) = 'project' "
+                f"AND lower(coalesce(title, '')) = lower('{esc}')))"
             )
         elif q:
             q_esc = _sql_like_escape(q)
@@ -1519,24 +1576,44 @@ def _projects_sql_fallback(
         where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         rows = sess.query(
             "SELECT item_id, item_kind, project, bucket, title, status, priority, "
-            "owner, assigned_to, due_date, completed_at, updated_at, source_system, handle "
+            "owner, assigned_to, due_date, completed_at, updated_at, source_system, handle, fields "
             f"FROM mission_control_items{where_sql} "
             "ORDER BY updated_at DESC NULLS LAST LIMIT 500"
         )
+        if rows is None:
+            rows = sess.query(
+                "SELECT item_id, item_kind, project, bucket, title, status, priority, "
+                "owner, assigned_to, due_date, completed_at, updated_at, source_system, handle "
+                f"FROM mission_control_items{where_sql} "
+                "ORDER BY updated_at DESC NULLS LAST LIMIT 500"
+            )
         if rows is None:
             return None
 
     if project_id:
         if not rows:
             return _failed("project_not_found", "No project you may see has that id.")
+        meta_rows = [r for r in rows if _is_mc_project_row(r)]
+        task_rows = [r for r in rows if not _is_mc_project_row(r)]
+        meta = meta_rows[0] if meta_rows else None
         open_tasks: list[dict[str, Any]] = []
         done_7d: list[dict[str, Any]] = []
         blockers: list[str] = []
-        owner = ""
+        owner = str((meta.get("owner") or meta.get("assigned_to")) if meta else "").strip()
         last_act = ""
-        src = str(rows[0].get("source_system") or "mission_control")
-        proj_title = str(rows[0].get("project") or project_id)
-        for r in rows:
+        for mr in meta_rows:
+            upd = str(mr.get("updated_at") or "")
+            if upd and upd > last_act:
+                last_act = upd
+        src = str((meta.get("source_system") if meta else None) or rows[0].get("source_system") or "mission_control")
+        proj_id_val = str((meta.get("project") or meta.get("item_id")) if meta else (rows[0].get("project") or project_id))
+        proj_title = str((meta.get("title") or meta.get("project") or meta.get("item_id")) if meta else (rows[0].get("project") or project_id)).strip() or project_id
+        health = (str(_mc_extra_field(meta, "health") or "").strip() or None) if meta else None
+        meta_status = str(meta.get("status") or "").strip() if meta else ""
+        target = (_mc_extra_field(meta, "target") or meta.get("due_date")) if meta else None
+        description = (str(_mc_extra_field(meta, "description") or _mc_extra_field(meta, "notes") or "").strip() or None) if meta else None
+        open_url = (str(meta.get("handle") or "").strip() or None) if meta else None
+        for r in task_rows:
             st = str(r.get("status") or "").strip().lower()
             if not owner:
                 owner = str(r.get("owner") or r.get("assigned_to") or "").strip()
@@ -1562,17 +1639,26 @@ def _projects_sql_fallback(
                 open_tasks.append(task_row)
                 if "block" in st:
                     blockers.append(str(r.get("title") or r.get("item_id") or "blocked"))
-        total = len(rows)
+        total = len(task_rows)
         done_n = total - len(open_tasks)
+        proj_stage = _mc_project_stage(total, len(open_tasks), meta_status)
+        progress_pct = round(done_n * 100 / total) if total else (100 if proj_stage == "done" else 0)
         proj_entry = _project_entry({
-            "id": proj_title,
+            "id": proj_id_val,
             "title": proj_title,
             "source": src,
-            "stage": "active" if open_tasks else "done",
+            "stage": proj_stage,
+            "health": health,
+            "status": meta_status or None,
+            "target": target,
+            "description": description,
+            "notes": description,
+            "measure_note": f"Target: {target}" if target else None,
             "owner": owner,
             "blockers": blockers,
-            "progress_pct": round(done_n * 100 / total) if total else 0,
+            "progress_pct": progress_pct,
             "last_activity": last_act or None,
+            "open_url": open_url,
         })
         return _masked({
             "ok": True,
@@ -1587,7 +1673,10 @@ def _projects_sql_fallback(
 
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for r in rows:
-        proj_name = str(r.get("project") or r.get("bucket") or r.get("title") or "").strip()
+        if _is_mc_project_row(r):
+            proj_name = str(r.get("project") or r.get("item_id") or r.get("title") or "").strip()
+        else:
+            proj_name = str(r.get("project") or r.get("bucket") or r.get("title") or "").strip()
         if not proj_name:
             continue
         src = str(r.get("source_system") or "mission_control").strip()
@@ -1597,11 +1686,18 @@ def _projects_sql_fallback(
     source_counts: dict[str, int] = {}
     stage_counts: dict[str, int] = {}
     for (proj_name, src), items in grouped.items():
+        meta_rows = [r for r in items if _is_mc_project_row(r)]
+        task_rows = [r for r in items if not _is_mc_project_row(r)]
+        meta = meta_rows[0] if meta_rows else None
         open_n = 0
         blockers: list[str] = []
-        owner = ""
+        owner = str((meta.get("owner") or meta.get("assigned_to")) if meta else "").strip()
         last_act = ""
-        for r in items:
+        for mr in meta_rows:
+            upd = str(mr.get("updated_at") or "")
+            if upd and upd > last_act:
+                last_act = upd
+        for r in task_rows:
             st = str(r.get("status") or "").strip().lower()
             if not owner:
                 owner = str(r.get("owner") or r.get("assigned_to") or "").strip()
@@ -1612,20 +1708,34 @@ def _projects_sql_fallback(
                 open_n += 1
                 if "block" in st:
                     blockers.append(str(r.get("title") or r.get("item_id") or "blocked"))
-        proj_stage = "active" if open_n else "done"
+        meta_status = str(meta.get("status") or "").strip() if meta else ""
+        total = len(task_rows)
+        done_n = total - open_n
+        proj_stage = _mc_project_stage(total, open_n, meta_status)
         if stage and proj_stage != stage:
             continue
-        total = len(items)
-        done_n = total - open_n
+        progress_pct = round(done_n * 100 / total) if total else (100 if proj_stage == "done" else 0)
+        proj_title = str((meta.get("title") or meta.get("project") or meta.get("item_id")) if meta else proj_name).strip() or proj_name
+        health = (str(_mc_extra_field(meta, "health") or "").strip() or None) if meta else None
+        target = (_mc_extra_field(meta, "target") or meta.get("due_date")) if meta else None
+        description = (str(_mc_extra_field(meta, "description") or _mc_extra_field(meta, "notes") or "").strip() or None) if meta else None
+        open_url = (str(meta.get("handle") or "").strip() or None) if meta else None
         entries.append(_project_entry({
             "id": proj_name,
-            "title": proj_name,
+            "title": proj_title,
             "source": src,
             "stage": proj_stage,
+            "health": health,
+            "status": meta_status or None,
+            "target": target,
+            "description": description,
+            "notes": description,
+            "measure_note": f"Target: {target}" if target else None,
             "owner": owner,
             "blockers": blockers,
-            "progress_pct": round(done_n * 100 / total) if total else 0,
+            "progress_pct": progress_pct,
             "last_activity": last_act or None,
+            "open_url": open_url,
         }))
         source_counts[src] = source_counts.get(src, 0) + 1
         stage_counts[proj_stage] = stage_counts.get(proj_stage, 0) + 1
@@ -1682,7 +1792,15 @@ def projects(backend: Any, reader: Any, args: Mapping[str, Any]) -> dict[str, An
     except Exception as exc:  # noqa: BLE001 - said to the model, logged with its trace
         LOG.warning("plx.projects unread (%s)", type(exc).__name__, exc_info=True)
         return _failed("projects_unreadable", "The projects could not be read now.")
-    entries = [_project_entry(i) for i in listed["items"]]
+    raw_items = listed.get("items") or ()
+    parts = listed.get("parts") or ()
+    if not raw_items and any(isinstance(p, Mapping) and p.get("status") == "failed" for p in parts):
+        fallback = _projects_sql_fallback(
+            backend, reader, project_id=pid, q=q, stage=stage, offset=offset,
+        )
+        if fallback is not None and fallback.get("row_count", 0) > 0:
+            return fallback
+    entries = [_project_entry(i) for i in raw_items]
     if stage:
         entries = [e for e in entries if str(e.get("stage") or "").lower() == stage]
     unread = [p.get("note") or p.get("source") for p in listed.get("parts") or ()

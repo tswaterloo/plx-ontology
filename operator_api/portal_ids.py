@@ -104,12 +104,19 @@ def read(pg: Any, wanted: Mapping[str, tuple[str, str, Mapping[str, Any]]]
     if props:
         oids = sorted(props)
         got = pg.execute(
-            "SELECT object_id, property, value::text FROM ontology.object_values "
+            "SELECT object_id, property, normalized FROM ontology.identifiers "
             "WHERE object_id = ANY(%s) AND superseded_at IS NULL "
-            "UNION ALL SELECT object_id, property, normalized FROM ontology.identifiers "
+            "UNION ALL SELECT object_id, property, value::text FROM ontology.object_values "
             "WHERE object_id = ANY(%s) AND superseded_at IS NULL", (oids, oids)).fetchall()
         for oid, prop, val in got:
             text = str(val or "").strip()
+            if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+                try:
+                    unquoted = json.loads(text)
+                    if isinstance(unquoted, str):
+                        text = unquoted.strip()
+                except ValueError:
+                    pass
             if text and prop in props.get(str(oid), ()):
                 values.setdefault(str(oid), {}).setdefault(str(prop), text)
     # twins: the one current row of the twin binding holding the same code
@@ -119,14 +126,16 @@ def read(pg: Any, wanted: Mapping[str, tuple[str, str, Mapping[str, Any]]]
         oid = object_of.get((b, k))
         code = values.get(oid or "", {}).get(str(twin.get("own") or ""))
         if code and twin.get("binding") and twin.get("theirs"):
-            asks.setdefault((str(twin["binding"]), str(twin["theirs"])), set()).add(code)
+            raw = code.strip()
+            asks.setdefault((str(twin["binding"]), str(twin["theirs"])), set()).update((raw, raw.upper()))
     twins: dict[tuple[str, str, str], list[str]] = {}
     for (tb, kind), codes in asks.items():
         for oid, code in pg.execute(
                 "SELECT DISTINCT object_id, normalized FROM ontology.identifiers "
-                "WHERE identifier_kind = %s AND normalized = ANY(%s) AND superseded_at IS NULL "
-                "AND split_part(object_id, ':', 2) = %s", (kind, sorted(codes), tb)).fetchall():
-            twins.setdefault((tb, kind, str(code)), []).append(str(oid))
+                "WHERE identifier_kind = %s AND normalized = ANY(%s) "
+                "AND superseded_at IS NULL AND split_part(object_id, ':', 2) = %s",
+                (kind, sorted(codes), tb)).fetchall():
+            twins.setdefault((tb, kind, str(code).strip().upper()), []).append(str(oid))
     out: dict[str, dict[str, str]] = {}
     for h, (b, k, page) in wanted.items():
         oid = object_of.get((b, k))
@@ -136,7 +145,7 @@ def read(pg: Any, wanted: Mapping[str, tuple[str, str, Mapping[str, Any]]]
         twin = page.get("twin") if isinstance(page.get("twin"), Mapping) else {}
         code = fields.get(str(twin.get("own") or ""))
         if code and twin.get("binding"):
-            found = twins.get((str(twin["binding"]), str(twin.get("theirs")), code), [])
+            found = twins.get((str(twin["binding"]), str(twin.get("theirs")), code.strip().upper()), [])
             ids = {i for i in (_twin_id(o) for o in found) if i}
             if len(ids) == 1:
                 fields[twin_key(str(twin["binding"]))] = ids.pop()

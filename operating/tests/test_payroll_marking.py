@@ -474,8 +474,7 @@ class PgTextGuardTests(unittest.TestCase):
         name, dsn = pg_testdb.create_db()
         self.addCleanup(pg_testdb.drop_db, name)
         with psycopg.connect(dsn, autocommit=True) as pg:
-            for migration in MIGRATIONS:
-                pg.execute(migration.read_text(encoding="utf-8"))
+            pg_testdb.apply_migrations(pg, MIGRATIONS)
             chunk = 0
             for field, oid, handle, texts in (
                     (1, "Attachment:a:1", "graph-mail://m/1#attachment=1", [PAYSTUB, STUB_TAIL]),

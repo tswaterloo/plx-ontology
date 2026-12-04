@@ -19170,6 +19170,11 @@ export type components = {
              */
             alerts_closed: number;
             /**
+             * Alerts Closed 7
+             * @description Their alerts closed in the last 7 days.
+             */
+            alerts_closed_7?: number;
+            /**
              * Awaiting Reply
              * @default 0
              */
@@ -19205,6 +19210,11 @@ export type components = {
              * @default 0
              */
             replies_28: number;
+            /**
+             * Replies 7
+             * @description Replies to asks addressed to them, last 7 days.
+             */
+            replies_7?: number;
             /** Reply Minutes 28 */
             reply_minutes_28?: number | null;
             /**
@@ -19224,8 +19234,10 @@ export type components = {
              * @description A shared mailbox or an account with no one on record behind it (``team_accounts``): listed apart from the people, out of their count and rankings.
              */
             shared?: boolean;
-            /** @description Their standing in their role by contribution and need (leadership's Team page). */
+            /** @description Their standing in their role by contribution and need (leadership's Team page, 28 days). */
             standing?: components["schemas"]["TeamStanding"] | null;
+            /** @description Their standing in their role by contribution and need over the last 7 days. */
+            standing_7?: components["schemas"]["TeamStanding"] | null;
             /**
              * Tasks
              * @default 0

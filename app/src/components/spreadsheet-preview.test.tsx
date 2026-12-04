@@ -300,4 +300,57 @@ describe("SpreadsheetPreview & AskSidePanelContent", () => {
     await userEvent.click(await screen.findByTestId("side-panel-more-btn"));
     expect(await screen.findByRole("button", { name: /Export Excel/i })).toBeInTheDocument();
   });
+
+  it("defaults to the first multi-row data sheet instead of a 1-row Summary cover tab and collapses revisions by default", async () => {
+    const coverThenData: SpreadsheetPreviewData = {
+      name: "Reconciliation.xlsx",
+      sheets: [
+        { name: "Summary", title: "Summary", subtitle: "", headers: ["Note", "Value"], rows: [["Prepared", "Today"]], total_rows: 1, truncated: false },
+        {
+          name: "AP Ledger",
+          title: "AP Ledger Detail",
+          subtitle: "",
+          headers: ["Doc", "Amount"],
+          rows: [
+            ["5099056", "2,775.00"],
+            ["5101504", "2,902.65"],
+            ["Total", "5,677.65"],
+          ],
+          total_rows: 3,
+          truncated: false,
+        },
+      ],
+    };
+    api.getSpreadsheetPreview.mockResolvedValueOnce(coverThenData);
+    render(
+      <AskSidePanelContent
+        artifact={{
+          id: "doc-revs",
+          kind: "document",
+          title: "Reconciliation.xlsx",
+          subtitle: "Excel workbook",
+          question: "Build workbook",
+          documents: [
+            {
+              name: "Reconciliation.xlsx",
+              kind: "xlsx",
+              size: 8192,
+              download_url: "/api/instruct/files/f_0123456789abcdef01234567",
+              changes: [
+                { field: "Currency", before: "CAD", after: "USD" },
+                { field: "Total", before: "5,000.00", after: "5,677.65" },
+              ],
+            },
+          ],
+        }}
+      />,
+    );
+
+    expect(await screen.findByText("AP Ledger Detail")).toBeInTheDocument();
+    expect(screen.getByTestId("spreadsheet-tab-1")).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("spreadsheet-tab-0")).toHaveAttribute("aria-selected", "false");
+    const revDetails = screen.getByTestId("side-panel-revisions") as HTMLDetailsElement;
+    expect(revDetails.open).toBe(false);
+    expect(revDetails).toHaveTextContent("2 revisions");
+  });
 });

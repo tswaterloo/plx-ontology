@@ -162,7 +162,7 @@ function Row({
       <div
         className={cn(
           "group relative flex items-start gap-2 px-3 py-2.5 transition-colors duration-150 ease-[cubic-bezier(0.2,0,0,1)] sm:px-4",
-          typeof po.days_late === "number" && lateEdge(po.days_late),
+          typeof po.days_late === "number" && (po.stale ? "border-l-[3px] border-l-border-strong" : lateEdge(po.days_late)),
           on ? "bg-row-on before:absolute before:inset-y-0 before:left-0 before:w-[2px] before:bg-accent" : "hover:bg-hover",
         )}
       >
@@ -191,8 +191,8 @@ function Row({
                 {recordLabel("PurchaseOrder", po.label)}
               </span>
               <span className="min-w-0 truncate text-[13.5px] leading-5 text-fg/80" title={po.supplier ?? "No supplier"}>{po.supplier ?? "No supplier"}</span>
-              <span className={cn("ml-auto flex shrink-0 items-center gap-1.5 self-center pl-2 text-[12px] leading-4 font-medium num", typeof po.days_late === "number" && lateFigure(po.days_late))}>
-                {typeof po.days_late === "number" ? `${po.days_late}d` : "–"}
+              <span className={cn("ml-auto flex shrink-0 items-center gap-1.5 self-center pl-2 text-[12px] leading-4 font-medium num", po.stale ? "text-muted" : typeof po.days_late === "number" && lateFigure(po.days_late))}>
+                {typeof po.days_late === "number" ? (po.stale ? `Stale · ${po.days_late}d` : `${po.days_late}d`) : "–"}
               </span>
             </span>
             <span className="mt-0.5 flex items-center gap-2 text-[12px] leading-4 text-muted tabular-nums">

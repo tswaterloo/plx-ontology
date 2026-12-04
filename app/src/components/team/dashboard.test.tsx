@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { forgetKeptReads } from "@/lib/use-read";
 import { getInsight, getTeamPerson } from "@/lib/api";
 import type { TeamPerson, TeamView } from "@/lib/types";
-import { PLANNER_INSIGHT, plannerByKey, rankNeedsSupport, readPlannerAhead, TeamDashboard, WeekTracker, busiest, minutes } from "./dashboard";
+import { PLANNER_INSIGHT, plannerByKey, rankNeedsSupport, readPlannerAhead, standingFor, TeamDashboard, WeekTracker, busiest, minutes } from "./dashboard";
 
 const planner = vi.hoisted(() => ({ rows: [] as string[][], people: [] as (string | null)[] }));
 vi.mock("@/lib/api", async (orig) => ({
@@ -408,6 +408,13 @@ describe("shared mailboxes and accounts are listed apart from the people", () =>
     const firstRow = within(watchlist).getAllByRole("button")[0];
     expect(firstRow).toHaveTextContent("Morgan Active");
     expect(firstRow).not.toHaveTextContent("Casey Idle");
+    // "No role" renders cleanly as "Unassigned", orphan channel legend is hidden, and subtitles reflect active period
+    expect(watchlist).toHaveTextContent("Unassigned");
+    expect(watchlist).not.toHaveTextContent("in No role");
+    expect(screen.queryByTestId("team-channel-legend")).toBeNull();
+    expect(screen.getByTestId("team-monitoring-panel")).toHaveTextContent("last 7 days");
+    fireEvent.click(screen.getByRole("radio", { name: "28 days" }));
+    expect(screen.getByTestId("team-monitoring-panel")).toHaveTextContent("last 28 days");
   });
 
   it("replaces MC steps jargon with Tasks in the person drilldown drawer and pads Busiest hours", async () => {
@@ -433,5 +440,73 @@ describe("shared mailboxes and accounts are listed apart from the people", () =>
     const sheet = await screen.findByTestId("team-person");
     expect(sheet).toHaveTextContent("Tasks");
     expect(sheet).not.toHaveTextContent("MC steps");
+  });
+
+  it("switches per-person standing prose between 7 days and 28 days and never prints among No role", () => {
+    const mkSt = (compared: string, of: number, outRank: number, needRank: number, why: string) => ({
+      role: compared,
+      compared_with: compared,
+      of,
+      output_rank: outRank,
+      need_rank: needRank,
+      closed: 4,
+      replies: 6,
+      handled: 5,
+      reply_minutes: 45,
+      waiting: 2,
+      why,
+    });
+    const p1 = person("k1", "Avery Lindqvist", {
+      d7: { mail_sent: 12 },
+      d28: { mail_sent: 40 },
+      awaiting_reply: 2,
+      standing: mkSt(
+        "No role",
+        2,
+        1,
+        1,
+        "Closed 18 asks in 28 days, replied to 25, median reply 3.0 h, 2 currently waiting (1 of 2 for output and 1 of 2 for support among No role).",
+      ),
+      standing_7: mkSt(
+        "Unassigned",
+        2,
+        1,
+        1,
+        "Closed 4 asks in 7 days, replied to 6, median reply 45 min, 2 currently waiting (1 of 2 for output and 1 of 2 for support among unassigned staff).",
+      ),
+    });
+
+    render(<TeamDashboard data={{ ...view, people: [p1] }} />);
+    const panel = screen.getByTestId("team-monitoring-panel");
+
+    // Default 7-day toggle shows 7-day standing prose and never "in 28 days" or "No role"
+    expect(panel).toHaveTextContent("Closed 4 asks in 7 days");
+    expect(panel).not.toHaveTextContent("in 28 days");
+    expect(panel).not.toHaveTextContent("No role");
+    expect(panel).toHaveTextContent("among unassigned staff");
+
+    // Switching to 28 days displays 28-day standing prose and still sanitizes any legacy "among No role"
+    fireEvent.click(screen.getByRole("radio", { name: "28 days" }));
+    expect(panel).toHaveTextContent("Closed 18 asks in 28 days");
+    expect(panel).not.toHaveTextContent("among No role");
+    expect(panel).toHaveTextContent("among unassigned staff");
+
+    // When standing_7 is absent on a legacy payload, fallback stays truthful about 28 days (never fabricates "in 7 days")
+    const legacyOnly = person("k2", "Jordan Legacy", {
+      d7: { mail_sent: 5 },
+      d28: { mail_sent: 20 },
+      standing: mkSt(
+        "No role",
+        2,
+        2,
+        2,
+        "Closed 12 asks in 28 days, replied to 10, median reply 1.5 h, none currently waiting (2 of 2 for output and 2 of 2 for support among No role).",
+      ),
+    });
+    const fallback7 = standingFor(legacyOnly, 7);
+    expect(fallback7?.why).toContain("in 28 days");
+    expect(fallback7?.why).not.toContain("in 7 days");
+    expect(fallback7?.why).toContain("among unassigned staff");
+    expect(fallback7?.why).not.toContain("No role");
   });
 });

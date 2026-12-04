@@ -552,8 +552,8 @@ class Wave22CVmSparkSystemdTests(unittest.TestCase):
     def test_plx_bg_slice_rendered_and_harmonized(self) -> None:
         slice_path = DEPLOY / "systemd" / "plx-bg.slice"
         text = slice_path.read_text(encoding="utf-8")
-        self.assertRegex(text, r"(?m)^MemoryHigh=10G$")
-        self.assertRegex(text, r"(?m)^MemoryMax=14G$")
+        self.assertRegex(text, r"(?m)^MemoryHigh=16G$")
+        self.assertRegex(text, r"(?m)^MemoryMax=20G$")
         with tempfile.TemporaryDirectory() as tmp:
             env = Path(tmp, "deploy.env")
             env.write_text("PLX_USER=someone\nPLX_HOME=/srv/someone\nPLX_RELEASES=/srv/rel\n")

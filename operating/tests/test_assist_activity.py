@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import unittest
 from unittest import mock
 
@@ -141,17 +142,21 @@ class Activity(unittest.TestCase):
                      else "2026-11-30T10:00:00Z")
             self.pg.execute("INSERT INTO ontology.object_versions VALUES (1, %s, '2026-11-01T00:00:00Z')", (oid,))
         self.ask("t1", at=NOW - dt.timedelta(days=30))
-        self.cycle()
-        out, _ = self.plan_run(now=NOW)
-        order = [r[0] for r in self.pg.execute(
-            "SELECT m.subject_key FROM assist.worker_runs w JOIN assist.matters m USING (matter_id) "
-            "ORDER BY w.seq").fetchall()]
-        self.assertEqual(order, ["PT-new", "t1", "PT-old"])      # the capture's first version is not a touch
-        # PT-old is past due with no later touch; PT-new is due after NOW; t1 has no stated due date
-        self.assertEqual((out["waiting"], out["planned"], out["still_open"]), (3, 3, 1))
-        # a later captured version of the old task is a touch: it moves up, and is not "still open"
-        self.pg.execute("INSERT INTO ontology.object_versions VALUES (2, 'PT-old', '2026-11-20T00:00:00Z')")
-        self.cycle()
+        with mock.patch.dict(os.environ, {am.INGEST_RECENCY_ENV: "365",
+                                          am.STALE_AGED_OUT_ENV: "365",
+                                          plan.RECENCY_DAYS_ENV: "365",
+                                          plan.DUE_RECENCY_DAYS_ENV: "365"}):
+            self.cycle()
+            out, _ = self.plan_run(now=NOW)
+            order = [r[0] for r in self.pg.execute(
+                "SELECT m.subject_key FROM assist.worker_runs w JOIN assist.matters m USING (matter_id) "
+                "ORDER BY w.seq").fetchall()]
+            self.assertEqual(order, ["PT-new", "t1", "PT-old"])      # the capture's first version is not a touch
+            # PT-old is past due with no later touch; PT-new is due after NOW; t1 has no stated due date
+            self.assertEqual((out["waiting"], out["planned"], out["still_open"]), (3, 3, 1))
+            # a later captured version of the old task is a touch: it moves up, and is not "still open"
+            self.pg.execute("INSERT INTO ontology.object_versions VALUES (2, 'PT-old', '2026-11-20T00:00:00Z')")
+            self.cycle()
         self.assertEqual(self.pg.execute("SELECT touched_at FROM assist.matters WHERE subject_key = "
                                          "'PT-old'").fetchone()[0], dt.datetime(2026, 11, 20, tzinfo=dt.timezone.utc))
 
@@ -160,7 +165,9 @@ class Activity(unittest.TestCase):
                  created_at="2026-05-01T10:00:00Z", due_at="2026-05-10T10:00:00Z")
         self.obj("PT2", "PlannerTask", "plan:P", title="Due later", assignees=json.dumps([ANN]),
                  created_at="2026-11-20T10:00:00Z", due_at="2026-12-10T10:00:00Z")
-        self.cycle()
+        with mock.patch.dict(os.environ, {am.INGEST_RECENCY_ENV: "365",
+                                          am.STALE_AGED_OUT_ENV: "365"}):
+            self.cycle()
         got = am.as_items(self.pg, [ANN], shown=True, door=base.Matters.everything, now=NOW, all_ages=True)
         by = {i["summary"]: i for i in got["items"]}
         self.assertTrue(by["Old task"]["still_open"])

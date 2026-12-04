@@ -1925,10 +1925,10 @@ class PostgresTests(unittest.TestCase):
         order = self.st.pending(self.conn, "m", order="backfill", recent_days=90)
         sha = {r.content_sha: r.kind + str(i) for i, r in enumerate(rows)}
         self.assertEqual([sha[s] for s in order],
-                         ["mail1", "teams3", "record_text2", "sharepoint4", "mail0"])
+                         ["teams3", "record_text2", "mail1", "sharepoint4", "mail0"])
         recent = self.st.pending(self.conn, "m", order="backfill", recent_days=90,
                                  recent_only=True)
-        self.assertEqual([sha[s] for s in recent], ["mail1", "teams3", "record_text2"])
+        self.assertEqual([sha[s] for s in recent], ["teams3", "record_text2", "mail1"])
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         state = Path(tmp.name)

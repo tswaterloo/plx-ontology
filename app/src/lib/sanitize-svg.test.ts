@@ -166,4 +166,12 @@ describe("sanitizeSvg", () => {
     expect(sanitizeSvg("<div>not svg</div>")).toBeNull();
     expect(sanitizeSvg("")).toBeNull();
   });
+
+  it("escapes bare unescaped ampersands in SVG text nodes instead of failing XML parsing", () => {
+    const raw = '<svg viewBox="0 0 200 60"><text x="10" y="30">& packaging & ship</text><text x="10" y="50">R&D &amp; QA</text></svg>';
+    const result = sanitizeSvg(raw);
+    expect(result).not.toBeNull();
+    expect(result!.svg).toContain("&amp; packaging &amp; ship");
+    expect(result!.svg).toContain("R&amp;D &amp; QA");
+  });
 });

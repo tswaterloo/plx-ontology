@@ -116,4 +116,35 @@ describe("an order's line", () => {
     expect(head.badges.some((b) => b.status === "late")).toBe(false);
     expect(head.lead).toBe("Closed.");
   });
+
+  it("renders a calm stale/historical status instead of bright red candy-cane on stale >120d 80%-received POs", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-03T12:00:00Z"));
+    render(
+      <OrderLine
+        ordered={Date.parse("2026-01-10T12:00:00Z")}
+        needed={Date.parse("2026-03-21T12:00:00Z")}
+        daysLate={257}
+        receivedPct={83}
+      />,
+    );
+    const line = screen.getByTestId("order-line");
+    expect(line).toHaveTextContent("Stale · 83% received · needs closing");
+    expect(line.querySelector(".bg-late")).toBeNull();
+  });
+
+  it("handles impossible dates where needed_by precedes ordered without red candy-cane geometry", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-03T12:00:00Z"));
+    render(
+      <OrderLine
+        ordered={Date.parse("2026-05-10T12:00:00Z")}
+        needed={Date.parse("2026-03-21T12:00:00Z")}
+        daysLate={257}
+      />,
+    );
+    const line = screen.getByTestId("order-line");
+    expect(line).toHaveTextContent("Dates out of order · needs review");
+    expect(line.querySelector(".bg-late")).toBeNull();
+  });
 });

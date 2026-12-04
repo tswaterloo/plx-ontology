@@ -163,7 +163,7 @@ class Collections(World):
         # a follow-up replies in the conversation it was chased in
         firm = work[("sage", "SYNC")]["work"]
         self.assertEqual(firm["draft"]["in_reply_to"], firm["chases"][-1]["object_id"])
-        self.assertEqual(firm["draft"]["subject"], "RE: Past due invoices")
+        self.assertEqual(firm["draft"]["subject"], "Re: Past due invoices")
 
     # ------------------------------------------------------------------ holds
 

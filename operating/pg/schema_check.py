@@ -77,6 +77,10 @@ CONTRACT_INDEXES: dict[str, tuple[str, str, str]] = {
     "feedback_pkey": ("feedback", "btree", "id"),
 }
 
+# Legacy vector indexes on search.chunks replaced by per-kind HNSW indexes on
+# search.chunk_vectors partitions once search.vector_mode == 'narrow'.
+LEGACY_CHUNK_VECTOR_INDEXES = frozenset({"chunks_embedding_hnsw", "chunks_embedding_bq_hnsw"})
+
 # Statement triggers that bump search.write_generation (the permission scope cache key).
 CONTRACT_TRIGGERS = tuple(f"{table}_{what}_generation" for table in
                           ("chunks", "entities", "audience_units")
@@ -85,6 +89,8 @@ CONTRACT_TRIGGERS = tuple(f"{table}_{what}_generation" for table in
 
 def check(conn: psycopg.Connection, *, model: str | None = None) -> list[str]:
     """Every way the database differs from the contract (empty: it matches)."""
+    from operating.pg import chunk_vectors
+
     problems: list[str] = []
     model = model or config.embed_model()
     try:
@@ -117,17 +123,40 @@ def check(conn: psycopg.Connection, *, model: str | None = None) -> list[str]:
             problems.append(f"column_unexpected:search.{table}.{column}")
     if "chunks" in actual and actual["chunks"].get("tsv", ("", False, ""))[2] != "s":
         problems.append("column_not_generated:search.chunks.tsv")
+    chunk_vectors.clear_cache()
+    is_narrow = chunk_vectors.narrow(conn)
     indexes = {name: (table, am, definition) for name, table, am, definition in conn.execute(
         "SELECT i.relname, t.relname, am.amname, pg_get_indexdef(i.oid) FROM pg_index x "
         "JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_class t ON t.oid = x.indrelid "
         "JOIN pg_am am ON am.oid = i.relam JOIN pg_namespace n ON n.oid = t.relnamespace "
-        "WHERE n.nspname = 'search'")}
+        "WHERE n.nspname = 'search' AND x.indisvalid")}
     for name, (table, am, mentions) in CONTRACT_INDEXES.items():
+        if is_narrow and name in LEGACY_CHUNK_VECTOR_INDEXES:
+            continue
         got = indexes.get(name)
         if got is None:
             problems.append(f"index_missing:search.{name}")
         elif got[0] != table or got[1] != am or mentions not in got[2]:
             problems.append(f"index_differs:search.{name}:{got[2]}")
+    if is_narrow:
+        if conn.execute("SELECT to_regclass('search.chunk_vectors')").fetchone()[0] is None:
+            problems.append("table_missing:search.chunk_vectors")
+        else:
+            parts = chunk_vectors.attached(conn)
+            if not parts:
+                problems.append("chunk_vectors_partitions_missing:search.chunk_vectors")
+            for _kind, part_table in sorted(parts.items()):
+                expected = f"{part_table}_hnsw"
+                has_hnsw = any(
+                    tbl == part_table and am == "hnsw" and "embedding halfvec_cosine_ops" in idef
+                    for tbl, am, idef in indexes.values()
+                )
+                if not has_hnsw:
+                    got = indexes.get(expected)
+                    if got is None:
+                        problems.append(f"index_missing:search.{expected}")
+                    else:
+                        problems.append(f"index_differs:search.{expected}:{got[2]}")
     triggers = {name for (name,) in conn.execute(
         "SELECT t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
         "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'search' "

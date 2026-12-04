@@ -54,12 +54,12 @@ class ChainViewsContract(unittest.TestCase):
 
     def test_comms_view_fingerprints_unchanged(self):
         expected_comms = {
-            "attachments": "v1:9bb5c0d9960f57727645861bb3a33",
+            "attachments": "v1:f90e714104cff1349974311017864",
             "emails": "v1:0377181db363657b46ceacffc0b3e",
             "meeting_transcripts": "v1:d51aabf2d8f791a3231cfe6181708",
             "meetings": "v1:832642c23e15e38416345a2961744",
-            "sharepoint_files": "v1:7f1fe803ab93593946502ff70b3b9",
-            "teams_messages": "v1:2da3dc4812eb69735d99da7461a19",
+            "sharepoint_files": "v1:18a697266bb7d64bc596b6c1484da",
+            "teams_messages": "v1:4ec2ecc2fea2d6ac01553c3ad5561",
         }
         for name, fp in expected_comms.items():
             self.assertEqual(bvc.fingerprint(bv.VIEWS[name]), fp, name)

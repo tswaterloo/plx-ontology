@@ -735,8 +735,13 @@ QUERIES: dict[str, Query] = {
         f"FROM customer_balances WHERE {_CUSTOMER} GROUP BY 1, 2 ORDER BY 1 NULLS LAST, 2",
         ("handle", "chain"), 64),
     "customer_invoices": Query(
-        "SELECT invoice_number, customer, invoice_date, due_date, order_number, total, "
-        "total_currency, remaining, remaining_currency, handle, withheld FROM sales_invoices "
+        "SELECT invoice_number, customer, invoice_date, due_date, order_number, "
+        "COALESCE(order_handle, (SELECT so.handle FROM sales_orders so "
+        "WHERE so.order_number = sales_invoices.order_number "
+        "AND so.customer_handle = sales_invoices.customer_handle "
+        "ORDER BY COALESCE(so.of_record, false) DESC, so.handle LIMIT 1)) AS order_handle, "
+        "total, total_currency, remaining, remaining_currency, handle, withheld "
+        "FROM sales_invoices "
         f"WHERE NOT COALESCE(pilot, false) AND COALESCE(invoice_number, '') !~* '^SH[0-9]' "
         f"AND {_CUSTOMER} ORDER BY invoice_date DESC NULLS LAST, invoice_number DESC, handle "
         "LIMIT %(limit)s",
@@ -1223,7 +1228,7 @@ class PageReads:
         ``records_only=True`` decides the identical record ``Door`` and stamp without
         running the slow comms/SharePoint file-gate scan (used by ``/api/source`` for
         structured ``api://`` / ``bc://`` records, which never read comms or files)."""
-        from operating.ontology_tools_sql import SqlTool, reader_door, scoped_read
+        from operating.ontology_tools_sql import SqlTool, ToolError, reader_door, scoped_read
         door = reader_door(self.base, actor)
         dsn = self._dsn()
         comms: dict[str, str] | None = None
@@ -1248,8 +1253,21 @@ class PageReads:
             else:
                 comms = {**comms, bc.FILES_SETTING: "", FILES_OK: "[]", FILES_STATE: ""}
         stamp = door_stamp(dsn)   # read before: a stamp moved since makes the door re-decided
+        import psycopg
         with pool_for(dsn).connection() as pg:
-            scoped_read(pg, door, lambda pg: None, 0, person=True)   # no statement limit
+            try:
+                scoped_read(pg, door, lambda pg: None, 0, person=True)   # no statement limit
+            except (psycopg.errors.InsufficientPrivilege, psycopg.errors.UndefinedTable):
+                # Read-only eval roles (plx_eval) hold plx_sql_reader (biz_sql), not
+                # plx_page_reader (biz_page): verify the identical reader door through biz_sql
+                # (stricter: also enforces ai_ok).
+                scoped_read(pg, door, lambda pg: None, 0, person=False)
+            except ToolError as exc:
+                # ``scoped_read`` translates InsufficientPrivilege -> not_readable and
+                # UndefinedTable -> unknown_view.
+                if exc.code not in ("not_readable", "unknown_view"):
+                    raise
+                scoped_read(pg, door, lambda pg: None, 0, person=False)
         self.decided.value = (door, dsn, stamp, comms)
         return {"door": "decided"}
 

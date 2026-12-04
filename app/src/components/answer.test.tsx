@@ -121,6 +121,49 @@ describe("ConflictCard", () => {
     expect(card).not.toHaveTextContent("2025-10-17");
     expect(card).toHaveTextContent("pending");
   });
+
+  it("hides false disagreements when every copy normalizes to the same displayed value", () => {
+    const sage = { ...bc, system: "Sage" as const, handle: "api://sage.oe_order_header/1", label: "Sage order" };
+    const portal = { ...bc, system: "Portal" as const, handle: "api://portal.app_sales_order/1", label: "Portal sales order" };
+    const { container } = render(
+      <ConflictCard
+        conflict={{
+          field: "total_amount",
+          values: [
+            { value: "25113.600", source: sage, trusted: true, why: "Most recently updated" },
+            { value: "25,113.60", source: portal, trusted: false, why: "" },
+          ],
+        }}
+      />,
+    );
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("deduplicates Sage Sage order labels and collapses dense statistical calibration prose behind details", () => {
+    const sage = { ...bc, system: "Sage" as const, handle: "api://portal.sage_oe_order_header/8041409", label: "Sage order", as_of: "2026-10-30T10:00:00Z" };
+    const portal = { ...bc, system: "Portal" as const, handle: "api://portal.app_sales_order/8041409", label: "Portal sales order" };
+    render(
+      <ConflictCard
+        conflict={{
+          field: "total_amount",
+          values: [
+            {
+              value: "25113.60",
+              source: sage,
+              trusted: true,
+              why: "measured against the posted invoices where the copies disagreed, the Portal's copy from Sage 5%, Sage 5% agreed over 88 samples",
+            },
+            { value: "19881.60", source: portal, trusted: false, why: "" },
+          ],
+        }}
+      />,
+    );
+    const card = screen.getByTestId("conflict-card");
+    expect(card).toHaveTextContent("Sage order");
+    expect(card).not.toHaveTextContent(/Sage\s+Sage/i);
+    expect(card).toHaveTextContent(/Using the newest copy \(updated 30 Oct/);
+    expect(screen.getByTestId("conflict-why-detail")).toHaveTextContent("measured against the posted invoices");
+  });
 });
 
 const answer: Answer = {
@@ -660,6 +703,21 @@ describe("server states on the ask stream", () => {
     rerender(<AnswerCard onRetry={retry} turn={{ id: "t", question: "q", phase: "error", streamed: "", error: "Asking questions isn't switched on", notice: "off" }} />);
     expect(screen.getByTestId("server-notice")).toHaveTextContent("isn't switched on");
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  it("shows interrupted restart error verbatim with a 1-click Resend button", async () => {
+    const retry = vi.fn();
+    const msg = "This answer was interrupted (the app restarted while it was running) — please resend your question.";
+    render(
+      <AnswerCard
+        onRetry={retry}
+        turn={{ id: "t_int", question: "Summarize open POs", phase: "error", streamed: "", error: msg, retryLabel: "Resend" }}
+      />,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(msg);
+    expect(screen.getByRole("alert").textContent).not.toContain("This answer didn't finish.");
+    await userEvent.click(screen.getByRole("button", { name: "Resend" }));
+    expect(retry).toHaveBeenCalledTimes(1);
   });
 });
 

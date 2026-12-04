@@ -195,6 +195,126 @@ class Projects(unittest.TestCase):
             got = rst.projects(SimpleNamespace(), self._vince(), {})
         self.assertEqual(got["error"], "projects_unreadable")
 
+    def test_sql_fallback_separates_mc_project_metadata_from_tasks_and_runs_on_failed_parts(self):
+        self.assertIn("health", rst.PROJECT_COLUMNS)
+        rows = [
+            {
+                "item_id": "PROJ-P12",
+                "item_kind": "project",
+                "project": "PROJ-P12",
+                "bucket": None,
+                "title": "Plant 12 Packaging",
+                "status": "active",
+                "priority": "high",
+                "owner": "Dana",
+                "assigned_to": None,
+                "due_date": "2026-12-20",
+                "completed_at": None,
+                "updated_at": "2026-12-04T10:00:00Z",
+                "source_system": "mission_control",
+                "handle": "mission-control://project/p12",
+                "fields": {"health": "on_track", "target": "2026-12-20", "description": "Line 12 rollout"},
+            },
+            {
+                "item_id": "TASK-1",
+                "item_kind": "task",
+                "project": "PROJ-P12",
+                "bucket": "Install",
+                "title": "Install labeler",
+                "status": "done",
+                "priority": "medium",
+                "owner": "Alex",
+                "assigned_to": "Alex",
+                "due_date": "2026-12-01",
+                "completed_at": "2026-12-03T12:00:00Z",
+                "updated_at": "2026-12-03T12:00:00Z",
+                "source_system": "mission_control",
+                "handle": "mission-control://task/1",
+                "fields": {},
+            },
+            {
+                "item_id": "PROJ-EMPTY",
+                "item_kind": "project",
+                "project": "PROJ-EMPTY",
+                "bucket": None,
+                "title": "Zero-Task Initiative",
+                "status": "planned",
+                "priority": None,
+                "owner": "Sam",
+                "assigned_to": None,
+                "due_date": "2027-01-15",
+                "completed_at": None,
+                "updated_at": "2026-12-02T09:00:00Z",
+                "source_system": "mission_control",
+                "handle": "mission-control://project/empty",
+                "fields": {"health": "at_risk", "description": "Scoping phase"},
+            },
+        ]
+
+        class _FakeSess:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def available(self):
+                return True
+
+            def query(self, sql: str):
+                if "proj-p12" in sql.lower():
+                    return [r for r in rows if r["project"] == "PROJ-P12"]
+                return rows
+
+        class _FailedPartsStore:
+            def list_projects(self, *_a, **_k):
+                return {
+                    "as_of": "2026-12-04",
+                    "items": [],
+                    "counts": {},
+                    "source_counts": {},
+                    "parts": [{"source": "mission_control", "status": "failed", "note": "boom"}],
+                }
+
+            def detail(self, *_a, **_k):
+                from operator_api.errors import UserFacing
+                raise UserFacing("not_ready", "warming", 503)
+
+        with (
+            mock.patch("operator_api.projects_routes._store_for", return_value=_FailedPartsStore()),
+            mock.patch.object(rst, "_LiveSqlSession", return_value=_FakeSess()),
+        ):
+            listed = rst.projects(SimpleNamespace(), self._vince(), {})
+            detail = rst.projects(SimpleNamespace(), self._vince(), {"project_id": "PROJ-P12"})
+
+        self.assertTrue(listed["ok"])
+        self.assertEqual(listed["events_status"], "live_sql_fallback")
+        self.assertEqual(listed["row_count"], 2)
+        by_id = {i["id"]: i for i in listed["items"]}
+        p12 = by_id["PROJ-P12"]
+        # item_kind=='project' row provides metadata and is excluded from task counts -> 100% done!
+        self.assertEqual(p12["title"], "Plant 12 Packaging")
+        self.assertEqual(p12["owner"], "Dana")
+        self.assertEqual(p12["health"], "on_track")
+        self.assertEqual(p12["stage"], "done")
+        self.assertEqual(p12["progress_pct"], 100)
+        self.assertEqual(p12["target"], "2026-12-20")
+        self.assertEqual(p12["description"], "Line 12 rollout")
+        empty = by_id["PROJ-EMPTY"]
+        self.assertEqual(empty["title"], "Zero-Task Initiative")
+        self.assertEqual(empty["stage"], "planned")
+        self.assertEqual(empty["health"], "at_risk")
+        self.assertEqual(empty["progress_pct"], 0)
+
+        self.assertTrue(detail["ok"])
+        self.assertEqual(detail["project"]["title"], "Plant 12 Packaging")
+        self.assertEqual(detail["project"]["health"], "on_track")
+        self.assertEqual(detail["project"]["stage"], "done")
+        self.assertEqual(detail["project"]["progress_pct"], 100)
+        self.assertEqual(detail["open_tasks"], [])
+        self.assertEqual(len(detail["done_7d"]), 1)
+        self.assertEqual(detail["done_7d"][0]["id"], "TASK-1")
+
 
 if __name__ == "__main__":
     unittest.main()

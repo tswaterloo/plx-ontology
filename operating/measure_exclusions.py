@@ -36,9 +36,52 @@ def excluded(tool: Any, args: dict[str, Any], actor: Any, conn: Any, scope: Any,
             entry["records"] = measures.excluded_records(
                 args["measure"], p["id"], args.get("days"), args.get("period"),
                 args.get("filter"), args.get("parameters"))
-            entry["say"] = ("beside the figure: how many and their value; where the answer "
-                            "lists records, each of these by number too (records is the "
-                            "statement that lists them). Where each is held is its "
-                            "source_systems, never these words")
+            pid = str(p.get("id") or "")
+            n_val = entry.get("n")
+            n_txt = f"{n_val}" if isinstance(n_val, int) else "some"
+            if pid == "bc_pilot":
+                entry["say"] = (
+                    f"bc_pilot excluded {n_txt} row(s) — pass parameters={{'bc_pilot': true}} to "
+                    "include all served ERP rows in rankings/totals. Beside the figure: state how "
+                    "many and their value; where the answer lists records, name each too "
+                    "(records is the statement that lists them). Where each is held is its "
+                    "source_systems, never these words"
+                )
+            elif pid == "not_live":
+                entry["say"] = (
+                    f"not_live excluded {n_txt} open-status row(s) — pass "
+                    "parameters={'not_live': true} for all status='open' rows (show both live "
+                    "and total open). Beside the figure: state how many and their value; where "
+                    "the answer lists records, name each too (records is the statement that lists "
+                    "them). Where each is held is its source_systems, never these words"
+                )
+            else:
+                entry["say"] = ("beside the figure: how many and their value; where the answer "
+                                "lists records, each of these by number too (records is the "
+                                "statement that lists them). Where each is held is its "
+                                "source_systems, never these words")
         out.append(entry)
     return out
+
+
+def exclusion_note(entries: list[dict[str, Any]], *, grouped: bool = False) -> str | None:
+    """Crisp top-level note when ``bc_pilot`` or ``not_live`` excludes >0 rows from a
+    measure result (especially grouped ``by=...`` rankings)."""
+    bits: list[str] = []
+    scope_txt = " from this grouped ranking" if grouped else ""
+    for e in entries:
+        pid = str(e.get("parameter") or "")
+        n = e.get("n")
+        if not isinstance(n, int) or n <= 0:
+            continue
+        if pid == "bc_pilot":
+            bits.append(
+                f"bc_pilot excluded {n} row(s){scope_txt} (pass parameters={{'bc_pilot': true}} "
+                "to include all served ERP rows)"
+            )
+        elif pid == "not_live":
+            bits.append(
+                f"not_live excluded {n} open-status row(s){scope_txt} (pass "
+                "parameters={'not_live': true} for all status='open' rows)"
+            )
+    return "; ".join(bits) if bits else None

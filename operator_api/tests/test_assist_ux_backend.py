@@ -501,13 +501,18 @@ class AssistMonitoringFilterAndDedupeTests(unittest.TestCase):
         self.assertGreater(hn.raw_matter_richness(conv), hn.raw_matter_richness(promise))
 
     def test_priority_pool_runs_urgent_tile_before_queued_measure_tiles(self) -> None:
+        started = threading.Event()
+        urgent_done = threading.Event()
         gate = threading.Event()
         order: list[str] = []
 
         def fake_read(_r, sql):
             if sql == "blocker":
+                started.set()
                 gate.wait(2.0)
             order.append(sql)
+            if sql == "builtin:planner_open":
+                urgent_done.set()
             return {"got": {"columns": ["x"], "rows": []}, "read_at": "2026-11-25T00:00:00+00:00"}
 
         pool = ic._PriorityPool(max_workers=1)
@@ -515,22 +520,33 @@ class AssistMonitoringFilterAndDedupeTests(unittest.TestCase):
         keeper = ic.Keeper(ic.Kept(lambda: 7, fresh=300.0), fake_read, pool=pool)
         reader = ti.person("employee:owner")
         keeper.ahead(reader, ["blocker"])
-        # Wait briefly so worker picks up blocker
-        time.sleep(0.05)
+        self.assertTrue(started.wait(2.0), "blocker worker did not start")
         keeper.ahead(reader, ["builtin:measure_revenue", "builtin:measure_orders"])
         keeper.ahead(reader, ["builtin:planner_open"], urgent=True)
+        # Wait for the urgent tile to run on the urgent pool BEFORE releasing the blocker,
+        # eliminating OS thread-scheduling races on busy hosts.
+        self.assertTrue(urgent_done.wait(2.0), "urgent tile did not bypass blocked background pool")
         gate.set()
         pool.shutdown(wait=True)
-        self.assertEqual(order[1], "builtin:planner_open")
+        if keeper._urgent_pool is not None:
+            keeper._urgent_pool.shutdown(wait=True)
+        self.assertIn("builtin:planner_open", order)
+        self.assertLess(order.index("builtin:planner_open"), order.index("builtin:measure_revenue"))
+        self.assertLess(order.index("builtin:planner_open"), order.index("builtin:measure_orders"))
 
     def test_priority_pool_promotes_already_queued_tile_once_on_urgent_request(self) -> None:
+        started = threading.Event()
+        urgent_done = threading.Event()
         gate = threading.Event()
         order: list[str] = []
 
         def fake_read(_r, sql):
             if sql == "blocker":
+                started.set()
                 gate.wait(2.0)
             order.append(sql)
+            if sql == "builtin:measure_target":
+                urgent_done.set()
             return {"got": {"columns": ["x"], "rows": []}, "read_at": "2026-11-25T00:00:00+00:00"}
 
         pool = ic._PriorityPool(max_workers=1)
@@ -538,15 +554,21 @@ class AssistMonitoringFilterAndDedupeTests(unittest.TestCase):
         keeper = ic.Keeper(ic.Kept(lambda: 7, fresh=300.0), fake_read, pool=pool)
         reader = ti.person("employee:owner")
         keeper.ahead(reader, ["blocker"])
-        time.sleep(0.05)
+        self.assertTrue(started.wait(2.0), "blocker worker did not start")
         # All three queued at background priority first (as insights_list does)
         keeper.ahead(reader, ["builtin:a", "builtin:b", "builtin:measure_target"])
         # User opens or stream requests measure_target urgently while it is still queued
         keeper.ahead(reader, ["builtin:measure_target"], urgent=True)
+        self.assertTrue(urgent_done.wait(2.0), "promoted urgent tile did not run while background blocked")
         gate.set()
         pool.shutdown(wait=True)
+        if keeper._urgent_pool is not None:
+            keeper._urgent_pool.shutdown(wait=True)
         # measure_target jumped ahead of builtin:a and builtin:b and ran exactly once
-        self.assertEqual(order, ["blocker", "builtin:measure_target", "builtin:a", "builtin:b"])
+        self.assertEqual(order.count("builtin:measure_target"), 1)
+        self.assertEqual(set(order), {"blocker", "builtin:measure_target", "builtin:a", "builtin:b"})
+        self.assertLess(order.index("builtin:measure_target"), order.index("builtin:a"))
+        self.assertLess(order.index("builtin:measure_target"), order.index("builtin:b"))
 
     def test_weekly_review_route_runs_under_first_partial(self) -> None:
         seen_partial: list[bool] = []

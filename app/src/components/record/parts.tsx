@@ -169,27 +169,77 @@ export function dayOf(v: string | null | undefined): number | null {
 
 const short = (t: number) => formatDate(new Date(t).toISOString().slice(0, 10), { short: true });
 
+const STALE_OPEN_STATES = new Set(["stale", "nothing_outstanding", "copy_of_record", "probably_closed"]);
+
 /**
  * The order's life on one line: ordered, needed, today. The days past the needed-by date are
  * hatched; with no needed-by date the line after the order is left open. `saidAbove`: the page
  * header already says how late, so the label is read aloud only, never drawn a second time.
+ * Stale/historical orders or impossible dates (needed < ordered) render calm amber/muted neutral
+ * status instead of a bright red candy-cane emergency bar.
  */
-export function OrderLine({ ordered, needed, neededLabel = "Needed by", daysLate, end: endLabel = "Today", saidAbove = false, closed = false }: { ordered: number | null; needed: number | null; neededLabel?: string; daysLate?: number | null; end?: string; saidAbove?: boolean; closed?: boolean }) {
+export function OrderLine({
+  ordered,
+  needed,
+  neededLabel = "Needed by",
+  daysLate,
+  end: endLabel = "Today",
+  saidAbove = false,
+  closed = false,
+  stale = false,
+  openState = null,
+  receivedPct = null,
+}: {
+  ordered: number | null;
+  needed: number | null;
+  neededLabel?: string;
+  daysLate?: number | null;
+  end?: string;
+  saidAbove?: boolean;
+  closed?: boolean;
+  stale?: boolean;
+  openState?: string | null;
+  receivedPct?: number | null;
+}) {
   const now = Date.now();
   if (ordered == null && needed == null) return null;
-  const start = ordered ?? needed!;
-  const end = Math.max(now, needed ?? now);
+  const dateAnomaly = ordered != null && needed != null && needed < ordered;
+  const start = Math.min(...[ordered, needed].filter((x): x is number => x != null));
+  const end = Math.max(now, ordered ?? now, needed ?? now);
   const span = Math.max(1, end - start);
-  const at = (t: number) => ((t - start) / span) * 100;
+  const clampPct = (v: number) => Math.max(0, Math.min(100, v));
+  const at = (t: number) => clampPct(((t - start) / span) * 100);
   const late = !closed && needed != null && now > needed;
   const lateDays = late ? (daysLate ?? Math.round((now - needed!) / DAY)) : 0;
+  const normOpenState = (openState ?? "").trim().toLowerCase().replace(/\s+/g, "_");
+  const isHistoricalStale =
+    dateAnomaly ||
+    stale ||
+    STALE_OPEN_STATES.has(normOpenState) ||
+    (late && lateDays > 120 && receivedPct != null && receivedPct >= 80);
+  const orderedAt = ordered != null ? at(ordered) : null;
   const neededAt = needed != null ? at(needed) : null;
+  const calmStatusText = dateAnomaly
+    ? "Dates out of order · needs review"
+    : receivedPct != null && receivedPct >= 80
+      ? `Stale · ${Math.round(receivedPct)}% received · needs closing`
+      : `Historical · ${lateDays}d since due`;
+
   return (
-    <div className="pt-1" data-testid="order-line">
+    <div className="pt-1" data-testid="order-line" data-stale={isHistoricalStale ? "true" : undefined}>
       <div className="relative h-[18px]">
-        {late && neededAt != null && (
+        {late && neededAt != null && !isHistoricalStale && (
           <span className={cn("absolute top-0 -translate-x-1/2 text-[12px] leading-4 font-medium whitespace-nowrap", lateFigure(lateDays), saidAbove && "sr-only")} style={{ left: `${Math.min(88, Math.max(neededAt + (100 - neededAt) / 2, 12))}%` }}>
             {lateDays} days late
+          </span>
+        )}
+        {(late || dateAnomaly) && isHistoricalStale && (
+          <span
+            data-testid="order-line-stale-status"
+            className="absolute top-0 -translate-x-1/2 text-[12px] leading-4 font-medium whitespace-nowrap text-muted"
+            style={{ left: `${Math.min(84, Math.max((neededAt ?? 30) + (100 - (neededAt ?? 30)) / 2, 20))}%` }}
+          >
+            {calmStatusText}
           </span>
         )}
       </div>
@@ -198,20 +248,38 @@ export function OrderLine({ ordered, needed, neededLabel = "Needed by", daysLate
           <>
             <span className="absolute inset-y-0 left-0 rounded-l-[999px] bg-[color-mix(in_srgb,var(--fg)_22%,transparent)]" style={{ width: `${neededAt}%` }} />
             {late && (
-              <span
-                className="absolute inset-y-0 right-0 rounded-r-[999px]"
-                style={{ left: `${neededAt}%`, background: "repeating-linear-gradient(135deg, var(--dot-late) 0 2px, color-mix(in srgb, var(--dot-late) 28%, transparent) 2px 5px)" }}
-              />
+              isHistoricalStale ? (
+                <span
+                  data-testid="order-line-calm-bar"
+                  className="absolute inset-y-0 right-0 rounded-r-[999px]"
+                  style={{ left: `${neededAt}%`, background: "color-mix(in srgb, var(--dot-risk) 32%, transparent)" }}
+                />
+              ) : (
+                <span
+                  data-testid="order-line-late-bar"
+                  className="absolute inset-y-0 right-0 rounded-r-[999px]"
+                  style={{ left: `${neededAt}%`, background: "repeating-linear-gradient(135deg, var(--dot-late) 0 2px, color-mix(in srgb, var(--dot-late) 28%, transparent) 2px 5px)" }}
+                />
+              )
             )}
           </>
         ) : (
           <span className="absolute inset-0 rounded-[999px]" style={{ background: "repeating-linear-gradient(90deg, color-mix(in srgb, var(--fg) 22%, transparent) 0 4px, transparent 4px 8px)" }} />
         )}
-        {[ordered != null ? at(ordered) : null, neededAt, 100].map((p, i) =>
+        {[orderedAt, neededAt, 100].map((p, i) =>
           p == null ? null : (
             <span
               key={i}
-              className={cn("absolute top-1/2 size-[10px] -translate-x-1/2 -translate-y-1/2 rounded-[999px] border-2 border-bg", i === 2 ? (late ? "bg-late" : "bg-fg") : "bg-[color-mix(in_srgb,var(--fg)_55%,var(--bg))]")}
+              className={cn(
+                "absolute top-1/2 size-[10px] -translate-x-1/2 -translate-y-1/2 rounded-[999px] border-2 border-bg",
+                i === 2
+                  ? late
+                    ? isHistoricalStale
+                      ? "bg-dot-risk"
+                      : "bg-late"
+                    : "bg-fg"
+                  : "bg-[color-mix(in_srgb,var(--fg)_55%,var(--bg))]",
+              )}
               style={{ left: `${p}%` }}
             />
           ),
@@ -219,13 +287,19 @@ export function OrderLine({ ordered, needed, neededLabel = "Needed by", daysLate
       </div>
       <div className="relative mt-2 h-8 text-[12px] leading-4">
         {ordered != null && (
-          <span className="absolute left-0 top-0">
-            <span className="block text-muted">Ordered</span>
-            <span className="block font-medium">{short(ordered)}</span>
+          <span
+            className={cn("absolute top-0", dateAnomaly ? "-translate-x-1/2 text-center" : "left-0")}
+            style={dateAnomaly && orderedAt != null ? { left: `${Math.min(70, Math.max(orderedAt, 32))}%` } : undefined}
+          >
+            <span className="block whitespace-nowrap text-muted">Ordered</span>
+            <span className="block whitespace-nowrap font-medium">{short(ordered)}</span>
           </span>
         )}
         {needed != null && neededAt != null && (
-          <span className="absolute top-0 -translate-x-1/2 text-center" style={{ left: `${Math.min(70, Math.max(neededAt, 30))}%` }}>
+          <span
+            className={cn("absolute top-0", dateAnomaly ? "left-0" : "-translate-x-1/2 text-center")}
+            style={dateAnomaly ? undefined : { left: `${Math.min(70, Math.max(neededAt, 30))}%` }}
+          >
             <span className="block whitespace-nowrap text-muted">{neededLabel}</span>
             <span className="block whitespace-nowrap font-medium">{short(needed)}</span>
           </span>

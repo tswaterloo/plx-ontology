@@ -527,8 +527,11 @@ def _counted(found: re.Match) -> str:
 
 def polished(model: Any) -> Any:
     """A response model with every reader-facing sentence through ``shown_words``
-    (``KEEP_KEYS`` untouched)."""
+    (``KEEP_KEYS`` untouched; structured model ``rows`` such as ``DocList.rows`` are
+    walked while raw SQL list-of-lists ``rows`` stay untouched)."""
     def walk(value: Any, key: str = "") -> Any:
+        if key == "rows" and isinstance(value, list):
+            return [walk(v, "") if isinstance(v, dict) else v for v in value]
         if key in KEEP_KEYS:
             return value
         if isinstance(value, str):

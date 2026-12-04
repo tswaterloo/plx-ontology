@@ -1267,12 +1267,13 @@ class MCPServer(CallsMixin, CaseMixin):
                 if sent is not None:
                     return sent
 
-                # Post-firewall row-trimming safety net for plx.sql (including wide compare
-                # measures): binary-search rows against the exact post-firewall + _meta
-                # envelope so valid SQL/measure results NEVER fail with result_too_large.
-                if encoded_is_value and name == "plx.sql" and isinstance(built, dict) \
-                        and isinstance(built.get("rows"), list) and built["rows"]:
-                    from operating.ontology_tools_sql_rows import fit_sql_rows
+                # Post-firewall trimming safety nets for plx.sql (binary-search rows) and
+                # plx.open / plx_open (trim per-item text or prefix + omitted_citations) so
+                # valid results NEVER fail the whole call with result_too_large.
+                if encoded_is_value and isinstance(built, dict) and (
+                    (name == "plx.sql" and isinstance(built.get("rows"), list) and built["rows"])
+                    or name in ("plx.open", "plx_open")
+                ):
                     spare = _UNKEPT_NOTE_BYTES if self._unkept is None \
                         and name in RETURNING_TOOLS else 0
                     meta_sm = _meta_summary(meta)
@@ -1296,7 +1297,12 @@ class MCPServer(CallsMixin, CaseMixin):
                                 "kept": False, "reason": self._unkept}
                         return _envelope_size(cand_payload) + spare <= result_bound(name)
 
-                    fitted_built = fit_sql_rows(built, _fits_post_firewall)
+                    if name == "plx.sql":
+                        from operating.ontology_tools_sql_rows import fit_sql_rows
+                        fitted_built = fit_sql_rows(built, _fits_post_firewall)
+                    else:
+                        fitted_built = ontology_tools_search.fit_open_result(
+                            built, _fits_post_firewall)
                     if fitted_built is not None:
                         fitted_value = fitted_built if host_code else _firewall(fitted_built, name)
                         fitted_encoded = json.dumps(

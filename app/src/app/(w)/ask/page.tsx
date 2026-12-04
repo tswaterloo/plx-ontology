@@ -33,7 +33,7 @@ import {
   stripPortedContextPrefix,
   type AskPortPayload,
 } from "@/lib/ask-port";
-import { artifactsFromAnswer, isSimple, type CanvasArtifact } from "@/components/ask-answer-helpers";
+import { artifactsFromAnswer, isSimple, knownAnswerRecords, type CanvasArtifact } from "@/components/ask-answer-helpers";
 
 const loadAnswerCard = () => import("@/components/answer-card");
 const AnswerCard = dynamic(() => loadAnswerCard().then((m) => m.AnswerCard));
@@ -110,6 +110,8 @@ interface MemoTurnAnswerProps {
   activeArtifactId: string | null;
   noteRecord?: string;
   hideClarify: boolean;
+  priorEvidence?: NonNullable<Turn["answer"]>["evidence"];
+  priorRecords?: ReadonlySet<string>;
 }
 
 const MemoTurnAnswer = memo(
@@ -125,6 +127,8 @@ const MemoTurnAnswer = memo(
     activeArtifactId,
     noteRecord,
     hideClarify,
+    priorEvidence,
+    priorRecords,
   }: MemoTurnAnswerProps) {
     const handleRetry = useCallback(() => onRetry(turn), [onRetry, turn]);
     const handlePick = useCallback(
@@ -164,6 +168,8 @@ const MemoTurnAnswer = memo(
         noteRecord={noteRecord}
         showNote
         hideClarify={hideClarify}
+        priorEvidence={priorEvidence}
+        priorRecords={priorRecords}
       />
     );
   },
@@ -173,6 +179,8 @@ const MemoTurnAnswer = memo(
     prev.activeArtifactId === next.activeArtifactId &&
     prev.noteRecord === next.noteRecord &&
     prev.hideClarify === next.hideClarify &&
+    prev.priorEvidence === next.priorEvidence &&
+    prev.priorRecords === next.priorRecords &&
     prev.spaceOpts?.promptPrefix === next.spaceOpts?.promptPrefix &&
     prev.spaceOpts?.focus === next.spaceOpts?.focus &&
     prev.spaceOpts?.spaceLabel === next.spaceOpts?.spaceLabel,
@@ -599,37 +607,60 @@ function Ask() {
     window.history.replaceState(window.history.state, "", `/ask?c=${encodeURIComponent(liveConversationId)}`);
   }, [liveConversationId, turns.length, resumeId]);
 
-  // Reset scroll position to top when switching or initially loading an existing chat;
+  const empty = turns.length === 0;
+  const switchingChat = Boolean(resumeId && !q && (loadingChatId === resumeId || liveConversationId !== resumeId));
+  const resuming = Boolean(switchingChat && !resumeFailed);
+  const resumeErrorOnly = Boolean(switchingChat && resumeFailed);
+
+  // Auto-scroll to the bottom (latest turn/answer) once when opening an existing Ask chat;
   // auto-scroll smoothly to latest turn on follow-ups and stay gently pinned while streaming
   // unless the user manually scrolls up.
   const prevChatIdRef = useRef<string | null>(current ?? null);
   const prevTurnsLenRef = useRef<number>(turns.length);
+  const autoScrolledChatRef = useRef<string | null>(null);
   const stickToBottomRef = useRef<boolean>(true);
   const streamScrollRafRef = useRef<number>(0);
 
   useEffect(() => {
     const prevId = prevChatIdRef.current;
     const prevLen = prevTurnsLenRef.current;
+    const chatKey = liveConversationId ?? current ?? null;
     prevChatIdRef.current = current ?? null;
-    prevTurnsLenRef.current = turns.length;
     if (prevId !== (current ?? null)) {
+      prevTurnsLenRef.current = 0;
       stickToBottomRef.current = true;
-      if (scroller.current) scroller.current.scrollTop = 0;
+      autoScrolledChatRef.current = null;
       setActiveArtifact(null);
       return;
     }
-    if (prevLen === 0 && turns.length > 0) {
-      stickToBottomRef.current = true;
-      if (scroller.current) scroller.current.scrollTop = 0;
+    if (resuming) {
+      prevTurnsLenRef.current = 0;
       return;
     }
+    prevTurnsLenRef.current = turns.length;
     if (queued.length > 0) {
       lastQueued.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-    } else if (prevLen > 0 && turns.length > prevLen) {
+    } else if (prevLen > 0 && turns.length > prevLen && autoScrolledChatRef.current === chatKey) {
       stickToBottomRef.current = true;
       lastTurn.current?.scrollIntoView({ block: "start", behavior: "smooth" });
     }
-  }, [current, turns.length, queued.length]);
+  }, [current, liveConversationId, resuming, turns.length, queued.length]);
+
+  useEffect(() => {
+    const chatKey = liveConversationId ?? current ?? null;
+    if (!chatKey || resuming || turns.length === 0) return;
+    if (autoScrolledChatRef.current === chatKey) return;
+    autoScrolledChatRef.current = chatKey;
+    stickToBottomRef.current = true;
+    const scrollToBottom = () => {
+      const el = scroller.current;
+      if (!el) return;
+      el.scrollTop = el.scrollHeight;
+    };
+    scrollToBottom();
+    const raf = requestAnimationFrame(scrollToBottom);
+    return () => cancelAnimationFrame(raf);
+  }, [liveConversationId, current, resuming, turns.length]);
 
   const latestTurnForScroll = turns[turns.length - 1];
   const latestStreamLen = latestTurnForScroll?.streamed?.length ?? 0;
@@ -654,10 +685,23 @@ function Ask() {
     };
   }, [busy, latestStreamLen, latestStepsLen, latestTurnForScroll?.phase]);
 
-  const empty = turns.length === 0;
-  const switchingChat = Boolean(resumeId && !q && (loadingChatId === resumeId || liveConversationId !== resumeId));
-  const resuming = Boolean(switchingChat && !resumeFailed);
-  const resumeErrorOnly = Boolean(switchingChat && resumeFailed);
+  const { priorEvidenceByTurn, priorRecordsByTurn } = useMemo(() => {
+    const evOut: (NonNullable<Turn["answer"]>["evidence"] | undefined)[] = [];
+    const recOut: (ReadonlySet<string> | undefined)[] = [];
+    const accEv: NonNullable<NonNullable<Turn["answer"]>["evidence"]> = [];
+    const accRec = new Set<string>();
+    for (let i = 0; i < turns.length; i++) {
+      evOut.push(accEv.length > 0 ? [...accEv] : undefined);
+      recOut.push(accRec.size > 0 ? new Set(accRec) : undefined);
+      const ans = turns[i]?.answer;
+      if (ans?.evidence && ans.evidence.length > 0) accEv.push(...ans.evidence);
+      const turnKeys = knownAnswerRecords(ans);
+      if (turnKeys) {
+        for (const k of turnKeys) accRec.add(k);
+      }
+    }
+    return { priorEvidenceByTurn: evOut, priorRecordsByTurn: recOut };
+  }, [turns]);
   const [chatsOpen, setChatsOpen] = useState(false);
   useEffect(() => {
     setChatsOpen(false);
@@ -1154,6 +1198,8 @@ function Ask() {
                         activeArtifactId={activeArtifact?.id ?? null}
                         noteRecord={t.request?.objectId ?? scope ?? undefined}
                         hideClarify={activeClarify?.answer_id === t.answer?.answer_id && i === turns.length - 1}
+                        priorEvidence={priorEvidenceByTurn[i]}
+                        priorRecords={priorRecordsByTurn[i]}
                       />
                     </SafeBoundary>
                     {t.phase === "done" && !isSimple(t) && <AskNote record={t.request?.objectId ?? scope ?? undefined} />}

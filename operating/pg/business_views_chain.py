@@ -17,6 +17,9 @@ from typing import Iterator, Mapping, Sequence
 from operating.pg.business_views import (
     PILOT_DOC, Cell, Reader, Rec, Row, Thing, _rep_handle, _text, fill, handle_col,
     name_linked, party_handle, pick, pilot_binding, to_currency, to_date, to_decimal, view)
+from operating.pg.business_views_links import (
+    resolve_two_hop_po, set_col_handle, single_linked_with_marks,
+)
 from operating.pg.business_views_supply import (
     PO_PROPS, hold_of, product_things, purchase_model, record_first, supplier_things)
 
@@ -506,10 +509,12 @@ def _fill_receipt(row: Row, rec_thing: Thing, link_marks: set[str]) -> None:
         "bc_number)"),
        ("lab_id", "text", "QC lab identifier (from linked receipt line)"),
        ("product_handle", "text", "handle of the linked item (join products on handle)"),
-       ("receipt_handle", "text", "handle of the linked receipt (join receipts on handle)")],
+       ("receipt_handle", "text", "handle of the linked receipt (join receipts on handle)"),
+       ("receipt_line_handle", "text", "handle of the linked receipt line (join receipt_lines on handle)"),
+       ("po_handle", "text", "handle of the linked purchase order (via receipt line or receipt)")],
       reads=("Lot", "Product", "Receipt", "ReceiptLine", "PurchaseOrderLine", "PurchaseOrder"),
       memos=("products", "lots"),
-      covers=False, version=3)   # keep Lot in generic records too so source measures keep working
+      covers=False, version=4)   # keep Lot in generic records too so source measures keep working
 def _lots(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs, collapsed_things, _ = lot_things(rd)
     if not recs:
@@ -525,6 +530,8 @@ def _lots(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     received_in_lead = rd.linked(LOT_RECEIPT_LINK, recs, rec_recs, ("lead",))
 
     rl_recs = rd.records("ReceiptLine", ("lab_id", "expiry_date"), include_empty=True)
+    rl_things = rd.clusters("ReceiptLine", rl_recs)
+    rl_by_id = {r.object_id: t for t in rl_things for r in t.members}
     qc_rl = rd.linked(LOT_QC_RL_LINK, recs, rl_recs)
     rl_to_lot = rd.linked(RL_LOT_LINK, rl_recs, recs)
     lot_from_rl: dict[str, list[tuple[str, str]]] = defaultdict(list)
@@ -637,6 +644,7 @@ def _lots(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         for rl_oid in rl_oids:
             solid_ends.extend(rl_to_rec.get(rl_oid, ()))
         rec_thing, rec_date, rec_lmarks = _pick_receipt(solid_ends, rec_by_id)
+        chosen_rec = rec_thing
         if rec_thing is not None:
             _fill_receipt(row, rec_thing, rec_lmarks)
 
@@ -647,6 +655,7 @@ def _lots(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             lead_thing, lead_date, lead_lmarks = _pick_receipt(lead_ends, rec_by_id)
             if lead_thing is not None and lead_date is not None:
                 _fill_receipt(row, lead_thing, lead_lmarks)
+                chosen_rec = lead_thing
 
         if row.values.get("received_date") is None and po_receipts:
             po_cands: list[tuple[Thing, dt.date, set[str]]] = []
@@ -663,6 +672,7 @@ def _lots(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                 po_cands.sort(key=lambda x: x[0].rep.object_id)
                 rt, _rdate, ms = po_cands[0]
                 _fill_receipt(row, rt, ms)
+                chosen_rec = rt
 
         if row.values.get("received_date") is None:
             best_lab: tuple[dt.date, str, Cell, Rec] | None = None
@@ -698,6 +708,31 @@ def _lots(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                 if best_pkg is not None:
                     pdate, _, pcell, prec = best_pkg
                     row.read(pcell, "received_date", pdate, rec=prec)
+
+        # Canonical receipt_line_handle (prefer lab_best's receipt line, else first sorted)
+        best_rl_oid = lab_best[3].object_id if lab_best is not None else (rl_oids[0] if rl_oids else None)
+        best_rl_thing = rl_by_id.get(best_rl_oid) if best_rl_oid is not None else None
+        set_col_handle(
+            row, "receipt_line_handle", best_rl_thing,
+            rl_marks.get(best_rl_oid, set()) if best_rl_oid is not None else (),
+        )
+
+        # Transitive po_handle (ReceiptLine -> PurchaseOrderLine -> PO, else Receipt -> PO)
+        po_thing, po_lmarks, used_pols = resolve_two_hop_po(
+            rl_oids, rl_to_pol, pol_to_po, po_by_id, pol_recs)
+        if po_thing is not None:
+            rl_all_marks = set().union(*(rl_marks[oid] for oid in rl_oids if oid in rl_to_pol))
+            rl_extra = [oid for oid in rl_oids if oid in rl_to_pol] + [r.object_id for r in used_pols]
+            set_col_handle(row, "po_handle", po_thing, po_lmarks | rl_all_marks, extra_oids=rl_extra)
+        elif chosen_rec is not None:
+            po_thing, po_lmarks = single_linked_with_marks(
+                [e for m in chosen_rec.members for e in rec_to_po.get(m.object_id, ())], po_by_id)
+            set_col_handle(
+                row, "po_handle", po_thing, po_lmarks,
+                extra_oids=[m.object_id for m in chosen_rec.members] if po_thing is not None else (),
+            )
+        else:
+            row.values["po_handle"] = None
 
         yield row
 

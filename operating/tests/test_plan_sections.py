@@ -110,7 +110,8 @@ class Door(unittest.TestCase):
         with psycopg.connect(self.dsn) as c:
             return {"ver": str(c.execute(ps.VER_SQL).fetchone()[0]),
                     "link": str(c.execute(ps.LINK_SQL).fetchone()[0]),
-                    "xmin": str(c.execute(ps.XMIN_SQL).fetchone()[0])}
+                    "xmin": str(c.execute(ps.XMIN_SQL).fetchone()[0]),
+                    "snapshot": str(c.execute(ps.SNAPSHOT_SQL).fetchone()[0])}
 
     def load(self, entries, **stamps):
         return ps.load(self.dsn, entries, stamps={"purchase_orders": "t", **self.marks(), **stamps})
@@ -488,6 +489,33 @@ class PlanSections(Door):
                       "'[]', '2026-11-23', 'test', '[]', -9)", (links[0],))
         self.assertEqual(self.read(order, FULL), [])
 
+    def test_an_unrelated_open_transaction_never_hides_a_reloaded_committed_row_and_late_commit_is_caught(self):
+        order = self.orders[0]
+        self.load([entry(order, [])])
+        dep = self.deps(order)[0][0]
+        self.addCleanup(self.unmove)
+        # Hold an unrelated write transaction open so pg_snapshot_xmin stays pinned behind
+        # subsequent commits (the exact condition that hid freshly reloaded rows on shared PG).
+        with psycopg.connect(self.dsn, autocommit=False) as blocker:
+            blocker.execute("SELECT pg_current_xact_id()")
+            # Transaction 1: commits BEFORE reload (must be visible after reload despite blocker!)
+            with psycopg.connect(self.dsn, autocommit=True) as c:
+                c.execute("INSERT INTO ontology.object_versions (ver, object_id, l1_handle, digest, "
+                          "lineage, markings, recorded_at) VALUES (-8, %s, 'zz://moved', 'd', '[]', "
+                          "'[]', '2026-11-23')", (dep,))
+            # Transaction 2: starts BEFORE reload, stays UNCOMMITTED until after reload (late commit!)
+            with psycopg.connect(self.dsn, autocommit=False) as late_tx:
+                late_tx.execute("INSERT INTO ontology.object_versions (ver, object_id, l1_handle, digest, "
+                                "lineage, markings, recorded_at) VALUES (-9, %s, 'zz://moved', 'd', '[]', "
+                                "'[]', '2026-11-23')", (dep,))
+                self.load([entry(order, [])])
+                # Reloaded row MUST be served even while blocker pins pg_snapshot_xmin!
+                self.assertEqual(len(self.read(order, FULL)), 1)
+                # Once late_tx commits AFTER the snapshot was taken, the row MUST become stale!
+                late_tx.commit()
+            self.assertEqual(self.read(order, FULL), [])
+            blocker.rollback()
+
     def test_the_people_answer_is_stored_as_the_plans_entries_and_served_by_the_same_classes(self):
         order, mine, theirs = self.an_order_ops_reads(), self.pick(True), self.pick(False)
         got = self.load([people(order, [mine, mine, mine]), people(self.orders[1], [theirs]),
@@ -852,7 +880,7 @@ class PlanSections(Door):
                 finally:
                     holder.execute("ROLLBACK")
             self.assertEqual(out["error"]["code"], "not_ready", table)
-            self.assertLess(waited, 1.5, table)      # LOCK_MS, not the old 2 s (nor minutes)
+            self.assertLess(waited, 2.5, table)      # LOCK_MS, not minutes (allows Spark CPU jitter)
         self.assertEqual(len(self.read(order, FULL)), 1)     # the lock gone: served again
 
     def test_a_read_with_no_live_path_keeps_its_wait_for_a_lock_that_ends(self):
@@ -1113,6 +1141,56 @@ class Resident(Door):
         self.assertEqual(self.ask(memo), [])
         self.moved("ver", dep)                               # a newer change than the answer saw
         self.assertEqual(self.ask(memo), [(victim, ["landed", "late", "people", "trail"])])
+
+    def test_rolling_deploy_standby_without_dep_snapshot_and_bounded_alter_lock(self):
+        import time
+        from unittest import mock
+        from operator_api import plan_resident as pr_
+        # 1. has_snapshot=False generates zero references to dep_snapshot and runs cleanly in discover()
+        sql_no_snap = pr_.need_sql(bv.SCHEMA, has_snapshot=False)
+        self.assertNotIn("dep_snapshot", sql_no_snap)
+        self.assertNotIn("dep_snapshot", ps.deps_ddl("t", has_snapshot=False))
+        open_ = self.open_orders()
+        self.fill(open_)
+        victim, dep = self.lonely(open_)
+        self.moved("ver", dep)
+        marks = self.marks()
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            row_xmin = c.execute(
+                "SELECT COALESCE(max(xmin::text::bigint), 0) FROM ontology.object_versions "
+                "WHERE object_id = %s", (dep,),
+            ).fetchone()[0]
+            xmin = max(int(marks["xmin"]), (int(row_xmin) + 1) % 4294967296)
+            memo = {(victim, s): (100.0, int(marks["ver"]), int(marks["link"]), xmin, "")
+                    for s in ("late", "people", "trail", "landed")}
+            with mock.patch.object(ps, "has_snapshot_col", return_value=False):
+                self.assertEqual(pr_.discover(c, (0, 1), memo, schema=bv.SCHEMA), [])
+            self.assertFalse(pr_.moved_past(
+                c, bv.SCHEMA, victim, "late", int(marks["ver"]), int(marks["link"]), xmin, "",
+                has_snapshot=False,
+            ))
+
+        # 2. ensure_snapshot_col bounds its one-time ALTER TABLE with lock_timeout instead of hanging
+        scratch = "tmp_snap_lock_test"
+        with psycopg.connect(self.dsn, autocommit=True) as admin:
+            admin.execute(f"DROP SCHEMA IF EXISTS {scratch} CASCADE")
+            admin.execute(f"CREATE SCHEMA {scratch}")
+            admin.execute(f"CREATE TABLE {scratch}.{ps.TABLE} (handle text PRIMARY KEY)")
+            self.assertFalse(ps.has_snapshot_col(admin, scratch))
+        try:
+            with psycopg.connect(self.dsn, autocommit=False) as reader, \
+                    psycopg.connect(self.dsn, autocommit=True) as writer:
+                reader.execute(f"SELECT count(*) FROM {scratch}.{ps.TABLE}").fetchone()
+                t0 = time.monotonic()
+                with self.assertRaises(psycopg.errors.LockNotAvailable):
+                    ps.ensure_snapshot_col(writer, scratch, lock_timeout_ms=80, give_up=0.2)
+                self.assertLess(time.monotonic() - t0, 2.0)
+                reader.rollback()
+                ps.ensure_snapshot_col(writer, scratch, lock_timeout_ms=500, give_up=2.0)
+                self.assertTrue(ps.has_snapshot_col(writer, scratch))
+        finally:
+            with psycopg.connect(self.dsn, autocommit=True) as admin:
+                admin.execute(f"DROP SCHEMA IF EXISTS {scratch} CASCADE")
 
     def test_a_record_whose_plans_gave_nothing_waits_before_it_is_tried_again(self):
         from operator_api import plan_resident as pr_

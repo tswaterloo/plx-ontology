@@ -14,8 +14,12 @@ const WHATS_GOING_ON_RE = /^(?:what'?s|whats|what\s+is)\s+(?:going\s+on|happenin
 const BAR_CHART_RE = /^(?:(?:bar|line|pie|area|stacked)\s+)?chart\s+(?:of|for|showing)\s+(?:our\s+|my\s+|the\s+)?(.+)$/i;
 const INVOICE_CURRENCY_RE = /^what\s+did\s+we\s+invoice\s+in\s+(usd|cad|eur|gbp)\b/i;
 const TOP_SUPPLIER_RE = /^which\s+suppliers?\s+(?:has|have)\s+the\s+most\b/i;
-const WHICH_ARE_RE = /^which\s+(?:of\s+(?:our|my|the)\s+)?(.+?)\s+(?:are|is|were|have)\s+([a-z0-9\s-]{2,24})[?.\s]*$/i;
-const WHICH_PREFIX_RE = /^which\s+(?:of\s+(?:our|my|the)\s+)?/i;
+const WHICH_ARE_RE = /^which\s+(?:of\s+(?:(?:our|my|the)\s+)?)?(.+?)\s+(?:are|is|were|have)\s+([a-z0-9\s-]{2,24})[?.\s]*$/i;
+const WHICH_OF_RE = /^which\s+of\s+(?:our\s+|my\s+|the\s+)?(.+)$/i;
+const WHICH_PREFIX_RE = /^which\s+(?:of\s+(?:(?:our|my|the)\s+)?)?/i;
+const DANGLING_OF_PREFIX_RE = /^of\s+(?:(?:our|my|the)\s+)?/i;
+const WHICH_CLAUSE_VERB_RE = /\b(?:owe|owes|owed|need|needs|needed|want|wants|have|has|had|are|is|were|was|did|do|does|can|could|should|will|would|ship|ships|shipped|wait|waits|waiting|paid|pay|pays|ordered|order|orders|bought|buy|buys|sent|send|sends|missed|miss|delayed|delay|overdue|late)\b/i;
+const LEADING_PREP_RE = /^(?:of|in|on|at|for|from|to|with|by|about|into|over|under)\b/i;
 
 const DANGLING_TAIL_WORDS = new Set([
   "and", "or", "but", "so", "why", "how", "what", "when", "where", "which", "who",
@@ -132,14 +136,18 @@ function formatSentenceWord(word: string, index: number): string {
       if (DURATION_OR_UNIT_RE.test(p)) return pl;
       if (/\d/.test(p) && /[A-Za-z]/.test(p)) return p.toUpperCase();
       if (p.length >= 2 && p === p.toUpperCase() && /[A-Z]/.test(p)) return p;
-      if (index === 0 && pi === 0 && p) return p[0].toUpperCase() + p.slice(1).toLowerCase();
+      if (index === 0 && pi === 0 && p) return p[0].toUpperCase() + p.slice(1);
+      // Preserve intentional capitalized/mixed-case proper nouns from user input
+      if (p && /[A-Z]/.test(p)) return p;
       return pl;
     });
     return `${lead}${parts.join("-")}${trail}`;
   }
   if (/\d/.test(core) && /[A-Za-z]/.test(core)) return `${lead}${core.toUpperCase()}${trail}`;
   if (core.length >= 2 && core === core.toUpperCase() && /[A-Z]/.test(core)) return `${lead}${core}${trail}`;
-  if (index === 0) return `${lead}${core[0].toUpperCase()}${core.slice(1).toLowerCase()}${trail}`;
+  if (index === 0) return `${lead}${core[0].toUpperCase()}${core.slice(1)}${trail}`;
+  // Preserve intentional title/mixed capitalization from user input (e.g. Stephen, Sage, Sidia, Robertet, Ross Pennino)
+  if (/[A-Z]/.test(core)) return `${lead}${core}${trail}`;
   return `${lead}${low}${trail}`;
 }
 
@@ -244,8 +252,25 @@ function formatCleanTitle(raw: string, named: boolean, mode: "sentence" | "title
     } else {
       cleaned = noun;
     }
+  } else if (WHICH_OF_RE.test(cleaned)) {
+    const rest = cleaned.replace(WHICH_OF_RE, "$1").replace(/\s+(?:are|is|were)\s*$/i, "").trim();
+    if (rest && !LEADING_PREP_RE.test(rest)) {
+      cleaned = rest;
+    }
   } else if (WHICH_PREFIX_RE.test(cleaned)) {
-    cleaned = cleaned.replace(WHICH_PREFIX_RE, "").replace(/\s+(?:are|is|were)\s*$/i, "").trim();
+    const rest = cleaned.replace(WHICH_PREFIX_RE, "").replace(/\s+(?:are|is|were)\s*$/i, "").trim();
+    // Never strip "Which " when followed by a preposition or when stripping produces a finite-verb clause fragment (e.g. "Which customers owe us")
+    if (rest && !LEADING_PREP_RE.test(rest) && !WHICH_CLAUSE_VERB_RE.test(rest)) {
+      cleaned = rest;
+    }
+  }
+
+  // Strip dangling leading "Of " on legacy persisted auto-titles (never mutates named === true user renames)
+  if (DANGLING_OF_PREFIX_RE.test(cleaned)) {
+    const rest = cleaned.replace(DANGLING_OF_PREFIX_RE, "").trim();
+    if (rest && !LEADING_PREP_RE.test(rest)) {
+      cleaned = rest;
+    }
   }
 
   for (let i = 0; i < 5; i++) {

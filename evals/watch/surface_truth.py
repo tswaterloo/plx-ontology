@@ -405,10 +405,10 @@ def check_insights(pg: Any, *, schema: str = "biz") -> dict[str, Any]:
     if _table_exists(pg, f"{schema}.sales_invoice_lines"):
         total += 1
         filled = measures_mod.fill(str((by_id.get("revenue_this_month_outlook") or {}).get("sql") or ""))
-        if "NOT (pilot)" in filled:
+        if "(pilot) IS NOT TRUE" in filled or "NOT (pilot)" in filled:
             passed += 1
         else:
-            issues.append("revenue_this_month_outlook filled SQL missing NOT (pilot)")
+            issues.append("revenue_this_month_outlook filled SQL missing pilot exclusion")
 
     return _surface_entry("insights", passed=passed, total=total, bar=BARS["figures"],
                           category="figures", issues=issues, details=details)

@@ -62,7 +62,7 @@ def _hash(record_id: str) -> int:
     return zlib.crc32(record_id.encode("utf-8"))
 
 
-def need_sql(schema: str) -> str:
+def need_sql(schema: str, *, has_snapshot: bool = True) -> str:
     """The rows to recompute, as (record id, section, why, failed attempts so far): the stored row is
     stale (its dependencies moved), or missing for an open order, or from another business day, or
     a stored failure whose own ``next_try_at`` has come (the back-off is in the row, so a restart
@@ -72,6 +72,7 @@ def need_sql(schema: str) -> str:
     t = f"{schema}.{ps.TABLE}"
     due = ("(t.payload ->> 'failed' IS NOT NULL AND (t.payload ->> 'next_try_at' IS NULL OR "
            "(t.payload ->> 'next_try_at')::timestamptz <= now()))")
+    gate = ps.deps_ddl("t", has_snapshot=has_snapshot).replace("{s}", schema)
     return (
         f"WITH fam(section) AS (VALUES {', '.join(f'(%({k}_s)s)' for k in ps.FAMILY)}), "
         f"open AS ({plan_batch.OPEN_SQL.format(s=schema).rsplit(' ORDER BY', 1)[0]}), "
@@ -87,19 +88,22 @@ def need_sql(schema: str) -> str:
         f"o.record_id AND t.section = f.section WHERE {due} OR (o.is_open AND (t.handle IS NULL OR "
         "(t.payload ->> 'failed' IS NULL AND "
         "(t.built_at::timestamptz AT TIME ZONE 'America/New_York')::date <> "
-        f"(now() AT TIME ZONE 'America/New_York')::date) OR NOT ({ps.deps_ddl('t').replace('{s}', schema)})))")
+        f"(now() AT TIME ZONE 'America/New_York')::date) OR NOT ({gate})))")
 
 
 def moved_past(pg: Any, schema: str, record_id: str, section: str, ver: int, link: int,
-               xmin: int = 0) -> bool:
+               xmin: int = 0, snapshot: str = "", *, has_snapshot: bool = True) -> bool:
     """Whether anything the stored row depends on moved past the given watermarks (the memo of
     this process's own answer, which the standby's copy of the row may not show yet)."""
     from operating.pg import plan_sections as ps
-    gate = (ps.deps_ddl("t").replace("{s}", schema).replace("t.dep_ver", "%(v)s::bigint")
-            .replace("t.dep_link", "%(l)s::bigint").replace("t.dep_xmin", "%(x)s::bigint"))
+    gate = (ps.deps_ddl("t", has_snapshot=has_snapshot).replace("{s}", schema)
+            .replace("t.dep_ver", "%(v)s::bigint")
+            .replace("t.dep_link", "%(l)s::bigint").replace("t.dep_xmin", "%(x)s::bigint")
+            .replace("t.dep_snapshot", "%(snap)s::text"))
     got = pg.execute(f"SELECT NOT ({gate}) FROM {schema}.{ps.TABLE} t WHERE t.record_id = "
                      "%(r)s AND t.section = %(s)s", {"v": ver, "l": link, "x": xmin,
-                                                      "r": record_id, "s": section}).fetchone()
+                                                      "snap": snapshot, "r": record_id,
+                                                      "s": section}).fetchone()
     return True if got is None else bool(got[0])
 
 
@@ -115,7 +119,9 @@ def discover(pg: Any, shard: tuple[int, int], memo: Mapping[tuple[str, str], tup
     from operating.pg import plan_sections as ps
     at = time.monotonic() if now is None else now
     index, count = shard
-    rows = pg.execute(need_sql(schema), {f"{k}_s": k for k in ps.FAMILY}).fetchall()
+    has_snap = ps.has_snapshot_col(pg, schema)
+    rows = pg.execute(need_sql(schema, has_snapshot=has_snap),
+                      {f"{k}_s": k for k in ps.FAMILY}).fetchall()
     order = {"moved": 0, "missing": 1, "day": 2, "failed": 3}
     chosen: dict[str, list[str]] = {}
     rank: dict[str, int] = {}
@@ -129,7 +135,9 @@ def discover(pg: Any, shard: tuple[int, int], memo: Mapping[tuple[str, str], tup
                 if at + when < RETRY_AFTER:
                     continue
             elif why == "moved":
-                if not moved_past(pg, schema, rid, section, ver, link, rest[0] if rest else 0):
+                if not moved_past(pg, schema, rid, section, ver, link,
+                                  rest[0] if rest else 0, rest[1] if len(rest) > 1 else "",
+                                  has_snapshot=has_snap):
                     continue                   # answered since; the standby lags the put
             elif at - when < 120:
                 continue                       # answered a moment ago, the put not replayed yet
@@ -286,7 +294,7 @@ def loop(view: Any, args: argparse.Namespace, pg_dsn: str, shard: tuple[int, int
                             print(f"plan_resident: {rid} {section} failed (attempt "
                                   f"{line['attempts']}): {why_not}", file=sys.stderr)
                         memo[key] = (time.monotonic(), int(stamps["ver"]), int(stamps["link"]),
-                                     int(stamps["xmin"]))
+                                     int(stamps["xmin"]), str(stamps.get("snapshot") or ""))
                         lines.append(line)
                     if lines:
                         counter += 1

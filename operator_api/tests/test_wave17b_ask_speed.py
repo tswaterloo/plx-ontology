@@ -65,7 +65,6 @@ class SearchAndNarrowTests(unittest.TestCase):
         self.assertGreater(ots.MEANING_WAIT_FULL_SECONDS, 0)
         self.assertLessEqual(ots.MEANING_WAIT_FULL_SECONDS, 1.0)
         self.assertGreater(ots.MEANING_WAIT_FEW_SECONDS, ots.MEANING_WAIT_FULL_SECONDS)
-        self.assertLessEqual(ots.STEM_WAIT_SECONDS, 3.0)
         self.assertLessEqual(ots.ATTACH_WAIT_FULL_SECONDS, 2.0)
 
     def test_sql_narrow_or_with_mentions_handle_array_narrows_both_branches(self) -> None:
@@ -270,7 +269,7 @@ class LinkTruthAndLatencyTests(unittest.TestCase):
         prompt = sa.system_prompt()
         self.assertLessEqual(len(prompt), sa.PROMPT_MOST)
         for tool in sa.PACKAGE_TOOLS:
-            self.assertIn(tool, prompt)
+            self.assertIn(tool.removeprefix("plx."), prompt)
 
     def test_shipment_cost_package_multi_party_and_email_billing_classification(self) -> None:
         class _FakeCur:

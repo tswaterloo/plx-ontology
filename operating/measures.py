@@ -1056,15 +1056,58 @@ def excluded_records(name: str, parameter: str, days: Any = None, period: Any = 
 def excluded_of(p: Mapping[str, Any], columns: Sequence[str], rows: Sequence[Sequence[Any]]
                 ) -> dict[str, Any]:
     """An ``excluded_statements`` read as said beside the figure: {parameter, says, n,
-    value}; n and value None (never 0) when the read gave no single row."""
-    one = rows[0] if len(rows) == 1 else None
-    def cell(col: str) -> Any:
-        return one[list(columns).index(col)] if one is not None and col in columns else None
-    n = cell("row_count")
-    n = n.get("value") if isinstance(n, Mapping) else n     # a typed cell's own value
-    return {"parameter": p["id"], "says": p.get("says", ""),
-            "n": int(n) if not isinstance(n, bool) and str(n).strip().isdigit() else None,
-            "value": cell("value")}
+    value}; n and value None (never 0) when ``row_count`` is missing/unreadable; summed
+    ``n`` with per-currency/unit ``value`` dict when excluded rows span >1 currency/unit."""
+    cols = list(columns)
+    base = {"parameter": p["id"], "says": p.get("says", "")}
+    if "row_count" not in cols:
+        return {**base, "n": None, "value": None}
+    rc_idx = cols.index("row_count")
+    val_idx = cols.index("value") if "value" in cols else None
+
+    def _raw(cell: Any) -> Any:
+        if isinstance(cell, Mapping):
+            if "value" in cell:
+                return cell["value"]
+            if "untrusted_text" in cell:
+                return cell["untrusted_text"]
+        return cell
+
+    def _parse_int(cell: Any) -> Optional[int]:
+        raw = _raw(cell)
+        if isinstance(raw, bool) or raw is None:
+            return None
+        s = str(raw).strip()
+        return int(s) if s.isdigit() else None
+
+    if not rows:
+        return {**base, "n": 0, "value": None}
+    if len(rows) == 1:
+        one = rows[0]
+        n = _parse_int(one[rc_idx]) if rc_idx < len(one) else None
+        val = one[val_idx] if val_idx is not None and val_idx < len(one) else None
+        return {**base, "n": n, "value": val}
+    # Multi-currency / multi-unit excluded rows: sum row counts and keep values split per key.
+    total_n = 0
+    for r in rows:
+        part = _parse_int(r[rc_idx]) if rc_idx < len(r) else None
+        if part is None:
+            return {**base, "n": None, "value": None}
+        total_n += part
+    key_idx = next(
+        (i for i in range(len(cols)) if i not in (rc_idx, val_idx) and cols[i] != "unread_cells"),
+        None,
+    )
+    if val_idx is None:
+        return {**base, "n": total_n, "value": None}
+    if key_idx is not None:
+        per_val: dict[str, Any] = {}
+        for r in rows:
+            if key_idx < len(r) and val_idx < len(r):
+                k = str(_raw(r[key_idx]) or "").strip() or "unknown"
+                per_val[k] = _raw(r[val_idx])
+        return {**base, "n": total_n, "value": per_val or None}
+    return {**base, "n": total_n, "value": [_raw(r[val_idx]) for r in rows if val_idx < len(r)]}
 
 
 def statement(name: Any, by: Any = None, days: Any = None,

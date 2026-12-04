@@ -436,7 +436,7 @@ export default function DataHealthPage() {
                           : "text-muted hover:text-fg",
                       )}
                     >
-                      Needs look <span className="num text-muted">{issueFresh.length}</span>
+                      Needs attention <span className="num text-muted">{issueFresh.length}</span>
                     </button>
                   </div>
                 )}

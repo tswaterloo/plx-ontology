@@ -195,7 +195,7 @@ export function splitItems(area: AutopilotArea, items: AutopilotItem[], split: S
     for (const k of keys) groups.set(k, [...(groups.get(k) ?? []), i]);
   }
   const label = (k: string) =>
-    split === "person" ? personName(area, k) : split === "role" ? (k ? roleLabel(k) : "No role") : split === "system" ? systemLabel(k) : split === "state" ? ITEM_STATE[k as AutopilotItem["state"]] ?? k : workflowLabel(k);
+    split === "person" ? personName(area, k) : split === "role" ? (k ? roleLabel(k) : "Unassigned") : split === "system" ? systemLabel(k) : split === "state" ? ITEM_STATE[k as AutopilotItem["state"]] ?? k : workflowLabel(k);
   return [...groups.entries()].map(([key, list]) => ({ key, label: label(key), items: list })).sort((a, b) => b.items.length - a.items.length || a.label.localeCompare(b.label));
 }
 

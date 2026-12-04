@@ -370,7 +370,7 @@ class StockAndChaseTiles(unittest.TestCase):
             self.assertEqual((chase[0]["overdue_over_60"], chase[0]["oldest_days_overdue"],
                               chase[0]["overdue_documents"], chase[0]["owed_in_total"],
                               chase[0]["email"]),
-                             (Decimal("1000.00"), 75, 1, Decimal("1300.00"), "ann@a.example"))
+                             (Decimal("800.00"), 75, 1, Decimal("1300.00"), "ann@a.example"))
             # a shared code with no row of the balance's name: no contact at all
             self.assertIsNone(chase[1]["email"])
 

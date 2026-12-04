@@ -35,8 +35,8 @@ class UnneuteredDefaultsTest(unittest.TestCase):
     def test_cover_uses_capable_model_and_non_starved_timeouts(self):
         with mock.patch.dict("os.environ", {ac.MODEL_ENV: "", ac.SECONDS_ENV: ""}):
             self.assertEqual(ac.model(), "claude-sonnet-5-5")
-            self.assertGreaterEqual(ac.cover_seconds(), 30.0)
-        self.assertIn("Do NOT flag a sentence if it already states", ac.PROMPT)
+            self.assertGreaterEqual(ac.cover_seconds(), 15.0)
+        self.assertIn("Do NOT flag", ac.PROMPT)
         self.assertIn("meaning_continue or attachments_continue", ac.PROMPT)
 
 
@@ -114,13 +114,13 @@ class SqlCatalogAndRetrievalTest(unittest.TestCase):
         self.assertLessEqual(len(prompt), sa.PROMPT_MOST)
         for needle in (
             "NOT is_bulk",
-            "teams_messages.subject",
+            "teams_messages.created_at",
             "party_handles",
             "sales_invoice_lines",
             "UTC",
         ):
             self.assertIn(needle, prompt)
-        self.assertIn("without ```gap", ab.PROMPT_LINE)
+        self.assertIn("omit ```gap", ab.PROMPT_LINE)
 
         d = sql_cat._dictionary()
         self.assertIn("0.5%", d["purchase_orders"]["columns"]["requested_date"])

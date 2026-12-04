@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
-import importlib
 import json
 import os
 import tempfile
@@ -66,7 +65,7 @@ class PromptWiringAndTaskRuleTests(unittest.TestCase):
         self.assertIn("sales_invoices.order_handle = sales_orders.handle", sp)
         self.assertIn("sales_invoices.shipment_handle = shipments.handle", sp)
         self.assertIn("fm_po_number", sp)
-        self.assertIn("PO5148", sp)
+        self.assertNotIn("PO5148", sp)
         self.assertIn("portal_po_number", sp)
 
     def test_draft_reply_hijack_removed_and_set_reminder_hint_added(self) -> None:
@@ -135,9 +134,9 @@ class LegsRemovalTests(unittest.TestCase):
 
 class ZeroBlockingAndDeadSlopDeletionTests(unittest.TestCase):
     def test_dead_modules_and_symbols_are_deleted(self) -> None:
-        for mod in ("operator_api.ask_check_parallel", "operator_api.ask_patch"):
-            with self.assertRaises(ImportError):
-                importlib.import_module(mod)
+        pkg_dir = Path(ask_round.__file__).resolve().parent
+        for mod in ("ask_check_parallel.py", "ask_patch.py"):
+            self.assertFalse((pkg_dir / mod).exists(), f"{mod} should be deleted")
         for dead in ("Patching", "replaced", "patched_answer", "covered", "covered_retry",
                      "patched_cover", "rechecked", "COVER_REPAIR_SECONDS", "_left",
                      "_patched", "_checked", "placed_again"):

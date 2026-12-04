@@ -63,6 +63,7 @@ _BC_ENTITY_TO_TYPE: dict[str, str] = {
     "sales_quotes": "Quote",
     "quotes": "Quote",
     "items": "Product",
+    "item": "Product",
     "products": "Product",
     "vendors": "Supplier",
     "suppliers": "Supplier",
@@ -99,9 +100,13 @@ _BC_DOC_RECORD_TYPES = frozenset({
 _ITEM_CODE_KEYS = (
     "item_code",
     "item_no",
+    "item_number",
+    "product_code",
     "sku",
     "row.item_code",
     "row.item_no",
+    "row.item_number",
+    "row.product_code",
     "row.sku",
 )
 
@@ -155,29 +160,41 @@ _RECORD_TYPE_NUMBER_KEYS: dict[str, tuple[str, ...]] = {
     "Product": (
         "item_no",
         "item_code",
+        "item_number",
+        "product_code",
         "sku",
         "number",
         "no",
+        "No",
         "code",
         "row.item_no",
         "row.item_code",
+        "row.item_number",
+        "row.product_code",
         "row.sku",
         "row.number",
         "row.no",
+        "row.No",
         "row.code",
     ),
     "Item": (
         "item_no",
         "item_code",
+        "item_number",
+        "product_code",
         "sku",
         "number",
         "no",
+        "No",
         "code",
         "row.item_no",
         "row.item_code",
+        "row.item_number",
+        "row.product_code",
         "row.sku",
         "row.number",
         "row.no",
+        "row.No",
         "row.code",
     ),
     "PurchaseOrder": (
@@ -444,7 +461,7 @@ def _number_from_fields(
     if not isinstance(fields, Mapping):
         return None
     handle_type = _bc_raw_type_from_handle(handle)
-    raw_type = handle_type if handle_type in _BC_LINE_RECORD_TYPES else (record_type or handle_type)
+    raw_type = handle_type or record_type
     keys = _RECORD_TYPE_NUMBER_KEYS.get(raw_type or "", _NUMBER_FIELD_KEYS)
     for key in keys:
         val = fields.get(key)
@@ -465,7 +482,7 @@ def _bc_number_for_item(
     keys. Line handles (``PurchaseOrderLine``, ``SalesOrderLine``, ``SalesInvoiceLine``)
     and document headers NEVER use ``item_code`` / ``item_no`` / ``sku``."""
     handle_type = _bc_raw_type_from_handle(handle)
-    raw_type = handle_type if handle_type in _BC_LINE_RECORD_TYPES else (record_type or handle_type)
+    raw_type = handle_type or record_type
     item_vals: set[str] = set()
     if isinstance(fields, Mapping):
         item_vals = {
@@ -810,6 +827,49 @@ def _planner_url(handle: str) -> Optional[str]:
     )
 
 
+def _bc_captured_number(
+    conn: Optional[sqlite3.Connection],
+    handle: str,
+    record_type: Optional[str] = None,
+) -> Optional[str]:
+    """Look up a BC record's card filter number (e.g. Item ``number``) from ``bc-capture``
+    when the evidence row itself did not carry the number field (read-only, fail closed)."""
+    if conn is None or not handle.startswith("bc://"):
+        return None
+    _, raw_path = _split_version(handle, "bc://")
+    if not raw_path or "/" not in raw_path:
+        return None
+    segs = [unquote(s) for s in raw_path.split("/")]
+    if len(segs) != 4 or not all(segs):
+        return None
+    candidates = [raw_path]
+    rebuilt = "/".join(quote(s, safe="") for s in segs)
+    low_env = "/".join([quote(segs[0].lower(), safe=""), quote(segs[1].lower(), safe=""),
+                        quote(segs[2], safe=""), quote(segs[3].lower(), safe="")])
+    for cand in (rebuilt, low_env, "/".join(segs)):
+        if cand and cand not in candidates:
+            candidates.append(cand)
+    placeholders = ",".join("?" for _ in candidates)
+    try:
+        row = conn.execute(
+            f"SELECT payload FROM versions WHERE kind = 'bc' AND path IN ({placeholders}) "
+            "ORDER BY (superseded_at IS NOT NULL) ASC, capture_id DESC LIMIT 1",
+            candidates,
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if not row or not row[0]:
+        return None
+    try:
+        payload = json.loads(row[0]) if isinstance(row[0], str) else row[0]
+    except ValueError:
+        return None
+    rec_row = payload.get("row") if isinstance(payload, Mapping) else None
+    if not isinstance(rec_row, Mapping):
+        return None
+    return _bc_number_for_item(handle, record_type, None, rec_row)
+
+
 def _bc_url(
     handle: str,
     *,
@@ -822,12 +882,12 @@ def _bc_url(
     env = os.environ if environ is None else environ
     if not str(env.get("PLX_BC_WEB_URL") or "").strip().startswith("https://"):
         return None
-    rtype = _BC_TYPE_ALIASES.get(record_type, record_type) if record_type else None
-    if not rtype:
-        parts = handle[len("bc://"):].split("/")
-        if len(parts) >= 3:
-            entity = unquote(parts[2]).split("@", 1)[0].strip().lower()
-            rtype = _BC_ENTITY_TO_TYPE.get(entity)
+    handle_rtype: Optional[str] = None
+    parts = handle[len("bc://"):].split("/")
+    if len(parts) >= 3:
+        entity = unquote(parts[2]).split("@", 1)[0].strip().lower()
+        handle_rtype = _BC_ENTITY_TO_TYPE.get(entity)
+    rtype = handle_rtype or (_BC_TYPE_ALIASES.get(record_type, record_type) if record_type else None)
     if not rtype:
         return None
     try:
@@ -1079,6 +1139,8 @@ def no_link_reason(handle: str, system: str = "", *, reader: Optional[LinkReader
         return "Business Central links are not set up on this server; it opens here."
     if (h.startswith("api://") and not _is_portal_api_handle(h)) or system == "Sage":
         return "Sage 300 has no web page to link to; this is the Sage record as read, opened here."
+    if h.startswith(("filemaker://", "fm://", "api://fm.")) or system == "FileMaker":
+        return "FileMaker (desktop) has no web page to link to; this is the FileMaker record as read, and it opens here."
     if h.startswith("portal://"):
         return "Portal links are not set up on this server; it opens here."
     if _is_portal_api_handle(h):
@@ -1287,10 +1349,19 @@ def resolve_external_links_batch(
                 finally:
                     conn.close()
 
-    for h, rtype, num in bc_items:
-        url = _bc_url(h, record_type=rtype, number=num, environ=environ)
-        if url:
-            resolved[h] = (url, "Open in Business Central")
+    if bc_items:
+        need_bc_store = state_dir is not None and any(not num for _, _, num in bc_items)
+        bc_conn = _open_capture_store(Path(state_dir), "bc-capture") if need_bc_store else None
+        try:
+            for h, rtype, num in bc_items:
+                if not num and bc_conn is not None:
+                    num = _bc_captured_number(bc_conn, h, rtype)
+                url = _bc_url(h, record_type=rtype, number=num, environ=environ)
+                if url:
+                    resolved[h] = (url, "Open in Business Central")
+        finally:
+            if bc_conn is not None:
+                bc_conn.close()
 
     for h, fields in portal_items:
         url = _portal_url(h, fields=fields, environ=environ)

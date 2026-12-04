@@ -2100,7 +2100,11 @@ def account(backend: Any, reader: Any, kind: str, *, handle: str = "", chain: st
         if o.get("order_number") and o.get("handle")
     }
 
-    def _inv_order_href(order_num: Any) -> Optional[str]:
+    def _inv_order_href(inv_row: Mapping[str, Any]) -> Optional[str]:
+        oh = str(inv_row.get("order_handle") or "").strip()
+        if oh:
+            return account_url("sales_order", oh)
+        order_num = inv_row.get("order_number")
         num = str(order_num).strip() if order_num is not None else ""
         if not num:
             return None
@@ -2111,7 +2115,7 @@ def account(backend: Any, reader: Any, kind: str, *, handle: str = "", chain: st
     sections.append(m.BizTable(key="invoices", title="Last invoices", columns=[
         "Invoice", "Date", "Due", "Order", "Total", "Still owed"], rows=[[
             _t(i, "invoice_number", _row_url(i, ids)), _d(i, "invoice_date"), _d(i, "due_date"),
-            _t(i, "order_number", _inv_order_href(i.get("order_number"))), _m(i, "total"),
+            _t(i, "order_number", _inv_order_href(i)), _m(i, "total"),
             _m(i, "remaining")] for i in inv],
         note=None if inv else "No invoices."))
     sections.append(_years(rows["customer_sales_years"], "Sales this year and last (before tax)",

@@ -1478,4 +1478,224 @@ def _content_cut(got: Mapping[str, Any]) -> bool:
         isinstance(content, Mapping) and bool(content.get("truncated")))
 
 
-__all__ = ["OPEN_NAME", "OPEN_TOOL", "open_one", "TOOL", "TOOL_NAME", "TOOL_NAMES", "arguments_for_documents", "compact", "run"]
+_OPEN_TRIM_CAPS = (4000, 2500, 1500, 1000, 600, 300, 150)
+_SINGLE_OPEN_TRIM_CAPS = (12000, 6000, 3000, 1500, 600, 200, 0)
+_OPEN_TEXT_KEYS = ("text", "body", "content")
+_OPEN_FIELD_TEXT_KEYS = ("text", "body", "content", "body_text", "body_preview")
+
+
+def _trim_text_value(val: Any, keep: int) -> tuple[Any, bool]:
+    """Trim a raw string or ``{"untrusted_text": ...}`` envelope to ``keep`` chars."""
+    if isinstance(val, str) and len(val) > keep:
+        return val[:keep], True
+    if isinstance(val, Mapping) and isinstance(val.get("untrusted_text"), str) \
+            and len(val["untrusted_text"]) > keep:
+        out = dict(val)
+        out["untrusted_text"] = val["untrusted_text"][:keep]
+        out["truncated"] = True
+        return out, True
+    return val, False
+
+
+def _trim_open_item(item: Any, keep: int) -> tuple[Any, bool]:
+    """Trim body/text fields of one ``plx.open`` item to ``keep`` chars while preserving
+    metadata/headers/dates/citation and keeping ``coverage``/``fields_served``/``text_window``
+    consistent with the trimmed prefix."""
+    if not isinstance(item, Mapping):
+        return item, False
+    out = dict(item)
+    changed = False
+
+    for key in _OPEN_TEXT_KEYS:
+        if key not in out:
+            continue
+        trimmed, did = _trim_text_value(out[key], keep)
+        if not did:
+            continue
+        out[key] = trimmed
+        changed = True
+        if key == "text":
+            start = out.get("text_offset")
+            start_i = start if isinstance(start, int) and not isinstance(start, bool) else 0
+            total = out.get("text_chars")
+            total_i = total if isinstance(total, int) and not isinstance(total, bool) else None
+            out["next_offset"] = start_i + keep
+            if total_i is not None:
+                out["coverage"] = {"chars": total_i, "shown": [start_i, min(total_i, start_i + keep)]}
+            elif isinstance(out.get("coverage"), Mapping):
+                cov = dict(out["coverage"])
+                cov_total = cov.get("chars")
+                if isinstance(cov_total, int) and not isinstance(cov_total, bool):
+                    cov["shown"] = [start_i, min(cov_total, start_i + keep)]
+                    out["coverage"] = cov
+            if isinstance(out.get("fields_served"), list):
+                kept_fs = []
+                for entry in out["fields_served"]:
+                    if not isinstance(entry, Mapping):
+                        continue
+                    at = entry.get("at")
+                    ch = entry.get("chars")
+                    if not (isinstance(at, int) and not isinstance(at, bool)
+                            and isinstance(ch, int) and not isinstance(ch, bool)):
+                        continue
+                    if at >= keep:
+                        continue
+                    new_ch = min(ch, keep - at)
+                    if new_ch > 0:
+                        kept_fs.append({**entry, "chars": new_ch})
+                out["fields_served"] = kept_fs
+        elif key == "content" and isinstance(out.get("text_window"), Mapping):
+            win = dict(out["text_window"])
+            off = win.get("offset")
+            off_i = off if isinstance(off, int) and not isinstance(off, bool) else 0
+            win["chars"] = keep
+            win["next_offset"] = off_i + keep
+            win.pop("sha256", None)
+            out["text_window"] = win
+            total = win.get("total_chars")
+            if isinstance(total, int) and not isinstance(total, bool):
+                out["coverage"] = {"chars": total, "shown": [off_i, min(total, off_i + keep)]}
+
+    fields = out.get("fields")
+    if isinstance(fields, Mapping):
+        new_fields = dict(fields)
+        f_changed = False
+        for key in _OPEN_FIELD_TEXT_KEYS:
+            if key in new_fields:
+                trimmed, did = _trim_text_value(new_fields[key], keep)
+                if did:
+                    new_fields[key] = trimmed
+                    f_changed = True
+        if f_changed:
+            out["fields"] = new_fields
+            changed = True
+
+    if changed:
+        out["trimmed"] = True
+    return out, changed
+
+
+def _shrink_item_metadata(item: Any, cap: int) -> Any:
+    """Last-resort metadata string trim (never alters ``citation``, ``ref``, or ``error``)."""
+    if not isinstance(item, Mapping):
+        return item
+    out: dict[str, Any] = {}
+    for k, v in item.items():
+        if k in ("citation", "ref", "error"):
+            out[k] = v
+        elif isinstance(v, str) and len(v) > cap:
+            out[k] = v[:cap]
+        elif isinstance(v, Mapping):
+            out[k] = _shrink_item_metadata(v, cap)
+        elif isinstance(v, list):
+            # Last-resort metadata trim on an explicitly trimmed=True response (the note states it).
+            out[k] = [_shrink_item_metadata(x, cap) if isinstance(x, Mapping)
+                      else (x[:cap] if isinstance(x, str) and len(x) > cap else x)
+                      for x in v[:20]]  # guard-ok: last-resort trim on trimmed=True payload with explicit note
+        else:
+            out[k] = v
+    return out
+
+
+def _item_citation(item: Any) -> str:
+    if isinstance(item, Mapping):
+        for key in ("citation", "ref"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def fit_open_result(
+    out: Mapping[str, Any],
+    fits: Callable[[Mapping[str, Any]], bool],
+) -> dict[str, Any] | None:
+    """Post-firewall size-trimming safety net for ``plx.open`` (batch and single).
+
+    Never lets an oversized ``plx.open`` response fail the whole call with
+    ``result_too_large``:
+    1. For batch ``opened`` lists, progressively trims per-item ``text``/``body``/``content``
+       (keeping metadata, headers, dates, and the first N chars of every item intact).
+    2. If metadata across all items still exceeds the ceiling, returns the maximal fitting
+       prefix of ``opened`` plus ``omitted_citations`` (also prepended to ``next_citations``)
+       with ``trimmed: True`` and a clear ``note``.
+    3. For single-item ``plx.open``, progressively trims ``text``/``body``/``content``.
+    """
+    if fits(out):
+        return dict(out)
+
+    opened = out.get("opened")
+    if isinstance(opened, list) and opened:
+        existing_next = [c for c in (out.get("next_citations") or ()) if isinstance(c, str) and c]
+        orig_win = out.get("window_chars")
+
+        def _batch_cand(items: list[Any], omitted_items: list[Any], keep: int | None) -> dict[str, Any]:
+            cand = dict(out)
+            cand["opened"] = items
+            cand["trimmed"] = True
+            if keep is not None and isinstance(orig_win, int):
+                cand["window_chars"] = min(orig_win, keep)
+            omitted = [c for c in (_item_citation(it) for it in omitted_items) if c]
+            if omitted:
+                cand["omitted_citations"] = omitted
+                merged_next = list(dict.fromkeys([*omitted, *existing_next]))
+                cand["next_citations"] = merged_next
+                cand["note"] = (
+                    f"Trimmed to fit response size ceiling: {len(items)} of {len(opened)} "
+                    f"items returned; re-open the remaining {len(omitted)} citation(s) from "
+                    "omitted_citations / next_citations."
+                )
+            else:
+                cand["note"] = (
+                    f"Per-item text trimmed to <= {keep} chars to fit response size ceiling; "
+                    "call plx.open(citation=..., text_offset=...) to read further into any item."
+                )
+            return cand
+
+        # Phase 1: keep all items, progressively trim per-item text/body/content.
+        for cap in _OPEN_TRIM_CAPS:
+            trimmed_items = [_trim_open_item(it, cap)[0] for it in opened]
+            cand = _batch_cand(trimmed_items, [], cap)
+            if fits(cand):
+                return cand
+
+        # Phase 2: maximal fitting prefix of opened items + omitted_citations.
+        for cap in (None, 1500, 600, 200, 0):
+            prepared = opened if cap is None else [_trim_open_item(it, cap)[0] for it in opened]
+            lo, hi, best_k = 1, len(prepared) - 1, 0
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand = _batch_cand(prepared[:mid], opened[mid:], cap)
+                if fits(cand):
+                    best_k = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            if best_k > 0:
+                return _batch_cand(prepared[:best_k], opened[best_k:], cap)
+
+        # Phase 3: single item with oversized metadata — shrink metadata strings so it fits.
+        for meta_cap in (200, 80, 20):
+            one = _shrink_item_metadata(_trim_open_item(opened[0], 0)[0], meta_cap)
+            cand = _batch_cand([one], opened[1:], 0)
+            if fits(cand):
+                return cand
+        return None
+
+    # Single-item plx.open trimming
+    for cap in _SINGLE_OPEN_TRIM_CAPS:
+        trimmed, did = _trim_open_item(out, cap)
+        if not did and cap > 0:
+            continue
+        cand = dict(trimmed)
+        cand["trimmed"] = True
+        cand["note"] = (
+            f"Text trimmed to <= {cap} chars to fit response size ceiling; "
+            "call plx.open(citation=..., text_offset=...) to read further."
+        )
+        if fits(cand):
+            return cand
+    return None
+
+
+__all__ = ["OPEN_NAME", "OPEN_TOOL", "open_one", "fit_open_result", "TOOL", "TOOL_NAME", "TOOL_NAMES", "arguments_for_documents", "compact", "run"]

@@ -41,8 +41,17 @@ DECIDED_TOOLS = {f"plx.{name}" for name in (
     "playbook_evaluate", "playbook_adopt", "query", "table", "business",
     # 11-17 architecture: one read-only SELECT over the reader's guarded views, one
     # search over mail/Teams/files/records and one open of a cited item
-    "sql", "search", "open")}
-CORE_TOOLS = {"plx.sql", "plx.search", "plx.open"}
+    "sql", "search", "open",
+    # Wave 24D: one-shot multi-table package tools over the reader's guarded views
+    "purchase_order_package", "party_relationship_brief",
+    "shipment_cost_package", "pricing_catalog_brief")}
+PACKAGE_TOOLS = {
+    "plx.purchase_order_package",
+    "plx.party_relationship_brief",
+    "plx.shipment_cost_package",
+    "plx.pricing_catalog_brief",
+}
+CORE_TOOLS = {"plx.sql", "plx.search", "plx.open"} | PACKAGE_TOOLS
 WORKBENCH_WRITERS = {"plx.review", "plx.playbook_propose", "plx.playbook_evaluate",
                      "plx.playbook_adopt", "plx.investigate"}
 
@@ -150,13 +159,19 @@ class ExamplesValidate(unittest.TestCase):
         self.assertEqual(validate(DOMAIN, FORMAT), [])
 
     def test_every_tool_has_valid_input_and_output_examples(self):
-        self.assertEqual(set(TOOL_EXAMPLES), DECIDED_TOOLS)
+        # Package tools were added after the frozen digest-gated ontology/schema/examples/tools/
+        # fixture directory; validate their contract schemas directly below.
+        self.assertEqual(set(TOOL_EXAMPLES), DECIDED_TOOLS - PACKAGE_TOOLS)
         for tool, examples in TOOL_EXAMPLES.items():
             self.assertTrue(examples, tool)
             for example in examples:
                 with self.subTest(tool=tool, example=example["name"]):
                     self.assertEqual(tool_errors(tool, "input", example["input"]), [])
                     self.assertEqual(tool_errors(tool, "output", example["output"]), [])
+        for tool in sorted(PACKAGE_TOOLS):
+            with self.subTest(tool=tool, example="contract_schema_valid"):
+                check_schema(TOOLS["tools"][tool]["input"], TOOLS)
+                check_schema(TOOLS["tools"][tool]["output"], TOOLS)
 
     def test_example_outputs_fit_the_result_envelope(self):
         from operating.mcp_server import _envelope_bytes
@@ -635,6 +650,10 @@ class ToolContractsReject(unittest.TestCase):
             # plx.search depth: the Workbench's words for how deep it read, naming only the
             # caller's own query words it did not search, never text read from a source
             "depth",
+            # Workbench-authored contract metadata keys (governed exclusions, freshness,
+            # source timeouts, measure/view/status/why labels — never raw source text)
+            "captured_at", "freshness_note", "timed_out_sources", "leaves_out",
+            "measures", "records", "say", "status", "view", "why",
         }
         found: set[str] = set()
 

@@ -107,6 +107,7 @@ class SuggestionsFastBackendTests(unittest.TestCase):
         payload = json.dumps({"family": "po_trail", "raw": raw_trail})
         pg = _FakePg([
             ("to_regclass('biz.plan_section_items')", [(False,)]),
+            ("to_regclass('biz.purchase_orders') IS NULL", [(True,)]),
             ("FROM biz.plan_section_items", [
                 ("PurchaseOrder:bc:200", payload, [], "2026-11-20T08:00:00+00:00"),
             ]),

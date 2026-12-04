@@ -356,6 +356,17 @@ class ServingMixin:
                     # Stage 2a: priority-type prefix/word match (Customers, Suppliers, Orders,
                     # Batches, Invoices) queried independently so 300+ Product SKUs never
                     # crowd out a Customer like "Three Ships" before LIMIT 300.
+                    # For numeric/code prefixes (e.g. "OR1000"), order inner candidates newest/
+                    # highest-numbered first so recent open orders aren't crowded out by old ones.
+                    has_digits = any(ch.isdigit() for ch in plain_needle)
+                    pri_inner_order = (
+                        " ORDER BY length(e.normalized) DESC, e.normalized DESC"
+                        if has_digits else ""
+                    )
+                    pri_outer_name_order = (
+                        "length(e.name) DESC, e.name DESC"
+                        if has_digits else "length(e.name), e.name"
+                    )
                     pri_found = conn.execute(
                         "SELECT e.object_id, e.type, e.name, e.alias, e.audience_key, "
                         "(e.normalized = %(q)s OR lower(e.name) = ANY(%(raw_lowers)s::text[])) AS exact, "
@@ -367,12 +378,13 @@ class ServingMixin:
                         "  SELECT e.object_id, e.type, e.name, e.alias, e.audience_key, e.normalized "
                         "  FROM search.entities e WHERE " + scope_sql + non_msg +
                         "  AND e.type = ANY(%(ptypes)s::text[]) "
-                        "  AND (e.normalized LIKE %(p)s OR e.normalized LIKE %(w)s) "
+                        "  AND (e.normalized LIKE %(p)s OR e.normalized LIKE %(w)s)"
+                        + pri_inner_order +
                         "  LIMIT 150"
                         ") e "
                         "ORDER BY " + type_order + ", (e.normalized LIKE %(p)s) DESC, "
                         + bc_pilot_object_sql("e.object_id") +
-                        ", length(e.name), e.name LIMIT %(n)s",
+                        ", " + pri_outer_name_order + " LIMIT %(n)s",
                         scope.params(q=needle, p=p_pat, w=w_pat, codes=codes,
                                      raw_lowers=raw_lowers, ptypes=list(priority_types),
                                      n=SUGGEST_ROWS)).fetchall()
@@ -435,6 +447,24 @@ class ServingMixin:
         except Exception:  # noqa: BLE001 - Postgres down: the projection answers
             return None
         rows = self._item_checked_suggestions(reader, own_issued_kept(rows))
+        # Guard match="exact" for numbered documents/orders: a cross-field/secondary alias hit
+        # (e.g. PO-4673 referencing PO4648 in its aliases) must NEVER be labeled match="exact".
+        from .suggest import primary_id_matches
+        checked_rows: list[tuple] = []
+        for r in rows:
+            if len(r) == 10:
+                words_r, oid_r, kind_r, name_r, alias_r, exact_r, code_r, prefix_r, word_r, sim_r = r
+                if (exact_r or code_r) and not primary_id_matches(str(kind_r), str(name_r or ""), q):
+                    if exact_only:
+                        continue
+                    exact_r = False
+                    code_r = False
+                    sim_r = min(float(sim_r or 0.0), 0.5)
+                checked_rows.append((words_r, oid_r, kind_r, name_r, alias_r,
+                                     exact_r, code_r, prefix_r, word_r, sim_r))
+            else:
+                checked_rows.append(r)
+        rows = checked_rows
         order_meta: dict[str, dict[str, str]] = {}
         order_oids = [
             str(r[1]) for r in rows
@@ -452,17 +482,22 @@ class ServingMixin:
                         if not subset:
                             continue
                         got_meta = conn.execute(
-                            f"SELECT u.oid, v.status, v.{party_col} "
+                            f"SELECT u.oid, v.status, v.{party_col}, v.order_date "
                             f"FROM unnest(%s::text[]) AS u(oid) "
                             f"JOIN {_bv.SCHEMA}.lineage l ON l.view = %s AND l.object_ids @> ARRAY[u.oid]::text[] "
                             f"JOIN {_bv.SCHEMA}.{view_name} v ON v.handle = l.handle",
                             (subset, view_name),
                         ).fetchall()
-                        for oid, st, pty in got_meta:
+                        for meta_row in got_meta:
+                            oid = meta_row[0] if len(meta_row) >= 1 else None
+                            st = meta_row[1] if len(meta_row) >= 2 else None
+                            pty = meta_row[2] if len(meta_row) >= 3 else None
+                            odate = meta_row[3] if len(meta_row) >= 4 else None
                             if oid and oid not in order_meta:
                                 order_meta[str(oid)] = {
                                     "status": str(st or "").strip(),
                                     "party": str(pty or "").strip(),
+                                    "order_date": str(odate or "").strip(),
                                 }
             except Exception:  # noqa: BLE001 - optional display enrichment only
                 order_meta = {}

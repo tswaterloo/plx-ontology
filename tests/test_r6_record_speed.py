@@ -727,7 +727,7 @@ class TestAssistAndOpenWorkP0Fixes(unittest.TestCase):
         door = self.assist_routes._door(fake_backend, SimpleNamespace(key="r1"))
         allowed = door([{"item_id": "m1", "audiences": [], "markings": [], "citations": ["erp://po/1"]}])
         self.assertEqual(allowed, {"m1"})
-        self.assertEqual(calls, ["access_worker(timeout=15.0,priority=-1)"])
+        self.assertEqual(calls, ["access_worker(timeout=30.0,priority=-1)"])
 
     def _make_assist_backend(self, pool, door_mark_fn):
         return SimpleNamespace(

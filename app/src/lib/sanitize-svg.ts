@@ -316,9 +316,13 @@ export function sanitizeSvg(raw: string): SanitizedSvg | null {
   // Reject DOCTYPE / ENTITY tricks even if nested.
   if (/<!(?:DOCTYPE|ENTITY)\b/i.test(cleaned)) return null;
 
+  // Escape bare ampersands that aren't already valid XML entities (e.g. "<text>& packaging & ship</text>")
+  // so strict "image/svg+xml" parsing doesn't fail on ordinary business labels.
+  const normalized = cleaned.replace(/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/g, "&amp;");
+
   let parsed: Document;
   try {
-    parsed = new DOMParser().parseFromString(cleaned, "image/svg+xml");
+    parsed = new DOMParser().parseFromString(normalized, "image/svg+xml");
   } catch {
     return null;
   }

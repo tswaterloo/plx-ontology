@@ -28,7 +28,7 @@ from bisect import bisect_left, bisect_right
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN, ROUND_HALF_UP
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 log = logging.getLogger("operator_api.ask")
@@ -332,6 +332,458 @@ def filter_untraced(
 ) -> Any:
     """Lightweight O(1) pass-through (Wave 28A: heuristic subset-sum DFS removed)."""
     return rendered
+
+
+_PURE_NUM_RX = re.compile(r"^-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[KkMm]?$")
+_FENCE_STRIP_RX = re.compile(r"```.*?```|`[^`\n]+`", re.S)
+_TOP1_SQL_RX = re.compile(r"\bORDER\s+BY\b[\s\S]*\bLIMIT\s+1\b(?!\s*,|\d)", re.I)
+_ORDER_LIMIT_RX = re.compile(
+    r"\bORDER\s+BY\s+(?P<expr>[^;]+?)\bLIMIT\s+\d+\b",
+    re.I | re.S,
+)
+_RECENCY_OR_ID_COL_RX = re.compile(
+    r"^(?:[a-z_][a-z0-9_]*\.)?(?:"
+    r"[a-z0-9_]*(?:_date|_time|_at|_day|_month|_year|_ts)|"
+    r"date|day|month|year|timestamp|created|updated|modified|received|sent|"
+    r"id|handle|record_id|object_id|row_num|rn"
+    r")$",
+    re.I,
+)
+_GLOBAL_COUNT_SQL_RX = re.compile(r"\b(?:COUNT|SUM)\s*\(", re.I)
+_GLOBAL_EXTREMUM_SQL_RX = re.compile(r"\b(?:MAX|MIN)\s*\(", re.I)
+_SUPERLATIVE_CLAIM_RX = re.compile(
+    r"\b(?:largest|highest|biggest|maximum|most\s+expensive|highest[- ]value|top\s+overall)\b",
+    re.I,
+)
+_GLOBAL_COUNT_CLAIM_RX = re.compile(
+    r"\b(?:only\s+\d+|all\s+\d+|\d+\s+more|total\s+of\s+\d+|there\s+(?:are|were)\s+\d+)\b",
+    re.I,
+)
+_SLICE_HEDGE_RX = re.compile(
+    r"\b(?:at\s+least|sampled|sample\s+of|truncated|capped|partial\s+slice|first\s+\d+\s+rows?|"
+    r"shown\s+slice|in\s+the\s+shown)\b",
+    re.I,
+)
+_COMMON_WINDOW_INTS = frozenset({
+    10, 12, 14, 15, 20, 24, 25, 30, 31, 45, 50, 60, 61, 90, 91, 120, 180, 365,
+})
+_SENTENCE_SPLIT_RX = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+def _build_rounded_back(numbers: Iterable[Decimal]) -> tuple[set[Decimal], list[float]]:
+    """Build O(N) exact + rounded lookup set and sorted float array for K/M shorthand."""
+    exact: set[Decimal] = set()
+    floats: list[float] = []
+    q0, q1, q2 = Decimal("1"), Decimal("0.1"), Decimal("0.01")
+    ten, hundred = Decimal("10"), Decimal("100")
+    cap = Decimal("1e15")
+    for raw in numbers:
+        if not isinstance(raw, Decimal):
+            continue
+        aval = abs(raw)
+        if aval >= cap:
+            continue
+        exact.add(raw)
+        exact.add(aval)
+        exact.add(aval.quantize(q0, rounding=ROUND_HALF_UP))
+        exact.add(aval.quantize(q1, rounding=ROUND_HALF_UP))
+        exact.add(aval.quantize(q2, rounding=ROUND_HALF_UP))
+        if aval <= ten:
+            pct = aval * hundred
+            exact.add(pct.quantize(q0, rounding=ROUND_HALF_UP))
+            exact.add(pct.quantize(q1, rounding=ROUND_HALF_UP))
+            exact.add(pct.quantize(q2, rounding=ROUND_HALF_UP))
+        try:
+            floats.append(float(aval))
+        except (OverflowError, ValueError):
+            pass
+    floats.sort()
+    return exact, floats
+
+
+def _matches_km_value(aval: Decimal, num_part: str, unit: str, sorted_floats: list[float]) -> bool:
+    """True when ``aval`` with K/M ``unit`` matches a backing number within half-unit rounding."""
+    if not sorted_floats:
+        return False
+    scale = 1_000.0 if unit == "k" else 1_000_000.0
+    dp = len(num_part.split(".", 1)[1]) if "." in num_part else 0
+    tol = (0.5 * (10.0 ** -dp)) * scale * 1.01
+    target = float(aval) * scale
+    lo = bisect_left(sorted_floats, target - tol)
+    hi = bisect_right(sorted_floats, target + tol)
+    return hi > lo
+
+
+def _matches_km_shorthand(token: str, val: Decimal, plain: str, sorted_floats: list[float]) -> bool:
+    """True when ``token`` appears with a K/M suffix (e.g. ``1.2M``, ``45.3K``) that matches
+    a backing number within half-unit rounding tolerance."""
+    if not sorted_floats:
+        return False
+    m = re.search(rf"(?<!\w){re.escape(token)}\s*([KkMm])\b", plain)
+    if not m:
+        return False
+    return _matches_km_value(abs(val), token.lstrip("-"), m.group(1).lower(), sorted_floats)
+
+
+def _is_metric_ranking_sql(sql_text: str, row_count: int) -> bool:
+    """True when the SQL ends with a top-level ``ORDER BY <metric> [DESC|ASC] LIMIT N``
+    ranking query (``row_count >= 1``) rather than an unordered or pure recency/ID slice."""
+    if not sql_text or row_count < 1:
+        return False
+    matches = list(_ORDER_LIMIT_RX.finditer(sql_text))
+    if not matches:
+        return False
+    order_clause = matches[-1].group("expr").strip()
+    if not order_clause:
+        return False
+    # Inspect the primary sort term before the first top-level comma.
+    depth = 0
+    first_end = len(order_clause)
+    for idx, ch in enumerate(order_clause):
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            first_end = idx
+            break
+    primary = order_clause[:first_end].strip()
+    primary = re.sub(r"\s+(?:ASC|DESC)(?:\s+NULLS\s+(?:FIRST|LAST))?\s*$", "", primary, flags=re.I).strip()
+    primary = re.sub(r"\s+NULLS\s+(?:FIRST|LAST)\s*$", "", primary, flags=re.I).strip()
+    if not primary:
+        return False
+    # Pure recency/timestamp or opaque ID ordering is a slice, not a metric extremum.
+    if _RECENCY_OR_ID_COL_RX.match(primary):
+        return False
+    return True
+
+
+def _is_non_substantive_int_context(token: str, val: Decimal, plain: str) -> bool:
+    """True when an integer token without commas/decimals appears ONLY in non-substantive
+    contexts (times, aging buckets/windows, Top-N headings, 100%, or list/row ordinals)."""
+    if "," in token or "." in token:
+        return False
+    ival = int(val)
+    esc = re.escape(token)
+    matches = list(re.finditer(rf"(?<!\d){esc}(?!\d)", plain))
+    if not matches:
+        return True
+    if ival == 100 and all(plain[m.end():m.end() + 1] == "%" for m in matches):
+        return True
+    for m in matches:
+        before = plain[max(0, m.start() - 24):m.start()]
+        after = plain[m.end():m.end() + 24]
+        # Time (e.g. 12:30, 10 AM/PM)
+        if re.match(r"^\s*(?::\d{2}|\s*(?:AM|PM)\b)", after, re.I) or re.search(r":\s*$", before):
+            continue
+        # Ordinal / structural reference (row 12, #12, page 12, line 12, top 10)
+        if re.search(r"(?:#|\b(?:row|line|page|step|option|tier|top|first|last|next|past)\s+)$", before, re.I):
+            continue
+        # Aging bucket / window range (31-60, 61-90, 90+, 30-day, 30 days)
+        if ival in _COMMON_WINDOW_INTS and (
+            re.match(r"^\s*(?:\+|[-–]\s*(?:day|days|month|months|week|weeks|\d+)|\s+(?:days?|months?|weeks?)\b)",
+                     after, re.I)
+            or re.search(r"(?:\b\d+\s*[-–]\s*|\b(?:last|past|over|within|under)\s+)$", before, re.I)
+        ):
+            continue
+        return False
+    return True
+
+
+_DERIVED_ARITH_CAP = 80
+_QUANT_BY_DP = (Decimal("1"), Decimal("0.1"), Decimal("0.01"))
+
+
+def _build_derived_pool(numbers: Iterable[Decimal]) -> tuple[list[Decimal], list[float], set[Decimal]]:
+    """Deterministically select up to ``_DERIVED_ARITH_CAP`` (80) distinct finite non-zero
+    backing numbers sorted by float value for O(N log N) pairwise arithmetic verification."""
+    cap = Decimal("1e15")
+    distinct: set[Decimal] = set()
+    for raw in numbers:
+        if not isinstance(raw, Decimal) or not raw.is_finite() or raw == 0:
+            continue
+        if abs(raw) >= cap:
+            continue
+        distinct.add(raw)
+    if len(distinct) > _DERIVED_ARITH_CAP:
+        by_mag = sorted(distinct, key=lambda d: (abs(d), d))
+        half = _DERIVED_ARITH_CAP // 2
+        chosen = list(dict.fromkeys([*by_mag[:half], *by_mag[-half:]]))[:_DERIVED_ARITH_CAP]
+    else:
+        chosen = list(distinct)
+    paired: list[tuple[float, Decimal]] = []
+    for d in chosen:
+        try:
+            paired.append((float(d), d))
+        except (OverflowError, ValueError):
+            continue
+    paired.sort(key=lambda item: (item[0], item[1]))
+    return [d for _, d in paired], [f for f, _ in paired], set(chosen)
+
+
+def _rounded_eq(expr_val: Decimal, target: Decimal, dp: int) -> bool:
+    """True when ``expr_val`` equals ``target`` either exactly or rounded to ``dp`` (0..2)
+    decimal places under half-up or half-even rounding."""
+    if expr_val == target:
+        return True
+    if dp > 2:
+        return False
+    q = _QUANT_BY_DP[dp]
+    try:
+        return (
+            expr_val.quantize(q, rounding=ROUND_HALF_UP) == target
+            or expr_val.quantize(q, rounding=ROUND_HALF_EVEN) == target
+        )
+    except InvalidOperation:
+        return False
+
+
+def _matches_derived_arithmetic(
+    val: Decimal,
+    num_part: str,
+    pool_decs: Sequence[Decimal],
+    pool_floats: Sequence[float],
+    pool_set: set[Decimal],
+    *,
+    is_pct: bool = False,
+) -> bool:
+    """True when ``val`` equals ``a - b``, ``a + b``, ``round(a / b, 0..2)`` (distinct
+    indices), or (when ``is_pct`` is True) ``round(100 * a / b, 0..2)`` (distinct indices)
+    for any pair ``(a, b)`` in the bounded backing pool (< 2ms)."""
+    if not pool_decs:
+        return False
+    dp = len(num_part.split(".", 1)[1]) if "." in num_part else 0
+    # Fast exact O(N) check for a + b and a - b
+    for b in pool_decs:
+        if (val - b) in pool_set or (val + b) in pool_set:
+            return True
+    if dp > 2:
+        return False
+    try:
+        ftarget = float(val)
+    except (OverflowError, ValueError):
+        return False
+    tol = (0.5 * (10.0 ** -dp)) * 1.01 + 1e-9
+    hundred = Decimal(100)
+
+    def _window(center: float, radius: float) -> range:
+        lo = bisect_left(pool_floats, center - radius)
+        hi = bisect_right(pool_floats, center + radius)
+        return range(lo, hi)
+
+    for b_idx, (b, fb) in enumerate(zip(pool_decs, pool_floats)):
+        afb = abs(fb)
+        if dp >= 1:
+            # a + b ≈ val  =>  a ≈ val - b (decimal rounding only; integer a±b must be exact above)
+            for idx in _window(ftarget - fb, tol):
+                if _rounded_eq(pool_decs[idx] + b, val, dp):
+                    return True
+            # a - b ≈ val  =>  a ≈ val + b
+            for idx in _window(ftarget + fb, tol):
+                if _rounded_eq(pool_decs[idx] - b, val, dp):
+                    return True
+        # a / b ≈ val  =>  a ≈ val * b (distinct indices: never match x/x == 1)
+        for idx in _window(ftarget * fb, tol * afb + 1e-9):
+            if idx == b_idx:
+                continue
+            try:
+                if _rounded_eq(pool_decs[idx] / b, val, dp):
+                    return True
+            except InvalidOperation:
+                pass
+        # 100 * a / b ≈ val  =>  a ≈ (val / 100) * b (percentage context only; distinct indices)
+        if is_pct:
+            for idx in _window((ftarget * 0.01) * fb, (tol * 0.01) * afb + 1e-9):
+                if idx == b_idx:
+                    continue
+                try:
+                    if _rounded_eq((hundred * pool_decs[idx]) / b, val, dp):
+                        return True
+                except InvalidOperation:
+                    pass
+    return False
+
+
+def _in_user_texts(token: str, user_text: str) -> bool:
+    """True when ``token`` literally appears as a whole numeric token in the user's prompt
+    or attached file text (never matching interior comma/decimal/sign substrings)."""
+    if not user_text or not token:
+        return False
+    prefix = r"(?<!\d)(?<!\d[.,])" + ("" if token.startswith("-") else r"(?<!-)")
+    suffix = r"(?!\d)(?![.,]\d)"
+    return bool(re.search(rf"{prefix}{re.escape(token)}{suffix}", user_text))
+
+
+def numeric_grounding_issues(
+    answer_text: str,
+    trail: Sequence[Mapping[str, Any]],
+    *,
+    asked: Sequence[str] = (),
+    files: Sequence[str] = (),
+    question: str = "",
+    attached_text: str = "",
+) -> list[str]:
+    """Pure deterministic (<5ms) pre-release numeric grounding detector.
+
+    Flags ONLY high-precision, near-zero-false-positive red flags:
+    1. Unresolved inline references (``rendered.bad``, which would render as ``[?]`` /
+       ``(not available)``).
+    2. Substantive multi-digit/currency/count figures in ``answer_text`` not present in any
+       tool result read, user prompt, or attached document (nor explained by exact rounding,
+       K/M shorthand, simple pairwise arithmetic ``a±b``, ``a/b``, ``100*a/b``, years, dates,
+       record IDs, or non-substantive windows/ordinals).
+    3. Global superlative or totality/count assertions made when a ``plx.sql`` call in
+       ``trail`` hit a SQL ``LIMIT`` / truncation without a covering uncapped
+       ``COUNT(*)`` / ``MAX(...)`` / ``ORDER BY ... DESC LIMIT 1`` query.
+    """
+    from . import ask_refs
+
+    raw = str(answer_text or "").strip()
+    if not raw or not ask_refs.returned(trail):
+        return []
+
+    plain = _FENCE_STRIP_RX.sub(" ", raw)
+    issues: list[str] = []
+
+    all_asked = [*asked, *([question] if question else ())]
+    all_files = [*files, *([attached_text] if attached_text else ())]
+    user_text = "\n".join(str(s) for s in (*all_asked, *all_files) if s)
+
+    # 1. Unresolved inline references (rendered.bad -> [?] / (not available))
+    back = ask_refs.backing(trail, all_asked, all_files)
+    rendered = ask_refs.render(raw, trail, all_asked, files=all_files, back=back)
+    if rendered.bad:
+        shown_bad = [str(b) for b in rendered.bad[:4]]  # guard-ok: prompt summary caps listed refs; full count noted when >4
+        count_prefix = f"{len(rendered.bad)} total, including: " if len(rendered.bad) > 4 else ""
+        issues.append(
+            "unresolved inline reference(s) (would render as [?] / (not available)): "
+            + count_prefix + "; ".join(shown_bad)
+        )
+
+    # 2. High-precision untraced substantive figures
+    if rendered.untraced:
+        rounded_back, sorted_floats = _build_rounded_back(back.numbers)
+        derived_pool: Optional[tuple[list[Decimal], list[float], set[Decimal]]] = None
+        bad_nums: list[str] = []
+        for tok in rendered.untraced:
+            t = str(tok or "").strip()
+            if not _PURE_NUM_RX.match(t):
+                continue
+            if _in_user_texts(t, user_text):
+                continue
+            suffix = t[-1].lower() if t and t[-1] in "KkMm" else ""
+            num_part = t[:-1] if suffix else t
+            try:
+                val = Decimal(num_part.replace(",", ""))
+            except InvalidOperation:
+                continue
+            aval = abs(val)
+            # Ignore single-digit integers without shorthand suffix (ordinals/small options)
+            if not suffix and "." not in num_part and "," not in num_part and aval < Decimal(10):
+                continue
+            # Ignore 4-digit positive calendar years
+            if (
+                not suffix
+                and not num_part.startswith("-")
+                and "." not in num_part
+                and "," not in num_part
+                and Decimal(1990) <= val <= Decimal(2099)
+            ):
+                continue
+            if suffix:
+                if _matches_km_value(aval, num_part.lstrip("-"), suffix, sorted_floats):
+                    continue
+            else:
+                if val in rounded_back or aval in rounded_back:
+                    continue
+                if _matches_km_shorthand(num_part, aval, plain, sorted_floats):
+                    continue
+                if not num_part.startswith("-") and _is_non_substantive_int_context(num_part, aval, plain):
+                    continue
+                if derived_pool is None:
+                    derived_pool = _build_derived_pool(back.numbers)
+                is_pct = bool(re.search(  # guard-ok: syntactic percentage unit suffix check (%, percent, pct, pp, percentage), not domain meaning
+                    rf"(?<!\d){re.escape(num_part)}\s*(?:%|percent\b|pct\b|pp\b|percentage\b)",
+                    plain,
+                    re.I,
+                ))
+                if _matches_derived_arithmetic(val, num_part, *derived_pool, is_pct=is_pct):
+                    continue
+            if t not in bad_nums:
+                bad_nums.append(t)
+        if bad_nums:
+            issues.append(
+                f"untraced figure(s) not in any tool result: {', '.join(bad_nums[:8])}"
+            )
+
+    # 2. LIMIT-hit global count / superlative claim without an uncapped aggregate or top-1
+    has_truncated_slice = False
+    has_global_count = False
+    has_global_extremum = False
+    for ev in trail:
+        if ev.get("type") != "tool_call" or ev.get("name") != TOOL or ev.get("is_error"):
+            continue
+        got = _parsed(ev.get("result"))
+        if not isinstance(got, Mapping) or "error" in got:
+            continue
+        args = ev.get("arguments") or ev.get("input") or {}
+        sql_text = str(args.get("sql") or "") if isinstance(args, Mapping) else ""
+        is_measure = isinstance(args, Mapping) and isinstance(args.get("measure"), str)
+        prof = got.get("profile") if isinstance(got.get("profile"), Mapping) else {}
+        truncated = bool(got.get("truncated"))
+        limit_hit = bool(prof.get("limit_hit"))
+        rc = got.get("row_count")
+        row_count = int(rc) if isinstance(rc, int) and not isinstance(rc, bool) else len(got.get("rows") or ())
+        is_top1 = bool(sql_text and row_count <= 1 and _TOP1_SQL_RX.search(sql_text))
+        is_metric_rank = _is_metric_ranking_sql(sql_text, row_count)
+        if truncated or (limit_hit and not is_top1):
+            has_truncated_slice = True
+        if not truncated and not limit_hit:
+            if is_measure or (sql_text and _GLOBAL_COUNT_SQL_RX.search(sql_text)):
+                has_global_count = True
+            if (is_measure and isinstance(args, Mapping) and args.get("by")) or (
+                sql_text and _GLOBAL_EXTREMUM_SQL_RX.search(sql_text)
+            ):
+                has_global_extremum = True
+        if (is_top1 or is_metric_rank) and not truncated:
+            has_global_extremum = True
+
+    if has_truncated_slice and not (has_global_count and has_global_extremum):
+        claims: list[str] = []
+        for sent in _SENTENCE_SPLIT_RX.split(plain):
+            s = sent.strip()
+            if not s or _SLICE_HEDGE_RX.search(s):
+                continue
+            if not has_global_extremum:
+                for m in _SUPERLATIVE_CLAIM_RX.finditer(s):
+                    hit = m.group(0).strip()
+                    if hit not in claims:
+                        claims.append(hit)
+            if not has_global_count:
+                for m in _GLOBAL_COUNT_CLAIM_RX.finditer(s):
+                    hit = m.group(0).strip()
+                    if hit not in claims:
+                        claims.append(hit)
+        if claims:
+            issues.append(
+                "LIMIT-truncated SQL slice used for global claim "
+                f"({', '.join(claims[:4])}) without an uncapped COUNT(*)/MAX(...)/ORDER BY ... DESC LIMIT 1"
+            )
+
+    return issues
+
+
+def numeric_grounding_prompt(issues: Sequence[str]) -> str:
+    """Surgical user-role corrective turn prompt naming ONLY the detected grounding issues."""
+    details = "; ".join(str(i) for i in issues[:8] if i)
+    return (
+        "Before finalizing: verify these figure(s) directly in plx.sql "
+        "(do not mentally sum, hand-count raw rows, sum COUNT(DISTINCT) across subgroups, "
+        "leave unresolved {{...}} references, or infer global counts/maxima from LIMIT-truncated slices): "
+        f"{details}. "
+        "Write the complete standalone final answer directly for the user. "
+        "NEVER mention checking, re-checking, verifying, prior answers, or which figures were flagged."
+    )
 
 
 def with_trace(got: Inspection, traced: int, untraced: Sequence[str]) -> Inspection:

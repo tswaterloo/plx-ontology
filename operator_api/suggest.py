@@ -36,6 +36,81 @@ SYSTEM_WORDS = {"portal": "Portal", "bc": "BC", "gen": "Sage"}
 NUMBERED_DOCUMENTS = frozenset({"sales_invoice", "shipment", "receipt", "supplier_invoice",
                                 "credit_note", "purchase_invoice",
                                 "packing_slip", "certificate_of_analysis"})
+# Entity types whose primary identifier IS a document/order number: a secondary alias match
+# (e.g. a cross-referenced PO number on another PO) must never be promoted to match="exact".
+PRIMARY_NUMBERED_KINDS = NUMBERED_DOCUMENTS | frozenset({
+    "purchase_order", "sales_order", "assembly_order", "batch", "lot", "customer_po",
+})
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_TRAILING_INT_RE = re.compile(r"(\d+)$")
+_ISO_DATE_PREFIX_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})")
+_QUERY_TYPE_PREFIX_RE = re.compile(  # guard-ok: strips document-type label prefixes from search queries before primary identifier comparison
+    r"^(?:purchase\s+order|sales\s+order|assembly\s+order|customer\s+po|"
+    r"sales\s+invoice|supplier\s+invoice|purchase\s+invoice|credit\s+note|"
+    r"packing\s+slip|invoice|shipment|receipt|order|batch|lot)\s*[:#\-\s]+",
+    re.I,
+)
+
+
+def _compact_id(text: str) -> str:
+    return _NON_ALNUM_RE.sub("", text.lower())
+
+
+def primary_id_matches(kind: str, name: str, query: str) -> bool:
+    """True when ``name``'s own primary identifier matches ``query`` (ignoring punctuation/case).
+
+    For numbered documents and orders (``PRIMARY_NUMBERED_KINDS``), an alias hit on a
+    cross-referenced number (e.g. PO-4673 referencing PO4648 in its aliases) must NOT be
+    treated as ``match="exact"``. Non-numbered entities (customers, suppliers, items, etc.)
+    legitimately match exact by their own party/SKU code alias."""
+    if kind not in PRIMARY_NUMBERED_KINDS:
+        return True
+    raw_q = (query or "").strip()
+    q_c = _compact_id(raw_q)
+    if not q_c:
+        return False
+    stripped_q = _QUERY_TYPE_PREFIX_RE.sub("", raw_q, count=1).strip()
+    stripped_c = _compact_id(stripped_q)
+    q_candidates = (q_c, stripped_c) if (stripped_c and stripped_c != q_c) else (q_c,)
+
+    raw_name = (name or "").strip()
+    if not raw_name:
+        return False
+    n_c = _compact_id(raw_name)
+    # Strip trailing parenthetical/subtitle if present, then check full base and trailing token
+    # (e.g. "SO 1234 · Acme" -> "so1234", "BC doc S-SHPT102001" -> "sshpt102001").
+    base = re.split(r"\s+[·(]", raw_name, maxsplit=1)[0].strip()
+    base_c = _compact_id(base)
+    tokens = base.split()
+    last_c = _compact_id(tokens[-1]) if tokens else ""
+    name_candidates = tuple(c for c in (n_c, base_c, last_c) if c)
+
+    if any(qc in name_candidates for qc in q_candidates):
+        return True
+    # Allow PO prefix & zero-padding equivalence ("PO-004837" <-> "PO4837" <-> "4837") on
+    # purchase orders, never matching a different PO number ("PO-4673" != "PO4648").
+    if kind == "purchase_order":
+        def _po_bare(s: str) -> str:
+            t = s[2:] if s.startswith("po") and len(s) > 2 and s[2].isdigit() else s
+            return (t.lstrip("0") or "0") if t.isdigit() else t
+
+        q_bares = {_po_bare(qc) for qc in q_candidates} - {""}
+        for cand in name_candidates:
+            if _po_bare(cand) in q_bares:
+                return True
+    return False
+
+
+def _trailing_int(text: str) -> int:
+    m_int = _TRAILING_INT_RE.search((text or "").strip())
+    return int(m_int.group(1)) if m_int else -1
+
+
+def _order_date_ord(val: Any) -> int:
+    m_d = _ISO_DATE_PREFIX_RE.match(str(val or "").strip())
+    if not m_d:
+        return 0
+    return int(m_d.group(1)) * 10000 + int(m_d.group(2)) * 100 + int(m_d.group(3))
 # A copy of a record to open first: the Portal's own app record, then Business Central.
 OPEN_FIRST = ("portal.app_", "bc.")
 
@@ -204,15 +279,16 @@ def suggestions(rows: Sequence[tuple], limit: int, *,
     from operating.chunking.headers import undoubled
     meta_map = order_meta or {}
 
-    def _order_rank_tiebreak(oid: str, kind: str) -> tuple[int, int]:
+    def _order_rank_tiebreak(oid: str, kind: str) -> tuple[int, int, int]:
         if kind not in ("purchase_order", "sales_order"):
-            return (1, 1)
+            return (1, 1, 0)
         info = meta_map.get(oid) or {}
         st = str(info.get("status") or "").strip().lower()
         st_pri = 0 if st == "open" else (2 if st in ("closed", "cancelled", "canceled") else 1)
         binding = oid.split(":", 2)[1] if oid.count(":") >= 2 else ""
         sys_pri = 0 if binding.startswith("bc.") else (1 if binding.startswith("portal.") else 2)
-        return (st_pri, sys_pri)
+        date_desc = -_order_date_ord(info.get("order_date"))
+        return (st_pri, sys_pri, date_desc)
 
     best: dict[str, tuple] = {}
     for words, oid, kind, name, alias, exact, code, prefix, word, sim in rows:
@@ -223,14 +299,22 @@ def suggestions(rows: Sequence[tuple], limit: int, *,
         # so searching a customer name (e.g. "Three Ships") surfaces the Customer ahead of
         # 6 duplicate SKU variants even if the customer record starts with a prefix/code.
         effective_match = 1 if (match == 2 and kind_s in ("customer", "supplier")) else match
-        st_pri, sys_pri = _order_rank_tiebreak(str(oid), kind_s)
+        st_pri, sys_pri, date_desc = _order_rank_tiebreak(str(oid), kind_s)
         is_test_rec = bool(_TEST_SUGGEST_RE.search(str(name or "")))
+        name_s = str(name or "")
+        # Prefix/word searches on orders (e.g. "OR1000") surface newest/highest-numbered open
+        # orders first rather than ancient closed orders from years ago.
+        order_num_desc = (
+            -_trailing_int(name_s)
+            if (match >= 1 and kind_s in ("purchase_order", "sales_order"))
+            else 0
+        )
         rank = (is_test_rec, match == 3, -words, effective_match, type_rank, match,
                 # a document's BC copy after the system of record's (parties' copies keep
                 # their order: they are one record, ``OPEN_FIRST``)
                 kind_s in NUMBERED_DOCUMENTS and is_bc_pilot_object(str(oid)),
-                st_pri, sys_pri,
-                -float(sim or 0), len(str(name or "")), str(name or ""))
+                st_pri, sys_pri, date_desc, order_num_desc,
+                -float(sim or 0), len(name_s), name_s)
         if oid not in best or rank < best[oid][0]:
             best[oid] = (rank, oid, str(kind or "object"), str(name or oid), alias,
                          "exact" if match == 0 else "prefix" if match < 3 else "fuzzy",

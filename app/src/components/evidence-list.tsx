@@ -26,6 +26,7 @@ const SYSTEM_GROUP_LABEL: Record<string, string> = {
 };
 
 export function groupLabelFor(item: EvidenceItem): string {
+  if (item.handle.startsWith("sql://")) return "In-app calculation";
   if (item.external_label) {
     if (item.external_label.includes("OneDrive")) return "OneDrive";
     if (item.external_label.includes("SharePoint")) return "SharePoint";
@@ -70,6 +71,34 @@ function formatWhen(raw: string | null | undefined): string {
     return formatDate(trimmed, { short: true });
   }
   return trimmed;
+}
+
+/** Strip quoted email reply-header noise ("On Wed, ... wrote:", "From: ...", "Sent: ...") so snippets show real message text. */
+export function cleanEvidenceExcerpt(raw: string | null | undefined): string {
+  if (!raw) return "";
+  let s = raw.replace(/\r\n?/g, "\n").trim();
+  if (!s) return "";
+  // Strip repeated leading email header blocks / reply separators
+  for (let pass = 0; pass < 4; pass++) {
+    const before = s;
+    s = s
+      .replace(/^(?:[-_]{3,}\s*Original Message\s*[-_]{3,}|_{6,}|-{6,})\s*/i, "")
+      .replace(/^On\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[^\n]{0,160}?\bwrote:\s*/i, "")
+      .replace(/^On\s+\d{1,2}\/\d{1,2}\/\d{2,4}[^\n]{0,120}?\bwrote:\s*/i, "")
+      .replace(/^(?:(?:From|Sent|Date|To|Cc|Bcc|Subject)\s*:\s*[^\n]*(?:\n|$))+/i, "")
+      .replace(/^(?:From|Sent|Date|To|Cc|Bcc|Subject)\s*:\s*.*?(?=(?:\s+(?:Hi|Hello|Dear|Good|Thanks|Thank|Please|We|I|Attached|Per|FYI|Confirming|Following)\b|\n))/i, "")
+      .trim();
+    if (s === before) break;
+  }
+  // Also strip inline reply-header blocks mid-excerpt ("... Sent: Tuesday, ... From: ... To: ... Subject: ...")
+  s = s
+    .replace(/\s+(?:From|Sent|To|Cc|Subject)\s*:\s*[^\n]{0,140}(?=\s+(?:From|Sent|To|Cc|Subject)\s*:|$)/gi, " ")
+    .replace(/\s+On\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[^\n]{0,160}?\bwrote:\s*/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  // Drop excerpts that are purely a residual header label with no body
+  if (/^(?:From|Sent|Date|To|Cc|Subject)\s*:/i.test(s) && s.length < 140) return "";
+  return s;
 }
 
 export function cleanEvidenceTitle(item: EvidenceItem): string {
@@ -321,15 +350,29 @@ export function EvidenceList({
               ? item.kind
               : "";
           const metaParts = [whoText, whenText, kindText].filter(Boolean);
-          const trimmedExcerpt = (item.excerpt ?? "").trim();
+          const trimmedExcerpt = cleanEvidenceExcerpt(item.excerpt);
           const showExcerpt =
             Boolean(trimmedExcerpt) &&
             trimmedExcerpt.toLowerCase() !== displayTitle.trim().toLowerCase() &&
             !/^source\s+of\s*:/i.test(trimmedExcerpt);
           const trimmedWhy = (item.why ?? "").trim();
-          const showWhy = Boolean(trimmedWhy) && !/^source\s+of\s*:/i.test(trimmedWhy);
-          const isCapturedCopy = !extHref && (item.opens_copy === true || isCapturedCopyNote(item.no_link));
-          const showCustomNoLink = !extHref && Boolean(item.no_link) && !isCapturedCopy;
+          const showWhy =
+            Boolean(trimmedWhy) &&
+            !/^source\s+of\s*:/i.test(trimmedWhy) &&
+            !/^(?:opened|read)\s+while\s+answering\.?$/i.test(trimmedWhy);
+          const isSqlCalculation = item.handle.startsWith("sql://");
+          const isFileMakerDesktop = !extHref && identity.onPremSystem === "FileMaker";
+          const isCapturedCopy =
+            !extHref &&
+            !isSqlCalculation &&
+            !isFileMakerDesktop &&
+            (item.opens_copy === true || isCapturedCopyNote(item.no_link));
+          const showCustomNoLink =
+            !extHref &&
+            Boolean(item.no_link) &&
+            !isCapturedCopy &&
+            !isSqlCalculation &&
+            !isFileMakerDesktop;
 
           return (
             <li
@@ -338,7 +381,7 @@ export function EvidenceList({
               className="flex flex-col gap-2 px-3 py-2 transition-colors hover:bg-hover/35 sm:flex-row sm:items-center sm:justify-between sm:gap-3"
             >
               <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                <SystemCode system={item.system} size={18} className="mt-0.5 shrink-0" />
+                <SystemCode system={item.system} size={18} bare className="mt-0.5 shrink-0" />
                 <div className="min-w-0 flex-1 space-y-0.5">
                   <div className="flex flex-wrap items-center gap-1.5">
                     {extHref ? (
@@ -386,12 +429,14 @@ export function EvidenceList({
                         {displayTitle}
                       </span>
                     )}
-                    <span
-                      data-testid="evidence-source-badge"
-                      className="inline-flex shrink-0 items-center rounded-sm border border-border/80 bg-surface/70 px-1.5 py-px text-[10px] font-medium text-muted"
-                    >
-                      {badgeLabel}
-                    </span>
+                    {!isFileMakerDesktop && (
+                      <span
+                        data-testid="evidence-source-badge"
+                        className="inline-flex shrink-0 items-center rounded-sm border border-border/80 bg-surface/70 px-1.5 py-px text-[10px] font-medium text-muted"
+                      >
+                        {badgeLabel}
+                      </span>
+                    )}
                     {isCapturedCopy && (
                       <span
                         data-testid="evidence-copy-badge"
@@ -401,17 +446,12 @@ export function EvidenceList({
                         Copy
                       </span>
                     )}
-                    {!extHref && identity.onPremSystem && (
+                    {!extHref && !isSqlCalculation && identity.onPremSystem && (
                       <span
                         data-testid="evidence-onprem-badge"
                         className="inline-flex shrink-0 items-center rounded-sm border border-border/70 bg-surface px-1.5 py-px text-[10px] font-medium text-muted"
                       >
-                        On-prem
-                      </span>
-                    )}
-                    {item.opened && (
-                      <span className="inline-flex shrink-0 items-center rounded-sm bg-ok/12 px-1.5 py-px text-[10px] font-medium text-ok">
-                        Read
+                        {identity.onPremSystem === "FileMaker" ? "FileMaker (desktop)" : "On-prem"}
                       </span>
                     )}
                   </div>
@@ -470,6 +510,16 @@ export function EvidenceList({
                     <span>Open copy</span>
                     <ArrowUpRight className="size-3 shrink-0" strokeWidth={2} aria-hidden />
                   </Link>
+                ) : isSqlCalculation && canDrawerInspect ? (
+                  <button
+                    type="button"
+                    onClick={() => setInspecting(item)}
+                    data-testid="evidence-open-calculation"
+                    className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-border bg-bg px-2.5 text-[11.5px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent cursor-pointer"
+                  >
+                    <FileText className="size-3 shrink-0" strokeWidth={2} aria-hidden />
+                    <span>View calculation</span>
+                  </button>
                 ) : showExactRecordLink && exactHref ? (
                   <Link
                     href={exactHref}
@@ -503,7 +553,7 @@ export function EvidenceList({
                     <ArrowUpRight className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
                   </Link>
                 )}
-                {canDrawerInspect && !recordSheetTarget && (
+                {canDrawerInspect && !recordSheetTarget && !isSqlCalculation && (
                   <button
                     type="button"
                     onClick={() => setInspecting(item)}

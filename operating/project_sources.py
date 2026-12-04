@@ -45,7 +45,7 @@ MC_GATE_PENDING = "pending"
 PLANNER_DONE_PERCENT = 100
 WEEK_DAYS = 7
 READ_SECONDS = 15.0   # the page reads' statement limit (``page_reads.PAGE_SECONDS``)
-READ_LOCK_MS = 500
+READ_LOCK_MS = 2000
 
 # MC web app routes (PLX_MC ``src/app/projects/[id]``, ``src/app/tasks/[id]``).
 MC_WEB_BASE = DEFAULT_MC_BASE_URL
@@ -88,24 +88,177 @@ class SourcePart:
 # ----------------------------------------------------------------------------- reading
 
 def _door_read(backend: Any, reader: Any, work: Any) -> tuple[Any, Optional[str]]:
-    """``work(pg)`` through the reader's page door: ``(result, None)`` or ``(None, why)``."""
+    """``work(pg)`` through the reader's page door (falling back to ``plx_sql_reader`` /
+    ``biz_sql`` when the DB login lacks ``plx_page_reader``, e.g. ``plx_eval``):
+    ``(result, None)`` or ``(None, why)``."""
     doors = getattr(backend, "doors", None)
     if doors is None:
         return None, "no_door"
-    held = doors.get(reader) or (doors.decide_now(reader) if callable(getattr(doors, "decide_now", None)) else None)
+    held = (
+        doors.get(reader)
+        or (doors.record_door_now(reader) if callable(getattr(doors, "record_door_now", None)) else None)
+        or (doors.decide_now(reader) if callable(getattr(doors, "decide_now", None)) else None)
+    )
     if held is None:
         return None, "door_not_decided"
     door, dsn = held[0], held[1]
-    comms = held[2] if len(held) >= 3 else None
-    from operating.ontology_tools_sql import Door, scoped_read
+    from operating.ontology_tools_sql import Busy, Door, ToolError, scoped_read
     from operating.page_reads import pool_for
+    import time as _time
     try:
-        with pool_for(dsn).connection() as pg:
-            return scoped_read(pg, Door(door.grant), work, READ_SECONDS, person=True,
-                               lock_ms=READ_LOCK_MS, extra=comms), None
+        import psycopg
+        role_fallbacks: tuple[type[BaseException], ...] = (
+            psycopg.errors.InsufficientPrivilege,
+            psycopg.errors.UndefinedTable,
+        )
+    except Exception:  # noqa: BLE001
+        role_fallbacks = ()
+
+    def _run_scoped(person: bool) -> Any:
+        door_obj = Door(door.grant) if hasattr(door, "grant") else door
+        for delay in (0.15, 0.35, None):
+            try:
+                with pool_for(dsn).connection() as pg:
+                    # ``records`` and ``staff`` read no comms settings; omitting ``extra=comms``
+                    # matches ``PageReads.call`` and avoids unneeded comms key setup.
+                    return scoped_read(pg, door_obj, work, READ_SECONDS, person=person,
+                                       lock_ms=READ_LOCK_MS)
+            except Busy:
+                if delay is None:
+                    raise
+                _time.sleep(delay)
+
+    try:
+        try:
+            return _run_scoped(person=True), None
+        except Exception as exc:  # noqa: BLE001
+            # ``scoped_read`` translates InsufficientPrivilege -> ToolError("not_readable")
+            # and UndefinedTable -> ToolError("unknown_view").
+            is_role_err = (
+                (isinstance(exc, ToolError) and exc.code in ("not_readable", "unknown_view"))
+                or (role_fallbacks and isinstance(exc, role_fallbacks))
+                or type(exc).__name__ in ("InsufficientPrivilege", "UndefinedTable")
+            )
+            if not is_role_err:
+                raise
+            # Read-only eval role (plx_eval) holds plx_sql_reader, not plx_page_reader:
+            # retry through biz_sql (strictly same reader door + ai_ok).
+            return _run_scoped(person=False), None
     except Exception as exc:  # noqa: BLE001 - surfaced as a failed part, logged
         log.warning("projects: MC/Planner read failed: %s", type(exc).__name__)
         return None, f"read_failed:{type(exc).__name__}"
+
+
+def _unwrap_sql_cell(value: Any) -> Any:
+    if isinstance(value, Mapping) and "untrusted_text" in value:
+        return _unwrap_sql_cell(value["untrusted_text"])
+    return value
+
+
+def _sql_host_query(host: Any, sql: str) -> Optional[tuple[list[str], list[list[Any]]]]:
+    """Execute one read-only SQL statement through an Ask/eval ``plx.sql`` host, paginating
+    if needed. Returns ``(columns, rows)`` or ``None`` on error."""
+    call = getattr(host, "call", None)
+    if not callable(call):
+        return None
+    try:
+        res = call("plx.sql", {"sql": sql})
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(res, Mapping) or res.get("error"):
+        return None
+    cols = [str(c) for c in (res.get("columns") or ())]
+    rows: list[list[Any]] = []
+    rid = res.get("result")
+    while True:
+        batch = res.get("rows") or []
+        for r in batch:
+            if isinstance(r, Mapping) and isinstance(r.get("cells"), list):
+                rows.append([_unwrap_sql_cell(c) for c in r["cells"]])
+        if not res.get("truncated") or not isinstance(rid, str) or not batch:
+            break
+        try:
+            res = call("plx.sql", {"page": rid, "offset": len(rows)})
+        except Exception:  # noqa: BLE001
+            break
+        if not isinstance(res, Mapping) or res.get("error"):
+            break
+    return cols, rows
+
+
+def _sql_host_read_rows(backend: Any, reader: Any) -> tuple[Optional[SourceRows], Optional[str]]:
+    """Fallback for Ask/eval backends without a page-door daemon: reads the exact same
+    ``records`` and ``staff`` views through the reader's own ``plx.sql`` host (``biz_sql``)."""
+    asker = getattr(backend, "agent_ask", None)
+    session = getattr(reader, "session", None)
+    host_for = getattr(asker, "host_for", None) or getattr(asker, "_host_for", None)
+    if asker is None or session is None or not callable(host_for):
+        return None, "no_sql_host"
+    host = None
+    try:
+        host = host_for(session)
+        types_sql = ", ".join(f"'{t}'" for t in TYPES)
+        rec_got = _sql_host_query(
+            host,
+            f"SELECT type, handle, label, changed_at, fields FROM records WHERE type IN ({types_sql})",
+        )
+        if rec_got is None:
+            return None, "sql_host_records_failed"
+        staff_got = _sql_host_query(host, SQL_STAFF)
+        out = SourceRows()
+        by_type = {"MCProject": out.mc_projects, "MCBucket": out.mc_buckets, "MCTask": out.mc_tasks,
+                   "MCApproval": out.mc_gates, "PlannerTask": out.planner_tasks}
+        for row in rec_got[1]:
+            if len(row) < 5:
+                continue
+            typ, handle, label, changed_at, raw_fields = row[:5]
+            if isinstance(raw_fields, str):
+                try:
+                    raw_fields = json.loads(raw_fields)
+                except ValueError:
+                    raw_fields = {}
+            bucket = by_type.get(str(typ or ""))
+            if bucket is not None:
+                bucket.append({"handle": handle, "label": label, "changed_at": changed_at,
+                               "fields": raw_fields if isinstance(raw_fields, Mapping) else {}})
+        if staff_got is not None:
+            out.staff = [{"name": r[0], "email": r[1], "person_id": r[2]}
+                         for r in staff_got[1] if len(r) >= 3]
+        return out, None
+    except Exception as exc:  # noqa: BLE001
+        log.warning("projects: sql host fallback read failed: %s", type(exc).__name__)
+        return None, f"sql_host_failed:{type(exc).__name__}"
+    finally:
+        close = getattr(host, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _sql_host_read_staff(backend: Any, reader: Any) -> tuple[Optional[list[dict[str, Any]]], Optional[str]]:
+    asker = getattr(backend, "agent_ask", None)
+    session = getattr(reader, "session", None)
+    host_for = getattr(asker, "host_for", None) or getattr(asker, "_host_for", None)
+    if asker is None or session is None or not callable(host_for):
+        return None, "no_sql_host"
+    host = None
+    try:
+        host = host_for(session)
+        got = _sql_host_query(host, SQL_STAFF)
+        if got is None:
+            return None, "sql_host_staff_failed"
+        return [{"name": r[0], "email": r[1], "person_id": r[2]} for r in got[1] if len(r) >= 3], None
+    except Exception as exc:  # noqa: BLE001
+        return None, f"sql_host_failed:{type(exc).__name__}"
+    finally:
+        close = getattr(host, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def read_rows(backend: Any, reader: Any) -> tuple[Optional[SourceRows], Optional[str]]:
@@ -120,7 +273,15 @@ def read_rows(backend: Any, reader: Any) -> tuple[Optional[SourceRows], Optional
         out.staff = [{"name": n, "email": e, "person_id": p} for n, e, p in pg.execute(SQL_STAFF).fetchall()]
         return out
 
-    return _door_read(backend, reader, _work)
+    got, why = _door_read(backend, reader, _work)
+    if got is not None:
+        return got, None
+    if why in ("no_door", "door_not_decided") and getattr(backend, "agent_ask", None) is not None:
+        fb, fb_why = _sql_host_read_rows(backend, reader)
+        if fb is not None:
+            return fb, None
+        return None, fb_why or why
+    return None, why
 
 
 def read_staff(backend: Any, reader: Any) -> tuple[Optional[list[dict[str, Any]]], Optional[str]]:
@@ -128,7 +289,15 @@ def read_staff(backend: Any, reader: Any) -> tuple[Optional[list[dict[str, Any]]
     def _work(pg: Any) -> list[dict[str, Any]]:
         return [{"name": n, "email": e, "person_id": p} for n, e, p in pg.execute(SQL_STAFF).fetchall()]
 
-    return _door_read(backend, reader, _work)
+    got, why = _door_read(backend, reader, _work)
+    if got is not None:
+        return got, None
+    if why in ("no_door", "door_not_decided") and getattr(backend, "agent_ask", None) is not None:
+        fb, fb_why = _sql_host_read_staff(backend, reader)
+        if fb is not None:
+            return fb, None
+        return None, fb_why or why
+    return None, why
 
 
 # ----------------------------------------------------------------------------- people

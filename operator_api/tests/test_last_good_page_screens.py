@@ -344,7 +344,7 @@ class OtherScreens(unittest.TestCase):
         self.backend._home = lambda w: read.append("home") or m.Home.model_construct()
         self.backend._briefing_cached = lambda view, w, since_visit: (
             read.append(("briefing", since_visit)) or m.Briefing.model_construct())
-        self.backend._suggestions_cached = lambda view, alerts=None: (
+        self.backend._suggestions_cached = lambda view, alerts=None, *, reader=None: (
             read.append("suggestions") or m.Suggestions.model_construct())
         self.backend._late_list = lambda w, offset, limit: (
             read.append(("late", offset, limit)) or page())

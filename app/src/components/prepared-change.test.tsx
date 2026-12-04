@@ -200,4 +200,107 @@ describe("prepared change in an Ask answer", () => {
     await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
     expect(api.preparedStep).toHaveBeenLastCalledWith("pw_2", "dismiss");
   });
+
+  it("shows human summary on collapsed card, hides duplicate reason, collapses redundant email diff, formats arrays/attachments cleanly, and humanizes policy codes", async () => {
+    api.getPrepared.mockResolvedValue(
+      card({
+        title: "Send email",
+        reason: "Send email",
+        actions: [
+          {
+            kind: "send_mail",
+            system: "graph",
+            operation: "send_email",
+            target: { sender: "ops@example.com" },
+            record: null,
+            fields: {},
+            people: [],
+            message: {
+              sender: "ops@example.com",
+              to: ["venessa@petrasoap.com"],
+              cc: ["ross@petrasoap.com", "keenan@petrasoap.com"],
+              subject: "Vendor AP and Freight docs - 2025 to now",
+              body: "Attached is the full list.",
+              attachments: [
+                {
+                  file_id: "f_81fbf4bdae219c958eb3e9ed",
+                  name: "Vendor AP and Freight.xlsx",
+                  size: 7677,
+                },
+              ],
+            },
+          },
+        ],
+        diff: [
+          { field: "to", before: null, after: ["venessa@petrasoap.com"] as unknown as string },
+          {
+            field: "attachments",
+            before: null,
+            after: [
+              {
+                content_b64: "[7677 bytes, sha256 64ab80cfc715ac67]",
+                content_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                file_id: "f_81fbf4bdae219c958eb3e9ed",
+                name: "Vendor AP and Freight.xlsx",
+                sha256: "81fbf4bdae219c958eb3e9ed811c89c39e25e592242c61b5318ea583eccb0308",
+                size: 7677,
+              },
+            ] as unknown as string,
+          },
+        ],
+        acknowledge: ["term:money", "external_recipient", "unknown_domain"],
+      }),
+    );
+
+    render(<PreparedChanges ids={["pw_1"]} />);
+    // Collapsed header already shows crisp email summary, not anonymous "Prepared change"
+    expect(await screen.findByTestId("prepared-header")).toHaveTextContent(
+      "Send email to venessa@petrasoap.com — Vendor AP and Freight docs - 2025 to now",
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "Review change" }));
+
+    // Duplicate title/reason suppressed
+    expect(screen.queryByTestId("prepared-reason")).toBeNull();
+
+    // Redundant email diff tucked inside collapsed <details>
+    const diffDetails = screen.getByTestId("prepared-diff-details");
+    expect(diffDetails).not.toHaveAttribute("open");
+
+    // Arrays & attachments formatted cleanly without raw JSON/sha256/content_b64
+    const diffText = screen.getByTestId("prepared-diff").textContent ?? "";
+    expect(diffText).toContain("venessa@petrasoap.com");
+    expect(diffText).not.toContain('["venessa@petrasoap.com"]');
+    expect(diffText).toContain("Vendor AP and Freight.xlsx (7.5 KB)");
+    expect(diffText).not.toContain("content_b64");
+    expect(diffText).not.toContain("sha256");
+    expect(diffText).not.toContain("file_id");
+    expect(diffText).not.toContain("content_type");
+
+    // Policy acknowledgement tokens humanized
+    const acks = screen.getAllByTestId("prepared-ack").map((el) => el.textContent);
+    expect(acks).toEqual([
+      "Involves money or financial figures",
+      "Sends outside Petra",
+      "External recipient domain",
+    ]);
+  });
+
+  it("keeps diff table open when editing an existing record with non-empty Before values", async () => {
+    api.getPrepared.mockResolvedValue(
+      card({
+        title: "Update order delivery date",
+        reason: "Supplier confirmed a new delivery date.",
+        diff: [{ field: "requestedDeliveryDate", before: "2026-11-10", after: "2026-11-27" }],
+      }),
+    );
+    render(<PreparedChanges ids={["pw_1"]} />);
+    await userEvent.click(screen.getByRole("button", { name: "Review change" }));
+    expect(screen.queryByTestId("prepared-diff-details")).toBeNull();
+    const diff = screen.getByTestId("prepared-diff");
+    expect(diff).toBeInTheDocument();
+    expect(diff.className).toContain("table-fixed");
+    expect(diff.textContent).toContain("2026-11-10");
+    expect(diff.textContent).toContain("2026-11-27");
+  });
 });

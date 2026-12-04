@@ -50,8 +50,8 @@ class SystemdBalanceAndInstallReconcileTests(unittest.TestCase):
         self.assertRegex(api_prio, r"(?m)^IOWeight=10000$")
 
         bg_slice = (DEPLOY / "systemd/plx-bg.slice").read_text()
-        self.assertRegex(bg_slice, r"(?m)^MemoryHigh=10G$")
-        self.assertRegex(bg_slice, r"(?m)^MemoryMax=14G$")
+        self.assertRegex(bg_slice, r"(?m)^MemoryHigh=16G$")
+        self.assertRegex(bg_slice, r"(?m)^MemoryMax=20G$")
         self.assertRegex(bg_slice, r"(?m)^CPUWeight=15$")
         self.assertRegex(bg_slice, r"(?m)^IOWeight=10$")
 
@@ -156,8 +156,8 @@ class SystemdBalanceAndInstallReconcileTests(unittest.TestCase):
             want = install.wanted(values, layout)
             for rel in (*stale_rels, *stale_symlinks):
                 self.assertNotIn(rel, want["system"])
-            self.assertIn("MemoryHigh=10G", want["system"]["plx-bg.slice"])
-            self.assertIn("MemoryMax=14G", want["system"]["plx-bg.slice"])
+            self.assertIn("MemoryHigh=16G", want["system"]["plx-bg.slice"])
+            self.assertIn("MemoryMax=20G", want["system"]["plx-bg.slice"])
             self.assertNotIn("MemoryHigh=6G", want["system"]["plx-bg.slice"])
             for scope, root in (("system", layout.system), ("user", layout.user)):
                 for rel, text in want[scope].items():

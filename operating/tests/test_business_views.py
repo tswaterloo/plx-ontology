@@ -744,6 +744,13 @@ def build():
         for k in range(n):
             obj(s, "Batch", "portal.app_batch_record", f"bb{n}-{k}", {
                 "batch_code": f"BB{n}-{k}", "po_number": f"BULK-{n}"})
+    # certificates_of_analysis: one CoA record so every business view is exercised by
+    # test_no_class_narrower_than_its_inputs (2-hop lineage & audience coverage).
+    coa1 = obj(s, "CertificateOfAnalysis", "gen.mail.doc", "coa1", {
+        "product": "Shampoo Base", "product_code": "SB-01", "lot": "BC-1A",
+        "manufacture_date": "2026-11-01", "document_date": "2026-11-02"})
+    s.link("coa-po", "CertificateOfAnalysis.for_purchase_order", coa1, p1, "verified")
+    s.link("coa-so", "CertificateOfAnalysis.for_sales_order", coa1, t5o, "verified")
     s.conn.execute("UPDATE objects SET missing_from_source_since = ? WHERE object_id IN "
                    "(?, ?, ?, ?, ?, ?, ?, ?, ?)", (ev.T0, gone_doc, gone, o3, s3, b_gone,
                                                 "SalesOrderLine:portal.app_sales_order_line:o3-a",
@@ -782,8 +789,11 @@ class BusinessViews(unittest.TestCase):
         import dataclasses
         from operating.pg.ontology_reader import PgStoreReader
         from operating.pg.sqlite_compat import PgCompatConnection
-        conn = PgCompatConnection(self.dsn, link_guard=True)
-        self.addCleanup(conn.close)
+        conn = getattr(self, "_base_conn", None)
+        if conn is None or getattr(conn, "_closed", False) or getattr(conn, "dsn", None) != self.dsn:
+            conn = PgCompatConnection(self.dsn, link_guard=True)
+            self._base_conn = conn
+            self.addCleanup(conn.close)
         reader = PgStoreReader(conn, ot.StoreReader(self.store.conn))
         # The one holding ``OWNER_KEY``
         policy = dataclasses.replace(tab.POLICY, unrestricted=True, owner=True) if owner \

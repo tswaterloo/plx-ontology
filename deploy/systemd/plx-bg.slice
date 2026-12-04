@@ -4,6 +4,6 @@ Description=PLX Background Batch Jobs Slice (strictly bounded so live API/PG/T3 
 [Slice]
 CPUWeight=15
 IOWeight=10
-MemoryHigh=10G
-MemoryMax=14G
+MemoryHigh=16G
+MemoryMax=20G
 MemorySwapMax=512M

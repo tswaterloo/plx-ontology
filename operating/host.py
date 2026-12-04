@@ -3386,6 +3386,8 @@ def console_arguments(host: Host, port: int) -> list[str]:
     if config.portal_access is not None:
         argv += ["--portal-access", str(config.portal_access),
                  *portal_access_age_arguments(config)]
+    if config.entra_directory:
+        argv += ["--entra-directory"]
     if "portal" in config.sources:
         argv += ["--host-captures-portal"]
     argv += _freshness_arguments(config)

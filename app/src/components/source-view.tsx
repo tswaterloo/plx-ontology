@@ -599,8 +599,30 @@ const ERP_FIELD_DICT: Record<string, ErpFieldSpec> = {
   // Primary Sage 300 amounts (functional HC vs document TC)
   amtinvhc: { label: "Invoice total (CAD / functional)", mergedLabel: "Invoice total", group: "amtinv", side: "hc", priority: 40, kind: "money_hc" },
   amtinvtc: { label: "Invoice total (doc currency)", mergedLabel: "Invoice total", group: "amtinv", side: "tc", priority: 41, kind: "money_tc" },
+  amtinvchc: { label: "Invoice total (CAD / functional)", mergedLabel: "Invoice total", group: "amtinvc", side: "hc", priority: 40, kind: "money_hc" },
+  amtinvctc: { label: "Invoice total (doc currency)", mergedLabel: "Invoice total", group: "amtinvc", side: "tc", priority: 41, kind: "money_tc" },
+  amtgroshc: { label: "Invoice total (CAD / functional)", mergedLabel: "Invoice total", group: "amtgros", side: "hc", priority: 40, kind: "money_hc" },
+  amtgrostc: { label: "Invoice total (doc currency)", mergedLabel: "Invoice total", group: "amtgros", side: "tc", priority: 41, kind: "money_tc" },
+  amtgrosshc: { label: "Invoice total (CAD / functional)", mergedLabel: "Invoice total", group: "amtgross", side: "hc", priority: 40, kind: "money_hc", suppressZero: true },
+  amtgrosstc: { label: "Invoice total (doc currency)", mergedLabel: "Invoice total", group: "amtgross", side: "tc", priority: 41, kind: "money_tc", suppressZero: true },
+  amtnethc: { label: "Net amount (CAD / functional)", mergedLabel: "Net amount", group: "amtnet", side: "hc", priority: 44, kind: "money_hc", suppressZero: true },
+  amtnettc: { label: "Net amount (doc currency)", mergedLabel: "Net amount", group: "amtnet", side: "tc", priority: 45, kind: "money_tc", suppressZero: true },
+  amtorighc: { label: "Invoice total (CAD / functional)", mergedLabel: "Invoice total", group: "amtorig", side: "hc", priority: 40, kind: "money_hc" },
+  amtorigtc: { label: "Invoice total (doc currency)", mergedLabel: "Invoice total", group: "amtorig", side: "tc", priority: 41, kind: "money_tc" },
+  amtorig: { label: "Invoice total", priority: 40, kind: "money" },
+  originalamount: { label: "Invoice total", priority: 40, kind: "money" },
+  amountoriginal: { label: "Invoice total", priority: 40, kind: "money" },
+  invoicetotal: { label: "Invoice total", priority: 40, kind: "money" },
+  invoiceamount: { label: "Invoice total", priority: 40, kind: "money" },
+  totalamount: { label: "Invoice total", priority: 40, kind: "money" },
+  total: { label: "Invoice total", priority: 40, kind: "money" },
   amtduehc: { label: "Amount due (CAD / functional)", mergedLabel: "Amount due", group: "amtdue", side: "hc", priority: 42, kind: "money_hc" },
   amtduetc: { label: "Amount due (doc currency)", mergedLabel: "Amount due", group: "amtdue", side: "tc", priority: 43, kind: "money_tc" },
+  amountdue: { label: "Amount due", priority: 42, kind: "money" },
+  balancedue: { label: "Amount due", priority: 42, kind: "money" },
+  openbalance: { label: "Amount due", priority: 42, kind: "money" },
+  remainingamount: { label: "Amount due", priority: 42, kind: "money" },
+  remainingbalance: { label: "Amount due", priority: 42, kind: "money" },
   amtbase1hc: { label: "Subtotal (CAD / functional)", mergedLabel: "Subtotal", group: "amtbase1", side: "hc", priority: 44, kind: "money_hc" },
   amtbase1tc: { label: "Subtotal (doc currency)", mergedLabel: "Subtotal", group: "amtbase1", side: "tc", priority: 45, kind: "money_tc" },
   amttax1hc: { label: "Tax (CAD / functional)", mergedLabel: "Tax", group: "amttax1", side: "hc", priority: 46, kind: "money_hc" },
@@ -845,7 +867,9 @@ export function splitSummaryAndRawFields(
     if (spec) {
       if (spec.kind === "pk") {
         pkValue = rawVal;
-        pending.push({ rawKey, normKey: nk, label: spec.label, value: rawVal, priority: spec.priority, idx, spec, rawVal });
+        // Extract Invoice # / Supplier code below and keep raw composite key (e.g. "ROBE11 |5099056")
+        // tucked cleanly in expandable raw ERP details instead of the top summary.
+        rawBucket.push([rawKey, rawVal]);
         return;
       }
       if (spec.kind === "date") {
@@ -1258,7 +1282,9 @@ export function SourceDocument({
                   data-testid="source-onprem-badge"
                   className="inline-flex h-7 items-center rounded-md border border-border/80 bg-surface px-2 text-[11.5px] font-medium text-muted"
                 >
-                  On-prem {identity.onPremSystem}
+                  {identity.onPremSystem === "FileMaker"
+                    ? "FileMaker (desktop)"
+                    : `On-prem ${identity.onPremSystem}`}
                   {copyRefValue ? ` · Ref ${copyRefValue}` : ""}
                 </span>
               )}

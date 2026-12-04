@@ -40,8 +40,9 @@ import { cn } from "@/lib/cn";
 import { inlines, splitTables, type Segment } from "@/lib/markdown";
 export { splitTables, type Segment };
 import { Inlines, RichText, checked, normalizeCurrencyTrailingZeros } from "./rich-text";
-import { artifactsFromAnswer, filterHiddenTableColumns, type CanvasArtifact, type Cited } from "./ask-answer-helpers";
-export { artifactsFromAnswer, type CanvasArtifact, type Cited };
+import { recordIndexKeys } from "@/lib/record-match";
+import { artifactsFromAnswer, filterHiddenTableColumns, knownAnswerRecords, type CanvasArtifact, type Cited } from "./ask-answer-helpers";
+export { artifactsFromAnswer, knownAnswerRecords, type CanvasArtifact, type Cited };
 
 const SharePointUploadPopover = dynamic(() =>
   import("./artifacts/sharepoint-upload-popover").then((m) => m.SharePointUploadPopover),
@@ -68,10 +69,11 @@ const numericColumn = (rows: (string | null)[][], j: number) => {
   return nonMissing.length > 0 && nonMissing.every((c) => NUMBER_CELL.test(c));
 };
 
-function Table({ head: rawHead, rows: rawRows, caption, written = false, exportTitle, sql, asOf, totalRows, truncated }: {
+function Table({ head: rawHead, rows: rawRows, caption, written = false, exportTitle, sql, asOf, totalRows, truncated, knownRecords }: {
   head: string[]; rows: (string | null)[][]; caption?: ReactNode; written?: boolean;
   exportTitle?: string; sql?: string | null; asOf?: string | null;
   totalRows?: number | null; truncated?: boolean;
+  knownRecords?: ReadonlySet<string>;
 }) {
   const filtered = useMemo(
     () => (written ? { head: rawHead, rows: rawRows } : filterHiddenTableColumns(rawHead, rawRows)),
@@ -86,16 +88,23 @@ function Table({ head: rawHead, rows: rawRows, caption, written = false, exportT
     [head, rows, written],
   );
   const amountCols = useMemo(() => (written ? amountColumns(head, rows) : head.map(() => false)), [head, rows, written]);
-  const cell = (text: string, j: number) =>
-    ids[j] && isRecordNumber(text)
-      ? <RecordCell value={text.replace(/\*\*/g, "").trim()} kind={labels[j]} />
-      : written
-        ? amountCols[j]
-          ? <Inlines xs={inlines(groupAmountCell(text))} />
-          : text.includes("\n")
-          ? text.split("\n").map((part, k) => <Fragment key={k}>{k > 0 && <br />}<Inlines xs={inlines(part)} /></Fragment>)
-          : <Inlines xs={inlines(text)} />
-        : checked(formatCellValue(text, head[j], { monthOnly: monthCols[j] }));
+  const cell = (text: string, j: number) => {
+    const cleanVal = text.replace(/\*\*/g, "").trim();
+    const canLinkCell =
+      ids[j] &&
+      isRecordNumber(text) &&
+      (!written || !knownRecords || recordIndexKeys(cleanVal).some((k) => knownRecords.has(k)));
+    if (canLinkCell) {
+      return <RecordCell value={cleanVal} kind={labels[j]} />;
+    }
+    return written
+      ? amountCols[j]
+        ? <Inlines xs={inlines(groupAmountCell(text))} />
+        : text.includes("\n")
+        ? text.split("\n").map((part, k) => <Fragment key={k}>{k > 0 && <br />}<Inlines xs={inlines(part)} /></Fragment>)
+        : <Inlines xs={inlines(text)} />
+      : checked(formatCellValue(text, head[j], { monthOnly: monthCols[j] }));
+  };
   // a long table shows its first rows and "Show all N rows" opens the rest
   const [all, setAll] = useState(false);
   const [copiedTable, setCopiedTable] = useState(false);
@@ -268,6 +277,84 @@ function SourceProfile({ t }: { t: Cited }) {
   );
 }
 
+const FRIENDLY_SOURCE_NAMES: Record<string, string> = {
+  graph_mail: "Outlook mail",
+  mail: "Outlook mail",
+  emails: "Outlook mail",
+  original: "Original documents",
+  originals: "Original documents",
+  teams_messages: "Microsoft Teams",
+  graph_teams: "Microsoft Teams",
+  sharepoint_files: "SharePoint files",
+  sharepoint: "SharePoint files",
+  purchase_orders: "Purchase orders",
+  sales_orders: "Sales orders",
+  sales_invoices: "Sales invoices",
+  sales_invoice_lines: "Sales invoice lines",
+  ap_invoices: "Sage AP invoices",
+  ar_invoices: "Sage AR invoices",
+  sage_ap_invoices: "Sage AP invoices",
+  sage_ar_invoices: "Sage AR invoices",
+  supplier_balances: "Supplier balances",
+};
+
+/** Humanize raw SQL table/view names (e.g. "graph_mail" -> "Outlook mail", "sales_invoice_lines" -> "Sales invoice lines"). */
+export function humanizeSourceName(raw: string): string {
+  const trimmed = raw.trim().replace(/^["']|["']$/g, "");
+  if (!trimmed) return "";
+  const bare = trimmed.includes(".") ? trimmed.split(".").pop() ?? trimmed : trimmed;
+  const key = bare.toLowerCase().replace(/\s+/g, "_");
+  if (FRIENDLY_SOURCE_NAMES[key]) return FRIENDLY_SOURCE_NAMES[key];
+  if (/^[a-z0-9_]+$/i.test(bare) && bare.includes("_")) {
+    return colLabel(bare);
+  }
+  return trimmed;
+}
+
+/** Strip internal "(no window recorded by the read)" filler from coverage period labels. */
+export function cleanCoveragePeriod(period?: string | null): string | null {
+  if (!period) return null;
+  const cleaned = period
+    .replace(/\(\s*no window recorded by the read\s*\)/gi, "")
+    .replace(/\bno window recorded by the read\b/gi, "")
+    .replace(/^[\s;,:–—-]+|[\s;,:–—-]+$/g, "")
+    .replace(/\s*;\s*;\s*/g, "; ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  return cleaned || null;
+}
+
+const RAW_SQL_FRAGMENT_RE =
+  /\b(?:ILIKE|LIKE|SIMILAR\s+TO|COALESCE|TO_JSONB|DATE_TRUNC|AT\s+TIME\s+ZONE|IS\s+NOT\s+TRUE|IS\s+TRUE|IS\s+NOT\s+NULL|IS\s+NULL|SELECT|FROM|WHERE|CAST)\b|ARRAY\s*\[|ANY\s*\(|::[a-z_]+|->>|->|<>|'%[^']*%'|\b[a-z]{1,4}\.[a-z_]+\b|\(\s*pilot\s*\)|\bis_test\b/i;
+
+/** Extract a plain-English time window from raw SQL date filters if present (e.g. "interval '-12 months'" -> "last 12 months"). */
+function extractPlainTimeWindow(filters: string[]): string | null {
+  for (const f of filters) {
+    const m = /interval\s*['"]\s*-?\s*(\d+)\s+(day|week|month|year)s?\s*['"]/i.exec(f);
+    if (m) {
+      const n = Number(m[1]);
+      const unit = m[2].toLowerCase();
+      return n === 1 ? `last ${unit}` : `last ${n} ${unit}s`;
+    }
+    const since = /date\s*>=\s*'(\d{4}-\d{2}-\d{2})'/i.exec(f);
+    if (since) return `since ${formatDate(since[1], { short: true })}`;
+  }
+  return null;
+}
+
+/** True when an untraced entry is only a benign arithmetic count/sum/year/percentage rather than a genuine grounding conflict. */
+function isBenignUntracedEntry(item: string): boolean {
+  const s = item.trim();
+  if (!s) return true;
+  if (/^(?:19|20)\d{2}$/.test(s)) return true; // calendar year
+  if (/^\d{1,3}$/.test(s)) return true; // small count/ordinal
+  if (/^[+-]?\d+(?:\.\d+)?%$/.test(s)) return true; // derived percentage
+  if (/\b(?:total|subtotal|sum|count|net|combined|average|avg|diff(?:erence)?|days?|months?|weeks?|years?|rows?|items?|orders?|invoices?|lines?)\b/i.test(s)) {
+    return true;
+  }
+  return false;
+}
+
 /** Coverage rows and missing/uncaptured coverage summary shown inside the expandable Sources panel (GG2). */
 function SourcesCoverage({ coverage, notFound }: { coverage: NonNullable<Answer["coverage"]>; notFound: NonNullable<Answer["not_found"]> }) {
   if (coverage.length === 0 && notFound.length === 0) return null;
@@ -276,15 +363,18 @@ function SourcesCoverage({ coverage, notFound }: { coverage: NonNullable<Answer[
       <p className="proof-label">Coverage</p>
       {coverage.length > 0 && (
         <ul className="space-y-1 text-fg">
-          {coverage.map((p, i) => (
-            <li key={i} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 border-t border-border/60 pt-1 first:border-0 first:pt-0">
-              <span className="min-w-0">
-                {p.part}
-                {p.period ? <span className="text-muted"> ({p.period})</span> : null}
-              </span>
-              <span className="shrink-0 text-muted tabular-nums">{partLine(p)}</span>
-            </li>
-          ))}
+          {coverage.map((p, i) => {
+            const period = cleanCoveragePeriod(p.period);
+            return (
+              <li key={i} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 border-t border-border/60 pt-1 first:border-0 first:pt-0">
+                <span className="min-w-0">
+                  {humanizeSourceName(p.part)}
+                  {period ? <span className="text-muted"> ({period})</span> : null}
+                </span>
+                <span className="shrink-0 text-muted tabular-nums">{partLine(p)}</span>
+              </li>
+            );
+          })}
         </ul>
       )}
       {notFound.length > 0 && (
@@ -391,6 +481,7 @@ function renderRichOrOptions(
   text: string,
   key: string,
   onChooseOption?: (prompt: string) => void,
+  knownRecords?: ReadonlySet<string>,
 ): ReactNode {
   const parsed = parseStructuredOptions(text);
   if (!parsed) {
@@ -400,6 +491,7 @@ function renderRichOrOptions(
         blocks={parseMarkdown(text)}
         rawText={text}
         linkRecords
+        knownRecords={knownRecords}
         className={PROSE_CLASS}
       />
     );
@@ -411,6 +503,7 @@ function renderRichOrOptions(
           blocks={parseMarkdown(parsed.before)}
           rawText={parsed.before}
           linkRecords
+          knownRecords={knownRecords}
           className={PROSE_CLASS}
         />
       )}
@@ -420,6 +513,7 @@ function renderRichOrOptions(
           blocks={parseMarkdown(parsed.after)}
           rawText={parsed.after}
           linkRecords
+          knownRecords={knownRecords}
           className={PROSE_CLASS}
         />
       )}
@@ -436,6 +530,7 @@ function renderProseWithInlineCharts(
   onOpenChartPanel?: () => void,
   chartPanelActive?: boolean,
   onChooseOption?: (prompt: string) => void,
+  knownRecords?: ReadonlySet<string>,
 ): ReactNode[] {
   const parts: ReactNode[] = [];
   let last = 0;
@@ -444,7 +539,7 @@ function renderProseWithInlineCharts(
   while ((match = CHART_TOKEN.exec(text)) !== null) {
     const before = text.slice(last, match.index).trim();
     if (before) {
-      parts.push(renderRichOrOptions(before, `${keyPrefix}-t-${last}`, onChooseOption));
+      parts.push(renderRichOrOptions(before, `${keyPrefix}-t-${last}`, onChooseOption, knownRecords));
     }
     const idx = Number(match[1]);
     if (Number.isInteger(idx) && idx >= 0 && idx < charts.length && !placed.has(idx)) {
@@ -463,7 +558,7 @@ function renderProseWithInlineCharts(
   }
   const after = text.slice(last).trim();
   if (after) {
-    parts.push(renderRichOrOptions(after, `${keyPrefix}-t-${last}`, onChooseOption));
+    parts.push(renderRichOrOptions(after, `${keyPrefix}-t-${last}`, onChooseOption, knownRecords));
   }
   return parts;
 }
@@ -501,6 +596,7 @@ export function AnswerText({
   onOpenChartPanel,
   chartPanelActive = false,
   onChooseOption,
+  knownRecords,
 }: {
   text: string;
   muted?: boolean;
@@ -509,6 +605,7 @@ export function AnswerText({
   onOpenChartPanel?: () => void;
   chartPanelActive?: boolean;
   onChooseOption?: (prompt: string) => void;
+  knownRecords?: ReadonlySet<string>;
 }) {
   const allCharts = charts ?? [];
   const segments = splitTables(text);
@@ -518,9 +615,9 @@ export function AnswerText({
       <div className={muted ? "min-w-0 max-w-full space-y-3 text-muted" : "min-w-0 max-w-full space-y-3"} data-testid="simple-answer-text">
         {segments.map((s, i) =>
           s.kind === "table" ? (
-            <Table key={i} head={s.head} rows={s.rows} written />
+            <Table key={i} head={s.head} rows={s.rows} written knownRecords={knownRecords} />
           ) : (
-            renderRichOrOptions(s.text, `seg-${i}`, onChooseOption)
+            renderRichOrOptions(s.text, `seg-${i}`, onChooseOption, knownRecords)
           ),
         )}
       </div>
@@ -564,7 +661,7 @@ export function AnswerText({
         inserted = true;
       }
       // the same rows the chart draws are already a click away in its card's Table view
-      if (!sameAsChart(s.head, s.rows, allCharts)) nodes.push(<Table key={`seg-${i}`} head={s.head} rows={s.rows} written />);
+      if (!sameAsChart(s.head, s.rows, allCharts)) nodes.push(<Table key={`seg-${i}`} head={s.head} rows={s.rows} written knownRecords={knownRecords} />);
       return;
     }
 
@@ -588,6 +685,7 @@ export function AnswerText({
           onOpenChartPanel,
           chartPanelActive,
           onChooseOption,
+          knownRecords,
         ),
       );
       if (!inserted && chartBlock) {
@@ -600,7 +698,7 @@ export function AnswerText({
     const blocks = parseMarkdown(s.text);
     if (!inserted && chartBlock) {
       if (blocks.length > 0 && blocks[0].kind === "p") {
-        nodes.push(<RichText key={`seg-${i}-lead`} blocks={[blocks[0]]} linkRecords className={PROSE_CLASS} />);
+        nodes.push(<RichText key={`seg-${i}-lead`} blocks={[blocks[0]]} linkRecords knownRecords={knownRecords} className={PROSE_CLASS} />);
         nodes.push(chartBlock);
         inserted = true;
         if (blocks.length > 1) {
@@ -608,23 +706,25 @@ export function AnswerText({
           const firstChunkBlocks = parseMarkdown(chunks[0] ?? "");
           const restRaw = chunks.slice(1).join("\n\n");
           if (firstChunkBlocks.length === 1 && restRaw.trim()) {
-            nodes.push(renderRichOrOptions(restRaw, `seg-${i}-rest`, onChooseOption));
+            nodes.push(renderRichOrOptions(restRaw, `seg-${i}-rest`, onChooseOption, knownRecords));
           } else if (firstChunkBlocks.length > 1 && restRaw.trim()) {
             nodes.push(
               <RichText
                 key={`seg-${i}-rest-inline`}
                 blocks={firstChunkBlocks.slice(1)}
                 linkRecords
+                knownRecords={knownRecords}
                 className={PROSE_CLASS}
               />,
             );
-            nodes.push(renderRichOrOptions(restRaw, `seg-${i}-rest`, onChooseOption));
+            nodes.push(renderRichOrOptions(restRaw, `seg-${i}-rest`, onChooseOption, knownRecords));
           } else {
             nodes.push(
               <RichText
                 key={`seg-${i}-rest`}
                 blocks={blocks.slice(1)}
                 linkRecords
+                knownRecords={knownRecords}
                 className={PROSE_CLASS}
               />,
             );
@@ -635,7 +735,7 @@ export function AnswerText({
       nodes.push(chartBlock);
       inserted = true;
     }
-    nodes.push(renderRichOrOptions(s.text, `seg-${i}`, onChooseOption));
+    nodes.push(renderRichOrOptions(s.text, `seg-${i}`, onChooseOption, knownRecords));
   });
 
   if (!inserted && chartBlock) {
@@ -649,7 +749,7 @@ export function AnswerText({
   );
 }
 
-/** Plain-language reasoning steps ("How this was calculated") distilled from the answer's verified measures, queried views/filters, and formula working. */
+/** Plain-language reasoning steps ("How this was calculated") distilled from the answer's verified measures and queried views (never dumping raw Postgres SQL). */
 export function calculationSteps(answer: Answer): string[] {
   const steps: string[] = [];
   const seen = new Set<string>();
@@ -666,13 +766,28 @@ export function calculationSteps(answer: Answer): string[] {
   for (const t of answer.cited ?? []) {
     if (!t.query) continue;
     const views = (t.work?.views ?? []).length > 0 ? t.work!.views : (t.profile?.views ?? []);
-    const viewLabel = views.length > 0 ? views.map((v) => v.replace(/_/g, " ")).join(", ") : t.about;
-    const filters = (t.work?.filters ?? []).map((f) => f.text).filter(Boolean);
-    const filterPart = filters.length > 0 ? ` filtered by ${filters.slice(0, 3).join(" and ")}${filters.length > 3 ? ` (+${filters.length - 3} more)` : ""}` : "";
+    const viewLabel =
+      views.length > 0
+        ? [...new Set(views.map((v) => humanizeSourceName(v)).filter(Boolean))].join(", ")
+        : humanizeSourceName(t.about);
+    const rawFilters = (t.work?.filters ?? []).map((f) => f.text).filter(Boolean);
+    const timeWindow = extractPlainTimeWindow(rawFilters);
+    const cleanFilters = rawFilters.filter((f) => !RAW_SQL_FRAGMENT_RE.test(f));
+    const midLabel = /^(?:Outlook|Microsoft|SharePoint|Sage|Business Central|Portal|FileMaker|Mission Control|PO|SO|AP|AR)\b/.test(viewLabel)
+      ? viewLabel
+      : viewLabel ? viewLabel[0].toLowerCase() + viewLabel.slice(1) : viewLabel;
+    const detailSuffix = timeWindow
+      ? ` · ${timeWindow}`
+      : cleanFilters.length > 0
+        ? ` filtered by ${cleanFilters.slice(0, 2).join(" and ")}`
+        : "";
     const countPart = t.records > 0 ? ` (${plural(t.records, "row")})` : "";
-    add(`Read ${viewLabel}${filterPart}${countPart}.`);
+    add(`Read ${midLabel}${detailSuffix}${countPart}.`);
   }
   for (const w of answer.working ?? []) {
+    if (/from the statement\b/i.test(w)) continue;
+    if (/^not in any result read\s*:/i.test(w.trim())) continue;
+    if (RAW_SQL_FRAGMENT_RE.test(w)) continue;
     add(w);
   }
   return steps;
@@ -1095,6 +1210,9 @@ export function SimpleAnswer({
   noteRecord,
   showNote = false,
   displayFormat,
+  turnSteps,
+  priorEvidence,
+  priorRecords,
 }: {
   turnId?: string;
   answer?: Answer;
@@ -1114,6 +1232,9 @@ export function SimpleAnswer({
   noteRecord?: string;
   showNote?: boolean;
   displayFormat?: AskDisplayFormatId;
+  turnSteps?: string[];
+  priorEvidence?: NonNullable<Answer["evidence"]>;
+  priorRecords?: ReadonlySet<string>;
 }) {
   const viewing = useViewingAs();
   // written out from the top as it comes (``useReveal``: the reply reaches the browser whole).
@@ -1177,6 +1298,10 @@ export function SimpleAnswer({
   }, [moreOpen]);
 
   const cited = answer?.cited ?? [];
+  const knownRecords = useMemo(
+    () => knownAnswerRecords(answer, priorEvidence, priorRecords),
+    [answer, priorEvidence, priorRecords],
+  );
   const dedupedEvidence = useMemo(
     () => deduplicateEvidence(answer?.evidence ?? []),
     [answer?.evidence],
@@ -1274,7 +1399,8 @@ export function SimpleAnswer({
       (answer.work_items?.length ?? 0) > 0 ||
       (answer.state_cards?.length ?? 0) > 0 ||
       sqlSources.length > 0 ||
-      hasMdTable);
+      hasMdTable ||
+      (priorEvidence?.length ?? 0) > 0);
   const inspectData = answer?.inspect && answer.inspect.status !== "not_checked" ? answer.inspect : null;
   const cleanInspect = useMemo(() => {
     if (!inspectData) return null;
@@ -1321,6 +1447,8 @@ export function SimpleAnswer({
     );
   };
 
+  const [provenanceOpen, setProvenanceOpen] = useState(false);
+
   const canExport = !!answer && !answer.clarify && Boolean(answer.direct_answer || cited.length > 0 || (answer.charts ?? []).length > 0);
 
   const hasVerificationDetails = Boolean(
@@ -1339,6 +1467,53 @@ export function SimpleAnswer({
         : nonSearchCited.length > 0 || (answer.coverage ?? []).length > 0 || (answer.cited_more ?? 0) > 0),
   );
 
+  // Deduplicated verification state: never flash amber "Needs review" for benign arithmetic sums/counts
+  // and never repeat the same untraced figure notice 3 times inside the drawer.
+  const verificationMeta = useMemo(() => {
+    if (!answer) return null;
+    const cov = answer.coverage ?? [];
+    const rawUntraced = answer.untraced ?? [];
+    const significantUntraced = rawUntraced.filter((u) => !isBenignUntracedEntry(u));
+    const chk = answer.check;
+    // Filter out duplicate "not in any result read: ..." lines from Proof working so it never prints 3x
+    const working = (answer.working ?? []).filter((w) => !/^not in any result read\s*:/i.test(w.trim()));
+    const inspectMentionsUntraced = Boolean(
+      cleanInspect?.plain && /\b(?:not tied|not traced|untraced|not in any)\b/i.test(cleanInspect.plain),
+    );
+    const hasConflict =
+      chk?.status === "flagged" ||
+      chk?.status === "disagrees" ||
+      cleanInspect?.status === "disagrees";
+    const checkPassed =
+      chk?.status === "checked" || chk?.status === "repaired" || cleanInspect?.status === "agrees";
+    const flagged = hasConflict || (!checkPassed && significantUntraced.length > 0);
+    const showUntracedLine =
+      rawUntraced.length > 0 && !inspectMentionsUntraced && (flagged || significantUntraced.length > 0);
+    const foundCount =
+      dedupedEvidence.length > 0
+        ? dedupedEvidence.length
+        : n > 0
+          ? n
+          : cov.reduce((acc, p) => acc + (p.found ?? 0), 0);
+    const label = flagged
+      ? "Needs review"
+      : checkPassed
+        ? "Verified"
+        : steps.length > 0
+          ? "How this was calculated"
+          : "Read summary";
+    return {
+      cov,
+      rawUntraced,
+      working,
+      chk,
+      flagged,
+      showUntracedLine,
+      foundCount,
+      label,
+    };
+  }, [answer, cleanInspect, dedupedEvidence.length, n, steps.length]);
+
   const briefBody = answer?.assistant_unavailable ? (
     <ErrorNotice
       message={(answer.direct_answer || "The assistant could not finish this answer.").trim()}
@@ -1355,6 +1530,7 @@ export function SimpleAnswer({
           onOpenChartPanel={openChartPanel}
           chartPanelActive={chartPanelActive}
           onChooseOption={onAsk}
+          knownRecords={knownRecords}
         />
       ) : (
         <>
@@ -1394,61 +1570,159 @@ export function SimpleAnswer({
         </ul>
       )}
       {answer && <DefinitionLines definitions={answer.definitions ?? []} testId="simple-definitions" />}
+      {cleanInspect && cleanInspect.status === "disagrees" && <InspectLine inspect={cleanInspect} />}
       {answer && dedupedEvidence.length > 0 && (
         <section
-          className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-2.5 text-[12.5px]"
+          className="space-y-2 border-t border-border/50 pt-2.5 text-[12.5px]"
           aria-label="Chain of custody"
           data-testid="chain-of-custody"
         >
-          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-muted">
-            <ShieldCheck className="size-3.5 shrink-0 text-ok" strokeWidth={2} aria-hidden />
-            <span className="font-medium text-fg tabular-nums">{plural(dedupedEvidence.length, "source")}</span>
-            {evidenceGroups.length > 0 && (
-              <span className="truncate text-muted tabular-nums">
-                · {evidenceGroups.slice(0, 4).map((g) => `${g.label} ${g.count}`).join(", ")}
-                {evidenceGroups.length > 4 ? ` +${evidenceGroups.length - 4} more` : ""}
-              </span>
-            )}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-muted">
+              {verificationMeta?.flagged ? (
+                <ShieldAlert className="size-3.5 shrink-0 text-risk" strokeWidth={2} aria-hidden />
+              ) : (
+                <ShieldCheck className="size-3.5 shrink-0 text-ok" strokeWidth={2} aria-hidden />
+              )}
+              <span className="font-medium text-fg tabular-nums">{plural(dedupedEvidence.length, "source")}</span>
+              {evidenceGroups.length > 0 && (
+                <span className="truncate text-muted tabular-nums">
+                  · {evidenceGroups.slice(0, 4).map((g) => `${g.label} ${g.count}`).join(", ")}
+                  {evidenceGroups.length > 4 ? ` +${evidenceGroups.length - 4} more` : ""}
+                </span>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {(hasVerificationDetails || hasSourcesDisclosure) && (
+                <button
+                  type="button"
+                  onClick={() => setProvenanceOpen((v) => !v)}
+                  aria-expanded={provenanceOpen}
+                  data-testid="provenance-toggle"
+                  className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-muted transition-colors hover:bg-surface-2 hover:text-fg cursor-pointer"
+                >
+                  <span>{verificationMeta?.flagged ? "Needs review" : "Sources & verification"}</span>
+                  <ChevronRight
+                    className={cn("size-3.5 shrink-0 text-faint transition-transform duration-150", provenanceOpen && "rotate-90")}
+                    strokeWidth={2}
+                    aria-hidden
+                  />
+                </button>
+              )}
+              {hasStructured && (
+                <button
+                  type="button"
+                  onClick={() => setActiveView("evidence")}
+                  data-testid="chain-of-custody-view-all"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[12px] font-medium text-accent transition-colors hover:bg-accent-soft/60 cursor-pointer"
+                >
+                  <span>View all</span>
+                  <ArrowRight className="size-3 shrink-0" strokeWidth={2} aria-hidden />
+                </button>
+              )}
+            </div>
           </div>
-          {hasStructured && (
-            <button
-              type="button"
-              onClick={() => setActiveView("evidence")}
-              data-testid="chain-of-custody-view-all"
-              className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[12px] font-medium text-accent transition-colors hover:bg-accent-soft/60 cursor-pointer"
+          {provenanceOpen && verificationMeta && (
+            <div
+              className="space-y-3.5 rounded-xl border border-border bg-surface/55 px-4 py-3.5 text-[13px] leading-5"
+              data-testid="simple-verification"
             >
-              <span>View all</span>
-              <ArrowRight className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-            </button>
+              {verificationMeta.chk && (
+                <p className="text-fg" data-testid="simple-check">
+                  {verificationMeta.chk.status === "repaired"
+                    ? "Verified · figures reconciled against the rows read."
+                    : checkLine(verificationMeta.chk)}
+                </p>
+              )}
+              {cleanInspect && cleanInspect.status !== "disagrees" && (
+                <InspectLine inspect={cleanInspect} />
+              )}
+              {steps.some((st) => !verificationMeta.working.includes(st)) && (
+                <div className="space-y-1" data-testid="how-calculated-steps">
+                  <p className="proof-label">How this was calculated</p>
+                  <ol className="list-decimal space-y-1 pl-5 text-fg">
+                    {steps.filter((st) => !verificationMeta.working.includes(st)).map((step, i) => <li key={i}>{step}</li>)}
+                  </ol>
+                </div>
+              )}
+              {verificationMeta.working.length > 0 && (
+                <div className="space-y-1.5">
+                  <p className="proof-label">Figures checked against the rows read</p>
+                  <Proof lines={verificationMeta.working} testId="simple-working" />
+                </div>
+              )}
+              {sqlSources.some((src) => !groupWorking(verificationMeta.working).groups.some((g) => g.sql === (src.query ?? "").trim())) && (
+                <details className="text-[13px]" data-testid="how-calculated-sql">
+                  <summary className="cursor-pointer font-medium text-muted hover:text-fg">
+                    Inspect SQL ({sqlSources.length})
+                  </summary>
+                  <div className="mt-1.5 space-y-2">
+                    {sqlSources.map((s, i) => (
+                      <div key={i} className="space-y-0.5">
+                        <p className="text-[11px] text-muted">{humanizeSourceName(s.about)}</p>
+                        <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg bg-surface-2 p-3 font-mono text-[12px] leading-5">{s.query}</pre>
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )}
+              {verificationMeta.cov.length > 0 && (
+                <div className="space-y-1" data-testid="simple-coverage">
+                  <p className="proof-label">What was read</p>
+                  <ul className="space-y-1 text-fg">
+                    {verificationMeta.cov.map((p, i) => {
+                      const period = cleanCoveragePeriod(p.period);
+                      return (
+                        <li key={i} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 border-t border-border/60 pt-1 first:border-0 first:pt-0">
+                          <span className="min-w-0">
+                            {humanizeSourceName(p.part)}
+                            {period ? <span className="text-muted"> ({period})</span> : ""}
+                          </span>
+                          <span className="shrink-0 text-[12px] text-muted tabular-nums">{partLine(p)}</span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+              {verificationMeta.showUntracedLine && (
+                <p className="text-[12px] text-risk" data-testid="simple-untraced">
+                  Not traced to a record: {verificationMeta.rawUntraced.join(", ")}.
+                </p>
+              )}
+              {hasSourcesDisclosure && nonSearchCited.length > 0 && (
+                <details className="group border-t border-border/60 pt-2.5" data-testid="simple-sources">
+                  <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 text-[12px] font-medium text-muted hover:text-fg [&::-webkit-details-marker]:hidden">
+                    <ChevronRight className="size-3.5 shrink-0 text-faint transition-transform duration-150 group-open:rotate-90" strokeWidth={2} aria-hidden />
+                    <span>Data tables &amp; SQL ({plural(nonSearchCited.length, "table")})</span>
+                  </summary>
+                  <div className="space-y-3 pt-2.5">
+                    {nonSearchCited.map((t, i) => (
+                      <CitedSource key={i} t={t} />
+                    ))}
+                    {(answer.cited_more ?? 0) > 0 && (
+                      <p className="text-[12px] text-muted" data-testid="simple-sources-more">
+                        {plural(answer.cited_more ?? 0, "more result")} read, not listed here.
+                      </p>
+                    )}
+                  </div>
+                </details>
+              )}
+            </div>
           )}
         </section>
       )}
-      {cleanInspect && cleanInspect.status === "disagrees" && <InspectLine inspect={cleanInspect} />}
-      {answer && (hasVerificationDetails || hasSourcesDisclosure) && (
+      {answer && dedupedEvidence.length === 0 && (hasVerificationDetails || hasSourcesDisclosure) && (
         <div className="flex flex-wrap items-start gap-x-2 gap-y-1.5 pt-0.5" data-testid="simple-provenance">
-          {hasVerificationDetails && (() => {
-            const cov = answer.coverage ?? [];
-            const untraced = answer.untraced ?? [];
-            const working = answer.working ?? [];
-            const chk = answer.check;
-            const foundCount = dedupedEvidence.length > 0 ? dedupedEvidence.length : (n > 0 ? n : cov.reduce((acc, p) => acc + (p.found ?? 0), 0));
-            const flagged =
-              chk?.status === "flagged" ||
-              chk?.status === "disagrees" ||
-              cleanInspect?.status === "disagrees" ||
-              untraced.length > 0;
-            const label = flagged
-              ? "Needs review"
-              : chk?.status === "checked" || chk?.status === "repaired" || cleanInspect?.status === "agrees"
-                ? "Verified"
-                : steps.length > 0
-                  ? "How this was calculated"
-                  : "Read summary";
-            const parts = [label, foundCount > 0 ? plural(foundCount, "source") : null].filter(Boolean);
+          {hasVerificationDetails && verificationMeta && (() => {
+            const parts = [
+              verificationMeta.label,
+              verificationMeta.foundCount > 0 ? plural(verificationMeta.foundCount, "source") : null,
+            ].filter(Boolean);
             return (
               <details className="group rounded-xl border border-transparent transition-all duration-150 open:w-full open:border-border open:bg-surface/55" data-testid="simple-verification">
                 <summary className="inline-flex h-7 cursor-pointer list-none items-center gap-1.5 rounded-lg border border-transparent px-2 py-1 text-[12px] font-medium text-muted transition-all duration-150 hover:border-border hover:bg-surface-2 hover:text-fg group-open:w-full group-open:rounded-xl group-open:border-transparent group-open:px-3 group-open:py-2 group-open:hover:bg-hover/60 [&::-webkit-details-marker]:hidden">
-                  {flagged ? (
+                  {verificationMeta.flagged ? (
                     <ShieldAlert className="size-3.5 shrink-0 text-risk" strokeWidth={2} aria-hidden />
                   ) : (
                     <ShieldCheck className="size-3.5 shrink-0 text-ok" strokeWidth={2} aria-hidden />
@@ -1457,31 +1731,31 @@ export function SimpleAnswer({
                   <ChevronRight className="ml-0.5 size-3.5 shrink-0 text-faint transition-transform duration-150 group-open:ml-auto group-open:rotate-90" strokeWidth={2} aria-hidden />
                 </summary>
                 <div className="space-y-3.5 border-t border-border/60 px-4 py-3.5 text-[13px] leading-5">
-                  {chk && (
+                  {verificationMeta.chk && (
                     <p className="text-fg" data-testid="simple-check">
-                      {chk.status === "repaired"
+                      {verificationMeta.chk.status === "repaired"
                         ? "Verified · figures reconciled against the rows read."
-                        : checkLine(chk)}
+                        : checkLine(verificationMeta.chk)}
                     </p>
                   )}
                   {cleanInspect && cleanInspect.status !== "disagrees" && (
                     <InspectLine inspect={cleanInspect} />
                   )}
-                  {steps.some((st) => !working.includes(st)) && (
+                  {steps.some((st) => !verificationMeta.working.includes(st)) && (
                     <div className="space-y-1" data-testid="how-calculated-steps">
                       <p className="proof-label">How this was calculated</p>
                       <ol className="list-decimal space-y-1 pl-5 text-fg">
-                        {steps.filter((st) => !working.includes(st)).map((step, i) => <li key={i}>{step}</li>)}
+                        {steps.filter((st) => !verificationMeta.working.includes(st)).map((step, i) => <li key={i}>{step}</li>)}
                       </ol>
                     </div>
                   )}
-                  {working.length > 0 && (
+                  {verificationMeta.working.length > 0 && (
                     <div className="space-y-1.5">
                       <p className="proof-label">Figures checked against the rows read</p>
-                      <Proof lines={working} testId="simple-working" />
+                      <Proof lines={verificationMeta.working} testId="simple-working" />
                     </div>
                   )}
-                  {sqlSources.some((src) => !groupWorking(working).groups.some((g) => g.sql === (src.query ?? "").trim())) && (
+                  {sqlSources.some((src) => !groupWorking(verificationMeta.working).groups.some((g) => g.sql === (src.query ?? "").trim())) && (
                     <details className="text-[13px]" data-testid="how-calculated-sql">
                       <summary className="cursor-pointer font-medium text-muted hover:text-fg">
                         Inspect SQL ({sqlSources.length})
@@ -1489,31 +1763,36 @@ export function SimpleAnswer({
                       <div className="mt-1.5 space-y-2">
                         {sqlSources.map((s, i) => (
                           <div key={i} className="space-y-0.5">
-                            <p className="text-[11px] text-muted">{s.about}</p>
+                            <p className="text-[11px] text-muted">{humanizeSourceName(s.about)}</p>
                             <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg bg-surface-2 p-3 font-mono text-[12px] leading-5">{s.query}</pre>
                           </div>
                         ))}
                       </div>
                     </details>
                   )}
-                  {cov.length > 0 && (
+                  {verificationMeta.cov.length > 0 && (
                     <div className="space-y-1" data-testid="simple-coverage">
                       <p className="proof-label">What was read</p>
                       <ul className="space-y-1 text-fg">
-                        {cov.map((p, i) => (
-                          <li key={i} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 border-t border-border/60 pt-1 first:border-0 first:pt-0">
-                            <span className="min-w-0">
-                              {p.part}
-                              {p.period ? <span className="text-muted"> ({p.period})</span> : ""}
-                            </span>
-                            <span className="shrink-0 text-[12px] text-muted tabular-nums">{partLine(p)}</span>
-                          </li>
-                        ))}
+                        {verificationMeta.cov.map((p, i) => {
+                          const period = cleanCoveragePeriod(p.period);
+                          return (
+                            <li key={i} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 border-t border-border/60 pt-1 first:border-0 first:pt-0">
+                              <span className="min-w-0">
+                                {humanizeSourceName(p.part)}
+                                {period ? <span className="text-muted"> ({period})</span> : ""}
+                              </span>
+                              <span className="shrink-0 text-[12px] text-muted tabular-nums">{partLine(p)}</span>
+                            </li>
+                          );
+                        })}
                       </ul>
                     </div>
                   )}
-                  {untraced.length > 0 && (
-                    <p className="text-[12px] text-risk" data-testid="simple-untraced">Not traced to a record: {untraced.join(", ")}.</p>
+                  {verificationMeta.showUntracedLine && (
+                    <p className="text-[12px] text-risk" data-testid="simple-untraced">
+                      Not traced to a record: {verificationMeta.rawUntraced.join(", ")}.
+                    </p>
                   )}
                 </div>
               </details>
@@ -1523,11 +1802,7 @@ export function SimpleAnswer({
             <details className="group open:w-full" data-testid="simple-sources">
               <summary className="inline-flex h-7 cursor-pointer list-none items-center gap-1.5 rounded-lg border border-transparent px-2 py-1 text-[12px] font-medium text-muted transition-all duration-150 hover:border-border hover:bg-surface-2 hover:text-fg [&::-webkit-details-marker]:hidden">
                 <ChevronRight className="size-3.5 shrink-0 text-faint transition-transform duration-150 group-open:rotate-90" strokeWidth={2} aria-hidden />
-                <span>
-                  {dedupedEvidence.length > 0
-                    ? `Data tables & SQL (${plural(nonSearchCited.length || sourcesSummaryCount, nonSearchCited.length ? "table" : sourcesSummaryNoun)})`
-                    : `Sources (${plural(sourcesSummaryCount, sourcesSummaryNoun)})`}
-                </span>
+                <span>{`Sources (${plural(sourcesSummaryCount, sourcesSummaryNoun)})`}</span>
               </summary>
               <div className="space-y-3 pt-2.5 pb-2 pl-2">
                 <SourcesCoverage coverage={answer.coverage ?? []} notFound={answer.not_found ?? []} />
@@ -1640,6 +1915,8 @@ export function SimpleAnswer({
           onViewChange={setActiveView}
           briefContent={briefBody}
           hideBriefExportActions
+          turnSteps={turnSteps}
+          priorEvidence={priorEvidence}
         />
       ) : (
         briefBody

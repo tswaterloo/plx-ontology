@@ -331,7 +331,8 @@ class ProjectsRoadmapStore:
                                                            dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
         """``(items, parts, tasks by item id, staff rows)`` from MC and Planner for this reader."""
         read = self._source_reader or ps.read_rows
-        if self._source_reader is None and getattr(backend, "doors", None) is None:
+        if (self._source_reader is None and getattr(backend, "doors", None) is None
+                and getattr(backend, "agent_ask", None) is None):
             parts = [{"source": s, "status": "off", "note": "Mission Control and Planner are not connected here.",
                       "projects": 0, "tasks": 0, "unplaced_tasks": 0} for s in ("mc", "planner")]
             return [], parts, {}, []

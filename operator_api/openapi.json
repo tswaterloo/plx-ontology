@@ -34439,6 +34439,11 @@
             "title": "Alerts Closed",
             "type": "integer"
           },
+          "alerts_closed_7": {
+            "description": "Their alerts closed in the last 7 days.",
+            "title": "Alerts Closed 7",
+            "type": "integer"
+          },
           "awaiting_reply": {
             "default": 0,
             "title": "Awaiting Reply",
@@ -34480,6 +34485,11 @@
           "replies_28": {
             "default": 0,
             "title": "Replies 28",
+            "type": "integer"
+          },
+          "replies_7": {
+            "description": "Replies to asks addressed to them, last 7 days.",
+            "title": "Replies 7",
             "type": "integer"
           },
           "reply_minutes_28": {
@@ -34531,7 +34541,18 @@
                 "type": "null"
               }
             ],
-            "description": "Their standing in their role by contribution and need (leadership's Team page)."
+            "description": "Their standing in their role by contribution and need (leadership's Team page, 28 days)."
+          },
+          "standing_7": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TeamStanding"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Their standing in their role by contribution and need over the last 7 days."
           },
           "tasks": {
             "default": 0,

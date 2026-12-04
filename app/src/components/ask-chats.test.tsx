@@ -166,6 +166,16 @@ describe("Ask's chats list", () => {
     const longClean = cleanChatTitle("Can you please show me all open purchase orders from Croda and explain why they are delayed");
     expect(longClean.length).toBeLessThanOrEqual(36);
     expect(longClean).not.toMatch(/\b(?:and|or|the|for|of|to|why|with|about)$/i);
+    expect(longClean).toContain("Croda");
+
+    // Proper nouns keep their capitalization and "Which of ..." / clause questions never mangle into broken fragments
+    expect(cleanChatTitle("Which of Ross Pennino's open POs")).toBe("Ross Pennino's open POs");
+    expect(cleanChatTitle("Which of Ross Pennino's open POs are late?")).toBe("Ross Pennino's open POs");
+    expect(cleanChatTitle("Of Ross Pennino's open POs")).toBe("Ross Pennino's open POs");
+    expect(cleanChatTitle("Of Ross Pennino's open POs", true)).toBe("Of Ross Pennino's open POs");
+    expect(cleanChatTitle("Which customers owe us the most?")).toBe("Which customers owe us");
+    expect(cleanChatTitle("Check Sage AP for Robertet and Sidia")).toBe("Sage AP for Robertet and Sidia");
+    expect(cleanChatTitle("Follow up with Stephen about Stork")).toBe("Follow up with Stephen about Stork");
 
     const now = new Date("2026-11-26T12:00:00Z");
     expect(compactAge("2026-11-26T10:00:00Z", now)).toBe("2h");

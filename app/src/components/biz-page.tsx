@@ -112,8 +112,9 @@ export function Section({ s }: { s: BizTable }) {
   const rows = s.rows.map((r) => keep.map((i) => r[i]));
   s = { ...s, columns: keep.map((i) => s.columns[i]), rows };
   const numeric = s.columns.map((_, i) => isNumeric(s.rows, i));
-  const dense = s.key === "owed" || s.columns.length >= 6;
-  const cellPad = dense ? "px-1.5 first:pl-0 last:pr-0" : "pr-3 last:pr-0";
+  const isOwed = s.key === "owed";
+  const dense = isOwed || s.columns.length >= 6;
+  const cellPad = isOwed ? "px-1 first:pl-0 last:pr-0" : dense ? "px-1.5 first:pl-0 last:pr-0" : "pr-3 last:pr-0";
   return (
     <section className="mt-6 min-w-0 max-w-full first:mt-0" aria-labelledby={`biz-${s.key}`} data-testid={`biz-section-${s.key}`}>
       <h2 id={`biz-${s.key}`} className="text-[14px] font-medium text-fg">
@@ -123,10 +124,10 @@ export function Section({ s }: { s: BizTable }) {
         <div className="mt-2 min-w-0 max-w-full overflow-x-auto overscroll-x-contain pb-1">
           <table
             data-dense={dense ? "true" : undefined}
-            className={`w-full border-collapse ${dense ? "text-[12px] leading-[1.35]" : "text-[13px]"}`}
+            className={`w-full border-collapse ${isOwed ? "text-[11.5px] leading-[1.35]" : dense ? "text-[12px] leading-[1.35]" : "text-[13px]"}`}
           >
             <thead>
-              <tr className={`border-b border-border text-left text-muted ${dense ? "text-[11.5px] leading-tight" : "text-[12px]"}`}>
+              <tr className={`border-b border-border text-left text-muted ${isOwed ? "text-[11px] leading-tight" : dense ? "text-[11.5px] leading-tight" : "text-[12px]"}`}>
                 {s.columns.map((c, i) => (
                   <th
                     key={c}

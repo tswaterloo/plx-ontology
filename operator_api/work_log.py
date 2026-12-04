@@ -51,6 +51,7 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -259,11 +260,16 @@ _CHAT_FILLER_RE = re.compile(  # guard-ok: display-only conversational filler st
     r"(?:can|could|would|will)\s+you(?:\s+please)?\b[\s,:-]*|"
     r"(?:figure|find)\s+out(?:\s+(?:the|our))?\b[\s,:-]*|"
     r"(?:help\s+me(?:\s+to)?|i\s+(?:want|need)\s+to)\b[\s,:-]*|"
-    r"(?:show|give|tell|find|get)\s+me\b[\s,:-]*|"
+    r"(?:show|give|tell|find|get|list)\s+me(?:\s+(?:a\s+list\s+of|all\s+of|all|about|of))?\b[\s,:-]*|"
+    r"(?:find|list)\s+all(?:\s+of)?\b[\s,:-]*|"
     r"(?:pull|look)\s+up\b[\s,:-]*|"
     r"(?:make|build|create)\s+(?:me\s+)?(?:a\s+)?(?:nice\s+)?|"
     r"what\s+are\s+(?:the\s+)?(?=[\w].{4,})"
     r")",
+    re.IGNORECASE,
+)
+_CHAT_DANGLING_LEAD_RE = re.compile(  # guard-ok: strips orphan leading preposition left only after filler stripping in Ask chat titles
+    r"^(?:of|about|for)\s+(?=\S)",
     re.IGNORECASE,
 )
 _CHAT_SECOND_CLAUSE_RE = re.compile(  # guard-ok: display-only clause trimming for long rambling Ask chat titles
@@ -280,16 +286,16 @@ _CHAT_SENTENCE_SPLIT_RE = re.compile(
 _CHAT_TRAILING_FILLERS = frozenset({  # guard-ok: English grammatical connectors trimmed only at the end of a clipped Ask chat title
     "and", "or", "the", "a", "an", "of", "in", "for", "to", "with", "which",
     "that", "right", "by", "on", "at", "from", "is", "are", "was", "were",
-    "but", "so", "if", "as", "into", "about", "why", "how", "vs",
+    "but", "so", "if", "as", "into", "about", "why", "how", "vs", "did",
 })
 
 
 def _clean_chat_title(raw: Optional[str], max_len: int = 54, *, named: bool = False) -> str:
     """Clean a first Ask prompt into a crisp, deterministic sidebar title: takes the primary
     question clause, strips leading conversational filler, parenthetical meta-asides, and
-    rambling trailing clauses, capitalizes cleanly, and trims on word boundaries.
-    When ``named=True`` (explicit user-given title), whitespace is normalized and trimmed
-    without stripping words."""
+    rambling trailing clauses, preserves proper noun capitalization, and trims on word
+    boundaries. When ``named=True`` (explicit user-given title), whitespace is normalized
+    and trimmed without stripping words."""
     text = " ".join(str(raw or "").split())
     if not text:
         return "Untitled"
@@ -300,11 +306,17 @@ def _clean_chat_title(raw: Optional[str], max_len: int = 54, *, named: bool = Fa
     parts = [p.strip() for p in _CHAT_SENTENCE_SPLIT_RE.split(text) if p.strip()]
     if len(parts) > 1 and len(parts[0]) >= 10 and len(parts[0].split()) >= 2:
         text = parts[0]
+    stripped_any_filler = False
     for _ in range(6):
         stripped = _CHAT_FILLER_RE.sub("", text).strip(" ,;:-")
         if not stripped or stripped == text:
             break
         text = stripped
+        stripped_any_filler = True
+    if stripped_any_filler:
+        after_prep = _CHAT_DANGLING_LEAD_RE.sub("", text).strip(" ,;:-")
+        if after_prep and len(after_prep.split()) >= 2:
+            text = after_prep
     without_clause = _CHAT_SECOND_CLAUSE_RE.sub("", text).strip(" ,;:-")
     if without_clause and len(without_clause.split()) >= 3:
         text = without_clause
@@ -322,10 +334,10 @@ def _clean_chat_title(raw: Optional[str], max_len: int = 54, *, named: bool = Fa
     cut = text[:max_len]
     if " " in cut:
         word_cut = cut.rsplit(" ", 1)[0].rstrip(" ,;:-")
-        if len(word_cut) >= max_len // 2:
+        if len(word_cut.split()) >= 2 or len(word_cut) >= max_len // 2:
             words = word_cut.split()
             while len(words) > 2 and (
-                words[-1].lower() in _CHAT_TRAILING_FILLERS
+                words[-1].lower().rstrip(",;:-") in _CHAT_TRAILING_FILLERS
                 or (len(words[-1]) == 1 and words[-1].lower() not in ("a", "i"))
             ):
                 words.pop()
@@ -334,6 +346,58 @@ def _clean_chat_title(raw: Optional[str], max_len: int = 54, *, named: bool = Fa
 
 
 clean_chat_title = _clean_chat_title
+
+_AUTO_TITLE_SYSTEM = (
+    "Write a concise 3 to 6 word title for this business question and answer. "
+    "Preserve proper noun capitalization (company names, people, PO/order numbers). "
+    "Reply with only the plain title text: no quotes, no markdown, no trailing period."
+)
+
+
+def _sanitize_auto_title(raw: Optional[str], max_len: int = 60) -> Optional[str]:
+    """Validate and clean a model-generated sidebar chat title; None when unusable."""
+    if not isinstance(raw, str):
+        return None
+    line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
+    line = line.strip(" \t\"'`#*").rstrip(" .?!,;:-").strip()
+    line = " ".join(line.split())
+    if not line or len(line) < 3 or len(line) > 80 or len(line.split()) > 10:
+        return None
+    if len(line) > max_len:
+        cut = line[:max_len]
+        if " " in cut:
+            line = cut.rsplit(" ", 1)[0].rstrip(" ,;:-")
+        else:
+            line = cut.rstrip(" ,;:-")
+    return line or None
+
+
+def default_auto_titler(*, binary: str = "claude", model: Optional[str] = None,
+                        seconds: float = 8.0) -> Callable[[str, str], Optional[str]]:
+    """Lightweight Haiku ``claude -p`` chat auto-titler (``--tools ""``, non-blocking when
+    invoked from a daemon thread, fails silently to None)."""
+    from operating import humanize as _hz
+    call = _hz.rewriter(
+        binary=binary,
+        model=model or os.environ.get("PLX_AUTO_TITLE_MODEL") or _hz.MODEL,
+        seconds=seconds,
+        feature="ask_auto_title",
+        system_prompt=_AUTO_TITLE_SYSTEM,
+        caller="operator_api.work_log",
+    )
+
+    def title_for(question: str, answer_preview: str = "") -> Optional[str]:
+        q_clean = " ".join(str(question or "").split())[:400]  # guard-ok: bounded prompt excerpt for Haiku title generation
+        if not q_clean:
+            return None
+        a_clean = " ".join(str(answer_preview or "").split())[:400]  # guard-ok: bounded answer excerpt for Haiku title generation
+        prompt = f"Question: {q_clean}" + (f"\nAnswer summary: {a_clean}" if a_clean else "")
+        try:
+            return _sanitize_auto_title(call(prompt))
+        except Exception:  # guard-ok: background auto-titler fails silently to deterministic fallback
+            return None
+
+    return title_for
 
 
 # A script that asks through a person's own login (an agent's replay or audit) declares itself
@@ -349,9 +413,12 @@ class WorkLog:
 
     def __init__(self, directory: Optional[Path], *,
                  guard: Callable[[], Any] = exclusion,
-                 clock: Callable[[], datetime] = _now) -> None:
+                 clock: Callable[[], datetime] = _now,
+                 auto_titler: Optional[Callable[[str, str], Optional[str]]] = None) -> None:
         self.directory = Path(directory) if directory is not None else None
         self.guard, self.clock = guard, clock
+        self.auto_titler = auto_titler
+        self._last_title_thread: Optional[threading.Thread] = None
         self._lock = threading.RLock()
         if self.directory is None:
             self._conn = sqlite3.connect(":memory:", check_same_thread=False,
@@ -381,7 +448,13 @@ class WorkLog:
         data = getattr(backend, "data_dir", None)
         directory = (Path(override) if override else Path(state) / "work-log" if state
                      else Path(data) / "work-log" if data else None)
-        store = cls(directory)
+        mode = (os.environ.get("PLX_AUTO_TITLE") or "").strip().lower()
+        want_titler = (
+            mode in ("1", "on", "true")
+            or (mode not in ("0", "off", "false") and directory is not None
+                and "unittest" not in sys.modules)
+        )
+        store = cls(directory, auto_titler=default_auto_titler() if want_titler else None)
         queue = getattr(backend, "_ap_queue_path", None)
         if callable(queue):
             store.inbound_path = queue
@@ -510,6 +583,76 @@ class WorkLog:
                 (reader_key, thread, meta["name"], int(meta["pinned"]), meta["case_id"],
                  meta["closed_at"], _iso(self.clock())))
         return meta
+
+    def set_auto_title(self, reader_key: str, thread: str, title: str) -> bool:
+        """Persist an automatically generated title for an unnamed Ask thread.
+
+        NEVER overwrites an existing user-given title (``named=True`` / non-empty
+        ``thread.name``), even if renamed concurrently while the model call was in flight."""
+        if not valid_thread(thread) or not thread.startswith("ask:"):
+            return False
+        cleaned_raw = _sanitize_auto_title(title)
+        if not cleaned_raw:
+            return False
+        guard = self.guard()
+        if guard is None or getattr(guard, "unavailable", "absent"):
+            return False
+        cleaned = fb.clean(cleaned_raw, guard, 80)
+        if not cleaned:
+            return False
+        with self._lock:
+            if self._conn.execute(
+                "SELECT 1 FROM event WHERE reader = ? AND thread = ? LIMIT 1",
+                (reader_key, thread),
+            ).fetchone() is None:
+                return False
+            meta = self._meta(reader_key, thread)
+            if meta["name"]:
+                return False
+            self._conn.execute(
+                "INSERT INTO thread (reader, thread, name, pinned, case_id, closed_at, at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(reader, thread) DO UPDATE SET "
+                "name = CASE WHEN COALESCE(thread.name, '') = '' THEN excluded.name "
+                "ELSE thread.name END, "
+                "at = CASE WHEN COALESCE(thread.name, '') = '' THEN excluded.at ELSE thread.at END",
+                (reader_key, thread, cleaned, int(meta["pinned"]), meta["case_id"],
+                 meta["closed_at"], _iso(self.clock())))
+            row = self._conn.execute(
+                "SELECT name FROM thread WHERE reader = ? AND thread = ?",
+                (reader_key, thread),
+            ).fetchone()
+            return bool(row is not None and row["name"] == cleaned)
+
+    def schedule_auto_title(self, reader_key: str, thread: str, question: str,
+                            answer_preview: str = "") -> Optional[threading.Thread]:
+        """Launch a non-blocking daemon thread to auto-name an unnamed Ask thread after
+        Turn 1 finishes. Returns the thread (or None when skipped)."""
+        titler = self.auto_titler
+        if titler is None or not valid_thread(thread) or not thread.startswith("ask:"):
+            return None
+        with self._lock:
+            if self._meta(reader_key, thread)["name"]:
+                return None
+            asked_count = self._conn.execute(
+                "SELECT count(*) FROM event WHERE reader = ? AND thread = ? "
+                "AND kind = 'ask' AND verb = 'asked'",
+                (reader_key, thread),
+            ).fetchone()[0]
+            if asked_count != 1:
+                return None
+
+        def _run() -> None:
+            try:
+                titled = titler(question, answer_preview)
+                if titled:
+                    self.set_auto_title(reader_key, thread, titled)
+            except Exception:  # noqa: BLE001 - background auto-titler never raises
+                log.debug("ask auto-title skipped for %s", thread, exc_info=True)
+
+        t = threading.Thread(target=_run, name="plx-ask-title", daemon=True)
+        self._last_title_thread = t
+        t.start()
+        return t
 
     def hide(self, reader_key: str, thread: str) -> None:
         """Delete one of the reader's own Ask conversations from their chats list (its
@@ -1360,12 +1503,21 @@ class Notes:
             data = {**data, "_review": dict(review)}
         if door_mark:
             data = {**data, "_door_mark": str(door_mark)}
-        self._put(reader, kind="ask", verb="asked", title=data.get("question") or "",
-                  thread=f"ask:{data['conversation_id']}", source="ask",
-                  source_id=data.get("answer_id"),
-                  records=linked_records(data), detail=data, once=f"ask:{data.get('answer_id')}")
+        thread = f"ask:{data['conversation_id']}"
+        seq = self._put(reader, kind="ask", verb="asked", title=data.get("question") or "",
+                        thread=thread, source="ask",
+                        source_id=data.get("answer_id"),
+                        records=linked_records(data), detail=data,
+                        once=f"ask:{data.get('answer_id')}")
         self._remember("answer", reader, {k: v for k, v in data.items()
                                           if k not in ("_review", "_door_mark")})
+        service = data.get("service") or getattr(getattr(reader, "session", None), "service", None)
+        if seq is not None and not MACHINE_ASK.get() and not service:
+            raw_preview = str(data.get("direct_answer") or data.get("summary")
+                              or data.get("answer") or data.get("markdown") or "")
+            preview = raw_preview[:400]  # guard-ok: bounded answer excerpt for background auto-titler
+            self.store.schedule_auto_title(
+                reader.key, thread, str(data.get("question") or ""), preview)
 
     def ask_failed(self, reader: Any, request: Any, code: str, *,
                    steps: Sequence[Mapping[str, Any]] = (), stream_ms: int = 0) -> None:

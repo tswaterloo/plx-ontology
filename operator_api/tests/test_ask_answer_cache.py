@@ -512,7 +512,9 @@ class FailClosedBypassTest(unittest.TestCase):
         ]
         for idx, bad in enumerate(bad_runs):
             h = _Harness()
-            h.responses = [bad]
+            # Provide two copies so any bounded Wave 30D grounding retry still sees the bad
+            # response rather than falling back to _Harness._next_run()'s clean default.
+            h.responses = [bad, bad]
             r1 = h.run_ask(question=f"Bad case {idx}?")
             self.assertFalse(r1.cached, f"case {idx} should not be cached")
             self.assertEqual(len(h.cache), 0, f"case {idx} must not populate cache")

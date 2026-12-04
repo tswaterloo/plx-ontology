@@ -3952,16 +3952,22 @@ class TeamPerson(_Model):
     tasks: int = 0
     alerts: int = 0
     alerts_closed: int = Field(0, description="Their alerts closed in the last 28 days.")
+    alerts_closed_7: int = Field(0, json_schema_extra=_optional,
+                                 description="Their alerts closed in the last 7 days.")
     reply_minutes_7: Optional[int] = Field(None, description="Median minutes to reply to a "
                                            "message addressed to them, last 7 days.")
     reply_minutes_28: Optional[int] = None
+    replies_7: int = Field(0, json_schema_extra=_optional,
+                           description="Replies to asks addressed to them, last 7 days.")
     replies_28: int = 0
     trend: list[int] = Field(default_factory=list, description="Everything they did per day, "
                              "the last 28 days, oldest first.")
     hours: list[int] = Field(default_factory=list, description="Messages sent per hour of the "
                              "day (US Eastern), last 28 days.")
     standing: Optional["TeamStanding"] = Field(None, json_schema_extra=_optional, description=(
-        "Their standing in their role by contribution and need (leadership's Team page)."))
+        "Their standing in their role by contribution and need (leadership's Team page, 28 days)."))
+    standing_7: Optional["TeamStanding"] = Field(None, json_schema_extra=_optional, description=(
+        "Their standing in their role by contribution and need over the last 7 days."))
     weeks: list["TeamTrackerWeek"] = Field(default_factory=list, description="The weekly "
                                            "tracker: the last four Monday weeks, the current "
                                            "one last.")

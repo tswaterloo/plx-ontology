@@ -7,8 +7,11 @@ const seen: AbortSignal[] = [];
 const sentReqs: Record<string, unknown>[] = [];
 const stoppedIds: string[] = [];
 const attachedIds: string[] = [];
+const fetchedThreads: { thread: string; fresh?: boolean }[] = [];
 let pushEvent: ((ev: AskEvent) => void) | null = null;
 let finishStream: (() => void) | null = null;
+let attachOverride: ((conversationId: string) => AsyncGenerator<AskEvent>) | null = null;
+let workThreadOverride: ((thread: string, fresh?: boolean) => Promise<Record<string, unknown>>) | null = null;
 
 vi.mock("./api", () => ({
   ask: (req: Record<string, unknown>, signal: AbortSignal) => {
@@ -44,6 +47,7 @@ vi.mock("./api", () => ({
   },
   attachAskRun: (conversationId: string) => {
     attachedIds.push(conversationId);
+    if (attachOverride) return attachOverride(conversationId);
     return (async function* () {
       yield { event: "status" as const, data: { step: "reading", message: "Still reading", elapsed_ms: 5 } };
       yield {
@@ -65,13 +69,19 @@ vi.mock("./api", () => ({
       };
     })();
   },
+  getWorkThread: (thread: string, _signal?: AbortSignal, fresh?: boolean) => {
+    fetchedThreads.push({ thread, fresh });
+    if (workThreadOverride) return workThreadOverride(thread, fresh);
+    return Promise.resolve({ resume: { turns: [] } });
+  },
   stopAskRun: (conversationId: string) => {
     stoppedIds.push(conversationId);
     return Promise.resolve({ stopped: true, conversation_id: conversationId });
   },
 }));
 
-import { resetThreadStoreForTests, useAskRunning, useThread } from "./thread";
+import { ApiError } from "./errors";
+import { RUN_INTERRUPTED_ERROR, resetThreadStoreForTests, useAskRunning, useThread } from "./thread";
 import { resetSessionCaches } from "./session-cache";
 
 describe("useThread persistent lifecycle", () => {
@@ -80,8 +90,11 @@ describe("useThread persistent lifecycle", () => {
     sentReqs.length = 0;
     stoppedIds.length = 0;
     attachedIds.length = 0;
+    fetchedThreads.length = 0;
     pushEvent = null;
     finishStream = null;
+    attachOverride = null;
+    workThreadOverride = null;
     resetThreadStoreForTests();
   });
 
@@ -355,5 +368,215 @@ describe("useThread persistent lifecycle", () => {
     const [kept, held] = result.current.turns;
     expect([kept.phase, kept.rechecked]).toEqual(["done", "Re-checked against your access now."]);
     expect([held.phase, held.error, held.notice]).toEqual(["error", why, "withheld"]);
+  });
+
+  it("recovers a just-saved answer fresh when /api/ask/runs/{id}/stream returns 404 after a restart", async () => {
+    attachOverride = () =>
+      (async function* () {
+        throw new ApiError(404, "not_found");
+        yield undefined as never;
+      })();
+    workThreadOverride = async () => ({
+      resume: {
+        turns: [
+          {
+            question: "How many open POs?",
+            answer: {
+              answer_id: "a_saved_1156",
+              question: "How many open POs?",
+              conversation_id: "restart_saved_c1",
+              outcome: "answered",
+              latency_ms: 15,
+              access_label: null,
+              direct_answer: "There are 133 open POs.",
+              facts: [],
+              not_found: [],
+              hidden: { count: 0, by_owner: [] },
+              conflicts: [],
+              freshness: {},
+            },
+          },
+        ],
+      },
+    });
+
+    const { result } = renderHook(() => useThread());
+    await act(async () => {
+      result.current.seed([], {
+        conversationId: "restart_saved_c1",
+        activeRun: {
+          run_id: "run_saved",
+          conversation_id: "restart_saved_c1",
+          question: "How many open POs?",
+          started_at: new Date().toISOString(),
+          status: "Writing answer",
+          steps: ["Writing answer"],
+          streamed: "",
+          simple: true,
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    expect(fetchedThreads).toEqual([{ thread: "ask:restart_saved_c1", fresh: true }]);
+    expect(result.current.turns).toHaveLength(1);
+    expect(result.current.turns[0].phase).toBe("done");
+    expect(result.current.turns[0].answer?.direct_answer).toBe("There are 133 open POs.");
+  });
+
+  it("shows an honest interrupted-restart message with Resend when SSE 404 has no saved answer", async () => {
+    attachOverride = () =>
+      (async function* () {
+        throw new ApiError(404, "not_found");
+        yield undefined as never;
+      })();
+    workThreadOverride = async () => ({ resume: { turns: [] } });
+
+    const { result } = renderHook(() => useThread());
+    await act(async () => {
+      result.current.seed([], {
+        conversationId: "restart_lost_c2",
+        activeRun: {
+          run_id: "run_lost",
+          conversation_id: "restart_lost_c2",
+          question: "Summarize today's late POs",
+          started_at: new Date().toISOString(),
+          status: "Reading records",
+          steps: ["Reading records"],
+          streamed: "",
+          simple: true,
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    expect(fetchedThreads).toEqual([{ thread: "ask:restart_lost_c2", fresh: true }]);
+    expect(result.current.turns).toHaveLength(1);
+    expect(result.current.turns[0].phase).toBe("error");
+    expect(result.current.turns[0].error).toBe(RUN_INTERRUPTED_ERROR);
+    expect(result.current.turns[0].retryLabel).toBe("Resend");
+  });
+
+  it("does not overwrite a stopped turn if getWorkThread resolves after Stop during SSE 404 recovery", async () => {
+    attachOverride = () =>
+      (async function* () {
+        throw new ApiError(404, "not_found");
+        yield undefined as never;
+      })();
+    let resolveThread: ((v: Record<string, unknown>) => void) | null = null;
+    workThreadOverride = () =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        resolveThread = resolve;
+      });
+
+    const { result } = renderHook(() => useThread());
+    await act(async () => {
+      result.current.seed([], {
+        conversationId: "restart_abort_c3",
+        activeRun: {
+          run_id: "run_abort",
+          conversation_id: "restart_abort_c3",
+          question: "Check open shipments",
+          started_at: new Date().toISOString(),
+          status: "Reading records",
+          steps: ["Reading records"],
+          streamed: "",
+          simple: true,
+        },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+
+    // User clicks Stop while getWorkThread recovery is still in-flight
+    act(() => result.current.stop());
+    expect(result.current.turns[0].phase).toBe("error");
+    expect(result.current.turns[0].error).toBe("Stopped. Ask again whenever you're ready.");
+
+    // Late getWorkThread response arrives with an answer — must NOT overwrite the stopped turn
+    await act(async () => {
+      resolveThread?.({
+        resume: {
+          turns: [
+            {
+              question: "Check open shipments",
+              answer: {
+                answer_id: "a_late_abort",
+                question: "Check open shipments",
+                conversation_id: "restart_abort_c3",
+                outcome: "answered",
+                latency_ms: 10,
+                access_label: null,
+                direct_answer: "Stale answer after stop.",
+                facts: [],
+                not_found: [],
+                hidden: { count: 0, by_owner: [] },
+                conflicts: [],
+                freshness: {},
+              },
+            },
+          ],
+        },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    expect(result.current.turns[0].phase).toBe("error");
+    expect(result.current.turns[0].error).toBe("Stopped. Ask again whenever you're ready.");
+  });
+
+  it("rejects an already-owned prior turn answer on repeated-question SSE 404 and offers Resend", async () => {
+    const priorAnswer = {
+      answer_id: "a_turn_1",
+      question: "How many open POs?",
+      conversation_id: "repeat_q_c4",
+      outcome: "answered" as const,
+      latency_ms: 10,
+      access_label: null,
+      direct_answer: "Old count: 120 open POs.",
+      facts: [],
+      not_found: [],
+      hidden: { count: 0, by_owner: [] },
+      conflicts: [],
+      freshness: {},
+    };
+    attachOverride = () =>
+      (async function* () {
+        throw new ApiError(404, "not_found");
+        yield undefined as never;
+      })();
+    workThreadOverride = async () => ({
+      resume: {
+        turns: [{ question: "How many open POs?", answer: priorAnswer }],
+      },
+    });
+
+    const { result } = renderHook(() => useThread());
+    await act(async () => {
+      result.current.seed(
+        [{ question: "How many open POs?", answer: priorAnswer }],
+        {
+          conversationId: "repeat_q_c4",
+          activeRun: {
+            run_id: "run_repeat_2",
+            conversation_id: "repeat_q_c4",
+            question: "How many open POs?",
+            started_at: new Date().toISOString(),
+            status: "Reading records",
+            steps: ["Reading records"],
+            streamed: "",
+            simple: true,
+          },
+        },
+      );
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    expect(result.current.turns).toHaveLength(2);
+    expect(result.current.turns[0].phase).toBe("done");
+    expect(result.current.turns[0].answer?.answer_id).toBe("a_turn_1");
+    // Turn 2 must NOT falsely reuse Turn 1's answer_id — it shows the interrupted Resend error
+    expect(result.current.turns[1].phase).toBe("error");
+    expect(result.current.turns[1].error).toBe(RUN_INTERRUPTED_ERROR);
+    expect(result.current.turns[1].retryLabel).toBe("Resend");
   });
 });

@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { Answer } from "@/lib/types";
@@ -864,5 +864,231 @@ describe("Chart and Table tabs show what the answer is about (walk 12-01)", () =
     expect(derivedHbar?.kind).toBe("bar");
     expect(derivedHbar?.spec?.horizontal).toBe(true);
     expect(derivedHbar?.labels[0]).toBe("North American Fragrance & Botanicals Ltd");
+  });
+
+  it("collapses >3 sub-tables into More tables dropdown, avoids generic Answer table chart heading, deduplicates timeline mailbox copies, and keeps Evidence tab on follow-up turns", async () => {
+    const user = userEvent.setup();
+    expect(formatChartTitle("Answer table", "Amount", "Supplier")).toBe("Amount by Supplier");
+
+    const manyTablesAnswer = {
+      answer_id: "a-many",
+      question: "Review vendor documents",
+      direct_answer: "Summary.\n\n| Supplier | Amount |\n|---|---|\n| North Co | 100 |\n| South Ltd | 200 |",
+      cited: [1, 2, 3, 4].map((k) => ({
+        about: `Sub table ${k}`,
+        columns: ["Code", "Total"],
+        rows: [[`C${k}`, `${k * 10}`]],
+        records: 1,
+        query: `SELECT code, total FROM t${k}`,
+      })),
+      evidence: [
+        {
+          handle: "graph-mail://mbx-a/msg1@v1",
+          system: "Email",
+          kind: "Email",
+          title: "Re: Freight quote",
+          who: "Alice <alice@example.com>",
+          when: "2026-10-01T14:00:10Z",
+          excerpt: "On Wed, Oct 1 wrote:\nFrom: Bob\nSent: Tue\nQuote is attached.",
+          opened: true,
+          open_url: null,
+          external_url: null,
+          external_label: null,
+        },
+        {
+          handle: "graph-mail://mbx-b/msg2@v1",
+          system: "Email",
+          kind: "Email",
+          title: "Freight quote",
+          who: "Alice <alice@example.com>",
+          when: "2026-10-01T14:00:20Z",
+          excerpt: "Quote is attached.",
+          opened: false,
+          open_url: null,
+          external_url: null,
+          external_label: null,
+        },
+        {
+          handle: "bc://prod/po/1",
+          system: "BC",
+          kind: "Purchase order",
+          title: "PO 100414",
+          who: "North Co",
+          when: "2026-10-02",
+          excerpt: "po_number: PO100414 · ordered_quantity: 50",
+          opened: false,
+          open_url: null,
+          external_url: null,
+          external_label: null,
+        },
+      ],
+    } as unknown as Answer;
+
+    const { unmount } = render(<AskDisplaySwitcher answer={manyTablesAnswer} defaultView="table" />);
+    // 5 total tables: 3 inline + More tables (2) dropdown
+    expect(screen.getByTestId("table-table-pick-0")).toBeInTheDocument();
+    expect(screen.getByTestId("table-table-pick-2")).toBeInTheDocument();
+    expect(screen.queryByTestId("table-table-pick-3")).toBeNull();
+    const moreBtn = screen.getByTestId("table-more-tables-btn");
+    expect(moreBtn).toHaveTextContent("More tables (2)");
+    await user.click(moreBtn);
+    expect(screen.getByTestId("table-table-pick-3")).toBeInTheDocument();
+    await user.click(screen.getByTestId("table-table-pick-3"));
+    expect(screen.getByTestId("display-panel-table")).toHaveTextContent("C3");
+
+    // Timeline deduplicates identical emails across mailbox copies and humanizes snake_case ERP snippets
+    await user.click(screen.getByTestId("display-tab-timeline"));
+    const tl = screen.getByTestId("display-panel-timeline");
+    expect(screen.getAllByText(/Freight quote/i)).toHaveLength(1);
+    expect(tl).toHaveTextContent("PO number: PO100414");
+    expect(tl).toHaveTextContent("Ordered quantity: 50");
+    expect(tl).not.toHaveTextContent("ordered_quantity:");
+    unmount();
+
+    // Follow-up turn with 0 direct sources keeps Evidence tab via turnSteps + priorEvidence
+    const followUpAnswer = {
+      answer_id: "a-fu",
+      question: "Summarize that in CAD",
+      direct_answer: "| Item | CAD |\n|---|---|\n| A | 100 |\n| B | 200 |",
+      cited: [],
+      evidence: [],
+      facts: [],
+      subjects: [],
+    } as unknown as Answer;
+    render(
+      <AskDisplaySwitcher
+        answer={followUpAnswer}
+        turnSteps={["Checking the business records"]}
+        priorEvidence={manyTablesAnswer.evidence}
+      />,
+    );
+    const evTab = screen.getByTestId("display-tab-evidence");
+    expect(evTab).toBeInTheDocument();
+    await user.click(evTab);
+    expect(screen.getByTestId("evidence-turn-steps")).toHaveTextContent("Checking the business records");
+    expect(screen.getByTestId("evidence-prior-sources")).toHaveTextContent("Based on earlier sources in this conversation");
+  });
+
+  it("deduplicates cross-source Timeline entries sharing the same minute and normalized title while keeping the richest Outlook link", async () => {
+    const user = userEvent.setup();
+    const dupAnswer = {
+      answer_id: "a-tl-dup",
+      question: "Show recent emails about Sidia shipping costs",
+      direct_answer: "Three copies of the same email appeared across mailboxes.",
+      tables: [
+        {
+          title: "Emails",
+          columns: ["subject", "sent_at", "from"],
+          rows: [
+            ["Sidia shipping costs", "2026-12-02T17:38:04Z", "ops@partner.example"],
+            ["  Sidia  shipping costs ", "2026-12-02T17:38:19Z", "ops@partner.example"],
+          ],
+        },
+      ],
+      evidence: [
+        {
+          system: "Email",
+          kind: "Email",
+          handle: "email://mailbox-a/msg-123",
+          title: "Sidia shipping costs",
+          who: "Alex <ops@partner.example>",
+          when: "2026-12-02T17:38:00Z",
+          excerpt: "Confirming the revised shipping costs for Sidia.",
+          open_url: null,
+          external_url: "https://outlook.office365.com/mail/id/msg-123",
+          external_label: "Open in Outlook",
+        },
+      ],
+      cited: [],
+      facts: [],
+      subjects: [],
+    } as unknown as Answer;
+
+    render(<AskDisplaySwitcher answer={dupAnswer} defaultView="timeline" />);
+    const tl = screen.getByTestId("display-panel-timeline");
+    expect(within(tl).getAllByText(/Sidia shipping costs/i)).toHaveLength(1);
+    const link = within(tl).getByRole("link", { name: /Open/i });
+    expect(link).toHaveAttribute("href", "https://outlook.office365.com/mail/id/msg-123");
+    expect(tl).toHaveTextContent("Outlook");
+    // Verify tab count reflects deduplicated entry count (1, not 3)
+    expect(screen.getByTestId("display-tab-timeline")).toHaveTextContent(/Timeline\s*1/);
+    await user.click(screen.getByTestId("display-tab-timeline"));
+  });
+
+  it("keeps distinct same-minute Timeline entries separate when handles or email senders differ", () => {
+    const distinctAnswer = {
+      answer_id: "a-tl-distinct",
+      question: "Show same-day files and multi-sender replies",
+      direct_answer: "Two separate files and two separate senders in the same minute.",
+      tables: [
+        {
+          title: "Emails",
+          columns: ["subject", "sent_at", "from"],
+          rows: [["Sidia shipping costs", "2026-12-02T17:38:04Z", "alex@partner.example"]],
+        },
+      ],
+      evidence: [
+        // Matches SQL row above -> collapses into 1 entry for Alex
+        {
+          system: "Email",
+          kind: "Email",
+          handle: "email://mailbox-a/msg-alex",
+          title: "Sidia shipping costs",
+          who: "Alex <alex@partner.example>",
+          when: "2026-12-02T17:38:00Z",
+          excerpt: "Alex confirms the freight rate.",
+          open_url: null,
+          external_url: "https://outlook.office365.com/mail/id/msg-alex",
+          external_label: "Open in Outlook",
+        },
+        // Different sender in the same minute with the same subject -> stays separate
+        {
+          system: "Email",
+          kind: "Email",
+          handle: "email://mailbox-b/msg-blair",
+          title: "Sidia shipping costs",
+          who: "Blair <blair@partner.example>",
+          when: "2026-12-02T17:38:22Z",
+          excerpt: "Blair adds customs broker fee details.",
+          open_url: null,
+          external_url: "https://outlook.office365.com/mail/id/msg-blair",
+          external_label: "Open in Outlook",
+        },
+        // Two distinct files/ERP records on the same date with different handles -> stay separate
+        {
+          system: "SharePoint",
+          kind: "File",
+          handle: "sharepoint://site/doc-1",
+          title: "COA summary",
+          who: "QA",
+          when: "2026-12-02",
+          excerpt: "Batch 101 certificate.",
+          open_url: "/source?handle=sharepoint%3A%2F%2Fsite%2Fdoc-1",
+          external_url: null,
+          external_label: null,
+        },
+        {
+          system: "SharePoint",
+          kind: "File",
+          handle: "sharepoint://site/doc-2",
+          title: "COA summary",
+          who: "QA",
+          when: "2026-12-02",
+          excerpt: "Batch 102 certificate.",
+          open_url: "/source?handle=sharepoint%3A%2F%2Fsite%2Fdoc-2",
+          external_url: null,
+          external_label: null,
+        },
+      ],
+      cited: [],
+      facts: [],
+      subjects: [],
+    } as unknown as Answer;
+
+    render(<AskDisplaySwitcher answer={distinctAnswer} defaultView="timeline" />);
+    const tl = screen.getByTestId("display-panel-timeline");
+    expect(within(tl).getAllByText(/Sidia shipping costs/i)).toHaveLength(2);
+    expect(within(tl).getAllByText(/COA summary/i)).toHaveLength(2);
+    expect(screen.getByTestId("display-tab-timeline")).toHaveTextContent(/Timeline\s*4/);
   });
 });

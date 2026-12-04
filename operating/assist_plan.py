@@ -140,7 +140,7 @@ words, or doing nothing. Choose from:
   `update_sales_order`, `create_quote`, `record_receipt`, `update_inventory`, `record_qc`),
   `portal` (`update_order`, `create_ship_release`, `add_note`), `planner` (`create_task`,
   `update_task`; put the plan name in `plan_name`, never inside `system`; NEVER propose
-  `create_task` in Planner when the matter already IS an existing Planner task — use
+  `create_task` in Planner when the matter already IS an existing Planner task; use
   `update_task` or another fitting act instead), `sharepoint`
   (`upload_document`, `create_list_item`, `update_list_item`), `calendar` (`schedule_meeting`,
   `update_meeting`, `respond_meeting`), `mc` (`add_note`, `update_task`, `decide_approval`),
@@ -199,7 +199,7 @@ documents, answering in three words, or doing nothing. Choose from:
   `update_sales_order`, `create_quote`, `record_receipt`, `update_inventory`, `record_qc`),
   `portal` (`update_order`, `create_ship_release`, `add_note`), `planner` (`create_task`,
   `update_task`; put the plan name in `plan_name`, never inside `system`; NEVER propose
-  `create_task` in Planner when the matter already IS an existing Planner task — use
+  `create_task` in Planner when the matter already IS an existing Planner task; use
   `update_task` or another fitting act instead), `sharepoint`
   (`upload_document`, `create_list_item`, `update_list_item`), `calendar` (`schedule_meeting`,
   `update_meeting`, `respond_meeting`), `mc` (`add_note`, `update_task`, `decide_approval`),

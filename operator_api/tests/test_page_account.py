@@ -365,11 +365,14 @@ class Pages(unittest.TestCase):
         # range; ``lower(col) = q`` alone read every row: 73-82k rows a leg, live 11-22)
         import psycopg
         from operating.pg.door import CLASSES, reader_scope
-        # a refresh with nothing stale makes them on the tables in place, once
-        first = bv.refresh(self.dsn, as_of=tbv.AS_OF).get("number_indexes") or []
-        self.assertIn("sales_orders_order_number_pattern", first + [
-            n for (n,) in self.truth("SELECT indexname FROM pg_indexes WHERE schemaname = %s",
-                                     (bv.SCHEMA,))])
+        # a refresh with nothing stale ensures every table has its bytewise number indexes once
+        bv.refresh(self.dsn, as_of=tbv.AS_OF)
+        self.assertTrue([
+            d for (t, d) in self.truth(
+                "SELECT tablename, indexdef FROM pg_indexes WHERE schemaname = %s",
+                (bv.SCHEMA,))
+            if t == "sales_orders" and "(order_number text_pattern_ops)" in d
+        ])
         self.assertNotIn("number_indexes", bv.refresh(self.dsn, as_of=tbv.AS_OF))
         with psycopg.connect(self.dsn, autocommit=True) as c:
             indexed = {(t, d) for t, d in c.execute(

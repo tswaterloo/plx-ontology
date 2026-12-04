@@ -50,7 +50,7 @@ import { isEmptyPreparedShell, itemTitle, jobTitle, readyCount, stripPreparedLea
 import { nextStep, useItem, useNeedActions } from "../_core/run";
 import { startJob } from "../_core/search";
 import { useUrlState } from "../_core/url";
-import { FILLING_MAX_RETRIES, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiDeltas, monthFigure, orderInsightListRows, pickInsightListColumns, pickKpiFallbackId, viewAsHomeMods, MODULES, NEEDS_ORDER, PRESET_LABEL, PRESETS, presetFor, SECTION_LABEL, SECTIONS, SIZE_LABEL, SPAN, useHomeLayout, type Mod, type ModType, type Preset, type KpiDelta, type Section, type Size } from "./home-modules";
+import { FILLING_MAX_RETRIES, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiDeltas, latePoBadgeState, monthFigure, orderInsightListRows, pickInsightListColumns, pickKpiFallbackId, viewAsHomeMods, MODULES, NEEDS_ORDER, PRESET_LABEL, PRESETS, presetFor, SECTION_LABEL, SECTIONS, SIZE_LABEL, SPAN, useHomeLayout, type Mod, type ModType, type Preset, type KpiDelta, type Section, type Size } from "./home-modules";
 import { cleanLeadingHandle, decodeEscapes, fieldLabel, fieldValue, formatPersonName, isInternalField, isUnsetDate, safeHref, typeLabel } from "@/lib/format";
 import { externalOpenLabel, Inline, messageHeading, Rich, smooth } from "./parts-text";
 import { Avatar, publishHomeDecisions, useW, Who } from "./shell";
@@ -368,6 +368,14 @@ function Desk() {
       }
       out.push(m);
     }
+    // When moving Assist up leaves Late POs + Pulse as a 2-card narrow row (4+4=8 cols),
+    // widen both to 6+6 so every lower-Home row fills all 12 columns cleanly without an orphan gap.
+    const lateIdx = out.findIndex((m) => m.type === "late" && m.size === "s" && !m.cols && !m.h);
+    const pulseIdx = out.findIndex((m) => m.type === "pulse" && m.size === "s" && !m.cols && !m.h);
+    if (lateIdx >= 0 && pulseIdx >= 0 && Math.abs(lateIdx - pulseIdx) === 1) {
+      out[lateIdx] = { ...out[lateIdx], size: "m", cols: 6 };
+      out[pulseIdx] = { ...out[pulseIdx], size: "m", cols: 6 };
+    }
     return out;
   }, [va, fitted, catalog, lay.l.mods, editing, hiddenKpiKeys, h.needs.loading, h.needs.error, h.groups.you, h.groups.quality, h.groups.customers, h.groups.waiting]);
   const kpiSiblingsByKey = useMemo(() => {
@@ -605,9 +613,36 @@ function useMasonry(deps: unknown[]) {
         }
       }
     };
+    const alignSixColPairs = () => {
+      const mods = [...g.querySelectorAll<HTMLElement>(":scope > .mod")];
+      const desktop = g.clientWidth >= 940 && !g.hasAttribute("data-editing");
+      for (const el of mods) {
+        if (el.style.gridColumn) el.style.gridColumn = "";
+      }
+      if (!desktop) return;
+      let col = 0;
+      for (let i = 0; i < mods.length; i++) {
+        const a = mods[i];
+        const sa = Number(a.style.getPropertyValue("--span") || a.dataset.span || 0) || 4;
+        const startsRow = col === 0 || col + sa > 12;
+        if (startsRow && sa === 6 && i + 1 < mods.length) {
+          const b = mods[i + 1];
+          const sb = Number(b.style.getPropertyValue("--span") || b.dataset.span || 0) || 4;
+          if (sb === 6) {
+            a.style.gridColumn = "1 / span 6";
+            b.style.gridColumn = "7 / span 6";
+            i += 1;
+            col = 0;
+            continue;
+          }
+        }
+        col = (col + sa > 12 ? sa : col + sa) % 12;
+      }
+    };
     const all = () => {
       clearRowMinHeights();
       g.querySelectorAll<HTMLElement>(":scope > .mod").forEach(fit);
+      alignSixColPairs();
       equalizeKpiRows();
       if (g.getAttribute("data-masonry") !== "1") g.setAttribute("data-masonry", "1");
     };
@@ -932,9 +967,11 @@ function FoldedNeeds({ data, hide, readOnly, readOnlyTip, act, onOpen, onDone }:
 }) {
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const later = data.later_total ?? 0;
+  const horizonDays = data.horizon_days ? Math.max(1, Math.round(data.horizon_days)) : 0;
+  const horizonPhrase = horizonDays === 1 ? "1 day" : `the ${horizonDays} days`;
   const groups: { key: string; label: string; items: HomeNeedItem[]; note: string }[] = [
     { key: "older", label: "Older, maybe done", items: (data.older_items ?? []).filter((i) => !hide.has(i.id)),
-      note: data.horizon_days ? `Quiet for longer than the ${Math.max(1, Math.round(data.horizon_days))} days within which ${data.horizon_basis === "own" ? "you" : "most people here"} usually reply, or looks handled.` : "Quiet for a long time, or looks handled." },
+      note: horizonDays ? `Quiet for longer than ${horizonPhrase} within which ${data.horizon_basis === "own" ? "you" : "most people here"} usually reply, or looks handled.` : "Quiet for a long time, or looks handled." },
     { key: "recurring", label: "Recurring and notices", items: (data.recurring_items ?? []).filter((i) => !hide.has(i.id)),
       note: "Tasks that repeat on a schedule, and asks sent by an app or as bulk mail." },
   ];
@@ -1291,9 +1328,12 @@ function Today({ h, wide, title, va }: { h: HomeData; wide: boolean; title?: str
           </button>
         </p>
       )}
-      {next && (
-        <div className="next-up">
-          <p className="text-[13px] font-semibold text-[var(--w-red)]">Up next, {dayOf(next.at)}</p>
+      {next && (() => {
+        const nextDay = dayOf(next.at);
+        const isSoon = nextDay === "Today" || (next.at - Date.now() <= 24 * 3600_000);
+        return (
+        <div className={isSoon ? "next-up" : "next-up next-up-calm"} data-urgent={isSoon ? "true" : "false"}>
+          <p className={`text-[13px] font-semibold ${isSoon ? "text-[var(--w-red)]" : "text-[var(--w-ink-2)]"}`}>Up next, {nextDay}</p>
           <p className="num mt-0.5 text-[24px] leading-8 font-bold tracking-[-0.02em]">{clock(iso(next.at))}</p>
           <p className="text-[15px] font-semibold">{next.title}</p>
           <p className="text-[14px] text-[var(--w-ink-2)]">{next.repeats ? `Every ${new Intl.DateTimeFormat("en-CA", { weekday: "long", timeZone: tz }).format(new Date(next.at))}` : `${next.people} people`}{next.where ? `, ${next.where.replace("Microsoft Teams Meeting", "Teams")}` : ""}</p>
@@ -1307,7 +1347,8 @@ function Today({ h, wide, title, va }: { h: HomeData; wide: boolean; title?: str
             <ArrowUpRight className="size-3.5" aria-hidden />
           </Link>
         </div>
-      )}
+        );
+      })()}
       {list.length > 1 && (
         <ul className="mt-3 divide-y divide-[var(--w-line)]">
           {list.slice(1, wide ? 7 : 4).map((m) => (
@@ -2315,9 +2356,9 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
                         } : undefined}
                         className={`border-b border-[var(--w-line)] transition-colors hover:bg-[var(--w-hover)] last:border-0 ${rowHref ? "cursor-pointer" : ""}`}
                       >
-                        {pick.map(({ c, j }, x) => { const raw = row[j]; const n = NUM(raw); const cur = curCol >= 0 ? String(row[curCol] ?? "") : ""; return <td key={c} className={`py-2 ${x ? "num pl-4 text-right whitespace-nowrap" : "w-[56%] max-w-0 truncate font-medium"}`} title={x ? undefined : String(raw ?? "")}>{raw == null ? "–" : !x && rowHref ? (
+                        {pick.map(({ c, j }, x) => { const raw = row[j]; const n = NUM(raw); const cur = curCol >= 0 ? String(row[curCol] ?? "") : ""; const isDaysCol = /(?:^|_)days?$/i.test(c); return <td key={c} className={`py-2 ${x ? "num pl-4 text-right whitespace-nowrap" : "w-[56%] max-w-0 truncate font-medium"}`} title={x ? undefined : String(raw ?? "")}>{raw == null ? "–" : !x && rowHref ? (
                           <Link href={rowHref} className="block truncate hover:underline" data-testid={`home-list-row-${m.key}-${i}`}>{cellText(String(raw))}</Link>
-                        ) : x && n != null ? (/^(overdue|owed|amount|total|value|revenue|balance)/.test(c) && cur ? fmt(n, cur, hasMixedCurrencies) : new Intl.NumberFormat("en-CA", { maximumFractionDigits: 1 }).format(n)) : cellText(String(raw))}</td>; })}
+                        ) : x && n != null ? (/^(overdue|owed|amount|total|value|revenue|balance)/.test(c) && cur ? fmt(n, cur, hasMixedCurrencies) : isDaysCol ? `${Math.round(n)}d` : new Intl.NumberFormat("en-CA", { maximumFractionDigits: 1 }).format(n)) : cellText(String(raw))}</td>; })}
                       </tr>
                     );
                   });
@@ -2383,14 +2424,35 @@ function Late({ wide, title, onSetAlert }: { wide: boolean; title?: string; onSe
                 </span>
                 <span className="flex shrink-0 flex-col items-end gap-0.5 text-right">
                   {amtText && <span className="num text-[13px] font-semibold text-[var(--w-ink)]" data-testid="late-po-amount">{amtText}</span>}
-                  {p.days_late != null && <span className={`num late-days ${p.days_late > 14 ? "bad" : "warn"}`}>{p.days_late} days</span>}
+                  {(() => {
+                    const badge = latePoBadgeState(p);
+                    if (!badge) return null;
+                    return (
+                      <span
+                        className={`num late-days ${badge.tone}`}
+                        title={badge.title}
+                        data-testid="late-po-days"
+                      >
+                        {badge.label}
+                      </span>
+                    );
+                  })()}
                 </span>
               </Link>
             </li>
           );
         })}
       </ul>
-      {late.dating && <p className="mt-2 text-[13px] text-[var(--w-ink-3)]" data-testid="late-po-dating">{late.dating.words}</p>}
+      {late.dating && (
+        <details className="mt-2 text-[12.5px] text-[var(--w-ink-3)]" data-testid="late-po-dating">
+          <summary className="cursor-pointer list-none font-medium text-[var(--w-ink-3)] hover:text-[var(--w-ink-2)] [&::-webkit-details-marker]:hidden">
+            {late.dating.open > 0
+              ? `${Math.max(0, late.dating.open - late.dating.undated)} of ${late.dating.open} open POs have an expected date · Details ▸`
+              : "How late POs are counted ▸"}
+          </summary>
+          <p className="mt-1 leading-[18px]">{late.dating.words}</p>
+        </details>
+      )}
     </div>
   );
 }

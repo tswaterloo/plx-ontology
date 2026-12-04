@@ -5,7 +5,7 @@
   "limits": {
     "max_result_bytes": 48000,
     "max_description_chars": 600,
-    "max_core_description_chars": 2400,
+    "max_core_description_chars": 3000,
     "max_case_host_tools": 32,
     "max_listing_bytes": 64000,
     "max_hops": 3,

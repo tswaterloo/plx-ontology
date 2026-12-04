@@ -83,14 +83,18 @@ export function CustodyRail({ custody, title = "Timeline" }: { custody: Custody;
   const [open, setOpen] = useState<CustodyEvent | null>(null);
   const focused = events[Math.min(focus, events.length - 1)];
   const lateDays = custody.gap ? custody.gap[1] - custody.gap[0] : null;
+  const calmGap = Boolean(custody.historical);
+  const gapLabel = calmGap
+    ? (custody.historicalLabel ?? `Historical · ${lateDays ?? 0}d since due`)
+    : `${lateDays ?? 0} days late`;
   return (
-    <section aria-label={title} data-testid="custody">
+    <section aria-label={title} data-testid="custody" data-historical={calmGap ? "true" : undefined}>
       <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
         <h2 className="text-[12px] font-medium leading-4 text-muted">{title}</h2>
         <p className="text-[12px] leading-4 text-muted">
           {events.length} events
           {custody.due !== null && <>, needed by {dayLabel(custody.due, yearOf(custody.today))}</>}
-          {lateDays !== null && lateDays > 0 && <>, <span className="text-fg">{lateDays} days late</span></>}
+          {lateDays !== null && lateDays > 0 && <>, <span className={calmGap ? "text-muted" : "text-fg"}>{gapLabel}</span></>}
           {custody.promises.length > 1 && <>, promise moved {custody.promises.length - 1} times</>}
         </p>
       </div>
@@ -203,17 +207,19 @@ function Chart({
     >
       <defs>
         <pattern id={hatch} width={5} height={5} patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-          <line x1={0} y1={0} x2={0} y2={5} stroke="var(--dot-late)" strokeOpacity={0.55} strokeWidth={1.2} />
+          <line x1={0} y1={0} x2={0} y2={5} stroke={custody.historical ? "var(--dot-risk)" : "var(--dot-late)"} strokeOpacity={custody.historical ? 0.3 : 0.55} strokeWidth={1.2} />
         </pattern>
       </defs>
 
       {/* the late gap: needed-by to today (or the late receipt), across every row */}
       {gap && (
         <g>
-          <rect x={x(gap[0])} y={TOP - 4} width={Math.max(1, x(gap[1]) - x(gap[0]))} height={bottom - TOP + 4} fill="var(--dot-late)" fillOpacity={0.06} />
-          <rect x={x(gap[0])} y={TOP - 4} width={Math.max(1, x(gap[1]) - x(gap[0]))} height={bottom - TOP + 4} fill={`url(#${hatch})`} opacity={0.5} />
-          <text x={x(gap[1]) - 6} y={bottom - 7} textAnchor="end" className="fill-fg text-[12px] font-medium tabular-nums">
-            {gap[1] - gap[0]} days late
+          <rect x={x(gap[0])} y={TOP - 4} width={Math.max(1, x(gap[1]) - x(gap[0]))} height={bottom - TOP + 4} fill={custody.historical ? "var(--dot-risk)" : "var(--dot-late)"} fillOpacity={custody.historical ? 0.05 : 0.06} />
+          {!custody.historical && (
+            <rect x={x(gap[0])} y={TOP - 4} width={Math.max(1, x(gap[1]) - x(gap[0]))} height={bottom - TOP + 4} fill={`url(#${hatch})`} opacity={0.5} />
+          )}
+          <text x={x(gap[1]) - 6} y={bottom - 7} textAnchor="end" className={cn("text-[12px] font-medium tabular-nums", custody.historical ? "fill-muted" : "fill-fg")}>
+            {custody.historical ? (custody.historicalLabel ?? `Historical · ${gap[1] - gap[0]}d since due`) : `${gap[1] - gap[0]} days late`}
           </text>
         </g>
       )}
@@ -364,10 +370,10 @@ function Spine({ custody, onOpen }: { custody: Custody; onOpen: (e: CustodyEvent
               {dayLabel(day, thisYear)}
             </span>
             <span className="relative flex h-full justify-center" aria-hidden>
-              <span className={cn("absolute inset-y-0 w-0.5", late ? "bg-dot-late/60" : "bg-border")} />
+              <span className={cn("absolute inset-y-0 w-0.5", late ? (custody.historical ? "bg-dot-risk/45" : "bg-dot-late/60") : "bg-border")} />
               <span className="relative mt-3.5">
                 {r.kind === "marker" ? (
-                  <span className={cn("block h-0.5 w-4", r.tone === "accent" ? "bg-dot-late" : "bg-fg")} />
+                  <span className={cn("block h-0.5 w-4", r.tone === "accent" ? (custody.historical ? "bg-dot-risk" : "bg-dot-late") : "bg-fg")} />
                 ) : (
                   <svg width={12} height={12} viewBox="0 0 12 12" className="block overflow-visible">
                     <Mark kind={r.e.mark} x={6} y={6} focus={false} />
@@ -378,7 +384,11 @@ function Spine({ custody, onOpen }: { custody: Custody; onOpen: (e: CustodyEvent
             {r.kind === "marker" ? (
               <p className="min-h-11 pt-2.5 pl-2 text-[12px] font-medium text-fg">
                 {r.label}
-                {r.tone === "accent" && gap && gap[1] === today && <span className="ml-2 font-normal text-muted">{gap[1] - gap[0]} days late</span>}
+                {r.tone === "accent" && gap && gap[1] === today && (
+                  <span className="ml-2 font-normal text-muted">
+                    {custody.historical ? (custody.historicalLabel ?? `Historical · ${gap[1] - gap[0]}d since due`) : `${gap[1] - gap[0]} days late`}
+                  </span>
+                )}
               </p>
             ) : (
               <button

@@ -15,8 +15,7 @@ from unittest import mock
 
 from operating.tests import pg_testdb
 
-MIGRATIONS = sorted(p for p in (Path(__file__).resolve().parents[1] / "pg" / "migrations")
-                    .glob("*.sql") if p.name >= "0006")
+MIGRATIONS = pg_testdb.schema_migrations(since="0006")
 S1 = "11111111-1111-1111-1111-111111111111"
 S2 = "22222222-2222-2222-2222-222222222222"
 EXCLUDED = "99999999-9999-9999-9999-999999999999"
@@ -64,8 +63,7 @@ class PeopleReindexTests(unittest.TestCase):
         self.name, self.dsn = pg_testdb.create_db()
         self.addCleanup(pg_testdb.drop_db, self.name)
         with psycopg.connect(self.dsn, autocommit=True) as pg:
-            for migration in MIGRATIONS:
-                pg.execute(migration.read_text(encoding="utf-8"))
+            pg_testdb.apply_migrations(pg, MIGRATIONS)
             for path, field in FIELDS.items():
                 pg.execute("INSERT INTO ontology.value_fields VALUES (%s, %s, %s)",
                            (field, path[len("row."):], path))

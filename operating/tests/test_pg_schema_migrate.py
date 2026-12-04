@@ -16,9 +16,9 @@ import unittest
 
 from operating.tests import pg_testdb
 
-# every ontology migration from 0006 on (the load writes the word index tables of 0010)
-MIGRATIONS = sorted(p for p in (Path(__file__).resolve().parents[1] / "pg" / "migrations")
-                    .glob("*.sql") if p.name >= "0006")
+# every ontology migration from 0006 on (the load writes the word index tables of 0010;
+# skips live-only autocommit / require-relation migrations such as 0107)
+MIGRATIONS = pg_testdb.schema_migrations(since="0006")
 
 
 def _new_schema():
@@ -42,8 +42,7 @@ class SchemaMigrationTests(unittest.TestCase):
         self.name, self.dsn = pg_testdb.create_db()
         self.addCleanup(pg_testdb.drop_db, self.name)
         with psycopg.connect(self.dsn, autocommit=True) as pg:
-            for migration in MIGRATIONS:
-                pg.execute(migration.read_text(encoding="utf-8"))
+            pg_testdb.apply_migrations(pg, MIGRATIONS)
         from ontology.tests.test_delta import DeltaEquivalenceTests
         self.fixture = DeltaEquivalenceTests(
             "test_changed_records_equal_a_full_build_and_nothing_else_is_owned")

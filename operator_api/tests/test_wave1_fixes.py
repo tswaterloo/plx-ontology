@@ -83,10 +83,14 @@ class Wave1FixesTest(unittest.TestCase):
                 question="Deep analysis of late POs",
                 deep=True,
             )
-        self.assertEqual(len(turns), 3)  # initial + redo repair + cover repair
-        self.assertEqual(check_calls, [True])  # send=True for Deep Research!
+        # Wave 30D: deterministic numeric grounding gate sends 1 bounded corrective turn
+        # when an untraced substantive dollar figure ($999,999 vs 10) appears, while
+        # Checking.hook stays passive/read-only (send=False, no post-hoc prose mutation).
+        self.assertEqual(len(turns), 2)
+        self.assertEqual(check_calls, [False])  # passive read-only check (send=False)
         self.assertTrue(closed["session"] and closed["host"])
-        self.assertIn("Repaired deep answer", out.text)
+        self.assertIn("Repaired deep answer with 10", out.text)
+        self.assertNotIn("999,999", out.text)
 
     def test_planner_task_update_checks_authoritative_plan_not_untrusted_target(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

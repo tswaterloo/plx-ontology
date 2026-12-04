@@ -452,7 +452,7 @@ FILES = Spec(
     "CASE WHEN btrim(p.size) ~ '^[0-9]{1,18}$' THEN btrim(p.size)::numeric END, "
     "p.mime_type, p.content_status",
     (), text_in_fields=True, header="name, path", scope="files", cells_ok=True,
-    listed=True, covers=False, version=2)
+    listed=True, covers=False, version=3)
 FILES_COLS = (
     ("modified_at", "timestamp", "when the file was last modified"),
     ("modified_date", "date", "the day it was last modified (business time zone)"),
@@ -489,7 +489,7 @@ ATTACHMENT = Spec(
     "lower(btrim(p.content_type)), "
     "CASE WHEN btrim(p.size) ~ '^[0-9]{1,18}$' THEN btrim(p.size)::numeric END, "
     "p.message_id, lower(btrim(p.mailbox))",
-    (), text_in_fields=True, header="name")
+    (), text_in_fields=True, header="name", version=2)
 ATTACHMENT_COLS = (
     ("seen_at", "timestamp", "not known for an attachment itself: join the message by "
                              "message_ref to date it"),
@@ -1340,11 +1340,13 @@ def fill(spec: Spec, write: Any, table: str, *, connect: Any = None) -> dict[str
     from operating.pg import wal_budget
     budget = wal_budget.Budget.for_conn(write, job=f"views:{table}")
     _seal_prepare(write, spec, stage)   # comms switch on: the keys the sealed rows need
+    parent_emails = (spec.view == "attachments" and write.execute(
+        "SELECT to_regclass(%s)", (f"{bv.SCHEMA}.emails",)).fetchone()[0] is not None)
     for lo in range(0, int(top), WRITE_CHUNK):
         _disk_guard(write, disk, f"writing the table (row {lo})")
         check_write(budget, table, lo)   # never a wait inside this transaction
         write.execute(_compose(spec, stage, t, people=got["people"] is not None,
-                               rows=(lo, lo + WRITE_CHUNK)))
+                               rows=(lo, lo + WRITE_CHUNK), parent_emails=parent_emails))
     write.execute(f"DROP TABLE {stage}" + (f", {text}" if spec.mail else ""))
     if spec.view == "teams_messages":   # the message's own text, conversation members and links
         from operating.pg import teams_links, teams_members, teams_text
@@ -1362,6 +1364,9 @@ def fill(spec: Spec, write: Any, table: str, *, connect: Any = None) -> dict[str
         got["dropped"] = sorted(
             message_parties.apply(write, spec.view, t).get("names_dropped", {}))
         got["links"] = links_rule(spec)
+    if spec.view == "sharepoint_files":
+        from operating.pg import business_views_links
+        got["record_party_links"] = business_views_links.enrich_sharepoint_files_parties(write, t)
     _disk_guard(write, disk, "the indexes")
     write.execute(f"CREATE INDEX ON {t} ((object_ids[1]))")
     write.execute(f"CREATE INDEX ON {t} (handle)")
@@ -1404,7 +1409,7 @@ def _trgm(conn: Any) -> bool:
 
 
 def _compose(spec: Spec, stage: str, table: str, *, people: bool,
-             rows: tuple[int, int]) -> str:
+             rows: tuple[int, int], parent_emails: bool = False) -> str:
     """SQL: the write of the final table: the stage rows numbered in ``rows`` (lo, hi]
     with their derived columns (the definitions a refresh sets too) joined from the verdict
     tables. ``people``: the people exclusion has a set (``cm_people``; else ``excluded``
@@ -1420,6 +1425,9 @@ def _compose(spec: Spec, stage: str, table: str, *, people: bool,
         derived.update((c, e.format(s="s")) for c, e in FLAG_COLS)
         joins += ["LEFT JOIN cm_senders sv ON sv.sender = s.sender",
                   "LEFT JOIN cm_flag f ON f.sn = s.sn"]
+    if parent_emails:
+        from operating.pg import business_views_links
+        business_views_links.apply_attachments_compose(derived, joins, bv.SCHEMA)
     if people:   # in the set as it stands (deduplicated: one row per row)
         derived["excluded"] = "pe.object_id IS NOT NULL"
         joins.append("LEFT JOIN cm_people pe ON pe.object_id = s.object_ids[1]")
@@ -1539,6 +1547,14 @@ def refresh_changed(write: Any, view: str, since: Mapping[str, Any], *,
                                       drop_names=since.get("dropped") or ())
                 got["dropped"] = since.get("dropped") or []
             got["links"] = stamp
+        if spec.view == "attachments":
+            from operating.pg import business_views_links
+            got["parent_mail_links"] = business_views_links.enrich_attachments_from_emails(
+                write, f"{bv.SCHEMA}.{view}", "t.object_ids[1] IN (SELECT object_id FROM cm_changed)")
+        if spec.view == "sharepoint_files":
+            from operating.pg import business_views_links
+            got["record_party_links"] = business_views_links.enrich_sharepoint_files_parties(
+                write, f"{bv.SCHEMA}.{view}", "t.object_ids[1] IN (SELECT object_id FROM cm_changed)")
         rows = write.execute(f"SELECT count(*) FROM {bv.SCHEMA}.{view}").fetchone()[0]
         write.execute(
             f"UPDATE {bv.SCHEMA}.state SET built_at = %s, digest = %s, rows = %s, "

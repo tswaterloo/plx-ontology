@@ -36,6 +36,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { Dialog } from "radix-ui";
 import { bizPage, bizPagePath, getObjectCore, getSource, peekFresh, peekPane, prefetchBizPage, prefetchRecordHref, prefetchRouteData, prefetchSource, searchFiles, sourceReadPath, suggest } from "@/lib/api";
 import { cleanAlsoNumbered, fieldLabel, fieldValue, isInternalField, isUnsetDate, safeHref, typeLabel } from "@/lib/format";
+import { suggestionMatchesQuery } from "@/lib/record-match";
 import { useRecentRecords } from "@/lib/saved";
 import { onViewingAs, viewingAs, type ViewingAs } from "@/lib/view-as";
 import { hoverPrefetchProps } from "@/lib/prefetch";
@@ -1373,8 +1374,9 @@ export function RecordSheet({ handle, page, onClose }: { handle: string | null; 
 
   const handleOpenRef = async (refId: string) => {
     try {
-      const r = await suggest(refId, undefined, 3);
-      const hit = r.suggestions.find((s) => s.match === "exact") ?? r.suggestions[0];
+      const r = await suggest(refId, undefined, 5);
+      const matching = r.suggestions.filter((s) => suggestionMatchesQuery(s, refId));
+      const hit = matching.find((s) => s.match === "exact") ?? matching[0];
       if (hit) {
         setNavStack((prev) => [...prev, { handle: hit.object_id, page: hit.open_url }]);
       }

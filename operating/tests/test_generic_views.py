@@ -200,13 +200,19 @@ class Fixture:
         ts._DOOR.clear()
         ts._GRANTS.clear()
 
+    def _compat_conn(self):
+        from operating.pg.sqlite_compat import PgCompatConnection
+        conn = getattr(self, "_base_conn", None)
+        if conn is None or getattr(conn, "_closed", False) or getattr(conn, "dsn", None) != self.dsn:
+            conn = PgCompatConnection(self.dsn, link_guard=True)
+            self._base_conn = conn
+            self.addCleanup(conn.close)
+        return conn
+
     def base(self, owner=False):
         import dataclasses
         from operating.pg.ontology_reader import PgStoreReader
-        from operating.pg.sqlite_compat import PgCompatConnection
-        conn = PgCompatConnection(self.dsn, link_guard=True)
-        self.addCleanup(conn.close)
-        reader = PgStoreReader(conn, ot.StoreReader(self.store.conn))
+        reader = PgStoreReader(self._compat_conn(), ot.StoreReader(self.store.conn))
         # The one holding ``OWNER_KEY``
         policy = dataclasses.replace(tab.POLICY, unrestricted=True, owner=True) if owner \
             else tab.POLICY
@@ -496,10 +502,7 @@ class TeamsRecords(Fixture, unittest.TestCase):
         """The fixture's reader policy with the chat's audience granted to staff and the
         full reader alike."""
         from operating.pg.ontology_reader import PgStoreReader
-        from operating.pg.sqlite_compat import PgCompatConnection
-        conn = PgCompatConnection(self.dsn, link_guard=True)
-        self.addCleanup(conn.close)
-        reader = PgStoreReader(conn, ot.StoreReader(self.store.conn))
+        reader = PgStoreReader(self._compat_conn(), ot.StoreReader(self.store.conn))
         policy = ot.ReadPolicy(tenant="plx", audiences={
             **tab.POLICY.audiences, "teams:*": {"ops", "full"}}, markings=tab.POLICY.markings)
         return ot.OntologyTools(reader, policy, item_gate=lambda a, h: True,
@@ -572,10 +575,7 @@ class ScopedFullReader(Fixture, unittest.TestCase):
         """The scoped reader's policy: unrestricted (full record access), every business
         and plan unit, and of mail only the mailbox ``mbx1`` (its reach)."""
         from operating.pg.ontology_reader import PgStoreReader
-        from operating.pg.sqlite_compat import PgCompatConnection
-        conn = PgCompatConnection(self.dsn, link_guard=True)
-        self.addCleanup(conn.close)
-        reader = PgStoreReader(conn, ot.StoreReader(self.store.conn))
+        reader = PgStoreReader(self._compat_conn(), ot.StoreReader(self.store.conn))
         policy = ot.ReadPolicy(tenant="plx", audiences={
             "api:*": {"scoped"}, "meetings:*": {"scoped"}, "mail:mbx1": {"scoped"}},
             markings={"finance": {"scoped"}}, unrestricted=True)

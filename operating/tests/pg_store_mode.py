@@ -27,10 +27,7 @@ import unittest
 
 from operating.tests import pg_testdb
 
-MIGRATIONS = [Path(__file__).resolve().parents[1] / "pg" / "migrations" / name
-              for name in ("0006_ontology.sql", "0007_ontology_compact.sql",
-                           "0008_ontology_read.sql", "0009_schema_migrations.sql",
-                           "0010_ontology_words.sql", "0011_ontology_word_order.sql")]
+MIGRATIONS = pg_testdb.ontology_migrations()
 _STATE: dict = {}
 _WRITE = re.compile(r"\s*(INSERT|UPDATE|DELETE|REPLACE)\b", re.I)
 _Following = None
@@ -44,8 +41,7 @@ def _database(key: object) -> str:
         name, dsn = pg_testdb.create_db()
         atexit.register(pg_testdb.drop_db, name)
         with psycopg.connect(dsn, autocommit=True) as pg:
-            for migration in MIGRATIONS:
-                pg.execute(migration.read_text(encoding="utf-8"))
+            pg_testdb.apply_migrations(pg, MIGRATIONS)
         held[key] = {"dsn": dsn, "loaded": None}
     return held[key]["dsn"]
 
@@ -161,6 +157,10 @@ def _repack(dsn: str) -> None:
 
 
 def install() -> None:
+    # pg_store_mode loads each test's SQLite store into a throwaway Postgres DB via
+    # StoreReader.__init__; an inherited PLX_ONTOLOGY_PG=only/1 from the host env would
+    # bypass StoreReader.open and try connecting directly to an absent 'plx' database.
+    os.environ.pop("PLX_ONTOLOGY_PG", None)
     from operating import ontology_tools as ot
     from operating import ontology_tools_traverse as traverse
     from operating.pg.ontology_reader import PgStoreReader
@@ -175,6 +175,9 @@ def install() -> None:
         def __init__(self, dsn: str, path: str, source: sqlite3.Connection) -> None:
             super().__init__(dsn, link_guard=True)   # as ``PgStoreReader.open``
             self._source_path, self._source = path, source
+
+        def backup(self, target, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+            return self._source.backup(target, *args, **kwargs)
 
         def execute(self, sql, parameters=()):  # noqa: ANN001
             if _WRITE.match(sql):
@@ -204,12 +207,26 @@ def install() -> None:
         _STATE["readers"] = _STATE.get("readers", 0) + 1
         plain_init(self, _Following(_load(path, conn), path, conn))
         self.text_reader = text
+        self.only = False
+        self._pg_store_mode = True
         self.conn.mirror = conn   # the word index's functions, as PgStoreReader sets them
         self.sqlite_path = path
         if type(self) is ot.StoreReader:
             self.__class__ = PgStoreReader
+            self._word_state()
 
     ot.StoreReader.__init__ = init
+    from operating.ontology_host import CaseHostTools
+    if not getattr(CaseHostTools._store_moved, "_pg_store_mode_wrapped", False):
+        plain_store_moved = CaseHostTools._store_moved
+
+        def _store_moved(self):  # noqa: ANN001, ANN202
+            if getattr(self._reader, "_pg_store_mode", False):
+                return False
+            return plain_store_moved(self)
+
+        _store_moved._pg_store_mode_wrapped = True  # type: ignore[attr-defined]
+        CaseHostTools._store_moved = _store_moved  # type: ignore[method-assign]
     if not hasattr(traverse._keep_pg_facts_apart, "__wrapped__"):
         traverse._keep_pg_facts_apart = _facts_read_held(traverse._keep_pg_facts_apart)
 
@@ -237,6 +254,12 @@ SQLITE_MECHANICS = {
         "injects facts into the SQLite reader's kept facts; its reader-without-keys "
         "assertions pass here, and test_a_postgres_store_keeps_its_binding_answers_per_state "
         "covers the Postgres path",
+    "PostgresKeptFactsTests.":
+        "already opens PgStoreReader directly over its own Postgres DB (nested pg_store_mode double-wrap)",
+    "PostgresHopReachTests.":
+        "already opens PgStoreReader directly over its own Postgres DB and compares EXPLAIN against SQLite",
+    "OneVersionPerCallTests.test_one_poll_a_call_and_a_change_between_calls_is_seen":
+        "asserts SQLite PRAGMA data_version poll count via SQLite connection hooks",
 }
 
 

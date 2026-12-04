@@ -2796,7 +2796,11 @@ class HostAccess:
         todo = [handle for handle in handles if handle not in memo]
         if todo:
             from operating.case_tools_host_citations import page_build
-            gate_holding = getattr(getattr(self.runtime, "employee_gate", None), "holding", None)
+            gate_holding = getattr(
+                getattr(getattr(self, "runtime", None), "employee_gate", None),
+                "holding",
+                None,
+            )
             hold_ctx = gate_holding(gated) if callable(gate_holding) else nullcontext()
             with self.host.per_call(), page_build(), hold_ctx:
                 item_gate = self.host.tools.item_gate

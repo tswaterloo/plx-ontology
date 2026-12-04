@@ -369,7 +369,7 @@ export function RecordFiles({ record, findName }: { record: string; findName?: s
                 {busy ? "Finding more..." : "Show more"}
               </button>
             )}
-            {name.length >= 2 && (
+            {items.length > 0 && name.length >= 2 && (
               <Link href={`/ask?find=${encodeURIComponent(name)}`} className="text-muted hover:text-fg hover:underline" data-testid="record-files-find">
                 Files named like &ldquo;{name}&rdquo;
               </Link>

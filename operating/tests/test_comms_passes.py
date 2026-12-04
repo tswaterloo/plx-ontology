@@ -60,7 +60,9 @@ class PassesThroughTheDoor(unittest.TestCase):
                          [h["citation"] for h in want["documents"]])
         self.assertLess(took, 30)
         self.assertEqual(left, 0)
-        self.assertEqual(phases.get("comms.stems_cancelled", [0])[0], 1, phases)
+        # Lazy stems: when the word pass already returned a full page (limit=1), the stem pass
+        # is never even launched (zero wasted GIN scan or standby CPU).
+        self.assertEqual(phases.get("comms.stems", [0])[0], 0, phases)
 
     def test_passes_waiting_on_their_rankings_never_hold_back_a_needed_stem_pass(self):
         """A meaning-rows pass holds its pass thread while its ranking runs (seconds, live);

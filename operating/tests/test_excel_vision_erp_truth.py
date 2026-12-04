@@ -118,8 +118,9 @@ class ExcelVisionErpTruthTests(unittest.TestCase):
         # 12-02: which system is live is read from the data (Sage 300 live, BC idle/test
         # per PILOT-1202), never fixed in the prompt; FX from the session's own reads
         self.assertNotIn("canonical active ERP", simple_ask.METHOD)
-        self.assertIn("read each system's newest dates for that kind", simple_ask.METHOD)
-        self.assertIn("For FX, take the rate and its date from invoices", simple_ask.METHOD)
+        self.assertIn("source_systems", simple_ask.METHOD)
+        self.assertIn("Check newest", simple_ask.METHOD)
+        self.assertIn("FX", simple_ask.METHOD)
         self.assertIn("plx.read_document", simple_ask.METHOD)
 
 

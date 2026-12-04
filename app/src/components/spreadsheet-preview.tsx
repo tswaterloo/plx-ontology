@@ -9,6 +9,18 @@ import { ChevronLeft, ChevronRight, Download, FileSpreadsheet, FolderUp, Loader2
 
 const NUMERIC_CELL_RE = /^-?\$?[\d,]+(?:\.\d+)?%?$/;
 const TOTAL_ROW_RE = /^(?:total|subtotal|grand\s+total|net\s+total|net\s+balance)\b/i;
+const COVER_SHEET_RE = /^(?:summary|notes?|overview|cover|readme|index|about|contents)$/i;
+
+/** Pick the first multi-row data sheet (skipping tiny Summary/Notes cover tabs) so previews open on real data. */
+export function defaultSheetIndex(sheets: readonly { name?: string; rows?: readonly unknown[] }[]): number {
+  if (!sheets.length) return 0;
+  const firstData = sheets.findIndex(
+    (s) => (s.rows?.length ?? 0) > 2 && !COVER_SHEET_RE.test((s.name ?? "").trim()),
+  );
+  if (firstData >= 0) return firstData;
+  const firstMultiRow = sheets.findIndex((s) => (s.rows?.length ?? 0) > 2);
+  return firstMultiRow >= 0 ? firstMultiRow : 0;
+}
 
 function isNumericCell(value: string): boolean {
   const s = value.trim();
@@ -53,7 +65,7 @@ export function SpreadsheetPreview({
   const [data, setData] = useState<SpreadsheetPreviewData | null>(initialData ?? null);
   const [loading, setLoading] = useState(!initialData);
   const [error, setError] = useState<string | null>(null);
-  const [activeIdx, setActiveIdx] = useState(0);
+  const [activeIdx, setActiveIdx] = useState(() => defaultSheetIndex(initialData?.sheets ?? []));
   const [filter, setFilter] = useState("");
   const tabsScrollRef = useRef<HTMLDivElement>(null);
   const [canScrollTabsLeft, setCanScrollTabsLeft] = useState(false);
@@ -75,7 +87,7 @@ export function SpreadsheetPreview({
       setData(initialData);
       setLoading(false);
       setError(null);
-      setActiveIdx(0);
+      setActiveIdx(defaultSheetIndex(initialData.sheets ?? []));
       setFilter("");
       return;
     }
@@ -89,6 +101,7 @@ export function SpreadsheetPreview({
       .then((res) => {
         if (!ctrl.signal.aborted) {
           setData(res);
+          setActiveIdx(defaultSheetIndex(res.sheets ?? []));
           setLoading(false);
         }
       })

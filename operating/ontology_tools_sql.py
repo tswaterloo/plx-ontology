@@ -214,6 +214,12 @@ MEETINGS_COVERAGE_NOTE = (
     "rows per meeting (one per captured attendee mailbox); deduplicate by "
     "(ical_uid, start_at) when counting distinct meetings."
 )
+SHAREPOINT_SQL_GATED_NOTE = (
+    "sharepoint_files is not directly queryable via plx.sql for non-full-access staff "
+    "(per-file SharePoint permissions are checked only via plx.search / plx.open). "
+    "Zero rows here does NOT mean the reader lacks SharePoint access or that no files "
+    "exist — call plx.search(query=..., sources=['sharepoint']) instead."
+)
 # Hard interactive statement timeout for ``SqlTool._read`` (Wave 23B): prevents unindexed
 # ``attachments`` / ``emails`` ILIKE scans from hanging 12+ minutes while giving normal
 # interactive SQL reads plenty of headroom (default 25 s, overridable via
@@ -445,14 +451,43 @@ class SqlTool:
                         actor,
                     )
 
-                entities_used = name_finder.ENTITIES
+                optional_views = getattr(name_finder, "OPTIONAL_VIEWS", frozenset())
                 try:
-                    found = _run_names(entities_used)
-                except Exception as exc:
-                    if not _is_missing_portal_po_error(exc):
+                    served_now = served_views(tuple(e[1] for e in name_finder.ENTITIES))
+                except Exception:  # noqa: BLE001 - fall back cleanly to retry loop
+                    served_now = None
+
+                def _filter_optional(entities: Sequence[tuple]) -> tuple[tuple, ...]:
+                    if served_now is None or not optional_views:
+                        return tuple(entities)
+                    return tuple(
+                        e for e in entities
+                        if e[1] not in optional_views or e[1] in served_now
+                    )
+
+                entities_used = _filter_optional(name_finder.ENTITIES)
+                for _ in range(3):
+                    try:
+                        found = _run_names(entities_used)
+                        break
+                    except Exception as exc:
+                        msg = f"{exc} {getattr(exc, 'message', '')}"
+                        missing_opt = [v for v in optional_views if v in msg]
+                        if missing_opt and any(e[1] in missing_opt for e in entities_used):
+                            entities_used = tuple(
+                                e for e in entities_used if e[1] not in missing_opt
+                            )
+                            continue
+                        if _is_missing_portal_po_error(exc) and any(
+                            "portal_po_number" in e[2] for e in entities_used
+                        ):
+                            entities_used = tuple(
+                                (k, v, tuple(c for c in labels if c != "portal_po_number"), st, bl, ac)
+                                if v == "purchase_orders" else (k, v, labels, st, bl, ac)
+                                for k, v, labels, st, bl, ac in entities_used
+                            )
+                            continue
                         raise
-                    entities_used = name_finder.ENTITIES_LEGACY
-                    found = _run_names(entities_used)
             except name_finder.NamesInputError as exc:
                 raise ToolError("invalid_request", str(exc)) from None
             if "scope" in found:   # one statement per kind joined: the generic line would read as one filter
@@ -661,8 +696,11 @@ class SqlTool:
             out["measure"] = entry
             if entry.get("default_filters"):
                 out["default_filters"] = entry["default_filters"]
-            from operating.measure_exclusions import excluded
+            from operating.measure_exclusions import excluded, exclusion_note
             out["excluded"] = excluded(self, args, actor, conn, scope, guarded, moment)
+            excl_note = exclusion_note(out["excluded"], grouped=bool(args.get("by")))
+            if excl_note:
+                out["note"] = f"{out['note']}; {excl_note}" if out.get("note") else excl_note
             fitted = fit_sql_rows(out, _fits_response)
             if fitted is not None:
                 out = fitted
@@ -875,7 +913,7 @@ class SqlTool:
         k = (2 * limit + 1 if files else limit + 1) + skip
         own = limit + 1 + skip   # mail and Teams rows: never refused (``search_sql``)
 
-        def search_rows(pg: Any, q: Any, cur: Any) -> Any:
+        def search_rows(pg: Any, q: Any, cur: Any, *, header_only: bool = False) -> Any:
             # the catalog facts and the planner's estimates in few round trips (``served``,
             # ``reads_plan``: the same statements, sent together)
             served, side, tm = cs.served(pg, guarded, words=q is not None)
@@ -886,6 +924,74 @@ class SqlTool:
             direct, walk = cs.reads_plan(pg, q, views, side, biz=biz,
                                          whole=rls.dates_views(pg, biz),
                                          words_rows=rls.words_rows(pg, biz))
+            params = {
+                "q": q, "party": who.value if who else None, "since": since, "until": until,
+                "c_at": cur[1] if cur else None, "c_h": cur[2] if cur else None,
+                "k": k, "k_own": own, "walk": walk,
+                **{n: v for one in side.values() for n, v in one.items()}}
+            # Two-phase SharePoint optimization (Wave 30D): run fast GIN filename/path
+            # Tier-1 pass (<20ms) FIRST before heavy 28M-chunk body FTS so document
+            # filename/title queries never get killed by a slow Tier-0 body scan.
+            # Door-v2, ai_ok, excluded-people, and item_gate predicates stay 100% identical.
+            sp_two_phase = (
+                views == ["sharepoint_files"] and q is not None and not header_only
+                and (cur is None or cur[0] == 1)
+            )
+            if sp_two_phase:
+                h_sql = cs.search_sql(views, guarded=guarded, biz=biz, query=True,
+                                      party_kind=who.kind if who else None,
+                                      since=since is not None, until=until is not None,
+                                      cursor=cur is not None and cur[2] is not None,
+                                      cursor_tier=cur[0] if cur and cur[0] is not None else 0,
+                                      side=frozenset(side), direct=direct,
+                                      floor_from=rls.dates_views(pg, biz),
+                                      teams_members=tm, header_only=True)
+                h_rows = pg.execute(h_sql, params).fetchall() if h_sql else []
+                if len(h_rows) >= k:
+                    return views, who, h_rows
+                b_sql = cs.search_sql(views, guarded=guarded, biz=biz, query=True,
+                                      party_kind=who.kind if who else None,
+                                      since=since is not None, until=until is not None,
+                                      cursor=False, cursor_tier=0,
+                                      side=frozenset(side), direct=direct,
+                                      floor_from=rls.dates_views(pg, biz),
+                                      teams_members=tm, body_only=True)
+                if not b_sql:
+                    return views, who, h_rows
+                b_rows: list[Any] = []
+                outer_timeout_ms = _comms_pg_timeout_ms("graph_mail" in wanted)
+                restore_sql = (
+                    f"SET LOCAL statement_timeout = '{outer_timeout_ms}ms'"
+                    if outer_timeout_ms > 0
+                    else "RESET statement_timeout"
+                )
+                try:
+                    if hasattr(pg, "transaction"):
+                        with pg.transaction():
+                            pg.execute("SET LOCAL statement_timeout = '3500ms'")
+                            b_rows = pg.execute(b_sql, params).fetchall()
+                    else:
+                        pg.execute("SET LOCAL statement_timeout = '3500ms'")
+                        b_rows = pg.execute(b_sql, params).fetchall()
+                except Exception as exc:  # noqa: BLE001 - keep fast filename hits on body timeout
+                    if type(exc).__name__ not in ("QueryCanceled", "OperationalError") and not (
+                        isinstance(exc, ToolError) and exc.code == "timeout"
+                    ):
+                        raise
+                    b_rows = []
+                finally:
+                    # Restore outer statement_timeout symmetrically on both Pass-2 success
+                    # and savepoint rollback so subsequent reads in the transaction match.
+                    pg.execute(restore_sql)
+                seen_h = {r[1] for r in h_rows}
+                merged = list(h_rows)
+                for r in b_rows:
+                    if r[1] not in seen_h:
+                        seen_h.add(r[1])
+                        merged.append(r)
+                        if len(merged) >= k:
+                            break
+                return views, who, merged
             sql = cs.search_sql(views, guarded=guarded, biz=biz, query=q is not None,
                                 party_kind=who.kind if who else None, since=since is not None,
                                 until=until is not None,
@@ -893,14 +999,10 @@ class SqlTool:
                                 cursor_tier=cur[0] if cur and cur[0] is not None else 0,
                                 side=frozenset(side), direct=direct,
                                 floor_from=rls.dates_views(pg, biz),
-                                teams_members=tm)
+                                teams_members=tm, header_only=header_only)
             if not sql:
                 return views, who, []
-            return views, who, pg.execute(sql, {
-                "q": q, "party": who.value if who else None, "since": since, "until": until,
-                "c_at": cur[1] if cur else None, "c_h": cur[2] if cur else None,
-                "k": k, "k_own": own, "walk": walk,
-                **{n: v for one in side.values() for n, v in one.items()}}).fetchall()
+            return views, who, pg.execute(sql, params).fetchall()
 
         read_at: dict[str, Any] = {}
 
@@ -948,11 +1050,14 @@ class SqlTool:
             # through the same views (``search_rows``); none when the stems are the words.
             # Launched lazily ONLY when comms.words returns < WIDEN_BELOW rows so >90% of
             # queries never burn a pooled connection or standby CPU on prefix-stem GIN scans.
-            pg.execute("SET LOCAL statement_timeout = '2000ms'")
+            sp_only = wanted == {"sharepoint"}
+            pg.execute("SET LOCAL statement_timeout = '1000ms'" if sp_only
+                       else "SET LOCAL statement_timeout = '2000ms'")
             (stems,) = pg.execute("SELECT plainto_tsquery('english'::regconfig, %s)"
                                   "::text", (args["query"],)).fetchone()
             sq = cs.stem_tsquery(stems)
-            return (None, None, []) if not sq or sq == q else search_rows(pg, sq, None)
+            return (None, None, []) if not sq or sq == q else search_rows(
+                pg, sq, None, header_only=sp_only)
         try:
             with phase("comms.words"):
                 views, who, rows = self._comms_scoped(conn, settings, work, actor)
@@ -995,10 +1100,15 @@ class SqlTool:
             # page, the rows close in meaning; all through the same views
             # (``_comms_widened``)
             with phase("comms.widened"):
-                extra, how = self._comms_widened(
-                    conn, settings, guarded, actor, views, args["query"], words, who,
-                    since, until, room, {r[1] for r in rows}, ranking, few, meaning,
-                    rest=meaning_rest)
+                try:
+                    extra, how = self._comms_widened(
+                        conn, settings, guarded, actor, views, args["query"], words, who,
+                        since, until, room, {r[1] for r in rows}, ranking, few, meaning,
+                        rest=meaning_rest)
+                except ToolError as exc:
+                    if exc.code != "timeout" or list(views) != ["sharepoint_files"]:
+                        raise
+                    extra, how = [], None
             if "pos" in meaning_rest:
                 # rows close in meaning past the ones shown: their own stream, by cursor
                 meaning_next = cs.meaning_cursor(few, meaning_rest["pos"],
@@ -1495,9 +1605,12 @@ class SqlTool:
             return [], None
         n = len(set(w.casefold() for w in words))
 
+        sp_only = list(views) == ["sharepoint_files"]
+
         def search(pg: Any, qq: str, k: int) -> list[Any]:
             """The word search's rows for the tsquery ``qq`` through the guarded views."""
-            pg.execute("SET LOCAL statement_timeout = '5000ms'")
+            pg.execute("SET LOCAL statement_timeout = '1500ms'" if sp_only
+                       else "SET LOCAL statement_timeout = '5000ms'")
             _, side, tm = cs.served(pg, guarded)
             tm = "teams_messages" in views and tm
             direct, walk = cs.reads_plan(pg, qq, views, side, biz=bv.SCHEMA,
@@ -1507,7 +1620,8 @@ class SqlTool:
                                 party_kind=who.kind if who else None,
                                 since=since is not None, until=until is not None,
                                 cursor=False, side=frozenset(side), direct=direct,
-                                teams_members=tm, floor_from=rls.dates_views(pg, bv.SCHEMA))
+                                teams_members=tm, floor_from=rls.dates_views(pg, bv.SCHEMA),
+                                header_only=sp_only)
             return pg.execute(sql, {
                 "q": qq, "party": who.value if who else None, "since": since,
                 "until": until, "c_at": None, "c_h": None, "k": k, "k_own": k,
@@ -1525,7 +1639,7 @@ class SqlTool:
                 # match of the window is among the k newest of its own read, as it is of this
                 # one). A row holding every word by its STEM is a row of the stream: page 1
                 # may show it too (said, KNOWN-GAPS A18), it is never skipped.
-                listed = {r[1] for r in search(pg, cs.tsquery(query), k)}
+                listed = set(seen) if sp_only else {r[1] for r in search(pg, cs.tsquery(query), k)}
             near: list[Any] = []
             if ids and read_ahead is not None:
                 # read ahead for every ranked object; kept: the ones the gate passed
@@ -2656,11 +2770,12 @@ class SqlTool:
         # closed)
         extra = self._comms_settings(scope, actor) \
             if derived or any(bv.VIEWS[v].fill for v in base_views) else None
-        if extra is not None and ("sharepoint_files" in base_views
-                                  or "teams_message_files" in derived) \
-                and self._files_reader(actor):
+        sp_touched = "sharepoint_files" in base_views or "teams_message_files" in derived
+        sp_full = self._files_reader(actor) if sp_touched else False
+        if extra is not None and sp_touched and sp_full:
             from operating.pg import business_comms as bc
             extra = {**extra, bc.FILES_SETTING: bc.FILES_FULL}   # a full reader: the door alone
+        sp_sql_gated = bool(sp_touched and not sp_full)
         # Every referenced view (curated, comms, generic, comms-derived, and snapshots) is
         # recorded in ``views`` so answer cache watermarks, scope lines, and column meanings
         # cover all of them accurately.
@@ -2719,7 +2834,7 @@ class SqlTool:
                     if door.decided["withheld"].get(v)}
         return {"cols": cols, "rows": rows, "stopped": stopped, "built": built,
                 "profile": profile, "sources": sources, "read_at": read_at, "views": views,
-                "withheld": withheld}
+                "withheld": withheld, "sp_sql_gated": sp_sql_gated}
 
     def _query(self, conn: Any, scope: Any, sql: str, actor: Any) -> dict[str, Any]:
         started = time.monotonic()
@@ -2779,6 +2894,10 @@ class SqlTool:
             out["meanings"] = told
         if MEETINGS_COVERAGE_VIEWS.intersection(views):
             out["coverage_note"] = MEETINGS_COVERAGE_NOTE
+        if got.get("sp_sql_gated") and (
+            found == 0 or (len(rows) == 1 and rows[0] and all(v in (0, None, "0") for v in rows[0]))
+        ):
+            out["note"] = SHAREPOINT_SQL_GATED_NOTE
         if sources:
             out["sources"] = len(sources)
         if truncated:

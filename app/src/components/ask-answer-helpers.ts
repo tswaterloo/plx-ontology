@@ -1,7 +1,79 @@
-import { isHiddenColumn } from "@/components/answer-format";
+import { isHiddenColumn, isIdColumn } from "@/components/answer-format";
 import { formatDate, plural } from "@/lib/format";
 import { splitTables } from "@/lib/markdown";
+import { extractRecordKeysFromText } from "@/lib/record-match";
 import type { Answer } from "@/lib/types";
+
+const INTERNAL_ERP_SYSTEMS = new Set(["BC", "Portal", "Sage", "FileMaker", "MC"]);
+const TYPE_TO_PREFIX: Record<string, string> = {
+  PurchaseOrder: "po",
+  SalesOrder: "so",
+  AssemblyOrder: "ao",
+  ManufacturingOrder: "mo",
+  Batch: "bc",
+  SalesInvoice: "inv",
+  SupplierInvoice: "inv",
+  Quote: "qt",
+};
+
+/**
+ * Collect normalized record codes strictly from resolved internal ERP records cited by an Answer
+ * (subjects, internal ERP evidence/fact sources, and ERP SQL table ID columns). External POs or
+ * references mentioned only in emails/spreadsheets are excluded so prose never auto-links dead refs.
+ */
+export function knownAnswerRecords(
+  answer: Answer | undefined,
+  priorEvidence?: NonNullable<Answer["evidence"]>,
+  priorRecords?: ReadonlySet<string>,
+): ReadonlySet<string> | undefined {
+  if (!answer) return undefined;
+  const out = new Set<string>(priorRecords ?? []);
+  const addText = (text: string | null | undefined, defaultPrefix?: string) => {
+    for (const k of extractRecordKeysFromText(text, defaultPrefix)) out.add(k);
+  };
+  for (const s of answer.subjects ?? []) {
+    const pfx = TYPE_TO_PREFIX[s.type];
+    addText(s.label, pfx);
+    addText(s.object_id, pfx);
+  }
+  for (const ev of [...(answer.evidence ?? []), ...(priorEvidence ?? [])]) {
+    if (!INTERNAL_ERP_SYSTEMS.has(ev.system)) continue;
+    addText(ev.title);
+    addText(ev.handle);
+  }
+  for (const f of answer.facts ?? []) {
+    for (const src of f.sources ?? []) {
+      if (!INTERNAL_ERP_SYSTEMS.has(src.system)) continue;
+      addText(src.label);
+      addText(src.handle);
+    }
+  }
+  for (const c of answer.cited ?? []) {
+    if (c.about === "mail, Teams and documents" && !c.query) continue;
+    const cols = c.columns ?? [];
+    for (let j = 0; j < cols.length; j++) {
+      const col = cols[j];
+      if (!isIdColumn(col)) continue;
+      const low = col.toLowerCase().replace(/_/g, " ");
+      const pfx = /\bpo\b|purchase/.test(low)
+        ? "po"
+        : /\bso\b|sales/.test(low)
+          ? "so"
+          : /\bao\b|assembly/.test(low)
+            ? "ao"
+            : /\bbatch\b|\blot\b/.test(low)
+              ? "bc"
+              : /\binvoice\b|\binv\b/.test(low)
+                ? "inv"
+                : undefined;
+      for (const row of c.rows ?? []) {
+        const val = row[j];
+        if (val != null && String(val).trim()) addText(String(val), pfx);
+      }
+    }
+  }
+  return out;
+}
 
 export type AskChart = NonNullable<Answer["charts"]>[number];
 export type ChartSpec = NonNullable<AskChart["spec"]>;

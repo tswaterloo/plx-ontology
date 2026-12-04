@@ -371,9 +371,9 @@ class MailCalendarApplyTests(unittest.TestCase):
                 # Exact comms view fingerprints: only meetings changed vs origin/main
                 self.assertEqual(bvc.fingerprint(bv.VIEWS["meetings"]), "v1:832642c23e15e38416345a2961744")
                 self.assertEqual(bvc.fingerprint(bv.VIEWS["emails"]), "v1:0377181db363657b46ceacffc0b3e")
-                self.assertEqual(bvc.fingerprint(bv.VIEWS["attachments"]), "v1:9bb5c0d9960f57727645861bb3a33")
-                self.assertEqual(bvc.fingerprint(bv.VIEWS["teams_messages"]), "v1:2da3dc4812eb69735d99da7461a19")
-                self.assertEqual(bvc.fingerprint(bv.VIEWS["sharepoint_files"]), "v1:7f1fe803ab93593946502ff70b3b9")
+                self.assertEqual(bvc.fingerprint(bv.VIEWS["attachments"]), "v1:f90e714104cff1349974311017864")
+                self.assertEqual(bvc.fingerprint(bv.VIEWS["teams_messages"]), "v1:4ec2ecc2fea2d6ac01553c3ad5561")
+                self.assertEqual(bvc.fingerprint(bv.VIEWS["sharepoint_files"]), "v1:18a697266bb7d64bc596b6c1484da")
                 self.assertEqual(bvc.fingerprint(bv.VIEWS["meeting_transcripts"]), "v1:d51aabf2d8f791a3231cfe6181708")
         finally:
             scratch_db.drop_db(name)

@@ -16,7 +16,7 @@ export type Mod = { key: string; type: ModType; size: Size; sections?: Section[]
 /** Columns each width preset spans on the 12-column grid; a dragged width overrides it. */
 export const SPAN: Record<Size, number> = { s: 4, m: 6, l: 8, xl: 12 };
 export type Preset = "exec" | "purchasing" | "quality" | "sales" | "production" | "finance";
-export type Layout = { v: 2; preset: Preset; mods: Mod[]; density: "comfortable" | "compact"; holdsDecluttered?: boolean; customersDecluttered?: boolean; execCustomersDecluttered?: boolean; pricingSplit?: boolean; asksOnly?: boolean; pricingBack?: boolean; waitingBack?: boolean; quietBuyerCleaned?: boolean };
+export type Layout = { v: 2; preset: Preset; mods: Mod[]; density: "comfortable" | "compact"; holdsDecluttered?: boolean; customersDecluttered?: boolean; execCustomersDecluttered?: boolean; pricingSplit?: boolean; asksOnly?: boolean; pricingBack?: boolean; waitingBack?: boolean; quietBuyerCleaned?: boolean; execGridBalanced?: boolean; execListsPaired?: boolean };
 
 // 12-01 walk: "Decisions" held 72 pricing alerts under 5 people asks; pricing alerts are their own section
 export const SECTIONS: Section[] = ["decisions", "holds", "customers", "waiting"];
@@ -84,12 +84,13 @@ export function presetLayout(p: Preset): Layout {
     { key: "today", type: "today", size: "s" },
     ...(p === "purchasing" || p === "exec" || p === "production" ? [{ key: "late", type: "late", size: "s" } as Mod] : []),
     { key: "assist", type: "assist", size: "s" },
+    ...(p === "exec" ? [{ key: "pulse", type: "pulse", size: "s", metrics: pulse.slice(3) } as Mod] : []),
     ...(list ? [{ key: "list", type: "insight", size: p === "exec" ? "m" : "l", insight: list } as Mod] : []),
-    // owner 12-02: the company-wide Home shows who waits on us beside what is overdue
+    // owner 12-02: the company-wide Home shows who waits on us beside what is overdue (6 + 6 = 12 cols, zero blank chasm)
     ...(p === "exec" ? [{ key: "list-waiting", type: "insight", size: "m", insight: "customers_waiting" } as Mod] : []),
-    { key: "pulse", type: "pulse", size: "s", metrics: pulse.slice(3) },
+    ...(p !== "exec" ? [{ key: "pulse", type: "pulse", size: "s", metrics: pulse.slice(3) } as Mod] : []),
   ];
-  return { v: 2, preset: p, mods, density: "comfortable", holdsDecluttered: true, customersDecluttered: true, execCustomersDecluttered: true, pricingSplit: true, asksOnly: true, pricingBack: true, waitingBack: true, quietBuyerCleaned: true };
+  return { v: 2, preset: p, mods, density: "comfortable", holdsDecluttered: true, customersDecluttered: true, execCustomersDecluttered: true, pricingSplit: true, asksOnly: true, pricingBack: true, waitingBack: true, quietBuyerCleaned: true, execGridBalanced: true, execListsPaired: true };
 }
 
 /** Whether a measure tile id represents a multi-row breakdown table rather than a single scalar
@@ -369,7 +370,41 @@ export function clean(raw: unknown, fallback: Layout): Layout {
         : m))
       .filter((m): m is Mod => m !== null);
   }
-  return { v: 2, preset, mods: migratedMods, density: o.density === "compact" ? "compact" : "comfortable", holdsDecluttered: true, customersDecluttered: true, execCustomersDecluttered: true, pricingSplit: true, asksOnly: true, pricingBack: true, waitingBack: true, quietBuyerCleaned: true };
+  // Balance the 12-column exec desk so late + assist + pulse fill one 4+4+4 row and
+  // receivables_to_chase + customers_waiting sit cleanly 6+6 across the full width (no right chasm).
+  if (o.execGridBalanced !== true && preset === "exec") {
+    const pulseIdx = migratedMods.findIndex((m) => m.type === "pulse" && m.size === "s");
+    const firstListIdx = migratedMods.findIndex(
+      (m) => m.type === "insight" && (m.insight === "receivables_to_chase" || m.insight === "customers_waiting"),
+    );
+    if (pulseIdx > firstListIdx && firstListIdx >= 0) {
+      const pulseMod = migratedMods[pulseIdx];
+      const without = migratedMods.filter((_, idx) => idx !== pulseIdx);
+      const insertAt = without.findIndex(
+        (m) => m.type === "insight" && (m.insight === "receivables_to_chase" || m.insight === "customers_waiting"),
+      );
+      if (insertAt >= 0) {
+        migratedMods = [...without.slice(0, insertAt), pulseMod, ...without.slice(insertAt)];
+      }
+    }
+  }
+  // Ensure paired exec bottom lists (Overdue receivables + Customers waiting) both sit at 6 cols (m)
+  // when neither was manually dragged to a custom column count, so legacy size:"l" saves pair 6+6 cleanly.
+  if (o.execListsPaired !== true && preset === "exec") {
+    const hasRec = migratedMods.some((m) => m.type === "insight" && m.insight === "receivables_to_chase");
+    const hasWait = migratedMods.some((m) => m.type === "insight" && m.insight === "customers_waiting");
+    if (hasRec && hasWait) {
+      migratedMods = migratedMods.map((m) =>
+        m.type === "insight" &&
+        (m.insight === "receivables_to_chase" || m.insight === "customers_waiting") &&
+        !m.cols &&
+        m.size !== "m"
+          ? { ...m, size: "m" }
+          : m,
+      );
+    }
+  }
+  return { v: 2, preset, mods: migratedMods, density: o.density === "compact" ? "compact" : "comfortable", holdsDecluttered: true, customersDecluttered: true, execCustomersDecluttered: true, pricingSplit: true, asksOnly: true, pricingBack: true, waitingBack: true, quietBuyerCleaned: true, execGridBalanced: true, execListsPaired: true };
 }
 
 export function useHomeLayout(who: string, start: Preset, fitted?: Layout | null) {
@@ -600,4 +635,39 @@ export function orderInsightListRows<T extends readonly unknown[]>(
     }
     return 0;
   });
+}
+
+/** Days-late threshold above which a Home Late PO badge shifts from urgent red to calm neutral review styling. */
+export const LATE_PO_STALE_DAYS = 180;
+
+const STALE_PO_REASON_RE = /dates?\s+out\s+of\s+order|needs?\s+review|probably\s+closed|stale/i;
+
+export interface LatePoBadgeState {
+  tone: "stale" | "bad" | "warn";
+  label: string;
+  title?: string;
+}
+
+/** Classify a Home Late purchase orders row badge: stale/historical or >180d anomaly rows
+ *  always use calm neutral review styling rather than urgent red alarm badges. */
+export function latePoBadgeState(p: {
+  stale?: boolean | null;
+  days_late?: number | null;
+  reason?: string | null;
+}): LatePoBadgeState | null {
+  if (typeof p.days_late !== "number" || !Number.isFinite(p.days_late) || p.days_late <= 0) return null;
+  const isAnomalyOrStale = Boolean(p.stale) || p.days_late > LATE_PO_STALE_DAYS || STALE_PO_REASON_RE.test(p.reason ?? "");
+  if (isAnomalyOrStale) {
+    return {
+      tone: "stale",
+      label: p.stale ? `Stale · ${p.days_late}d` : `Review · ${p.days_late}d`,
+      title: p.stale
+        ? "Flagged for review — very old due date with no recent open activity; likely already closed or needs date cleanup."
+        : "Flagged for review — due date is over 180 days old or dates look out of order; check whether the PO is already received or needs closing.",
+    };
+  }
+  return {
+    tone: p.days_late > 14 ? "bad" : "warn",
+    label: `${p.days_late} days`,
+  };
 }

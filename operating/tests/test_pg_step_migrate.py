@@ -61,8 +61,7 @@ class StepMigrationTests(unittest.TestCase):
         self.name, self.dsn = pg_testdb.create_db()
         self.addCleanup(pg_testdb.drop_db, self.name)
         with psycopg.connect(self.dsn, autocommit=True) as pg:
-            for migration in MIGRATIONS:
-                pg.execute(migration.read_text(encoding="utf-8"))
+            pg_testdb.apply_migrations(pg, MIGRATIONS)
         from ontology.tests.test_delta import DeltaEquivalenceTests
         self.fixture = DeltaEquivalenceTests(
             "test_changed_records_equal_a_full_build_and_nothing_else_is_owned")
@@ -432,8 +431,7 @@ class TextMarksStepMigrationTests(unittest.TestCase):
         self.name, self.dsn = pg_testdb.create_db()
         self.addCleanup(pg_testdb.drop_db, self.name)
         with psycopg.connect(self.dsn, autocommit=True) as pg:
-            for migration in MIGRATIONS:
-                pg.execute(migration.read_text(encoding="utf-8"))
+            pg_testdb.apply_migrations(pg, MIGRATIONS)
         from ontology.tests.test_delta import DeltaDocumentTests
         self.fixture = DeltaDocumentTests(
             "test_a_file_without_time_is_pending_and_its_record_follows_a_layer_later")

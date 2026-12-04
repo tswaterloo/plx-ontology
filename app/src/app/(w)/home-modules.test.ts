@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { clean, FILLING_MAX_RETRIES, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiDeltas, monthFigure, NEEDS_ORDER, orderInsightListRows, pickInsightListColumns, pickKpiFallbackId, presetFor, presetLayout, viewAsHomeMods } from "./home-modules";
+import { clean, FILLING_MAX_RETRIES, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiDeltas, latePoBadgeState, monthFigure, NEEDS_ORDER, orderInsightListRows, pickInsightListColumns, pickKpiFallbackId, presetFor, presetLayout, viewAsHomeMods } from "./home-modules";
 import { isPercentageMetric } from "@/components/insights/bento-layout";
 import { leftOutLines } from "@/lib/left-out";
 import { isDecision, isPricingAlert } from "../_core/data";
@@ -100,8 +100,11 @@ describe("Needs you: decisions are people's asks; pricing alerts are not (walk 1
   });
 
   it("owner 12-02: the company-wide Home lists overdue receivables and, beside them, the customers waiting on us; a layout that lost the waiting list gets it back once", () => {
-    const lists = presetLayout("exec").mods.filter((m) => m.type === "insight").map((m) => m.insight);
+    const execMods = presetLayout("exec").mods;
+    const lists = execMods.filter((m) => m.type === "insight").map((m) => m.insight);
     expect(lists).toEqual(["receivables_to_chase", "customers_waiting"]);
+    // Pulse precedes the two 6-col list cards so late+assist+pulse (4+4+4) and list+list-waiting (6+6) fill 12 cols with no right chasm
+    expect(execMods.findIndex((m) => m.type === "pulse")).toBeLessThan(execMods.findIndex((m) => m.insight === "receivables_to_chase"));
     const saved = { v: 2, preset: "exec", density: "comfortable", pricingSplit: true, asksOnly: true, pricingBack: true, mods: [{ key: "list", type: "insight", size: "l", insight: "receivables_to_chase" }] };
     const once = clean(saved, presetLayout("exec"));
     expect(once.mods.map((m) => m.insight)).toEqual(["receivables_to_chase", "customers_waiting"]);
@@ -429,5 +432,44 @@ describe("Home KPI layout safety and percent formatting (P1-1, P2-3)", () => {
     const wCss = readFileSync(join(process.cwd(), "src/app/(w)/w.css"), "utf8");
     expect(wCss).toMatch(/header\.ask-bar\[data-toolbar\][\s\S]*margin:\s*12px 14px 0 60px !important/);
     expect(wCss).toMatch(/\.assist-head \.queues\s*\{[^}]*flex-wrap:\s*wrap/);
+  });
+
+  it("renders calm neutral review pills for stale or >180d anomaly POs like PO 4837 and pairs exec bottom lists 6+6", () => {
+    // PO 4837: 257 days late, not marked stale by backend -> calm neutral Review badge, never red
+    const po4837 = latePoBadgeState({ days_late: 257, stale: false, reason: "Expected 2026-03-22" });
+    expect(po4837).toMatchObject({ tone: "stale", label: "Review · 257d" });
+    expect(po4837?.title).toMatch(/180 days/i);
+
+    // Backend-stale PO -> calm neutral Stale badge
+    const stalePo = latePoBadgeState({ days_late: 310, stale: true, reason: "No activity" });
+    expect(stalePo).toMatchObject({ tone: "stale", label: "Stale · 310d" });
+    expect(stalePo?.title).toMatch(/flagged for review/i);
+
+    // Active late POs retain urgent / warn tones
+    expect(latePoBadgeState({ days_late: 21, stale: false, reason: "Late" })).toEqual({ tone: "bad", label: "21 days" });
+    expect(latePoBadgeState({ days_late: 7, stale: false, reason: "Late" })).toEqual({ tone: "warn", label: "7 days" });
+    expect(latePoBadgeState({ days_late: null, stale: false })).toBeNull();
+    expect(latePoBadgeState({ days_late: 0, stale: false })).toBeNull();
+    expect(latePoBadgeState({ days_late: -3, stale: false })).toBeNull();
+    expect(latePoBadgeState({ days_late: Number.NaN, stale: false })).toBeNull();
+
+    // Legacy saved exec layout with size:"l" on receivables_to_chase normalizes to paired 6+6 ("m")
+    const legacyExec = {
+      v: 2,
+      preset: "exec",
+      density: "comfortable",
+      asksOnly: true,
+      waitingBack: true,
+      execGridBalanced: true,
+      mods: [
+        { key: "list", type: "insight", size: "l", insight: "receivables_to_chase" },
+        { key: "list-waiting", type: "insight", size: "m", insight: "customers_waiting" },
+      ],
+    };
+    const migrated = clean(legacyExec, presetLayout("exec"));
+    expect(migrated.mods.map((m) => [m.insight, m.size])).toEqual([
+      ["receivables_to_chase", "m"],
+      ["customers_waiting", "m"],
+    ]);
   });
 });

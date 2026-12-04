@@ -164,32 +164,53 @@ class DocumentEditMixin:
         record = json.loads(row.get("record") or "{}")
         return str(record.get("name") or str(row.get("path") or "").rsplit("/", 1)[-1])
 
-    def _pw_doc_bytes(self, reader: Reader, citation: str) -> Optional[tuple[str, bytes, str]]:
+    def _pw_doc_bytes(
+        self,
+        reader: Reader,
+        citation: str,
+        *,
+        allow_current_fallback: bool = False,
+    ) -> Optional[tuple[str, bytes, str]]:
         if self.prepared_doc_read is not None:
             return self.prepared_doc_read(reader, citation)
         from integrations import capture_sharepoint as cs
         from integrations.live_source_guard import parse_handle
-        (drive, item), version, _x = parse_handle(citation.split("#", 1)[0], "sharepoint", 2)
+        base, sep, frag = citation.partition("#")
+        (drive, item), version, _x = parse_handle(base, "sharepoint", 2)
         folder = self._sp_store_dir()
-        if not folder or not self._host_opens(reader, citation):  # type: ignore[attr-defined]
+        if not folder:
+            return None
+        canon = cs.version_handle(drive, item, version)
+        canon_cite = f"{canon}#{frag}" if sep else canon
+        exact_opened = bool(self._host_opens(reader, citation))  # type: ignore[attr-defined]
+        if not exact_opened and canon_cite != citation:
+            exact_opened = bool(self._host_opens(reader, canon_cite))  # type: ignore[attr-defined]
+        frag_l = frag.lower()
+        has_pin = ("sha256=" in frag_l or "member=" in frag_l)
+        can_fallback_cur = allow_current_fallback and not has_pin
+        if not exact_opened and not can_fallback_cur:
             return None
         store = cs.SharePointCaptureStore.open_read_only(folder)
         try:
             cur = store.current(drive, item)
-            if cur is not None and cur.get("etag") == version:
-                row: Optional[dict[str, Any]] = cur
-            else:
-                raw_row = store._latest(cs.version_handle(drive, item, version))
-                row = dict(raw_row) if raw_row is not None else None
-            if row is not None and row.get("removed_reason") is not None:
-                row = None
-            data = self._read_sp_blob(store, row.get("content_sha256")) if row is not None else None
-            if data is not None and row is not None:
-                return self._sp_row_name(row), data, str(row.get("etag") or version)
-            # If the exact cited version's original was pruned after a newer version was
-            # captured, allow reading the current non-removed version ONLY when the reader's
-            # own host explicitly opens that current handle too (same ACL + exclusion gates).
-            if (cur is not None and cur.get("removed_reason") is None
+            if exact_opened:
+                if cur is not None and cur.get("etag") == version:
+                    row: Optional[dict[str, Any]] = cur
+                else:
+                    raw_row = store._latest(canon)
+                    row = dict(raw_row) if raw_row is not None else None
+                if row is not None and row.get("removed_reason") is not None:
+                    row = None
+                data = self._read_sp_blob(store, row.get("content_sha256")) if row is not None else None
+                if data is not None and row is not None:
+                    return self._sp_row_name(row), data, str(row.get("etag") or version)
+            # If the exact cited version's original was pruned or superseded by a newer
+            # captured version (e.g. sharepoint_files holds an earlier etag), allow reading
+            # the current non-removed version ONLY when explicitly opted in by read-only
+            # callers (allow_current_fallback=True, never write/edit callers or pinned
+            # #sha256=/#member= citations) AND the reader's own host explicitly opens that
+            # current handle too (same ACL + exclusion + file-class gates).
+            if (can_fallback_cur and cur is not None and cur.get("removed_reason") is None
                     and cur.get("etag") != version and cur.get("l1_handle")
                     and self._host_opens(reader, str(cur["l1_handle"]))):  # type: ignore[attr-defined]
                 cur_data = self._read_sp_blob(store, cur.get("content_sha256"))
@@ -201,7 +222,13 @@ class DocumentEditMixin:
             if close is not None:
                 close()
 
-    def _pw_doc_text(self, reader: Reader, citation: str) -> Optional[tuple[str, str, str]]:
+    def _pw_doc_text(
+        self,
+        reader: Reader,
+        citation: str,
+        *,
+        allow_current_fallback: bool = False,
+    ) -> Optional[tuple[str, str, str]]:
         """(name, captured text, version) of a SharePoint file the reader's host opens when its
         ORIGINAL bytes are not held (dropped for disk: 29,473 of 70,954 PDFs on 11-21) but the
         text the capture extracted from it is; None: no such text, or not opened for this
@@ -210,27 +237,46 @@ class DocumentEditMixin:
             return self.prepared_doc_text(reader, citation)
         from integrations import capture_sharepoint as cs
         from integrations.live_source_guard import parse_handle
-        (drive, item), version, _x = parse_handle(citation.split("#", 1)[0], "sharepoint", 2)
+        base, sep, frag = citation.partition("#")
+        (drive, item), version, _x = parse_handle(base, "sharepoint", 2)
         folder = self._sp_store_dir()
-        if not folder or not self._host_opens(reader, citation):  # type: ignore[attr-defined]
+        if not folder:
+            return None
+        canon = cs.version_handle(drive, item, version)
+        canon_cite = f"{canon}#{frag}" if sep else canon
+        exact_opened = bool(self._host_opens(reader, citation))  # type: ignore[attr-defined]
+        if not exact_opened and canon_cite != citation:
+            exact_opened = bool(self._host_opens(reader, canon_cite))  # type: ignore[attr-defined]
+        frag_l = frag.lower()
+        has_pin = ("sha256=" in frag_l or "member=" in frag_l)
+        can_fallback_cur = allow_current_fallback and not has_pin
+        if not exact_opened and not can_fallback_cur:
             return None
         store = cs.SharePointCaptureStore.open_read_only(folder)
         try:
             cur = store.current(drive, item)
-            if cur is not None and cur.get("etag") == version:
-                row: Optional[dict[str, Any]] = cur
-            else:
-                raw_row = store._latest(cs.version_handle(drive, item, version))
-                row = dict(raw_row) if raw_row is not None else None
-            if row is not None and row.get("removed_reason") is not None:
-                row = None
             candidates = []
-            if row is not None:
-                candidates.append(row)
-            if (cur is not None and cur.get("removed_reason") is None
+            opened_handle = canon_cite if exact_opened else ""
+            served_version = version
+            if exact_opened:
+                if cur is not None and cur.get("etag") == version:
+                    row: Optional[dict[str, Any]] = cur
+                else:
+                    raw_row = store._latest(canon)
+                    row = dict(raw_row) if raw_row is not None else None
+                if row is not None and row.get("removed_reason") is not None:
+                    row = None
+                if row is not None:
+                    candidates.append(row)
+            if (can_fallback_cur and cur is not None and cur.get("removed_reason") is None
                     and cur.get("etag") != version and cur.get("l1_handle")
                     and self._host_opens(reader, str(cur["l1_handle"]))):  # type: ignore[attr-defined]
                 candidates.append(cur)
+                if not opened_handle:
+                    opened_handle = str(cur["l1_handle"])
+                    served_version = str(cur.get("etag") or version)
+            if not exact_opened and not candidates:
+                return None
             for cand in candidates:
                 if not cand.get("text_sha256") \
                         or not str(cand.get("text_status") or "").startswith("extracted"):
@@ -245,7 +291,7 @@ class DocumentEditMixin:
             # paginated ACL-cleared text from the reader's own host (agent_ask.read_source).
             agent_ask = getattr(self, "agent_ask", None)
             read_source = getattr(agent_ask, "read_source", None)
-            if callable(read_source) and agent_ask.serves(reader.session):
+            if callable(read_source) and agent_ask.serves(reader.session) and opened_handle:
                 from contextlib import nullcontext
                 orig_ctx = getattr(self, "_original_reads", None)
                 chunks: list[str] = []
@@ -256,7 +302,7 @@ class DocumentEditMixin:
                 with (orig_ctx(reader) if callable(orig_ctx) else nullcontext()):
                     for _ in range(32):
                         try:
-                            got = read_source(reader.session, citation, offset)
+                            got = read_source(reader.session, opened_handle, offset)
                         except Exception:  # noqa: BLE001
                             break
                         if not isinstance(got, Mapping):
@@ -276,7 +322,7 @@ class DocumentEditMixin:
                         offset = nxt
                 full_text = "".join(chunks)
                 if full_text.strip():
-                    return fallback_name or item, full_text, version
+                    return fallback_name or item, full_text, served_version
             return None
         finally:
             close = getattr(store, "close", None)

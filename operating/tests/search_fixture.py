@@ -83,14 +83,25 @@ def _run(*args: str) -> None:
     subprocess.run(args, check=True, capture_output=True)
 
 
-def schema_sql() -> str:
+def _migration_sql_parts() -> list[str]:
+    from operating import pg_migrate
     migrations = sorted((ROOT / "operating" / "pg" / "migrations").glob("[0-9]*.sql"))
     if migrations:
-        text = "\n".join(m.read_text(encoding="utf-8") for m in migrations)
-        text = text.replace("{{embed_model}}", "'" + MODEL + "'")
-    else:
-        text = SCHEMA
-    return text.replace("{{embed_dim}}", str(DIM)) + "\n" + EXTRA
+        parts = []
+        for m in migrations:
+            body = m.read_text(encoding="utf-8")
+            if pg_migrate._AUTOCOMMIT_RE.search(body) or pg_migrate._REQUIRE_REL_RE.search(body):
+                continue
+            body = body.replace("{{embed_model}}", "'" + MODEL + "'")
+            body = body.replace("{{embed_dim}}", str(DIM))
+            parts.append(body)
+        parts.append(EXTRA)
+        return parts
+    return [SCHEMA.replace("{{embed_dim}}", str(DIM)) + "\n" + EXTRA]
+
+
+def schema_sql() -> str:
+    return "\n".join(_migration_sql_parts())
 
 
 class FixtureDb:
@@ -107,8 +118,18 @@ class FixtureDb:
         assert self.name != "plx"
         _run("createdb", self.name)
         import psycopg
+        import random
+        import time
         with psycopg.connect(self.dsn, autocommit=True) as conn:
-            conn.execute(schema_sql())
+            for part in _migration_sql_parts():
+                for attempt in range(8):
+                    try:
+                        conn.execute(part)
+                        break
+                    except psycopg.errors.DeadlockDetected:
+                        if attempt == 7:
+                            raise
+                        time.sleep(0.05 * (attempt + 1) + random.uniform(0, 0.05))
         return self
 
     def __exit__(self, *exc: Any) -> None:

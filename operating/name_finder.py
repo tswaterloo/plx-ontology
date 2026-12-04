@@ -27,7 +27,11 @@ ENTITIES = (
     ("product", "products", ("name", "item_code"), (), ("blocked",), ("active",)),
     ("sales order", "sales_orders", ("order_number", "customer_po", "customer"), ("status",), (), ()),
     ("purchase order", "purchase_orders", ("po_number", "portal_po_number", "supplier_po_number", "supplier"), ("status",), (), ()),
+    ("certificate of analysis", "certificates_of_analysis", ("product", "product_code", "lot", "supplier", "customer"), (), (), ()),
 )
+
+# Views that may not yet exist on pre-refresh databases (filtered out cleanly when absent).
+OPTIONAL_VIEWS = frozenset({"certificates_of_analysis"})
 
 # Pre-Wave-27C fallback when purchase_orders has not yet been rebuilt with portal_po_number.
 ENTITIES_LEGACY = tuple(

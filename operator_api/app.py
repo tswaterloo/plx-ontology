@@ -3852,9 +3852,12 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         team_saved(view.people, who, everyone=view.scope == "everyone")
         # standing by contribution and need within each role (owner 12-02), never by counts
         from .team_rank import standings
-        ranked = standings([p for p in view.people if not p.shared])
+        non_shared = [p for p in view.people if not p.shared]
+        ranked_28 = standings(non_shared, days=28)
+        ranked_7 = standings(non_shared, days=7)
         for p in view.people:
-            p.standing = ranked.get(p.key)
+            p.standing = ranked_28.get(p.key)
+            p.standing_7 = ranked_7.get(p.key)
         return view
 
     def team_saved(people: list, who: Reader, *, everyone: bool) -> None:

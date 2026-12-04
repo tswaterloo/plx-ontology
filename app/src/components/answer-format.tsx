@@ -344,12 +344,62 @@ export function RecordCell({ value, kind }: { value: string; kind: string }): Re
 
 // ---- the check's working, grouped under its query ----
 
-type Fact = { row?: number; col?: string; agg?: string; currency?: string; value: string; raw: string };
+type Fact = { row?: number; col?: string; agg?: string; currency?: string; expr?: string; value: string; raw: string };
 type Group = { sql: string; facts: Fact[] };
 
 const LINE = /^([\s\S]+?) = ([\s\S]*?), from the statement ([\s\S]+)$/;
 const ROW_FACT = /^sql:\/\/\w+#row=(\d+)\.(\w+)$/;
 const AGG_FACT = /^(count|sum|avg|min|max)\(sql:\/\/\w+(?:\.(\w+))?(?:,\s*([A-Z]{3}))?\)$/i;
+
+/**
+ * Humanize compound `sql://<hash>#row=N.col` formulas and strip trailing `| N` rounding markers
+ * so Proof never dumps raw internal SQL URIs onto the page.
+ */
+export function humanizeProofFormula(rawExpr: string): { label: string; isPureSum: boolean } {
+  const stripped = rawExpr.replace(/\s*\|\s*\d+\s*$/, "").trim();
+  // Pure "+" sum of sql://<hash>#row=N.col references on the same column -> "Sum of rows 1–4 (amount due)"
+  const addParts = stripped.split(/\s*\+\s*/);
+  if (addParts.length >= 2 && addParts.every((p) => ROW_FACT.test(p.trim()))) {
+    const parsed = addParts.map((p) => {
+      const m = ROW_FACT.exec(p.trim())!;
+      return { row: Number(m[1]) + 1, col: m[2] };
+    });
+    const firstCol = parsed[0].col.toLowerCase();
+    if (parsed.every((p) => p.col.toLowerCase() === firstCol)) {
+      const rows = [...new Set(parsed.map((p) => p.row))].sort((a, b) => a - b);
+      const contiguous = rows.length >= 2 && rows[rows.length - 1] - rows[0] === rows.length - 1;
+      const rowSpan = contiguous
+        ? `rows ${rows[0]}\u2013${rows[rows.length - 1]}`
+        : rows.length <= 6
+          ? `rows ${rows.join(", ")}`
+          : `${rows.length} rows`;
+      return {
+        label: `Sum of ${rowSpan} (${colLabel(parsed[0].col).toLowerCase()})`,
+        isPureSum: true,
+      };
+    }
+  }
+  const replaced = stripped
+    .replace(/sql:\/\/\w+#row=(\d+)\.(\w+)/g, (_m, n: string, col: string) => `Row ${Number(n) + 1} ${colLabel(col).toLowerCase()}`)
+    .replace(/sql:\/\/\w+\.(\w+)/g, (_m, col: string) => colLabel(col).toLowerCase())
+    .replace(/sql:\/\/\w+/g, "query result")
+    .replace(/\s+/g, " ")
+    .trim();
+  return { label: replaced, isPureSum: false };
+}
+
+/** Humanize a standalone fallback line in `Proof` (`other`) if it contains `sql://` references or `| N` rounding markers. */
+export function humanizeProofOtherLine(line: string): string {
+  const trimmed = line.trim();
+  if (!/sql:\/\/|\s\|\s*\d+\s*(?:=|$)/.test(trimmed)) return line;
+  const eq = /^([\s\S]+)\s+=\s+([\s\S]+)$/.exec(trimmed);
+  if (eq) {
+    const h = humanizeProofFormula(eq[1]);
+    const rhs = eq[2].replace(/\s*\|\s*\d+\s*$/, "").trim();
+    return h.isPureSum ? `${h.label}: ${rhs}` : `${h.label} = ${rhs}`;
+  }
+  return humanizeProofFormula(trimmed).label;
+}
 
 /** The check's working lines grouped by the statement they came from; lines in another shape are returned as they are. */
 export function groupWorking(lines: string[]): { groups: Group[]; other: string[] } {
@@ -365,7 +415,7 @@ export function groupWorking(lines: string[]): { groups: Group[]; other: string[
     const a = AGG_FACT.exec(expr.trim());
     if (r) g.facts.push({ row: Number(r[1]), col: r[2], value, raw: line });
     else if (a) g.facts.push({ agg: a[1].toLowerCase(), col: a[2], currency: a[3], value, raw: line });
-    else g.facts.push({ value, raw: `${expr} = ${value}` });
+    else g.facts.push({ expr: expr.trim(), value, raw: `${expr} = ${value}` });
   }
   return { groups, other };
 }
@@ -420,7 +470,27 @@ export function Proof({ lines, testId }: { lines: string[]; testId?: string }) {
                   <dd className="num"><b>{f.value}</b></dd>
                 </div>
               ))}
-              {loose.map((f, j) => <div key={`l${j}`}><dt>Figure</dt><dd>{f.raw}</dd></div>)}
+              {loose.map((f, j) => {
+                const rawExpr = f.expr ?? "";
+                if (rawExpr && (/sql:\/\//.test(rawExpr) || /\s*\|\s*\d+\s*$/.test(rawExpr))) {
+                  const h = humanizeProofFormula(rawExpr);
+                  if (h.isPureSum) {
+                    return (
+                      <div key={`l${j}`}>
+                        <dt>{h.label}</dt>
+                        <dd className="num"><b>{f.value}</b></dd>
+                      </div>
+                    );
+                  }
+                  return (
+                    <div key={`l${j}`}>
+                      <dt>Calculated</dt>
+                      <dd>{h.label} = <b className="num">{f.value}</b></dd>
+                    </div>
+                  );
+                }
+                return <div key={`l${j}`}><dt>Figure</dt><dd>{f.raw}</dd></div>;
+              })}
             </dl>
             <details className="proof-sql">
               <summary><ChevronRight aria-hidden className="size-3.5" strokeWidth={2} />SQL</summary>
@@ -431,7 +501,7 @@ export function Proof({ lines, testId }: { lines: string[]; testId?: string }) {
       })}
       {other.length > 0 && (
         <ul className="proof-other">
-          {other.map((w) => <li key={w}>{w}</li>)}
+          {other.map((w, i) => <li key={`${i}-${w}`}>{humanizeProofOtherLine(w)}</li>)}
         </ul>
       )}
     </div>

@@ -1549,7 +1549,7 @@ def page_view_ddl(s: str, page: str) -> str:
     return (
         f"CREATE OR REPLACE VIEW {page}.{PAGE_VIEW} WITH (security_barrier) AS SELECT a.rule, "
         "a.kind, a.record_table, a.handle, a.topic, a.why, a.since, a.first_seen, a.state, "
-        f"a.resolved_at FROM {s}.alerts a WHERE a.state = 'open' "
+        f"a.resolved_at, a.concerns FROM {s}.alerts a WHERE a.state = 'open' "
         "AND a.access_class IS NOT NULL "
         "AND NOT a.private AND a.mailbox IS NULL AND cardinality(a.units) = 0 "
         "AND a.objects IS NOT NULL AND a.sources IS NOT NULL AND a.source_table IS NOT NULL "
@@ -1821,42 +1821,46 @@ def run(dsn: str, names: Sequence[str] | None = None, *, schema: str | None = No
         from operating.pg import business_comms
         owners = business_comms.mailbox_addresses(business_comms.capture_db())
     with psycopg.connect(dsn, autocommit=True) as conn:
-        # one run at a time: the timer's and the one after a views refresh never overlap
-        # (the second leaves at once; the first's results are as current)
+        # one run at a time: timer and post-refresh runs never overlap
         if not conn.execute("SELECT pg_try_advisory_lock(%s)", (RUN_LOCK,)).fetchone()[0]:
             return []
         try:
-            s = ensure(conn, schema)
-        except psycopg.errors.InsufficientPrivilege as exc:
-            # 11-18: run by hand as the API's role, ensure() could not read biz_page
-            raise PermissionError(
-                f"the alerts runner makes the guarded alerts view in {_schema(schema)}'s "
-                "page schema: run it as that schema's owner (the plx-alerts unit's user), "
-                f"not as role {conn.info.user!r}: {str(exc).splitlines()[0]}") from None
-        if owners:
-            owner_table(conn, owners)
-        out = []
-        for rule in chosen:
-            if rule.comms and not owners:
-                got = {"rule": rule.name, "status": "blocked",
-                       "reason": "the mailbox owners' addresses could not be read"}
-                _record(conn, s, got, time.monotonic())
-                out.append(got)
-            else:
-                out.append(run_rule(conn, rule, s, when))
-        return out
+            try:
+                s = ensure(conn, schema)
+            except psycopg.errors.InsufficientPrivilege as exc:
+                # 11-18: run by hand as the API's role, ensure() could not read biz_page
+                raise PermissionError(
+                    f"the alerts runner makes the guarded alerts view in {_schema(schema)}'s "
+                    "page schema: run it as that schema's owner (the plx-alerts unit's user), "
+                    f"not as role {conn.info.user!r}: {str(exc).splitlines()[0]}") from None
+            if owners:
+                owner_table(conn, owners)
+            out = []
+            for rule in chosen:
+                if rule.comms and not owners:
+                    got = {"rule": rule.name, "status": "blocked",
+                           "reason": "the mailbox owners' addresses could not be read"}
+                    _record(conn, s, got, time.monotonic())
+                    out.append(got)
+                else:
+                    out.append(run_rule(conn, rule, s, when))
+            return out
+        finally:
+            if not conn.closed and not conn.broken:
+                try:
+                    conn.execute("SELECT pg_advisory_unlock(%s)", (RUN_LOCK,))
+                except psycopg.Error:
+                    pass
 
 
 # --------------------------------------------------------------------------- the named read
 def read_sql(schema: str | None = None) -> str:
-    """The one read every page uses: open (or resolved) alerts a reader may see, newest
-    condition first. Parameters (named): classes (int2[] the reader holds), units (int[]
-    the comms units the reader holds: ``comms_units`` whose audience key and marks the
-    reader holds, as the comms door computes them; none given sees no mail alert), col_classes
-    (int[] the column classes the door lets the reader read; none: no alert whose sentence
-    shows a marked cell), mailboxes (text[] the
-    reader may read), me (text[] the reader's own identities: mailbox addresses, staff
-    names), kinds (text[] or NULL for every kind), state, ai (true: an AI reader), limit."""
+    """The one read every page uses: open (or resolved) alerts a reader may see, newest first.
+    Parameters (named): classes (int2[] the reader holds), units (int[] comms units held:
+    ``comms_units`` whose audience key and marks the reader holds; none sees no mail alert),
+    col_classes (int[] column classes held; none hides marked cells), mailboxes (text[] readable),
+    me (text[] reader's identities: mailbox addresses, staff names), kinds (text[] or NULL),
+    state, ai (true: AI reader), limit."""
     s = _schema(schema)
     return (f"SELECT rule, kind, record_table, handle, topic, concerns, why, since, state, "
             f"resolved_at FROM {s}.alerts a WHERE a.state = %(state)s "

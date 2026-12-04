@@ -302,7 +302,7 @@ export function AskSidePanelContent({
       ? primarySizeLabel || artifact.subtitle
       : artifact.subtitle;
 
-  const fullHeightSpreadsheet = primaryIsSpreadsheet && primaryDoc && primaryDocFileId && !(primaryDoc.changes?.length);
+  const fullHeightSpreadsheet = Boolean(primaryIsSpreadsheet && primaryDoc && primaryDocFileId);
 
   const moreMenuNode = hasMoreMenu ? (
     <div ref={moreRef} className={cn("relative", primaryDoc && "ml-auto")}>
@@ -525,7 +525,7 @@ export function AskSidePanelContent({
       )}
 
       {/* Body fills 100% of remaining vertical height — zero dead whitespace below the grid */}
-      {fullHeightSpreadsheet ? (
+      {fullHeightSpreadsheet && primaryDoc && primaryDocFileId ? (
         <div className="flex min-h-0 flex-1 flex-col">
           <SpreadsheetPreview
             fileId={primaryDocFileId}
@@ -536,6 +536,33 @@ export function AskSidePanelContent({
             onSheetsLoaded={setSheetCount}
             onSaveToSharePoint={() => openSharePointUpload(primaryDoc)}
           />
+          {(primaryDoc.changes ?? []).length > 0 && (
+            <details
+              data-testid="side-panel-revisions"
+              className="group shrink-0 border-t border-border/70 bg-surface/40 px-4 py-2 text-[12px]"
+            >
+              <summary className="flex cursor-pointer list-none items-center gap-1.5 font-medium text-muted select-none hover:text-fg [&::-webkit-details-marker]:hidden">
+                <span>
+                  {(primaryDoc.changes ?? []).length === 1
+                    ? "1 revision"
+                    : `${(primaryDoc.changes ?? []).length} revisions`}
+                </span>
+                <span aria-hidden className="text-[11px] text-faint transition-transform group-open:rotate-90">
+                  ▸
+                </span>
+              </summary>
+              <ol className="mt-2 max-h-36 space-y-1 overflow-y-auto text-[12px]">
+                {(primaryDoc.changes ?? []).map((c, idx) => (
+                  <li key={idx}>
+                    <span className="text-muted">{c.field}: </span>
+                    {c.before && <del className="text-late">{c.before}</del>}
+                    {c.before && c.after && " "}
+                    {c.after && <ins className="text-ok no-underline">{c.after}</ins>}
+                  </li>
+                ))}
+              </ol>
+            </details>
+          )}
         </div>
       ) : (
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-4">
@@ -672,11 +699,19 @@ export function AskSidePanelContent({
                       </div>
                     )}
                     {(d.changes ?? []).length > 0 && (
-                      <div className="space-y-1.5 rounded-xl border border-border bg-bg p-3.5 text-[12.5px]">
-                        <p className="text-[11px] font-semibold uppercase tracking-[0.04em] text-faint">
-                          {(d.changes ?? []).length === 1 ? "1 revision" : `${(d.changes ?? []).length} revisions`}
-                        </p>
-                        <ol className="space-y-1">
+                      <details
+                        data-testid="side-panel-revisions"
+                        className="group rounded-xl border border-border bg-bg px-3.5 py-2 text-[12.5px]"
+                      >
+                        <summary className="flex cursor-pointer list-none items-center gap-1.5 font-medium text-muted select-none hover:text-fg [&::-webkit-details-marker]:hidden">
+                          <span>
+                            {(d.changes ?? []).length === 1 ? "1 revision" : `${(d.changes ?? []).length} revisions`}
+                          </span>
+                          <span aria-hidden className="text-[11px] text-faint transition-transform group-open:rotate-90">
+                            ▸
+                          </span>
+                        </summary>
+                        <ol className="mt-2 space-y-1">
                           {(d.changes ?? []).map((c, idx) => (
                             <li key={idx}>
                               <span className="text-muted">{c.field}: </span>
@@ -686,7 +721,7 @@ export function AskSidePanelContent({
                             </li>
                           ))}
                         </ol>
-                      </div>
+                      </details>
                     )}
                   </div>
                 );

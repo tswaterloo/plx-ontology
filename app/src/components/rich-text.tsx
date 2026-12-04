@@ -5,6 +5,7 @@ import { Fragment, useState, type ReactNode } from "react";
 import { Check, Copy, Workflow } from "@/lib/icons";
 import { inlines, type Block, type Inline } from "@/lib/markdown";
 import { openRecordByNumber } from "@/components/answer-format";
+import { recordIndexKeys } from "@/lib/record-match";
 
 function DiagramSkeleton() {
   return (
@@ -103,7 +104,18 @@ export function normalizeCurrencyTrailingZeros(text: string): string {
     .replace(/\b(\d{1,3}(?:,\d{3})+\.\d)(?!\d)/g, "$10");
 }
 
-function renderTextWithRecords(text: string, linkRecords: boolean, keyPrefix: string): ReactNode {
+function isKnownRecordToken(token: string, knownRecords?: ReadonlySet<string>): boolean {
+  if (!knownRecords) return true;
+  if (knownRecords.size === 0) return false;
+  return recordIndexKeys(token).some((k) => knownRecords.has(k));
+}
+
+function renderTextWithRecords(
+  text: string,
+  linkRecords: boolean,
+  keyPrefix: string,
+  knownRecords?: ReadonlySet<string>,
+): ReactNode {
   if (!linkRecords || !RECORD_TOKEN_RE.test(text)) return checked(text);
   RECORD_TOKEN_RE.lastIndex = 0;
   const out: ReactNode[] = [];
@@ -111,8 +123,11 @@ function renderTextWithRecords(text: string, linkRecords: boolean, keyPrefix: st
   let match: RegExpExecArray | null;
   while ((match = RECORD_TOKEN_RE.exec(text)) !== null) {
     const idx = match.index;
-    if (idx > last) out.push(<Fragment key={`${keyPrefix}-t-${last}`}>{checked(text.slice(last, idx))}</Fragment>);
     const token = match[1];
+    if (!isKnownRecordToken(token, knownRecords)) {
+      continue;
+    }
+    if (idx > last) out.push(<Fragment key={`${keyPrefix}-t-${last}`}>{checked(text.slice(last, idx))}</Fragment>);
     const kind = token.startsWith("BC-")
       ? "Batch"
       : token.startsWith("AO")
@@ -133,13 +148,19 @@ function renderTextWithRecords(text: string, linkRecords: boolean, keyPrefix: st
     );
     last = idx + match[0].length;
   }
+  if (last === 0) return checked(text);
   if (last < text.length) out.push(<Fragment key={`${keyPrefix}-t-${last}`}>{checked(text.slice(last))}</Fragment>);
   return out;
 }
 
-function renderCodeAware(text: string, linkRecords: boolean, keyPrefix: string): ReactNode {
+function renderCodeAware(
+  text: string,
+  linkRecords: boolean,
+  keyPrefix: string,
+  knownRecords?: ReadonlySet<string>,
+): ReactNode {
   const fixed = normalizeCurrencyTrailingZeros(text);
-  if (!fixed.includes("`")) return renderTextWithRecords(fixed, linkRecords, keyPrefix);
+  if (!fixed.includes("`")) return renderTextWithRecords(fixed, linkRecords, keyPrefix, knownRecords);
   const parts = fixed.split(INLINE_CODE_RE);
   return parts.map((part, idx) => {
     if (!part) return null;
@@ -153,7 +174,11 @@ function renderCodeAware(text: string, linkRecords: boolean, keyPrefix: string):
         </code>
       );
     }
-    return <Fragment key={`${keyPrefix}-p-${idx}`}>{renderTextWithRecords(part, linkRecords, `${keyPrefix}-p-${idx}`)}</Fragment>;
+    return (
+      <Fragment key={`${keyPrefix}-p-${idx}`}>
+        {renderTextWithRecords(part, linkRecords, `${keyPrefix}-p-${idx}`, knownRecords)}
+      </Fragment>
+    );
   });
 }
 
@@ -161,20 +186,22 @@ export function Inlines({
   xs,
   map = (s) => s,
   linkRecords = false,
+  knownRecords,
 }: {
   xs: Inline[];
   map?: (s: string) => string;
   linkRecords?: boolean;
+  knownRecords?: ReadonlySet<string>;
 }) {
   return (
     <>
       {xs.map((x, i) =>
         x.bold ? (
           <strong key={i} className="font-semibold">
-            {renderCodeAware(map(x.text), linkRecords, `b-${i}`)}
+            {renderCodeAware(map(x.text), linkRecords, `b-${i}`, knownRecords)}
           </strong>
         ) : (
-          <Fragment key={i}>{renderCodeAware(map(x.text), linkRecords, `n-${i}`)}</Fragment>
+          <Fragment key={i}>{renderCodeAware(map(x.text), linkRecords, `n-${i}`, knownRecords)}</Fragment>
         ),
       )}
     </>
@@ -353,12 +380,14 @@ export function RichText({
   map,
   className,
   linkRecords = false,
+  knownRecords,
 }: {
   blocks?: Block[];
   rawText?: string;
   map?: (s: string) => string;
   className?: string;
   linkRecords?: boolean;
+  knownRecords?: ReadonlySet<string>;
 }) {
   if (rawText !== undefined) {
     const nested = parseNestedMarkdown(rawText);
@@ -371,21 +400,21 @@ export function RichText({
                 key={i}
                 className="mt-6 mb-2.5 text-[17px] leading-[1.35] font-semibold tracking-[-0.015em] text-fg first:mt-0"
               >
-                <Inlines xs={b.inlines} map={map} linkRecords={linkRecords} />
+                <Inlines xs={b.inlines} map={map} linkRecords={linkRecords} knownRecords={knownRecords} />
               </h2>
             ) : (
               <h3
                 key={i}
                 className="mt-5 mb-2 text-[15px] leading-[1.4] font-semibold text-fg first:mt-0"
               >
-                <Inlines xs={b.inlines} map={map} linkRecords={linkRecords} />
+                <Inlines xs={b.inlines} map={map} linkRecords={linkRecords} knownRecords={knownRecords} />
               </h3>
             )
           ) : b.kind === "hr" ? (
             <hr key={i} className="my-5 border-border/60" />
           ) : b.kind === "p" ? (
             <p key={i} className={i > 0 ? "mt-3.5" : undefined}>
-              <Inlines xs={b.inlines} map={map} linkRecords={linkRecords} />
+              <Inlines xs={b.inlines} map={map} linkRecords={linkRecords} knownRecords={knownRecords} />
             </p>
           ) : b.kind === "code" ? (
             <div key={i} className={i > 0 ? "mt-3.5" : undefined}>
@@ -398,7 +427,7 @@ export function RichText({
             >
               {b.lines.map((ln, li) => (
                 <p key={li}>
-                  <Inlines xs={ln} map={map} linkRecords={linkRecords} />
+                  <Inlines xs={ln} map={map} linkRecords={linkRecords} knownRecords={knownRecords} />
                 </p>
               ))}
             </blockquote>
@@ -409,7 +438,7 @@ export function RichText({
                   key={j}
                   className={it.level === 2 ? "ml-8" : it.level === 1 ? "ml-5" : undefined}
                 >
-                  <Inlines xs={it.inlines} map={map} linkRecords={linkRecords} />
+                  <Inlines xs={it.inlines} map={map} linkRecords={linkRecords} knownRecords={knownRecords} />
                 </li>
               ))}
             </ol>
@@ -426,7 +455,7 @@ export function RichText({
                         : undefined
                   }
                 >
-                  <Inlines xs={it.inlines} map={map} linkRecords={linkRecords} />
+                  <Inlines xs={it.inlines} map={map} linkRecords={linkRecords} knownRecords={knownRecords} />
                 </li>
               ))}
             </ul>
@@ -455,14 +484,14 @@ export function RichText({
                 className={`${i > 0 ? "mt-3.5 " : ""}border-l-2 border-border-strong pl-3.5 text-muted`}
               >
                 <p>
-                  <Inlines xs={stripped} map={map} linkRecords={linkRecords} />
+                  <Inlines xs={stripped} map={map} linkRecords={linkRecords} knownRecords={knownRecords} />
                 </p>
               </blockquote>
             );
           }
           return (
             <p key={i} className={i > 0 ? "mt-3.5" : undefined}>
-              <Inlines xs={b.inlines} map={map} linkRecords={linkRecords} />
+              <Inlines xs={b.inlines} map={map} linkRecords={linkRecords} knownRecords={knownRecords} />
             </p>
           );
         }
@@ -470,7 +499,7 @@ export function RichText({
           <ul key={i} className={`${i > 0 ? "mt-3 " : ""}list-disc space-y-1.5 pl-5`}>
             {b.items.map((it, j) => (
               <li key={j}>
-                <Inlines xs={it} map={map} linkRecords={linkRecords} />
+                <Inlines xs={it} map={map} linkRecords={linkRecords} knownRecords={knownRecords} />
               </li>
             ))}
           </ul>

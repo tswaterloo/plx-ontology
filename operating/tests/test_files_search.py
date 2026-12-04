@@ -192,7 +192,7 @@ class TheGate(unittest.TestCase):
         refused = {"h01", "h03", "h05"}
         tool = _tool(refused)
         tool.base.policy = None
-        tool._comms_scoped = lambda conn, settings, work, actor: ([], near, set())
+        tool._comms_scoped = lambda conn, settings, work, actor: ([], near, set(), set())
 
         class Ranking:
             def result(self, timeout=None):
@@ -245,7 +245,7 @@ class TheRouting(unittest.TestCase):
         calls = {}
 
         def comms(args):
-            calls["comms"] = args["sources"]
+            calls.setdefault("comms", []).extend(args["sources"])
             return {"documents": [_hit("email", "2026-11-02")],
                     "searched": {"sources": [s for s in args["sources"] if s in served]},
                     "gaps": [], "completeness": {"complete": True, "truncated": False,
@@ -261,7 +261,7 @@ class TheRouting(unittest.TestCase):
 
     def test_a_full_readers_files_come_from_the_comms_leg(self):
         calls, out = self.run_search({"graph_mail", "teams", "sharepoint"})
-        self.assertEqual(calls["comms"], ["graph_mail", "sharepoint", "teams"])
+        self.assertEqual(sorted(calls["comms"]), ["graph_mail", "sharepoint", "teams"])
         self.assertEqual(calls["documents"], ["original"])
         self.assertNotIn("error", out)
 

@@ -12,9 +12,9 @@ import { fieldPairs, parseMarkdown, splitTables, type Block } from "@/lib/markdo
 import { lastPick, rememberPick } from "@/lib/picks";
 import { toggleSaved, useSaved } from "@/lib/saved";
 import type { Answer, Fact, ObjectRef, Source, Understanding } from "@/lib/types";
-import { CheckedList, ConflictCard, conflictField, Disclosure, FactList, FreshnessLabel, HiddenNotice, missingText, NotFoundSection, unconfirmed } from "./answer-parts";
+import { CheckedList, ConflictCard, conflictField, Disclosure, FactList, FreshnessLabel, HiddenNotice, isRealConflict, missingText, NotFoundSection, unconfirmed } from "./answer-parts";
 import { EvidenceTrailCard, trailNextAction, trailStepCount } from "./evidence-trail";
-import { EvidenceList } from "./evidence-list";
+import { deduplicateEvidence, EvidenceList } from "./evidence-list";
 import { Feedback } from "./feedback";
 import { AskDrafts, AttachmentNotes } from "./ask-drafts";
 import type { InstructAsk } from "./instruction-part";
@@ -91,6 +91,8 @@ export interface Turn {
   error?: string;
   /** Set when the error is a server state (busy, ask switched off): shown as a banner. */
   notice?: NoticeKind;
+  /** Optional custom label for the inline retry/resend action button on an errored turn. */
+  retryLabel?: string;
   /** A reopened answer whose query results were read again under the reader's access now: the quiet note. */
   rechecked?: string;
   /** The request this turn was sent with, so Retry resends it whole. */
@@ -378,7 +380,7 @@ function ThoughtProcess({ turn }: { turn: Turn }) {
   const measures = a.definitions ?? [];
   const stepLines = rawSteps.length > 0 ? rawSteps : derivedSteps;
   const tables = [...tableSet];
-  const evidenceCount = (a.evidence ?? []).length;
+  const evidenceCount = deduplicateEvidence(a.evidence ?? []).length;
 
   if (stepLines.length === 0 && tables.length === 0 && objectLabels.length === 0 && measures.length === 0 && evidenceCount === 0) {
     return null;
@@ -698,7 +700,7 @@ function citationsOf(a: Answer | undefined, facts: Fact[], used: Set<number>): {
     const m = LATE_FACT.exec(readable(facts[i]?.text ?? "").trim());
     for (const src of facts[i]?.sources ?? []) add(src, m ? `PO ${m[1]}` : null);
   }
-  for (const c of a.conflicts ?? []) for (const v of c.values) add(v.source);
+  for (const c of (a.conflicts ?? []).filter(isRealConflict)) for (const v of c.values) add(v.source);
   // one owner for every source says nothing: the rail then names each by what it is
   if (new Set(owners.values()).size < 2) owners.clear();
   return { numbers, cited, owners };
@@ -838,8 +840,9 @@ function Confidence({ a, systems }: { a: Answer; systems: string[] }) {
     );
   if (a.outcome === "partial") {
     const stale = (a.not_found ?? []).find((n) => /^(?:stale source|source stale)$/i.test(n.where_it_would_live.trim()));
-    const why = (a.conflicts ?? [])[0]
-      ? `the systems disagree on ${conflictField(a.conflicts![0])}`
+    const realConflicts = (a.conflicts ?? []).filter(isRealConflict);
+    const why = realConflicts[0]
+      ? `the systems disagree on ${conflictField(realConflicts[0])}`
       : (a.not_found ?? []).some((n) => /conflicting sources/i.test(n.where_it_would_live))
         ? "the sources disagree"
         : stale
@@ -910,6 +913,8 @@ type CardProps = {
   noteRecord?: string;
   showNote?: boolean;
   hideClarify?: boolean;
+  priorEvidence?: Answer["evidence"];
+  priorRecords?: ReadonlySet<string>;
 };
 
 /** The simple Ask's turn shows the answer and its Sources line alone; every other turn the full card. */
@@ -939,10 +944,13 @@ export function AnswerCard(props: CardProps) {
         noteRecord={noteRecord}
         showNote={showNote && turn.phase === "done"}
         displayFormat={turn.request?.extra?.display_format ?? undefined}
+        turnSteps={turn.steps}
+        priorEvidence={props.priorEvidence}
+        priorRecords={props.priorRecords}
       />
       {!hideClarify && turn.phase === "done" && turn.answer?.clarify && <div className="mt-3 space-y-2"><p className="text-[15px] font-medium">{turn.answer.clarify.question}</p><ClarifyPart a={turn.answer} onReply={props.onClarify} /></div>}
       {turn.phase === "done" && turn.rechecked && <ErrorNotice message={turn.rechecked} tone="info" />}
-      {turn.phase === "error" && <ErrorNotice message={turn.error ?? "This answer didn't finish. Try again."} tone={turn.notice ? "notice" : "error"} onRetry={turn.notice === "off" ? undefined : onRetry} retryLabel={turn.notice === "withheld" ? ASK_AGAIN : undefined} />}
+      {turn.phase === "error" && <ErrorNotice message={turn.error ?? "This answer didn't finish. Try again."} tone={turn.notice ? "notice" : "error"} onRetry={turn.notice === "off" ? undefined : onRetry} retryLabel={turn.retryLabel ?? (turn.notice === "withheld" ? ASK_AGAIN : undefined)} />}
     </>
   );
 }
@@ -1069,13 +1077,15 @@ function FullAnswerCard({ turn, onPick, onRetry, onAsk, onInstruct, onClarify, h
         {turn.phase === "error" && (
           <ErrorNotice
             message={
-              turn.notice || /^Stopped\./.test(turn.error ?? "") || FINAL_ERRORS.has(turn.error ?? "")
+              turn.notice ||
+              /^Stopped\.|^This answer was interrupted\b/i.test(turn.error ?? "") ||
+              FINAL_ERRORS.has(turn.error ?? "")
                 ? (turn.error ?? "")
                 : `This answer didn't finish. ${(turn.error ?? "Try again.").replace(/^Server error\.\s*/, "")}`
             }
             tone={turn.notice || FINAL_ERRORS.has(turn.error ?? "") ? "notice" : "error"}
             onRetry={turn.notice === "off" || FINAL_ERRORS.has(turn.error ?? "") ? undefined : onRetry}
-            retryLabel={turn.notice === "withheld" ? ASK_AGAIN : undefined}
+            retryLabel={turn.retryLabel ?? (turn.notice === "withheld" ? ASK_AGAIN : undefined)}
           />
         )}
         {turn.phase === "done" && turn.rechecked && <ErrorNotice message={turn.rechecked} tone="info" />}

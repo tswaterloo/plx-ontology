@@ -383,6 +383,13 @@ def person_row(oid: str, row: Mapping[str, Any], *, until: date, team: Optional[
     ))
     reply, n = row.get("reply") or {}, row.get("reply_n") or {}
     name = clean_text(row.get("name")) or str(row.get("name") or "")
+    start7 = (until - timedelta(days=6)).isoformat()
+    end7 = until.isoformat()
+    closed_7_from_dates = sum(
+        int(v) for k, v in open_.items()
+        if k.startswith(CLOSED_ON) and start7 <= k[len(CLOSED_ON):] <= end7
+    )
+    alerts_closed_7 = max(int(open_.get("alerts_closed_7", 0) or 0), closed_7_from_dates)
     return {"key": key_of(oid), "name": name, "self": is_self, "shared": shared,
             "team": _clean_csv(team or row.get("department") or row.get("job_title") or row.get("title")),   # a derived role is a role, never a team
             "roles": roles,
@@ -390,7 +397,9 @@ def person_row(oid: str, row: Mapping[str, Any], *, until: date, team: Optional[
             "d28": _sum(days, until - timedelta(days=27), until),
             "awaiting_reply": open_.get("awaiting_reply", 0), "tasks": open_.get("tasks", 0),
             "alerts": open_.get("alerts", 0), "alerts_closed": open_.get("alerts_closed", 0),
+            "alerts_closed_7": alerts_closed_7,
             "reply_minutes_7": reply.get("7"), "reply_minutes_28": reply.get("28"),
+            "replies_7": int(n.get("7") or 0),
             "replies_28": int(n.get("28") or 0), "trend": trend,
             "hours": [int(h) for h in (row.get("hours") or [0] * 24)][:24],
             "weeks": tracker_weeks(row, until=until, open_=open_)}
@@ -749,9 +758,17 @@ def enrich_from_pg(
             LOG.debug("team_view: assist.actions enrichment skipped", exc_info=True)
 
     matters_read = False
-    for matter_rel, closed_expr in (
-        ("assist.matters", "count(*) FILTER (WHERE state = 'done' AND done_at >= now() - interval '14 days')"),
-        ("assist.matter_items", "count(*) FILTER (WHERE state = 'done' AND coalesce(verified_at, touched_at) >= now() - interval '14 days')"),
+    for matter_rel, closed_expr, closed_7d_expr in (
+        (
+            "assist.matters",
+            "count(*) FILTER (WHERE state = 'done' AND done_at >= now() - interval '14 days')",
+            "count(*) FILTER (WHERE state = 'done' AND done_at >= now() - interval '7 days')",
+        ),
+        (
+            "assist.matter_items",
+            "count(*) FILTER (WHERE state = 'done' AND coalesce(verified_at, touched_at) >= now() - interval '14 days')",
+            "count(*) FILTER (WHERE state = 'done' AND coalesce(verified_at, touched_at) >= now() - interval '7 days')",
+        ),
     ):
         if matters_read:
             break
@@ -763,28 +780,37 @@ def enrich_from_pg(
                 open_tasks_by_rep: Counter = Counter()
                 open_alerts_by_rep: Counter = Counter()
                 closed_by_rep: Counter = Counter()
+                closed_7d_by_rep: Counter = Counter()
                 for row_vals in pg.execute(
                     f"SELECT lower(owner_person), "
                     f"count(*) FILTER (WHERE state IN ('open', 'unverified') AND kind = 'task' "
                     f"AND (due_at IS NULL OR due_at >= now() - interval '90 days')) AS open_tasks, "
                     f"count(*) FILTER (WHERE state IN ('open', 'unverified') AND kind IS DISTINCT FROM 'task') AS open_alerts, "
-                    f"{closed_expr} AS closed_14d "
+                    f"{closed_expr} AS closed_14d, "
+                    f"{closed_7d_expr} AS closed_7d "
                     f"FROM {matter_rel} "
                     "WHERE owner_person NOT LIKE 'pool:%%' "
                     "GROUP BY 1"
                 ).fetchall():
-                    if len(row_vals) >= 4:
+                    if len(row_vals) >= 5:
+                        owner, open_tasks_n, open_alerts_n, closed_14d, closed_7d = (
+                            row_vals[0], row_vals[1], row_vals[2], row_vals[3], row_vals[4]
+                        )
+                    elif len(row_vals) >= 4:
                         owner, open_tasks_n, open_alerts_n, closed_14d = row_vals[0], row_vals[1], row_vals[2], row_vals[3]
+                        closed_7d = 0
                     else:
                         owner, open_tasks_n, closed_14d = row_vals[0], row_vals[1], row_vals[2]
                         open_alerts_n = 0
+                        closed_7d = 0
                     rep = oid_to_rep.get(str(owner or "").strip().lower())
                     if not rep:
                         continue
                     open_tasks_by_rep[rep] += int(open_tasks_n or 0)
                     open_alerts_by_rep[rep] += int(open_alerts_n or 0)
                     closed_by_rep[rep] += int(closed_14d or 0)
-                for rep in set(open_tasks_by_rep) | set(open_alerts_by_rep) | set(closed_by_rep):
+                    closed_7d_by_rep[rep] += int(closed_7d or 0)
+                for rep in set(open_tasks_by_rep) | set(open_alerts_by_rep) | set(closed_by_rep) | set(closed_7d_by_rep):
                     slot = out_counts.setdefault(rep, Counter())
                     if open_tasks_by_rep[rep] > slot.get("tasks", 0):
                         slot["tasks"] = open_tasks_by_rep[rep]
@@ -792,6 +818,8 @@ def enrich_from_pg(
                         slot["alerts"] = open_alerts_by_rep[rep]
                     if closed_by_rep[rep] > slot.get("alerts_closed", 0):
                         slot["alerts_closed"] = closed_by_rep[rep]
+                    if closed_7d_by_rep[rep] > slot.get("alerts_closed_7", 0):
+                        slot["alerts_closed_7"] = closed_7d_by_rep[rep]
                 matters_read = True
         except Exception:  # noqa: BLE001 - fall back from assist.matters to API-granted assist.matter_items
             LOG.debug("team_view: %s read failed; trying fallback", matter_rel, exc_info=True)
@@ -1264,15 +1292,13 @@ class TeamViewMixin:
             try:
                 with (tx_fn() if callable(tx_fn) else nullcontext()):
                     arows = conn.execute(
-                        f"SELECT rule, kind, handle, why, since, concerns, mailbox "
+                        f"SELECT rule, kind, handle, why, since, concerns "
                         f"FROM {page_schema}.alerts "
-                        "WHERE state = 'open' AND ("
-                        "  lower(coalesce(concerns, '')) = ANY(%(toks)s) "
-                        "  OR lower(coalesce(mailbox, '')) = ANY(%(toks)s)"
-                        ") ORDER BY since ASC NULLS LAST, handle LIMIT 100",
+                        "WHERE state = 'open' AND lower(coalesce(concerns, '')) = ANY(%(toks)s) "
+                        "ORDER BY since ASC NULLS LAST, handle LIMIT 100",
                         {"toks": toks},
                     ).fetchall()
-                for rule, kind, handle, why, since, _concerns, _mb in arows or ():
+                for rule, kind, handle, why, since, _concerns in arows or ():
                     age = max(0, (today - since.date()).days) if hasattr(since, "date") else None
                     k_str = str(kind or rule or "alert")
                     bucket = "awaiting_reply" if k_str == "reply_owed" else "alerts"
@@ -1290,8 +1316,11 @@ class TeamViewMixin:
                         "record_id": str(handle) if handle else None,
                         "record_type": None,
                     })
-            except Exception:  # noqa: BLE001
-                LOG.warning("team_view: PG person alerts query failed", exc_info=True)
+            except Exception as exc:  # noqa: BLE001
+                if getattr(exc, "sqlstate", None) == "42703" or type(exc).__name__ == "UndefinedColumn":
+                    LOG.info("team_view: %s.alerts lacks concerns column; skipping PG person alerts until view refresh", page_schema)
+                else:
+                    LOG.warning("team_view: PG person alerts query failed", exc_info=True)
             try:
                 with (tx_fn() if callable(tx_fn) else nullcontext()):
                     trows = conn.execute(

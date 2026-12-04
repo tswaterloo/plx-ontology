@@ -492,6 +492,9 @@ def make_views(write: Any, biz: str | None = None, *,
                         is None or not door.is_v2(w, s, v.name) or not _bounded(w, s, v.name):
                     w.execute(f"DROP VIEW IF EXISTS {dst}.{v.name}_hidden, {dst}.{v.name}")
                     return False   # not built (or an old shape): no view, fail closed
+                if v.name == "plan_section_items":
+                    from operating.pg import plan_sections as ps
+                    ps.ensure_snapshot_col(w, s)
                 sql_views.put(w, f"{dst}.{v.name}",
                               door.view_ddl(w, v, s, dst, ai_only=ai, also=[UNDECIDED, *(a.replace("{s}", s) for a in v.also)],
                               join=v.join.replace("{s}", s),

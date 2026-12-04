@@ -2378,9 +2378,7 @@ class PostgresKeptFactsTests(KeptFactsTests):
         name, self.dsn = pg_testdb.create_db()
         self.addCleanup(pg_testdb.drop_db, name)
         with psycopg.connect(self.dsn, autocommit=True) as pg:
-            for migration in sorted(MIGRATIONS_DIR.glob("00*.sql")):
-                if migration.name >= "0006":
-                    pg.execute(migration.read_text(encoding="utf-8"))
+            pg_testdb.apply_migrations(pg, pg_testdb.schema_migrations(since="0006"))
         ontology_load.load(str(self.path), self.dsn, workers=1, log=io.StringIO())
         facts = tempfile.TemporaryDirectory()
         self.addCleanup(facts.cleanup)
@@ -2561,9 +2559,7 @@ class PostgresHopReachTests(unittest.TestCase):
         name, self.dsn = pg_testdb.create_db()
         self.addCleanup(pg_testdb.drop_db, name)
         with psycopg.connect(self.dsn, autocommit=True) as pg:
-            for migration in sorted(MIGRATIONS_DIR.glob("00*.sql")):
-                if migration.name >= "0006":
-                    pg.execute(migration.read_text(encoding="utf-8"))
+            pg_testdb.apply_migrations(pg, pg_testdb.schema_migrations(since="0006"))
         ontology_load.load(str(path), self.dsn, workers=1, log=io.StringIO())
 
     def test_hop_statements_read_objects_only_by_the_reach_ends(self):

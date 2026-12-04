@@ -595,12 +595,12 @@ def _extract_from_mapping(
         "invoice_number",
         "quote_number",
         "document_number",
-        "batch_number",
+        "batch_code", "batch_number",
         "code",
         "customer_code",
         "vendor_code",
         "supplier_code",
-        "item_code",
+        "item_code", "item_no", "item_number", "product_code",
         "sku",
     ))
     raw_text = _first_field(mapping, ("text", "said", "body", "content", "snippet", "body_preview"))
@@ -636,7 +636,7 @@ def _extract_from_mapping(
             "code",
             "customer_code",
             "vendor_code",
-            "item_code",
+            "item_code", "item_no", "item_number", "product_code", "sku", "batch_code",
         ):
             v = _unwrap(src.get(k)) if isinstance(src, Mapping) else None
             if v and k not in fields_for_links:
@@ -929,7 +929,7 @@ _IDENT = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 # The columns a row read without its handle is named by (its record's number or code), in
 # the order they are tried: one definition for the evidence list and the source page.
 NUMBER_COLUMNS = ("po_number", "so_number", "order_number", "invoice_number", "quote_number",
-                  "document_number", "batch_number", "customer_code", "vendor_code",
+                  "document_number", "batch_code", "batch_number", "customer_code", "vendor_code",
                   "supplier_code", "item_code", "sku", "number", "code")
 
 

@@ -77,6 +77,59 @@ class Standing(unittest.TestCase):
         self.assertEqual(role_of(SimpleNamespace(roles=[], team=None, department="Operations")), "Operations")
         self.assertEqual(role_of(SimpleNamespace(roles=[], team=None)), "No role")
 
+    def test_unassigned_prose_never_prints_no_role_and_7d_window_uses_7d_figures(self):
+        people = [
+            person(
+                "a",
+                "Pat Unassigned",
+                None,
+                alerts_closed=18,
+                alerts_closed_7=4,
+                replies_28=25,
+                replies_7=6,
+                reply_minutes_28=180,
+                reply_minutes_7=45,
+                d7={"portal": 5},
+                d28={"portal": 22},
+                awaiting_reply=3,
+            ),
+            person(
+                "b",
+                "Sam Unassigned",
+                None,
+                alerts_closed=2,
+                alerts_closed_7=9,
+                replies_28=4,
+                replies_7=12,
+                reply_minutes_28=30,
+                reply_minutes_7=120,
+                d7={"portal": 14},
+                d28={"portal": 15},
+                awaiting_reply=1,
+            ),
+        ]
+        st28 = standings(people, days=28)
+        st7 = standings(people, days=7)
+
+        # Unassigned staff never print "No role" in prose or compared_with
+        self.assertEqual(st28["a"].compared_with, "Unassigned")
+        self.assertEqual(st28["a"].role, "Unassigned")
+        self.assertNotIn("No role", st28["a"].why)
+        self.assertIn("among unassigned staff", st28["a"].why)
+        self.assertIn("in 28 days", st28["a"].why)
+
+        # 7-day standing uses 7d figures, 7d ranks, and "in 7 days" prose
+        self.assertEqual(st7["b"].output_rank, 1)
+        self.assertEqual(st7["a"].output_rank, 2)
+        self.assertEqual(st7["b"].closed, 9)
+        self.assertEqual(st7["b"].replies, 12)
+        self.assertEqual(st7["b"].handled, 14)
+        self.assertIn("in 7 days", st7["b"].why)
+        self.assertNotIn("in 28 days", st7["b"].why)
+        self.assertIn("median reply 45 min", st7["a"].why)
+        self.assertIn("among unassigned staff", st7["b"].why)
+        self.assertNotIn("No role", st7["b"].why)
+
 
 if __name__ == "__main__":
     unittest.main()

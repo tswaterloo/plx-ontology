@@ -210,7 +210,7 @@ export function LateShape({
                     data-testid="late-dot"
                   >
                     <circle cx={cx} cy={cy} r={R + 3} fill="transparent" />
-                    <circle cx={cx} cy={cy} r={R} style={{ fill: AGE_BANDS[bandOf(p.days_late ?? 0)].colour }} opacity={dim ? 0.22 : 1} />
+                    <circle cx={cx} cy={cy} r={R} style={{ fill: p.stale ? "var(--fg-muted)" : AGE_BANDS[bandOf(p.days_late ?? 0)].colour }} opacity={dim ? 0.22 : p.stale ? 0.72 : 1} />
                     {on && <circle cx={cx} cy={cy} r={R + 2.75} fill="none" stroke="var(--fg)" strokeWidth={1.5} />}
                   </g>
                 );
@@ -233,8 +233,8 @@ export function LateShape({
               {recordLabel("PurchaseOrder", shown.label)}
             </Link>
             {shown.supplier && <span className="min-w-0 truncate text-muted">{shown.supplier}</span>}
-            <span className={cn("ml-auto inline-flex shrink-0 items-center gap-1.5 tabular-nums", lateFigure(shown.days_late))}>
-              {shown.days_late} days late
+            <span className={cn("ml-auto inline-flex shrink-0 items-center gap-1.5 tabular-nums", shown.stale ? "text-muted font-medium" : lateFigure(shown.days_late))}>
+              {shown.stale ? `Stale · ${shown.days_late}d since due` : `${shown.days_late} days late`}
             </span>
             {shown.due_date && <span className="hidden shrink-0 text-muted sm:inline">needed {formatDate(shown.due_date, { short: true })}</span>}
             {shown.amount && !shown.amount_suspect && <span className="hidden shrink-0 num text-muted md:inline">{formatMoney(shown.amount.amount, shown.amount.currency)}</span>}

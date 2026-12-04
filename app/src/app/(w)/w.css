@@ -280,7 +280,7 @@
 [data-dir="w"] .delta.up { background: var(--w-green-tint); color: var(--w-green); } [data-dir="w"] .delta.down { background: var(--w-red-tint); color: var(--w-red); }
 [data-dir="w"] .pulse-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); column-gap: 16px; }
 [data-dir="w"] .late-days { flex: none; height: 24px; padding: 0 8px; border-radius: 8px; display: inline-grid; place-items: center; font-size: 13px; font-weight: 650; }
-[data-dir="w"] .late-days.bad { background: var(--w-red-tint); color: var(--w-red); } [data-dir="w"] .late-days.warn { background: var(--w-amber-tint); color: var(--w-amber); }
+[data-dir="w"] .late-days.bad { background: var(--w-red-tint); color: var(--w-red); } [data-dir="w"] .late-days.warn { background: var(--w-amber-tint); color: var(--w-amber); } [data-dir="w"] .late-days.stale { background: var(--w-well); color: var(--w-ink-2); font-weight: 550; }
 [data-dir="w"] .next-up { border-radius: 14px; padding: 12px 14px; background: linear-gradient(180deg, color-mix(in srgb, var(--t-meetings) 7%, var(--w-canvas)), var(--w-canvas)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t-meetings) 14%, transparent); }
 [data-dir="w"] .pulse-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--w-green); }
 @keyframes w-pulse { 70% { box-shadow: 0 0 0 7px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
@@ -822,8 +822,9 @@
 [data-dir="w"] section[data-testid^="insight-"] { border-color: transparent !important; box-shadow: var(--w-shadow-card) !important; background: #fff; }
 /* Home: a sleeker glass command bar */
 [data-dir="w"] .composer { background: rgb(255 255 255 / 0.62) !important; -webkit-backdrop-filter: blur(18px) saturate(180%); backdrop-filter: blur(18px) saturate(180%); box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.95), 0 0 0 0.5px rgb(15 23 42 / 0.08), 0 8px 24px -14px rgb(15 23 42 / 0.18) !important; padding-top: 5px !important; padding-bottom: 5px !important; }
-/* Today: a warm blush wash, no outline */
+/* Today: warm blush wash when imminent (today / <=24h); calm neutral surface when days away */
 [data-dir="w"] .next-up { box-shadow: none !important; background: linear-gradient(180deg, color-mix(in srgb, var(--t-meetings) 8%, #fff), color-mix(in srgb, var(--t-meetings) 2%, #fff)) !important; }
+[data-dir="w"] .next-up.next-up-calm { background: var(--w-well) !important; box-shadow: inset 0 0 0 1px var(--w-line) !important; }
 /* a deeper Stripe / Mercury indigo-blue for primary actions */
 [data-dir="w"], :root[data-w] { --w-accent: #3a4bd4; --w-accent-hover: #2f3fb8; --w-accent-tint: #ebedfc; --w-accent-underline: rgb(58 75 212 / 0.28); --accent: #3a4bd4; }
 /* Insights tiles: full-width titles with a quiet bottom micro-footer (no 270px header squash or X-button overlap) */
@@ -2136,24 +2137,19 @@
   }
 }
 
-/* ===================== Track O3-FE: Floating Refractive Ask Composer & 60fps Smoothness ===================== */
-/* Floating bottom Ask dock lets scrolled answers fade cleanly into the warm page ground above the optical Liquid Glass composer pill */
+/* ===================== Track O3-FE: Refractive Ask Composer & Non-Overlapping Layout ===================== */
+/* Keep Ask dock cleanly in flex flow below the scrollable thread so tables, approval cards, and drawers are never sliced behind the composer */
 [data-dir="w"] .ask-dock {
-  position: absolute !important;
-  inset: auto 0 0 0;
-  z-index: 24;
-  pointer-events: none;
-  padding: 20px 0 max(16px, env(safe-area-inset-bottom)) !important;
-  background: linear-gradient(
-    to top,
-    var(--w-page) 0%,
-    color-mix(in srgb, var(--w-page) 92%, transparent) 58%,
-    transparent 100%
-  ) !important;
+  position: relative !important;
+  inset: auto;
+  flex: none;
+  z-index: 20;
+  pointer-events: auto;
+  padding: 12px 0 max(14px, env(safe-area-inset-bottom)) !important;
+  background: var(--w-page) !important;
+  border-top: 1px solid color-mix(in srgb, var(--w-line) 75%, transparent);
 }
-[data-dir="w"] .ask-dock > div {
-  pointer-events: none;
-}
+[data-dir="w"] .ask-dock > div,
 [data-dir="w"] .ask-dock > div > div > * {
   pointer-events: auto;
 }

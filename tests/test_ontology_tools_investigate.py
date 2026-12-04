@@ -1745,7 +1745,11 @@ class CaseHostToolsTests(Base):
                                            "plx.investigate", "plx.agenda", "plx.changes",
                                            "plx.query", "plx.table", "plx.business", "plx.sql",
                                            "plx.page", "plx.sql_comms_search",
-                                           "plx.sql_comms_open", "plx.sql_records_search"})
+                                           "plx.sql_comms_open", "plx.sql_records_search",
+                                           "plx.purchase_order_package",
+                                           "plx.party_relationship_brief",
+                                           "plx.shipment_cost_package",
+                                           "plx.pricing_catalog_brief"})
         from operating.ontology_host import table_tool_names
         self.assertEqual(set(host.table), table_tool_names())
         result = host.call("plx.investigate", {"family": "F3", "root": self.root_of(item),

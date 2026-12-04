@@ -19,6 +19,7 @@ import { peekAssistPort, peekInsightsPort, clearAssistPort, clearInsightsPort } 
 import { applyEvent } from "@/lib/thread";
 import type { Answer } from "@/lib/types";
 import { AnswerCard, type Turn } from "./answer-card";
+import { Proof } from "./answer-format";
 import { AnswerText, checkLine, partLine, sourceCount, splitTables } from "./simple-answer";
 
 const simple: Answer = {
@@ -882,5 +883,108 @@ describe("answer table amounts", () => {
     render(<AnswerText text={"| Order | Ref |\n|---|---|\n| 1 | 1234567 |\n| 2 | 7654321 |\n| 3 | 12.50 |"} />);
     expect(screen.getByText("1234567")).toBeTruthy();
     expect(screen.getByText("7654321")).toBeTruthy();
+  });
+});
+
+describe("Wave 31A calm provenance & verification cleanup", () => {
+  it("consolidates provenance when evidence exists, strips raw Postgres SQL and internal window filler, and deduplicates untraced notices", async () => {
+    const user = userEvent.setup();
+    const messyAnswer: Answer = {
+      ...simple,
+      evidence: [
+        {
+          handle: "graph-mail://mbx-1/m1@v1",
+          system: "Email",
+          kind: "Email",
+          title: "Freight quote",
+          who: "Alice",
+          when: "2026-10-01T10:00:00Z",
+          excerpt: "On Wed, Oct 1 wrote:\nFrom: Bob\nSent: Tuesday\nAttached is the quote.",
+          opened: true,
+          open_url: "/source?handle=graph-mail%3A%2F%2Fmbx-1%2Fm1%40v1",
+          external_url: null,
+          external_label: null,
+        },
+      ],
+      cited: [
+        {
+          about: "sales_invoice_lines",
+          columns: ["customer", "amount"],
+          rows: [["North Co", "12400.00"]],
+          records: 282,
+          as_of: "2026-11-17",
+          query: "SELECT customer, amount FROM sales_invoice_lines WHERE sil.invoice_date >= date_trunc('month', now()) + interval '-12 months'",
+          work: {
+            views: ["sales_invoice_lines"],
+            more_filters: 1,
+            filters: [
+              { index: 0, text: "coalesce(to_jsonb(sil) ->> 'is_test', 'false') <> 'true'" },
+              { index: 1, text: "(pilot) IS NOT TRUE" },
+              { index: 2, text: "sil.invoice_date >= date_trunc('month', (now() AT TIME ZONE 'America/New_York')) + interval '-12 months'::date" },
+            ],
+          },
+        },
+      ],
+      coverage: [
+        { part: "sales_invoice_lines", period: "(no window recorded by the read)", reads: 1, found: 282 },
+        { part: "graph_mail", period: "since 2025-01-01; no window recorded by the read", reads: 1, found: 1 },
+      ],
+      inspect: {
+        status: "agrees",
+        plain: "Checked: 2 figures not tied to any read (282, 2026).",
+        detail: [],
+        seconds: 0.2,
+      },
+      working: [
+        "not in any result read: 282, 2026",
+      ],
+      untraced: ["282", "2026"],
+    };
+
+    render(<AnswerCard turn={{ id: "t-calm", question: "q", phase: "done", streamed: "", answer: messyAnswer }} />);
+    // Consolidated single provenance bar with calm "Sources & verification" (never amber "Needs review" for benign year/count)
+    const coc = screen.getByTestId("chain-of-custody");
+    expect(coc).toHaveTextContent("1 source");
+    expect(screen.getByTestId("provenance-toggle")).toHaveTextContent("Sources & verification");
+    expect(screen.queryByTestId("simple-provenance")).toBeNull();
+
+    // Open consolidated drawer and verify plain English, zero raw SQL in steps, zero filler, and zero 3x duplicate untraced note
+    await user.click(screen.getByTestId("provenance-toggle"));
+    const stepsEl = screen.getByTestId("how-calculated-steps");
+    const covEl = screen.getByTestId("simple-coverage");
+    expect(stepsEl).toHaveTextContent("Read sales invoice lines · last 12 months (282 rows).");
+    expect(stepsEl).not.toHaveTextContent(/to_jsonb|IS NOT TRUE|AT TIME ZONE/i);
+    expect(covEl).not.toHaveTextContent(/no window recorded by the read/i);
+    expect(covEl).toHaveTextContent("Outlook mail");
+    expect(covEl).toHaveTextContent("Sales invoice lines");
+    // Raw SQL/tables remain tucked inside collapsed Data tables & SQL
+    expect(screen.getByTestId("simple-sources")).not.toHaveAttribute("open");
+    // Untraced note appears once (inside inspect), never repeated in Proof working or bottom simple-untraced
+    expect(screen.queryByTestId("simple-working")).toBeNull();
+    expect(screen.queryByTestId("simple-untraced")).toBeNull();
+  });
+
+  it("humanizes compound sql://#row= sums, subtraction/division formulas, and other fallback lines in Proof with zero raw sql:// URIs or | 2 markers", () => {
+    const sql = "SELECT invoice_no, amount_due, revenue, cost FROM ar_open";
+    render(
+      <Proof
+        testId="proof-humanized"
+        lines={[
+          `sql://8f3446ef0b03a7bf7dd0#row=0.amount_due + sql://8f3446ef0b03a7bf7dd0#row=1.amount_due + sql://8f3446ef0b03a7bf7dd0#row=2.amount_due + sql://8f3446ef0b03a7bf7dd0#row=3.amount_due | 2 = 281,812.10, from the statement ${sql}`,
+          `sql://8f3446ef0b03a7bf7dd0#row=0.amount_due + sql://8f3446ef0b03a7bf7dd0#row=2.amount_due + sql://8f3446ef0b03a7bf7dd0#row=4.amount_due | 2 = 91,200.00, from the statement ${sql}`,
+          `(sql://8f3446ef0b03a7bf7dd0#row=0.revenue - sql://8f3446ef0b03a7bf7dd0#row=0.cost) / sql://8f3446ef0b03a7bf7dd0#row=0.revenue | 2 = 0.42, from the statement ${sql}`,
+          "sql://8f3446ef0b03a7bf7dd0#row=0.amount_due + sql://8f3446ef0b03a7bf7dd0#row=1.amount_due | 2 = 120,500.00",
+        ]}
+      />,
+    );
+    const el = screen.getByTestId("proof-humanized");
+    expect(el).toHaveTextContent("Sum of rows 1\u20134 (amount due)");
+    expect(el).toHaveTextContent("281,812.10");
+    expect(el).toHaveTextContent("Sum of rows 1, 3, 5 (amount due)");
+    expect(el).toHaveTextContent("91,200.00");
+    expect(el).toHaveTextContent("(Row 1 revenue - Row 1 cost) / Row 1 revenue = 0.42");
+    expect(el).toHaveTextContent("Sum of rows 1\u20132 (amount due): 120,500.00");
+    expect(el).not.toHaveTextContent(/sql:\/\//i);
+    expect(el).not.toHaveTextContent(/\|\s*2/);
   });
 });

@@ -49,6 +49,10 @@ VENDOR_INVOICE_PROPS = (
     "created_by", "created_date_time", "last_modified_by", "last_modified_date_time",
 )
 
+MC_PROJECT_PROPS = (
+    "project_id", "name", "owner", "health", "status", "target",
+    "description", "retired_in_mc",
+)
 MC_TASK_PROPS = (
     "task_id", "title", "description", "stage", "bucket", "priority",
     "assignee", "reporter", "accountable_owner",
@@ -519,35 +523,88 @@ def _mc_project_from_audience(audience_key: str | None) -> str | None:
 
 @view(
     "mission_control_items",
-    "Every Mission Control task (MCTask), approval gate (MCApproval), and Microsoft Planner "
-    "task (PlannerTask) in one typed, reader-scoped view: project, bucket, title, status, "
-    "priority, owner, assigned_to, due_date, completed_at, updated_at, source_system, and "
-    "fields JSONB. Enforces exact MC per-project ACLs, Planner plan ACLs, PII column "
-    "masking, document markings, and people exclusions. Query this view FIRST for Mission "
-    "Control or Planner work items instead of raw records.",
+    "Every Mission Control project (MCProject), task (MCTask), approval gate (MCApproval), and "
+    "Microsoft Planner task (PlannerTask) in one typed, reader-scoped view: item_kind, project, "
+    "bucket, title, status, health, target, description, priority, owner, assigned_to, due_date, "
+    "completed_at, updated_at, source_system, and fields JSONB. Enforces exact MC per-project "
+    "ACLs, Planner plan ACLs, PII column masking, document markings, and people exclusions. "
+    "Query this view FIRST for Mission Control or Planner projects/work items instead of raw records.",
     [
-        ("item_id", "text", "task id (e.g. TASK-2515), approval gate id, or Planner task id"),
-        ("item_kind", "text", "task (MCTask), approval (MCApproval), or planner_task (PlannerTask)"),
+        ("item_id", "text", "project id (e.g. PRJ-1), task id (e.g. TASK-2515), approval gate id, or Planner task id"),
+        ("item_kind", "text", "project (MCProject), task (MCTask), approval (MCApproval), or planner_task (PlannerTask)"),
         ("project", "text", "Mission Control project id or Microsoft Planner plan title"),
         ("bucket", "text", "Mission Control bucket, Planner bucket name, or approved task id"),
-        ("title", "text", "task title or approval gate summary"),
-        ("status", "text", "MC task stage (backlog..verified/merged/cancelled), approval status, "
-         "or Planner state (not_started/in_progress/completed)"),
+        ("title", "text", "project name, task title, or approval gate summary"),
+        ("status", "text", "MC project status (active/archived), MC task stage (backlog..verified/merged/cancelled), "
+         "approval status, or Planner state (not_started/in_progress/completed)"),
+        ("health", "text", "MC project health (e.g. on_track/risk/off_track) for item_kind='project'"),
+        ("target", "text", "MC project target date or milestone for item_kind='project'"),
+        ("description", "text", "MC project/task or Planner task description when stated"),
         ("priority", "text", "task priority (urgent/high/important/medium/low)"),
-        ("owner", "text", "accountable owner / reporter / requester / creator (PII-masked per reader)"),
+        ("owner", "text", "project owner / accountable owner / reporter / requester / creator (PII-masked per reader)"),
         ("assigned_to", "text", "assignee / decider (PII-masked per reader)"),
-        ("due_date", "date", "due date when stated"),
+        ("due_date", "date", "due date (or project target date) when stated"),
         ("completed_at", "timestamp", "completion or decision timestamp when stated"),
         ("updated_at", "timestamp", "last updated (else completed/decided/created) timestamp"),
         ("source_system", "text", "mission_control or planner"),
         ("fields", "jsonb", "flat JSONB of additional fields (description, estimate, reason, "
-         "checklist, etc.; masked per reader when holding PII)"),
+         "health, target, retired_in_mc, checklist, etc.; masked per reader when holding PII)"),
     ],
-    reads=("MCTask", "MCApproval", "PlannerTask"),
+    reads=("MCProject", "MCTask", "MCApproval", "PlannerTask"),
     covers=False,
-    version=1,
+    version=2,
 )
 def _mission_control_items(rd: Reader, as_of: dt.date) -> Iterator[Row]:
+    # 0. Mission Control Projects
+    mc_projects = _work_records(rd, "MCProject", MC_PROJECT_PROPS, ("mc",))
+    for oid in sorted(mc_projects):
+        rec = mc_projects[oid]
+        thing = Thing([rec])
+        row = Row(thing)
+        _apply_scheme_acl(row, rec)
+        pid_cell, _ = pick(thing, "project_id")
+        name_cell, _ = pick(thing, "name")
+        owner_cell, _ = pick(thing, "owner")
+        health_cell, _ = pick(thing, "health")
+        status_cell, _ = pick(thing, "status")
+        target_cell, _ = pick(thing, "target")
+        desc_cell, _ = pick(thing, "description")
+        retired_cell, _ = pick(thing, "retired_in_mc")
+
+        pid = _clean_scalar(pid_cell.value) if pid_cell else None
+        status_val = _clean_scalar(status_cell.value) if status_cell else None
+        retired_val = _clean_scalar(retired_cell.value) if retired_cell else None
+        if status_val is None and retired_val:
+            status_val = "archived"
+        target_val = _clean_scalar(target_cell.value) if target_cell else None
+        _read_clean(row, pid_cell, "item_id", pid, rec)
+        row.values["item_kind"] = "project"
+        row.values["project"] = pid or _mc_project_from_audience(rec.audience_key)
+        row.values["bucket"] = None
+        _read_clean(row, name_cell, "title", _clean_scalar(name_cell.value) if name_cell else None, rec)
+        _read_clean(row, status_cell or retired_cell, "status", status_val, rec)
+        _read_clean(row, health_cell, "health", _clean_scalar(health_cell.value) if health_cell else None, rec)
+        _read_clean(row, target_cell, "target", target_val, rec)
+        _read_clean(row, desc_cell, "description", _clean_scalar(desc_cell.value) if desc_cell else None, rec)
+        row.values["priority"] = None
+        _read_clean(row, owner_cell, "owner", _clean_scalar(owner_cell.value) if owner_cell else None, rec)
+        row.values["assigned_to"] = None
+        _read_clean(row, target_cell, "due_date", to_date(target_val) if target_val else None, rec)
+        row.values["completed_at"] = None
+        row.values["updated_at"] = None
+        row.values["source_system"] = "mission_control"
+        packed_p: dict[str, Any] = {}
+        used_p: list[Cell] = []
+        for p in MC_PROJECT_PROPS:
+            c, _ = pick(thing, p)
+            val = _clean_scalar(c.value) if c else None
+            if val is not None:
+                packed_p[p] = val
+                used_p.append(c)
+        row.values["fields"] = _pack_jsonb(packed_p)
+        _merge_col_marks(row, "fields", used_p)
+        yield row
+
     # 1. Mission Control Tasks
     mc_tasks = _work_records(rd, "MCTask", MC_TASK_PROPS, ("mc",))
     for oid in sorted(mc_tasks):
@@ -557,6 +614,7 @@ def _mission_control_items(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         _apply_scheme_acl(row, rec)
         tid_cell, _ = pick(thing, "task_id")
         title_cell, _ = pick(thing, "title")
+        desc_cell, _ = pick(thing, "description")
         stage_cell, _ = pick(thing, "stage")
         bucket_cell, _ = pick(thing, "bucket")
         prio_cell, _ = pick(thing, "priority")
@@ -575,6 +633,9 @@ def _mission_control_items(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         _read_clean(row, bucket_cell, "bucket", bucket_val, rec)
         _read_clean(row, title_cell, "title", _clean_scalar(title_cell.value) if title_cell else None, rec)
         _read_clean(row, stage_cell, "status", _clean_scalar(stage_cell.value) if stage_cell else None, rec)
+        row.values["health"] = None
+        row.values["target"] = None
+        _read_clean(row, desc_cell, "description", _clean_scalar(desc_cell.value) if desc_cell else None, rec)
         _read_clean(row, prio_cell, "priority", _clean_scalar(prio_cell.value) if prio_cell else None, rec)
         owner_cell = acct_cell if (acct_cell and _clean_scalar(acct_cell.value)) else rep_cell
         _read_clean(row, owner_cell, "owner",
@@ -627,6 +688,9 @@ def _mission_control_items(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         title_val = (reason[:160] if reason else (f"Approval {gid}" + (f" ({tid})" if tid else "") if gid else None))
         _read_clean(row, reason_cell if reason else gid_cell, "title", title_val, rec)
         _read_clean(row, st_cell, "status", _clean_scalar(st_cell.value) if st_cell else None, rec)
+        row.values["health"] = None
+        row.values["target"] = None
+        _read_clean(row, reason_cell, "description", reason, rec)
         row.values["priority"] = None
         _read_clean(row, req_by, "owner", _clean_scalar(req_by.value) if req_by else None, rec)
         _read_clean(row, dec_by, "assigned_to", _clean_scalar(dec_by.value) if dec_by else None, rec)
@@ -683,6 +747,11 @@ def _mission_control_items(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             except ValueError:
                 status_val = pct_raw
         _read_clean(row, pct_cell, "status", status_val, rec)
+        row.values["health"] = None
+        row.values["target"] = None
+        p_desc_cell, _ = pick(thing, "description")
+        _read_clean(row, p_desc_cell, "description",
+                    _clean_scalar(p_desc_cell.value) if p_desc_cell else None, rec)
         prio_raw = _clean_scalar(prio_cell.value) if prio_cell else None
         _read_clean(row, prio_cell, "priority", _PLANNER_PRIORITY.get(prio_raw or "", prio_raw), rec)
         _read_clean(row, cre_by, "owner", _person_text(cre_by.value if cre_by else None), rec)

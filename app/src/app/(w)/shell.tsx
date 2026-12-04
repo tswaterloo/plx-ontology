@@ -25,6 +25,7 @@ import { useLoad } from "../(main)/live";
 import { GLASS_PRESETS, LiquidGlidePill, useGlass } from "./glass";
 import { prefersReducedMotion } from "@/lib/liquid-glass-optics";
 import { eastern, formatPersonName } from "@/lib/format";
+import { suggestionMatchesQuery } from "@/lib/record-match";
 import { Backdrop } from "./backdrop";
 import { ChartBar, ChatCircleText, House, Pulse, Tray, UsersThree } from "@/lib/nav-icons";
 import { isDecision, useMe } from "../_core/data";
@@ -1173,23 +1174,19 @@ export function WShell({ children, fontClass }: { children: React.ReactNode; fon
   useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), 6000); return () => clearTimeout(t); }, [toast]);
   // a record number clicked anywhere in a page (an answer's table, a read row) opens that record here
   useEffect(() => {
-    const normCode = (s: string) => s.replace(/[^A-Za-z0-9]/g, "").toLowerCase();
     const open = async (e: Event) => {
       const detail = (e as CustomEvent<{ q?: string; kind?: string }>).detail;
       const q = String(detail?.q ?? "").trim();
       const wantType = normalizeRecordKindToType(detail?.kind, q);
       if (!q) return;
       try {
-        const r = await suggest(q, undefined, 5);
-        const target = normCode(q);
+        const r = await suggest(q, undefined, 8);
+        const matching = r.suggestions.filter((x) => suggestionMatchesQuery(x, q, wantType));
         const exactMatch =
-          r.suggestions.find((x) => x.match === "exact" && (!wantType || x.type === wantType)) ??
-          r.suggestions.find((x) => x.match === "exact") ??
-          r.suggestions.find((x) => {
-            if (wantType && x.type !== wantType) return false;
-            const tokens = x.label.split(/[\s·(),/]+/).map(normCode).filter(Boolean);
-            return tokens.includes(target);
-          });
+          matching.find((x) => x.match === "exact" && (!wantType || x.type === wantType)) ??
+          matching.find((x) => !wantType || x.type === wantType) ??
+          matching.find((x) => x.match === "exact") ??
+          matching[0];
         if (exactMatch) {
           openRecord(exactMatch.object_id, exactMatch.open_url);
         } else {

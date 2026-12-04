@@ -16,12 +16,16 @@ from decimal import Decimal
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from operating.pg.business_views import (
-    CATEGORY_DOC, Cell, MERGE_RULES_DOC, doc_type_doc, PARTY_MERGE, PILOT_DOC, Reader, Rec, Row, Thing, _text,
+    CATEGORY_DOC, Cell, MERGE_RULES_DOC, doc_type_doc, PARTY_MERGE, PILOT_DOC, Reader, Rec, Row, Thing, _rep_handle, _text,
     aging_bucket, binding_rank, cents, fill, fill_category, handle_col, money, money_of, name_linked,
     party_codes, party_handle, pick, pilot_binding, to_currency, to_date, to_decimal,
     unique_things, view)
 from operating.pg import business_views as _bv
 from operating.pg import party_keys, payee_class
+from operating.pg.business_views_links import (
+    build_unique_index, extract_ref_tokens, norm_upper, resolve_solid_then_lead,
+    set_col_handle, set_col_handles, single_linked_with_marks,
+)
 
 log = logging.getLogger(__name__)
 
@@ -150,8 +154,12 @@ def _products(rd: Reader, as_of: dt.date) -> Iterator[Row]:
 BATCH_PROPS = ("batch_code", "lot_number", "batch_number", "status", "quality_status",
                "scheduled_date", "realized_date", "released_at", "planned_quantity",
                "produced_quantity", "production_line", "po_number", "order_list", "tested_by",
-               "checked_by", "qc_ph_24h", "qc_viscosity_24h", "qc_tpc_yeast")
+               "checked_by", "qc_ph_24h", "qc_viscosity_24h", "qc_tpc_yeast", "item_code",
+               "product_code")
 BATCH_PRODUCT_LINK = "Batch.makes_bulk"
+BATCH_SO_LINK = "Batch.for_sales_order"
+BATCH_ALLOC_LINK = "BatchAllocation.allocates"
+BATCH_ALLOC_SOL_LINK = "BatchAllocation.for_order_line"
 BATCH_SCHEDULE_LINKS = ("BatchSchedule.for_batch", "BatchSchedule.for_batch_record")
 BATCH_SCHEDULE_PRODUCT_LINK = "BatchSchedule.for_bulk_product"
 QC_COLS = (("qc_ph_24h", "pH after 24 h"), ("qc_viscosity_24h", "viscosity after 24 h"),
@@ -192,11 +200,15 @@ def hold_of(status: str | None) -> bool | None:
        ("po_number", "text", "customer PO it is made for"),
        ("order_list", "text", "sales orders linked to this batch"),
        *((c, "text", d) for c, d in QC_COLS),
-       ("tested_by", "text", "who tested it"), ("checked_by", "text", "who checked it")],
-      reads=("Batch", "BatchSchedule", "Product"), memos=("products",), version=3)
+       ("tested_by", "text", "who tested it"), ("checked_by", "text", "who checked it"),
+       ("product_handle", "text", "canonical product handle (join products on handle)"),
+       ("order_handles", "list", "handles of linked sales orders (join sales_orders on handle = ANY(order_handles))")],
+      reads=("Batch", "BatchSchedule", "BatchAllocation", "SalesOrderLine", "SalesOrder", "Product"),
+      memos=("products",), version=4)
 def _batches(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records("Batch", BATCH_PROPS)
     products, pthings = product_things(rd)
+    prod_by_code = build_unique_index(unique_things(pthings), ("code", "erp_code"), min_len=2)
     makes = rd.linked(BATCH_PRODUCT_LINK, recs, products)
     sched_recs = rd.records("BatchSchedule", ())
     sched_to_prod = rd.linked(BATCH_SCHEDULE_PRODUCT_LINK, sched_recs, products) if sched_recs else {}
@@ -208,6 +220,38 @@ def _batches(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                     continue
                 for batch_oid, bmarks in ends:
                     batch_scheds[batch_oid].append((sched_oid, bmarks))
+
+    so_recs = rd.records("SalesOrder", ("order_number", "sage_order_number", "bc_number", "customer_po"))
+    so_things = rd.clusters("SalesOrder", so_recs) if so_recs else []
+    so_by_id = {r.object_id: t for t in so_things for r in t.members}
+    so_by_num = build_unique_index(
+        so_things, ("order_number", "sage_order_number", "bc_number"), min_len=4, require_digit=True)
+    so_by_cpo = build_unique_index(so_things, ("customer_po",), min_len=5, require_digit=True)
+    batch_to_so = rd.linked(BATCH_SO_LINK, recs, so_recs) if so_recs else {}
+
+    # BatchAllocation -> Batch and BatchAllocation -> SalesOrderLine -> SalesOrder
+    alloc_orders: dict[str, list[tuple[Thing, set[str], list[str]]]] = defaultdict(list)
+    if so_recs:
+        alloc_ids = rd.ids("BatchAllocation")
+        if alloc_ids:
+            alloc_to_batch = rd.linked(BATCH_ALLOC_LINK, alloc_ids, recs)
+            if alloc_to_batch:
+                sol_ids = rd.ids("SalesOrderLine")
+                alloc_to_sol = rd.linked(BATCH_ALLOC_SOL_LINK, alloc_to_batch, sol_ids) if sol_ids else {}
+                sol_to_so = rd.linked("SalesOrderLine.line_of",
+                                      {sid for ends in alloc_to_sol.values() for sid, _ in ends},
+                                      so_recs) if alloc_to_sol else {}
+                for alloc_oid, b_ends in alloc_to_batch.items():
+                    sol_ends = alloc_to_sol.get(alloc_oid, ())
+                    for sol_oid, m_sol in sol_ends:
+                        for so_oid, m_so in sol_to_so.get(sol_oid, ()):
+                            so_t = so_by_id.get(so_oid)
+                            if so_t is None:
+                                continue
+                            for b_oid, m_b in b_ends:
+                                alloc_orders[b_oid].append(
+                                    (so_t, {m for m in (m_b, m_sol, m_so) if m}, [alloc_oid, sol_oid]))
+
     for thing in rd.clusters("Batch", recs):
         row = Row(thing)
         if fill(row, thing, "batch_code", "batch_code") is None:
@@ -241,6 +285,9 @@ def _batches(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                     row.marks.add(bmarks)
         prod_uom = None
         if product is not None:
+            for m in product.members:
+                row.read_record(m.object_id, "*")
+            set_col_handle(row, "product_handle", product)
             if fill(row, product, "item_code", "code") is None:
                 fill(row, product, "item_code", "erp_code")
             uom_cell, _ = pick(product, "uom")
@@ -248,7 +295,11 @@ def _batches(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                 uom_cell, _ = pick(product, "bc_base_uom")
             prod_uom = _text(uom_cell.value) if uom_cell is not None else None
         else:
-            row.values["item_code"] = None
+            if fill(row, thing, "item_code", "item_code") is None:
+                fill(row, thing, "item_code", "product_code")
+            cand_prod = prod_by_code.get(norm_upper(row.values.get("item_code")))
+            if set_col_handle(row, "product_handle", cand_prod) is not None:
+                row.derive("product_handle", row, "item_code")
         fill(row, thing, "status", "status")
         quality = fill(row, thing, "quality_status", "quality_status")
         row.values["on_hold"] = hold_of(quality)
@@ -276,6 +327,41 @@ def _batches(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         for column in ("production_line", "po_number", "order_list", "tested_by", "checked_by",
                        *(c for c, _d in QC_COLS)):
             fill(row, thing, column, column)
+
+        # order_handles: Batch.for_sales_order + BatchAllocation -> SOL -> SO + tokenized order_list / po_number
+        o_things: list[Thing] = []
+        o_marks: set[str] = set()
+        o_extras: set[str] = set()
+        for m in thing.members:
+            for so_oid, lm in batch_to_so.get(m.object_id, ()):
+                so_t = so_by_id.get(so_oid)
+                if so_t is not None:
+                    o_things.append(so_t)
+                    if lm:
+                        o_marks.add(lm)
+            for so_t, amarks, aextras in alloc_orders.get(m.object_id, ()):
+                o_things.append(so_t)
+                o_marks |= amarks
+                o_extras.update(aextras)
+        from_order_list = False
+        for tok in extract_ref_tokens(row.values.get("order_list")):
+            cand_so = so_by_num.get(tok) or so_by_cpo.get(tok)
+            if cand_so is not None:
+                o_things.append(cand_so)
+                from_order_list = True
+        from_po_number = False
+        po_num_val = row.values.get("po_number")
+        if po_num_val:
+            for tok in extract_ref_tokens(po_num_val):
+                cand_so = so_by_cpo.get(tok) or so_by_num.get(tok)
+                if cand_so is not None:
+                    o_things.append(cand_so)
+                    from_po_number = True
+        set_col_handles(row, "order_handles", o_things, o_marks, extra_oids=o_extras)
+        if from_order_list:
+            row.derive("order_handles", row, "order_list")
+        if from_po_number:
+            row.derive("order_handles", row, "po_number")
         yield row
 
 
@@ -1398,17 +1484,20 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
        ("pilot", "boolean", "the PO's pilot (purchase_orders.pilot)"),
        ("po_handle", "text", "the purchase_orders row it is a line of (join "
         "purchase_orders on handle)"),
+       ("product_handle", "text", "handle of linked item (PurchaseOrderLine.for_item; join "
+        "products on handle)"),
        handle_col("supplier", "its PO's PurchaseOrder.ordered_from link (the PO's "
                   "supplier_handle)")],
       reads=("PurchaseOrderLine", "PurchaseOrder", "SupplierConfirmation", "SupplierInvoice",
              "Supplier", "Product", "RelSilverPurchaseOrders", "Receipt"),
-      memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products"), version=8)
+      memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products"), version=9)
 def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     model = purchase_model(rd, as_of)
     suppliers, things = supplier_things(rd)
     ordered_from, num_fallbacks, lines, held = _po_shared(rd, model, suppliers)
     products, pthings = product_things(rd)
     for_item = rd.linked("PurchaseOrderLine.for_item", lines, products)
+    for_item_lead = rd.linked("PurchaseOrderLine.for_item", lines, products, ("lead",))
     for top, po in model["orders"].items():
         if not po.lines:
             continue
@@ -1438,8 +1527,13 @@ def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                                ("pilot", "pilot"), ("supplier_handle", "supplier_handle")))
             row.marks.add(link_marks or "[]")
             row.values["po_handle"] = head.handle
+            prod_thing, prod_lmarks = resolve_solid_then_lead(
+                for_item.get(ln, ()), for_item_lead.get(ln, ()), pthings)
+            set_col_handle(row, "product_handle", prod_thing, prod_lmarks)
             if fill(row, lthing, "item_code", "item_code") is None:
                 product = name_linked(row, for_item.get(ln, []), pthings, "item_code", "code")
+                if product is None and prod_thing is not None:
+                    product = name_linked(row, for_item_lead.get(ln, []), pthings, "item_code", "code")
                 if row.values.get("item_code") is None and product is not None:
                     fill(row, product, "item_code", "erp_code")
             fill(row, lthing, "description", "description")
@@ -1630,14 +1724,23 @@ def ap_open_docs(rd: Reader) -> tuple[dict[str, Rec], dict[str, Thing],
        ("vendor_group", "text", VENDOR_GROUP_DOC),
        ("payee_class", "text", payee_class.DOC + "; a Business Central invoice: unknown"),
        ("pilot", "boolean", PILOT_DOC),
+       ("po_handle", "text", "handle of linked purchase order (RelSageApOpenDocument.purchase_order / "
+        "PurchaseInvoice.invoices, else exact po_number match; join purchase_orders on handle)"),
        handle_col("supplier", "a Sage document's vendor (its RelSageApOpenDocument.vendor link) "
                   "and that vendor's settled link to a Portal or BC supplier "
                   f"({', '.join(VENDOR_SUPPLIER_LINKS)}); a BC invoice's "
                   "PurchaseInvoice.billed_by link")],
-      reads=(AP_OPEN, "RelSageApVendor", "PurchaseInvoice", "Supplier", *GL_CHART),
-      memos=("suppliers", "vendor_suppliers", "gl_chart", "ap_open"), version=3)
+      reads=(AP_OPEN, "RelSageApVendor", "PurchaseInvoice", "PurchaseOrder", "Supplier", *GL_CHART),
+      memos=("suppliers", "vendor_suppliers", "gl_chart", "ap_open"), version=4)
 def _supplier_invoices(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     docs, vendors, owner = ap_open_docs(rd)
+    po_recs = rd.records("PurchaseOrder", ("po_number", "sage_po_number", "fm_po_number"))
+    po_things = rd.clusters("PurchaseOrder", po_recs) if po_recs else []
+    po_by_id = {r.object_id: t for t in po_things for r in t.members}
+    po_by_num = build_unique_index(
+        po_things, ("po_number", "sage_po_number", "fm_po_number"), min_len=4, require_digit=True)
+    ap_to_po = rd.linked(f"{AP_OPEN}.purchase_order", docs, po_recs) if po_recs else {}
+
     for oid in sorted(docs):
         rec = docs[oid]
         row = _ap_row(rd, rec, vendors, owner, as_of)
@@ -1645,10 +1748,22 @@ def _supplier_invoices(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         row.used(rec, paid)
         row.values["paid"] = None if paid is None else (_text(paid.value) or "") == "1"
         row.values["pilot"] = False
+        po_thing, po_lmarks = single_linked_with_marks(ap_to_po.get(oid, ()), po_by_id)
+        po_from_text = False
+        if po_thing is None:
+            po_key = norm_upper(row.values.get("po_number"))
+            if len(po_key) >= 4:
+                po_thing = po_by_num.get(po_key)
+                po_from_text = po_thing is not None
+        set_col_handle(row, "po_handle", po_thing, po_lmarks)
+        if po_from_text:
+            row.derive("po_handle", row, "po_number")
         yield row
     suppliers, things = supplier_things(rd)
     bc = rd.records("PurchaseInvoice", PURCHASE_INVOICE_PROPS)
     billed_by = rd.linked("PurchaseInvoice.billed_by", bc, suppliers)
+    bc_to_po = rd.linked("PurchaseInvoice.invoices", bc, po_recs) if (bc and po_recs) else {}
+    bc_to_po_lead = rd.linked("PurchaseInvoice.names_order", bc, po_recs, ("lead",)) if (bc and po_recs) else {}
     for thing in rd.clusters("PurchaseInvoice", bc):
         row = Row(thing)
         party_handle(row, "supplier", name_linked(
@@ -1668,6 +1783,20 @@ def _supplier_invoices(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         row.values["description"] = None
         row.values["pilot"] = all(pilot_binding(r.binding) for r in thing.members)
         row.values["payee_class"] = "unknown"
+        po_thing, po_lmarks = resolve_solid_then_lead(
+            [e for r in thing.members for e in bc_to_po.get(r.object_id, ())],
+            [e for r in thing.members for e in bc_to_po_lead.get(r.object_id, ())],
+            po_by_id,
+        )
+        po_from_text = False
+        if po_thing is None:
+            po_key = norm_upper(row.values.get("po_number"))
+            if len(po_key) >= 4:
+                po_thing = po_by_num.get(po_key)
+                po_from_text = po_thing is not None
+        set_col_handle(row, "po_handle", po_thing, po_lmarks)
+        if po_from_text:
+            row.derive("po_handle", row, "po_number")
         yield row
 
 

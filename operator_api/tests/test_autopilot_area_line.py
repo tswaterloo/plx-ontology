@@ -332,9 +332,11 @@ class ReplyFromLine(unittest.TestCase):
         prepared = item["body"]["prepared"]
         prepared["redo"] = prepared.pop("your_call")
         prepared["redo"].pop("ask"), prepared["redo"].pop("facts")
+        prepared["draft"]["subject"] = "RE: PO P-REDO"
         prepared["draft"]["body"] = "Hi,\n\nLet me check the price.\n\nAna"
         plain = self.card("ap_plain", OWNER[1])
         plain["body"]["prepared"].pop("your_call")
+        plain["body"]["prepared"]["draft"]["subject"] = "RE: PO P-PLAIN"
         plain["body"]["prepared"]["draft"]["body"] = "Thanks, noted."
         with q.conn:
             q.add_item(item)
@@ -418,11 +420,19 @@ class ReplyFromLine(unittest.TestCase):
         # Owner with AD department="IT" and 27 reports receives QC holds; non-owner Production (0 reports) does not
         q = ap.Queue(self.backend.autopilot_queue)
         qc_owner = queued("ap_qc_owner", OWNER[1])
-        qc_owner["autopilot"] = "qc_hold"
-        qc_owner["body"]["prepared"] = {"summary": "Lot L-1 on hold", "reasons": ["QC hold"], "affected": []}
+        qc_owner.update(autopilot="qc_hold", title="QC hold: Lot L-1")
+        qc_owner["body"]["prepared"] = {
+            "summary": "Lot L-1 on hold", "lot": "L-1", "reasons": ["QC hold"],
+            "affected": [{"customer": "Three Ships", "order_number": "OR-9",
+                          "object_id": 'SalesOrder:portal.app_sales_order:{"id":"s1"}'}],
+        }
         qc_sam = queued("ap_qc_sam", COLLEAGUE[1])
-        qc_sam["autopilot"] = "qc_hold"
-        qc_sam["body"]["prepared"] = {"summary": "Lot L-2 on hold", "reasons": ["QC hold"], "affected": []}
+        qc_sam.update(autopilot="qc_hold", title="QC hold: Lot L-2")
+        qc_sam["body"]["prepared"] = {
+            "summary": "Lot L-2 on hold", "lot": "L-2", "reasons": ["QC hold"],
+            "affected": [{"customer": "Soapbox", "order_number": "OR-20",
+                          "object_id": 'SalesOrder:portal.app_sales_order:{"id":"s20"}'}],
+        }
         with q.conn:
             q.add_item(qc_owner)
             q.add_item(qc_sam)

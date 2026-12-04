@@ -307,10 +307,20 @@ export function conflictField(c: Conflict): string {
     .replace(/\b(po|so|ao|eta|uom|gl|sku|id)\b/g, (w) => w.toUpperCase());
 }
 
-/** A system's name for one conflicting value: "Portal customer", "AR record", "Business Central". */
+/** A system's name for one conflicting value: "Portal customer", "AR record", "Sage order", "Business Central". */
 function valueSystem(s: Source): string {
   const name = sourceName(s);
-  return name.includes(" · ") ? name.replace(" · ", " ").replace(/^BC /, "Business Central ").replace(/^Portal (AR record)$/, "$1") : SYSTEM_LABEL[s.system] ?? s.system;
+  if (name.includes(" · ")) {
+    const [rawSys, rawKind] = name.split(" · ", 2);
+    const sys = rawSys === "BC" ? "Business Central" : rawSys;
+    if (rawKind && (rawKind.toLowerCase() === rawSys.toLowerCase() || rawKind.toLowerCase().startsWith(`${rawSys.toLowerCase()} `))) {
+      return rawKind;
+    }
+    if (rawSys === "Portal" && rawKind === "AR record") return "AR record";
+    return `${sys} ${rawKind}`.replace(/^(\w+)\s+\1\b/i, "$1");
+  }
+  const fallback = SYSTEM_LABEL[s.system] ?? s.system;
+  return (name || fallback).replace(/^(\w+)\s+\1\b/i, "$1");
 }
 
 /** "Currency: Portal customer says CAD; AR record says USD (used)." */
@@ -330,11 +340,25 @@ export function conflictValue(c: Conflict, value: string): string {
 }
 
 /**
+ * True only when a conflict's source copies normalize to at least two distinct displayed values
+ * (prevents false "Systems disagree on total amount" boxes showing 25,113.60 vs 25,113.60).
+ */
+export function isRealConflict(c: Conflict): boolean {
+  const distinct = new Set(
+    (c.values ?? [])
+      .map((v) => conflictValue(c, v.value).trim().toLowerCase().replace(/\s+/g, " "))
+      .filter(Boolean),
+  );
+  return distinct.size > 1;
+}
+
+/**
  * Systems that disagree, marked in muted warm amber (a data problem, not a business one): one row
  * per system with its value and source, the value we use marked "Used", and plain words when we
  * are not picking one.
  */
 export function ConflictCard({ conflict, owner }: { conflict: Conflict; owner?: string | null }) {
+  if (!isRealConflict(conflict)) return null;
   const trusted = conflict.values.filter((v) => v.trusted);
   const field = conflictField(conflict);
   const what = conflict.subject ? `${field} (${conflict.subject})` : field;
@@ -349,30 +373,47 @@ export function ConflictCard({ conflict, owner }: { conflict: Conflict; owner?: 
         <table className="mt-1.5 w-full text-[13px] leading-5">
         <caption className="sr-only">Values for {what}, by system</caption>
         <tbody>
-          {conflict.values.map((v, i) => (
-            <tr key={i} className="border-t border-border align-top first:border-0 max-sm:flex max-sm:flex-wrap">
-              {/* on a phone the system takes its own line, and the value with its reason the width below it */}
-              <th scope="row" className="py-2 pr-3 text-left font-normal text-muted max-sm:w-full max-sm:pb-0.5">
-                <span className="flex items-center gap-2">
-                  <SystemCode system={v.source.system} size={16} />
-                  {valueSystem(v.source)}
-                </span>
-              </th>
-              <td className="py-2 pr-3 font-medium tabular-nums max-sm:min-w-0 max-sm:flex-1 max-sm:pt-0.5">
-                {conflictValue(conflict, v.value)}
-                {used === v && (
-                  <span className="ml-2.5 inline-flex items-center gap-1 align-[-2px] text-[12px] font-normal text-fg">
-                    <DoneRing size={12} />
-                    Used
+          {conflict.values.map((v, i) => {
+            const parsedWhy = v.why ? parseConflictWhy(v.why, Boolean(v.trusted), v.source.as_of) : null;
+            return (
+              <tr key={i} className="border-t border-border align-top first:border-0 max-sm:flex max-sm:flex-wrap">
+                {/* on a phone the system takes its own line, and the value with its reason the width below it */}
+                <th scope="row" className="py-2 pr-3 text-left font-normal text-muted max-sm:w-full max-sm:pb-0.5">
+                  <span className="flex items-center gap-2">
+                    <SystemCode system={v.source.system} size={16} bare />
+                    <span>{valueSystem(v.source)}</span>
                   </span>
-                )}
-                {v.why && <span className="block text-meta font-normal text-muted">{whyUsed(v.why)}</span>}
-              </td>
-              <td className="py-2 text-right max-sm:pt-0.5">
-                <SourceChip source={v.source} />
-              </td>
-            </tr>
-          ))}
+                </th>
+                <td className="py-2 pr-3 font-medium tabular-nums max-sm:min-w-0 max-sm:flex-1 max-sm:pt-0.5">
+                  {conflictValue(conflict, v.value)}
+                  {used === v && (
+                    <span className="ml-2.5 inline-flex items-center gap-1 align-[-2px] text-[12px] font-normal text-fg">
+                      <DoneRing size={12} />
+                      Used
+                    </span>
+                  )}
+                  {parsedWhy && (
+                    <span className="block text-meta font-normal text-muted">
+                      {parsedWhy.summary}
+                      {parsedWhy.detail && (
+                        <details className="mt-0.5 inline-block align-baseline" data-testid="conflict-why-detail">
+                          <summary className="ml-1.5 inline cursor-pointer list-none text-[11.5px] text-faint underline decoration-border-strong underline-offset-2 hover:text-fg [&::-webkit-details-marker]:hidden">
+                            Details
+                          </summary>
+                          <span className="mt-1 block max-w-[54ch] rounded-md border border-border/70 bg-bg px-2.5 py-1.5 text-[11.5px] leading-4 text-muted">
+                            {parsedWhy.detail}
+                          </span>
+                        </details>
+                      )}
+                    </span>
+                  )}
+                </td>
+                <td className="py-2 text-right max-sm:pt-0.5">
+                  <SourceChip source={v.source} />
+                </td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
 </div>
@@ -385,14 +426,55 @@ export function ConflictCard({ conflict, owner }: { conflict: Conflict; owner?: 
   );
 }
 
-/** The server's precedence wording, said plainly. */
-function whyUsed(why: string): string {
+const CALIBRATION_NOISE_RE = /measured against|where the copies disagreed|\d+%\s+agreed|agreement rate|calibration|copies disagreed/i;
+
+/** Turn verbose internal precedence/calibration paragraphs into a crisp 1-line reason + optional collapsed details. */
+export function parseConflictWhy(
+  why: string,
+  trusted = false,
+  asOf?: string | null,
+): { summary: string; detail: string | null } {
   const w = readable(why);
-  if (/trusted here|declared precedence/i.test(w)) {
-    const m = /with the (.+?) record, which is trusted here/i.exec(w);
-    return m ? `The ${m[1].replace(/^Portal ar customer$/i, "AR").replace(/^Portal oe order header$/i, "Sage order")} record wins for this field.` : "The other record wins for this field.";
+  const isCalibration = CALIBRATION_NOISE_RE.test(w);
+  if (!isCalibration && w.length <= 120) {
+    if (/trusted here|declared precedence/i.test(w)) {
+      const m = /with the (.+?) record, which is trusted here/i.exec(w);
+      return {
+        summary: m
+          ? `The ${m[1].replace(/^Portal ar customer$/i, "AR").replace(/^Portal oe order header$/i, "Sage order")} record wins for this field.`
+          : "The other record wins for this field.",
+        detail: null,
+      };
+    }
+    return { summary: w, detail: null };
   }
-  return w;
+  const dateInWhy =
+    /(?:updated|as of|read)\s+(\d{1,2}\s+[A-Z][a-z]{2}\s+\d{4}|\d{4}-\d{2}-\d{2})/i.exec(w)?.[1] ??
+    (asOf ? formatDate(asOf, { short: true }) : null);
+  const cleanDate = dateInWhy ? readable(dateInWhy) : null;
+  let summary: string;
+  if (/newest|most recent|latest/i.test(w) || (isCalibration && trusted && cleanDate)) {
+    summary = cleanDate
+      ? trusted
+        ? `Using the newest copy (updated ${cleanDate})`
+        : `Older copy (updated ${cleanDate})`
+      : trusted
+        ? "Using the newest copy"
+        : "Older copy";
+  } else if (isCalibration) {
+    summary = trusted
+      ? "Preferred based on historical invoice match"
+      : "Not used; another source matched posted invoices more often";
+  } else if (/trusted here|declared precedence/i.test(w)) {
+    const m = /with the (.+?) record, which is trusted here/i.exec(w);
+    summary = m
+      ? `The ${m[1].replace(/^Portal ar customer$/i, "AR").replace(/^Portal oe order header$/i, "Sage order")} record wins for this field.`
+      : "The other record wins for this field.";
+  } else {
+    const firstSentence = w.split(/(?<=[.!?])\s+/)[0] ?? w;
+    summary = firstSentence.length <= 110 ? firstSentence : `${firstSentence.slice(0, 107).trimEnd()}…`;
+  }
+  return { summary, detail: w };
 }
 
 const WEEK = 7 * 24 * 3600;

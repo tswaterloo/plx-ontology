@@ -61,6 +61,12 @@ LINK_SQL = "SELECT COALESCE(max(row_no), 0) FROM ontology.link_rows"
 # may have committed after the runner's ``ver`` / ``row_no`` watermark was read (those counters
 # are handed out at insert, committed later), so it counts as newer whatever its number
 XMIN_SQL = "SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint % 4294967296"
+# full transaction snapshot at the runner's start (``xmin:xmax:xip_list``): distinguishes
+# transactions that had ALREADY committed before the runner started from those still in-flight
+# (so an unrelated long-running transaction holding ``pg_snapshot_xmin`` back never hides
+# freshly committed rows on reload, while genuine late commits are still caught).
+SNAPSHOT_SQL = "SELECT pg_current_snapshot()::text"
+_SNAP_RE = re.compile(r"^\d+:\d+:(?:\d+(?:,\d+)*)?$")
 MARKS = "plan_link_marks"
 MARKS_STATE = "plan_link_marks_state"
 MARKS_FRESH_S = 90      # a hub's link marks older than this are not trusted: its rows read live
@@ -123,7 +129,8 @@ DDL = """CREATE TABLE {s}.{t} (
     dep_ids text[] NOT NULL DEFAULT '{{}}', link_ids text[] NOT NULL DEFAULT '{{}}',
     hub_ids text[] NOT NULL DEFAULT '{{}}',
     dep_ver bigint NOT NULL DEFAULT -1, dep_link bigint NOT NULL DEFAULT -1,
-    dep_xmin bigint NOT NULL DEFAULT -1)"""
+    dep_xmin bigint NOT NULL DEFAULT -1,
+    dep_snapshot text NOT NULL DEFAULT '')"""
 INDEXES = ("(record_id, section)", "(access_class)")
 
 
@@ -154,10 +161,32 @@ def needs_ddl(alias: str = "t") -> str:
             "NULLIF(current_setting('plx.d_hidden', true), '') = '{}'))))")
 
 
-def _later(col: str, mark: str) -> str:
+def _later_in_snapshot(col: str, snap: str) -> str:
+    """Whether a 32-bit xid ``col`` (``v.xmin``, ``k.xmin``, or ``m.newest_xmin``) was NOT
+    already committed and visible in ``snap`` (a ``pg_snapshot`` text). Frozen/bootstrap xids
+    (<= 2) are never later. Reconstructs the 64-bit xid8 relative to ``pg_snapshot_xmax`` so
+    it stays exact across 32-bit xid wraparound."""
+    x32 = f"({col}::text::bigint)"
+    s = f"({snap}::pg_snapshot)"
+    xmax64 = f"(pg_snapshot_xmax({s})::text::bigint)"
+    diff = f"mod(({x32} - mod({xmax64}, 4294967296)) + 4294967296, 4294967296)"
+    x64 = f"({xmax64} - (4294967296 - {diff}))"
+    return (f"(CASE WHEN {x32} <= 2 THEN false "
+            f"WHEN {diff} < 2147483648 THEN true "
+            f"ELSE NOT pg_visible_in_snapshot({x64}::text::xid8, {s}) END)")
+
+
+def _later(col: str, mark: str, snap: str | None = None) -> str:
     """``col`` (a row's ``xmin``) is at or after ``mark`` (an xid), going round the 32-bit
-    counter; frozen rows (xmin 2) are never later."""
-    return f"(mod(({col}::text::bigint - {mark}) + 4294967296, 4294967296) < 2147483648)"
+    counter; frozen rows (xmin <= 2) are never later. When ``snap`` (a ``pg_snapshot`` text
+    column/expression) is non-empty, exact snapshot visibility is used instead so a long
+    unrelated transaction holding ``pg_snapshot_xmin`` back never hides rows that had already
+    committed before the snapshot."""
+    x32 = f"({col}::text::bigint)"
+    by_xmin = f"({x32} > 2 AND mod(({x32} - {mark}) + 4294967296, 4294967296) < 2147483648)"
+    if snap is None:
+        return by_xmin
+    return f"(CASE WHEN {snap} <> '' THEN {_later_in_snapshot(col, snap)} ELSE {by_xmin} END)"
 
 
 def marked_ddl(alias: str = "t") -> str:
@@ -166,7 +195,7 @@ def marked_ddl(alias: str = "t") -> str:
     return f"{alias}.dep_ver >= 0 AND {alias}.dep_link >= 0 AND {alias}.dep_xmin >= 0"
 
 
-def deps_ddl(alias: str = "t") -> str:
+def deps_ddl(alias: str = "t", *, has_snapshot: bool = True) -> str:
     """The guarded view's freshness condition, decided at READ time from the row's own
     dependency set. The row is served only while:
 
@@ -185,24 +214,63 @@ def deps_ddl(alias: str = "t") -> str:
 
     A row without its three watermarks (-1) is never served. Read through the view's own
     rights; one index probe per object (``object_versions_by_object``, ``link_rows_from``, then
-    ``link_rows_to``), no scan of the tables. ``{s}`` is the business schema."""
+    ``link_rows_to``), no scan of the tables. ``{s}`` is the business schema.
+
+    When ``has_snapshot`` is False (e.g. a read-only standby during a rolling deploy before
+    ``dep_snapshot`` has replicated), falls back cleanly to ``dep_xmin`` without referencing
+    ``{alias}.dep_snapshot``."""
     a = alias
+    snap = f"{a}.dep_snapshot" if has_snapshot else None
     return (
         f"{a}.dep_ver >= 0 AND {a}.dep_link >= 0 AND {a}.dep_xmin >= 0 AND {class_ddl(a)} AND "
         f"COALESCE(jsonb_array_length(CASE WHEN jsonb_typeof({a}.payload #> '{{raw,stale_sources}}') = "
         f"'array' THEN {a}.payload #> '{{raw,stale_sources}}' END), 0) = 0 AND "
         "NOT EXISTS (SELECT 1 FROM ontology.object_versions v WHERE v.object_id = "
-        f"ANY({a}.dep_ids) AND (v.ver > {a}.dep_ver OR {_later('v.xmin', f'{a}.dep_xmin')})) AND "
+        f"ANY({a}.dep_ids) AND (v.ver > {a}.dep_ver OR {_later('v.xmin', f'{a}.dep_xmin', snap)})) AND "
         "NOT EXISTS (SELECT 1 FROM ontology.link_rows k WHERE k.from_object = "
-        f"ANY({a}.link_ids) AND (k.row_no > {a}.dep_link OR {_later('k.xmin', f'{a}.dep_xmin')})) "
+        f"ANY({a}.link_ids) AND (k.row_no > {a}.dep_link OR {_later('k.xmin', f'{a}.dep_xmin', snap)})) "
         "AND NOT EXISTS (SELECT 1 FROM ontology.link_rows k WHERE k.to_object = "
-        f"ANY({a}.link_ids) AND (k.row_no > {a}.dep_link OR {_later('k.xmin', f'{a}.dep_xmin')})) "
+        f"ANY({a}.link_ids) AND (k.row_no > {a}.dep_link OR {_later('k.xmin', f'{a}.dep_xmin', snap)})) "
         f"AND (cardinality({a}.hub_ids) = 0 OR ((SELECT count(*) FROM {{s}}.{MARKS} m WHERE "
         f"m.object_id = ANY({a}.hub_ids) AND m.newest <= {a}.dep_link AND NOT "
-        f"{_later('m.newest_xmin', f'{a}.dep_xmin')}) = cardinality({a}.hub_ids) "
+        f"{_later('m.newest_xmin', f'{a}.dep_xmin', snap)}) = cardinality({a}.hub_ids) "
         f"AND EXISTS (SELECT 1 FROM "
         f"{{s}}.{MARKS_STATE} s WHERE s.from_row <= {a}.dep_link AND s.at > now() - interval "
         f"'{MARKS_FRESH_S} seconds')))")
+
+
+def has_snapshot_col(pg: Any, s: str) -> bool:
+    """Whether ``{s}.plan_section_items`` has the ``dep_snapshot`` column (false on a
+    read-only standby during a rolling deploy before the column replicates)."""
+    return pg.execute(
+        "SELECT 1 FROM information_schema.columns WHERE table_schema = %s AND "
+        "table_name = %s AND column_name = 'dep_snapshot'", (s, TABLE)
+    ).fetchone() is not None
+
+
+def ensure_snapshot_col(pg: Any, s: str, *, lock_timeout_ms: int = 2000,
+                        give_up: float = 15.0) -> None:
+    """Ensure an existing ``plan_section_items`` table has ``dep_snapshot`` (checked via
+    ``information_schema.columns`` first so live tables never take an unnecessary ALTER lock).
+    Bounds the one-time ``ALTER TABLE`` with a short ``lock_timeout`` inside a savepoint/tx
+    via ``swap_lock.swap_in`` so it never queues an unbounded ``ACCESS EXCLUSIVE`` wait."""
+    if pg.execute("SELECT to_regclass(%s)", (f"{s}.{TABLE}",)).fetchone()[0] is None:
+        return
+    if has_snapshot_col(pg, s):
+        return
+    from operating.pg import swap_lock
+    prev = pg.execute("SHOW lock_timeout").fetchone()[0]
+
+    def _add() -> None:
+        pg.execute(
+            f"ALTER TABLE {s}.{TABLE} ADD COLUMN IF NOT EXISTS dep_snapshot text NOT NULL DEFAULT ''"
+        )
+
+    try:
+        swap_lock.swap_in(pg, _add, give_up=give_up, lock_ms=lock_timeout_ms)
+    finally:
+        if getattr(getattr(pg, "info", None), "transaction_status", None) == 2:
+            pg.execute("SELECT set_config('lock_timeout', %s, true)", (prev,))
 
 
 MARKS_DDL = (
@@ -610,6 +678,14 @@ def _mark(stamps: Mapping[str, Any] | None, key: str) -> int:
     return got if got >= 0 else -1
 
 
+def _snapshot(stamps: Mapping[str, Any] | None) -> str:
+    """The run's ``pg_current_snapshot()::text`` if valid, else ``''`` (falls back to ``dep_xmin``)."""
+    raw = (stamps or {}).get("snapshot")
+    if isinstance(raw, str) and _SNAP_RE.fullmatch(raw):
+        return raw
+    return ""
+
+
 def _hub(pg: Any, memo: dict[str, bool], obj: str) -> bool:
     """Whether the object has more links than ``HUB_LINKS`` (either end), as the box has them."""
     if obj not in memo:
@@ -631,6 +707,7 @@ def stage(pg: Any, s: str, new: str, entries: Iterable[Mapping[str, Any]],
     seen: set[tuple[str, str]] = set()
     dep_ver, dep_link, dep_xmin = (_mark(stamps, "ver"), _mark(stamps, "link"),
                                    _mark(stamps, "xmin"))
+    dep_snapshot = _snapshot(stamps)
     base: dict[str, list[str]] = {}
     hubs: dict[str, bool] = {}
     for entry in entries:
@@ -694,11 +771,11 @@ def stage(pg: Any, s: str, new: str, entries: Iterable[Mapping[str, Any]],
         pg.execute(
             f"INSERT INTO {s}.{new} (record_id, section, payload, comm_handles, built_at, "
             "src_stamp, src_handle, handle, cites, access_class, col_class, ai_ok, ver, biz, "
-            "dep_ids, link_ids, hub_ids, dep_ver, dep_link, dep_xmin) "
-            "VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, 0, %s, 0, true, %s, %s, %s, %s, %s, %s)",
+            "dep_ids, link_ids, hub_ids, dep_ver, dep_link, dep_xmin, dep_snapshot) "
+            "VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, 0, %s, 0, true, %s, %s, %s, %s, %s, %s, %s)",
             (record_id, section, json.dumps(payload), comm, built, src_stamp, src,
              f"{src}#{record_id}#plan:{section}", records, access_class, bool(ai_ok),
-             deps, links, hub, dep_ver, dep_link, dep_xmin))
+             deps, links, hub, dep_ver, dep_link, dep_xmin, dep_snapshot))
         pg.execute(
             "INSERT INTO pg_temp.ps_read VALUES (%s, %s) ON CONFLICT (handle) DO UPDATE SET "
             "ids = EXCLUDED.ids", (f"{src}#{record_id}#plan:{section}", read))
@@ -859,6 +936,7 @@ def _upsert_staged(pg: Any, s: str, new: str, runs: Any, started: float) -> dict
     pg.execute(f"DROP TABLE IF EXISTS {s}.{new}")
     pg.execute(DDL.format(s=s, t=new))
     ensure_marks(pg, s)
+    ensure_snapshot_col(pg, s)
     cols = ", ".join(r[0] for r in pg.execute(
         "SELECT column_name FROM information_schema.columns WHERE table_schema = %s AND "
         "table_name = %s ORDER BY ordinal_position", (s, new)))

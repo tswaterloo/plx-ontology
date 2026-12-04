@@ -35,6 +35,10 @@ export interface Custody {
   receipt: number | null;
   /** The late span: from needed-by to the receipt (if it came late) or to today. */
   gap: [number, number] | null;
+  /** True when the order is stale/historical or has impossible dates (needed < ordered) so the chart renders calmly instead of red emergency hatching. */
+  historical?: boolean;
+  /** Optional calm summary label replacing "N days late" when `historical` is true. */
+  historicalLabel?: string | null;
   promises: Promise_[];
   min: number;
   max: number;
@@ -209,16 +213,71 @@ export function custodyOf(
   if (events.length === 0 || (events.length < 2 && due === null)) return null;
   events.sort((a, b) => a.day - b.day || a.at.localeCompare(b.at));
   const receipt = events.filter((e) => e.mark === "receipt").map((e) => e.day).pop() ?? null;
+  const issuedDay = events.find((e) => e.mark === "issued")?.day ?? null;
   // a receipt closes the gap only when the order is no longer late (a part receipt doesn't)
   const stillLate = trails[0]?.state === "late" || obj.status?.state === "late";
   const end = receipt !== null && !stillLate ? receipt : today;
   const gap: [number, number] | null = due !== null && end > due ? [due, end] : null;
+  const lateDays = gap ? gap[1] - gap[0] : 0;
+  const rawOpenState = ((obj as { open_state?: string | null }).open_state ?? "").trim().toLowerCase().replace(/\s+/g, "_");
+  const openStateFact = (obj.facts ?? [])
+    .find((x) => /^open[_\s]?state\s*:/i.test(x.text))
+    ?.text.replace(/^[^:]*:\s*/, "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, "_") ?? "";
+  const statusState = (obj.status?.state ?? "").trim().toLowerCase().replace(/\s+/g, "_");
+  const trailState = (trails[0]?.state ?? "").trim().toLowerCase().replace(/\s+/g, "_");
+  const isStaleState = ["stale", "nothing_outstanding", "copy_of_record", "probably_closed"].some(
+    (s) => s === rawOpenState || s === openStateFact || s === statusState || s === trailState,
+  );
+  const dateAnomaly = due !== null && issuedDay !== null && due < issuedDay;
+  // Check if >= 80% received on a very old (>120d) order
+  const receivedMatch = (obj.facts ?? [])
+    .map((x) => /(\d+(?:\.\d+)?)\s*%/.exec(x.text))
+    .find((m) => m && /receiv/i.test(m.input));
+  let receivedPct: number | null = receivedMatch ? Number(receivedMatch[1]) : null;
+  if (receivedPct === null) {
+    const parseQty = (re: RegExp): number | null => {
+      const f = (obj.facts ?? []).find((x) => re.test(x.text));
+      if (!f) return null;
+      const m = /:\s*([0-9,]+(?:\.\d+)?)/.exec(f.text);
+      return m ? Number(m[1].replace(/,/g, "")) : null;
+    };
+    const ord = parseQty(/^(?:ordered|qty ordered|quantity ordered)\b/i);
+    const rec = parseQty(/^(?:received|qty received|quantity received)\b/i);
+    if (ord !== null && ord > 0 && rec !== null && rec >= 0) {
+      receivedPct = Math.round((rec / ord) * 100);
+    }
+  }
+  const isMostlyReceivedOld = lateDays > 120 && receivedPct !== null && receivedPct >= 80;
+  const historical = Boolean(gap && (isStaleState || dateAnomaly || isMostlyReceivedOld));
+  const historicalLabel = !historical
+    ? null
+    : dateAnomaly
+      ? "Dates out of order · needs review"
+      : isMostlyReceivedOld
+        ? `Stale · ${Math.round(receivedPct!)}% received · needs closing`
+        : `Historical · ${lateDays}d since due`;
   promises.sort((a, b) => a.day - b.day);
   const days = [...events.map((e) => e.day), ...promises.map((p) => p.promised), today, ...(due !== null ? [due] : [])];
   const tracks = TRACKS.filter((l) => l !== "Other" || events.some((e) => e.track === "Other")).filter(
     (l) => l === "BC" || l === "Email" || events.some((e) => e.track === l),
   );
-  return { stale: today < calendar, events, tracks, due, today, receipt, gap, promises, min: Math.min(...days) - 2, max: Math.max(...days) + 2 };
+  return {
+    stale: today < calendar,
+    events,
+    tracks,
+    due,
+    today,
+    receipt,
+    gap,
+    historical,
+    historicalLabel,
+    promises,
+    min: Math.min(...days) - 2,
+    max: Math.max(...days) + 2,
+  };
 }
 
 /**

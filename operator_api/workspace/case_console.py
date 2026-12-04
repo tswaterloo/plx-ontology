@@ -414,6 +414,9 @@ def main(argv: Sequence[str] | None = None, *, fixtures: Any = None,
                         help="refuse the Portal access snapshot (every employee denied) "
                              "once its read_at is older than this many hours (default 168: "
                              "every snapshot expires, SEC-004)")
+    parser.add_argument("--entra-directory", action="store_true", default=False,
+                        help="attach EntraDirectoryProvider when Graph credentials are present "
+                             "in the environment (matches host.json entra_directory: true)")
     parser.add_argument("--session-ticket-env", default=None,
                         help="live --open: environment variable holding the signed session "
                              "ticket (author 'human') of the employee who opens the cases")
@@ -763,6 +766,7 @@ def _identity_from_args(parser: argparse.ArgumentParser, args: argparse.Namespac
         ("--employee-policy", args.employee_policy is not None),
         ("--portal-access", args.portal_access is not None),
         ("--portal-access-max-age-hours", args.portal_access_max_age_hours is not None),
+        ("--entra-directory", bool(getattr(args, "entra_directory", False))),
         ("--session-ticket-env", args.session_ticket_env is not None)) if given]
     if args.fixture:
         if employee_flags:
@@ -782,7 +786,8 @@ def _identity_from_args(parser: argparse.ArgumentParser, args: argparse.Namespac
         parser.error("a live console needs --employee-policy (or --fixture for a demo)")
     try:
         resolver = employee_resolver(args.employee_policy, args.portal_access, args.state_dir,
-                                     max_age_hours=args.portal_access_max_age_hours)
+                                     max_age_hours=args.portal_access_max_age_hours,
+                                     entra_directory=bool(getattr(args, "entra_directory", False)))
     except ValueError as error:
         parser.error(str(error))
     if args.tenant is not None and args.tenant != resolver.policy.tenant:
@@ -801,10 +806,19 @@ def _identity_from_args(parser: argparse.ArgumentParser, args: argparse.Namespac
 
 def employee_resolver(employee_policy: Path, portal_access: Path | None,
                       state_dir: Path | None = None, *,
-                      max_age_hours: float | None = None) -> Any:
+                      max_age_hours: float | None = None,
+                      entra_directory: bool = False,
+                      require_directory: bool = True,
+                      directory: Any = None,
+                      environ: Mapping[str, str] | None = None) -> Any:
     """The live console's ``EmployeePermissionResolver``: the employee policy and the Portal
     access snapshot (re-read per request; without one every employee is refused).
-    ``ValueError`` names what is unusable."""
+    When ``entra_directory`` is True (from ``host.json`` ``entra_directory: true``) and
+    ``directory`` is not injected, attaches ``EntraDirectoryProvider`` so department/group-gated
+    principals (e.g. ``staff:quality``) resolve on web pages identically to Ask/MCP and fail
+    closed on directory outages. When ``require_directory`` is True (the default for live
+    sign-in), missing Graph directory credentials raise ``ValueError`` rather than falling back
+    to Portal-only resolution. ``ValueError`` names what is unusable."""
     from operating.employee_permissions import (EmployeePermissionResolver, PolicyFile,
                                                 PortalAccessSnapshot)
 
@@ -823,12 +837,27 @@ def employee_resolver(employee_policy: Path, portal_access: Path | None,
         except (ValueError, OSError, UnicodeDecodeError) as error:
             raise ValueError("portal access snapshot is invalid: " + (
                 str(error) if isinstance(error, ValueError) else type(error).__name__)) from None
+    env = os.environ if environ is None else environ
+    if directory is None and entra_directory:
+        from integrations.graph_directory import GraphDirectoryReader
+        from integrations.graph_read import build_graph
+        from integrations.live_source_guard import SourceUnavailable
+        from operating.employee_permissions_entra import EntraDirectoryProvider
+        try:
+            api, _transport = build_graph(env)
+        except (SourceUnavailable, ValueError):
+            if require_directory:
+                raise ValueError("entra_directory_credentials_unavailable") from None
+            print("case_console: entra_directory requested but Graph credentials unavailable; "
+                  "department-gated principals remain withheld", file=sys.stderr, flush=True)
+        else:
+            directory = EntraDirectoryProvider(GraphDirectoryReader(api))
     # The people exclusion, as the MCP hosts give it: a full-read grant and the job-title
     # path apply only while it is usable (unset or invalid: neither grants anything).
     from integrations.people_exclusion import ReloadingExclusion
-    return EmployeePermissionResolver(policy, access,
+    return EmployeePermissionResolver(policy, access, directory=directory,
                                       people_exclusion=ReloadingExclusion.from_env(
-                                          os.environ, state_dir=state_dir))
+                                          env, state_dir=state_dir))
 
 
 if __name__ == "__main__":

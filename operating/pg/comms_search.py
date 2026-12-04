@@ -242,6 +242,9 @@ COMMON_CHUNKS = 30000
 # on 28M chunk_words (e.g. a 16,507 estimate read 46,215 chunks / 407k buffers = 9.0 s live
 # on "2026 January Petra"), so mid/high-frequency attachment queries use the bounded walk.
 ATTACH_COMMON_CHUNKS = 8000
+# sharepoint_files has no comm_text sidecar, so apply the same conservative chunk threshold
+# to keep multi-token SharePoint body searches from scanning 50k+ chunk_words rows unwalked.
+SHAREPOINT_COMMON_CHUNKS = 8000
 
 
 # a second walk stage, DEEPER times as deep, for a word the first stage found too few of
@@ -367,8 +370,9 @@ def reads_plan(pg: Any, q: str | None, views: Sequence[str], side: Mapping[str, 
             out.add((view, 1))
         if what == "text" and n + rows[("older", view)] < COMMON_MESSAGES:
             out.add((view, 0))
-    steps = (_walk(rows[("walk", "")], COMMON_CHUNKS) if walked
-             else walk_rows(pg, q) if walk else WALK_ROWS)
+    chunk_cut = SHAREPOINT_COMMON_CHUNKS if list(views) == ["sharepoint_files"] else COMMON_CHUNKS
+    steps = (_walk(rows[("walk", "")], chunk_cut) if walked
+             else walk_rows(pg, q, chunk_cut) if walk else WALK_ROWS)
     # Tier 1 for sharepoint_files is gated above on its header estimate (< COMMON_MESSAGES)
     # so ubiquitous filename tokens ("pdf", "2025", "invoice") fall back to the bounded walk
     # instead of materializing 100k+ handles; tier 0 (chunk text) reads directly on rare
@@ -551,7 +555,8 @@ def search_sql(views: Sequence[str], *, guarded: str, biz: str, query: bool,
                party_kind: str | None, since: bool, until: bool, cursor: bool,
                cursor_tier: int = 0, side: frozenset[str] = frozenset(),
                direct: frozenset[tuple[str, int]] = frozenset(),
-               teams_members: bool = False, floor_from: Mapping[str, str] | None = None) -> str:
+               teams_members: bool = False, floor_from: Mapping[str, str] | None = None,
+               header_only: bool = False, body_only: bool = False) -> str:
     """The one statement (named parameters: q, party, since, until, c_at, c_h, k, k_own,
     walk; ``k_own`` <= ``k``: the rows read of mail and Teams, ``k`` of the files and in all).
     Its rows end with ``tier`` (1: the header holds every query word; 0: the text does, or
@@ -727,7 +732,7 @@ def search_sql(views: Sequence[str], *, guarded: str, biz: str, query: bool,
             conds = [f"{held} >= {PARTY_ROWS}", *conds]
         # tier 1 (header rows) and tier 0 (text rows whose header lacks a word): a cursor
         # of tier 0 is past every header row; one of tier 1 has every text row still to come
-        tiers = [] if cursor and cursor_tier == 0 else [
+        tiers = [] if (body_only or (cursor and cursor_tier == 0)) else [
             (1, conds + ([after] if cursor else []),
              f"{own_header} IS NOT NULL" + (f" AND {dedup_t1_walk}" if dedup_t1_walk else ""),
              f"{header}", [dedup_t1] if dedup_t1 else [])]
@@ -746,11 +751,12 @@ def search_sql(views: Sequence[str], *, guarded: str, biz: str, query: bool,
                   "fd.field_id JOIN wm ON wm.chunk_id = c.chunk_id JOIN "
                   f"{biz}.{view} b ON b.handle = fd.version_handle AND b.object_ids[1] = "
                   f"fd.object_id WHERE fd.markings = '[]'{checked}")
-        tiers.append((0, conds + ([after] if dated else []),
-                      f"{own_header} IS NULL AND {own_text} IS NOT NULL"
-                      + (f" AND {dedup_t0_walk}" if dedup_t0_walk else ""),
-                      side_match if use_side else f"SELECT b.handle {shared}{window}",
-                      [f"{own_header} IS NULL"] + ([dedup_t0] if dedup_t0 else [])))
+        if not header_only:
+            tiers.append((0, conds + ([after] if dated else []),
+                          f"{own_header} IS NULL AND {own_text} IS NOT NULL"
+                          + (f" AND {dedup_t0_walk}" if dedup_t0_walk else ""),
+                          side_match if use_side else f"SELECT b.handle {shared}{window}",
+                          [f"{own_header} IS NULL"] + ([dedup_t0] if dedup_t0 else [])))
         # the walk's floors: the ``walk``-th newest row of the table itself in the dates
         # (the index on the date column read in order, ``walk`` rows), then (``STAGES``)
         # the ``walk * DEEPER``-th: each stage walks the reader's rows between its floor and
@@ -804,7 +810,7 @@ def search_sql(views: Sequence[str], *, guarded: str, biz: str, query: bool,
                                    when=when, match=mine, keep=keep, kk=kk))
     if not parts:
         return ""
-    if query:   # read only when a view's fallback runs (a materialized CTE is lazy)
+    if query and not header_only:   # read only when a view's fallback runs (a materialized CTE is lazy)
         ctes.insert(0, "wm AS MATERIALIZED (SELECT w.chunk_id FROM ontology.chunk_words w "
                        "WHERE w.words @@ %(q)s::tsquery)")
     return (("WITH " + ", ".join(ctes) + " " if ctes else "")

@@ -74,7 +74,8 @@ class PgRepliesCallableGrantTest(unittest.TestCase):
             seen_units["units"] = kwargs["units"]
             return alert_rows
 
-        with mock.patch("operating.pg.alerts.read", side_effect=fake_read):
+        with mock.patch("operating.pg.alerts.read", side_effect=fake_read), \
+                mock.patch.object(briefs, "_people", return_value=None):
             got = backend._pg_replies(SimpleNamespace(session=SimpleNamespace()), view)
 
         self.assertIsNotNone(got)
@@ -88,7 +89,8 @@ class PgRepliesCallableGrantTest(unittest.TestCase):
         view = SimpleNamespace(
             access=SimpleNamespace(grant=lambda: (frozenset({"mail-any:allowed"}), frozenset()))
         )
-        with mock.patch("operating.pg.alerts.read", return_value=[]):
+        with mock.patch("operating.pg.alerts.read", return_value=[]), \
+                mock.patch.object(briefs, "_people", return_value=None):
             got = backend._pg_replies(SimpleNamespace(session=SimpleNamespace()), view)
         self.assertIsNotNone(got)
         self.assertEqual(got["total"], 0)

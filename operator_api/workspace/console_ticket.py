@@ -159,11 +159,12 @@ def append_audit(state_dir: Path, *, event: str, session_ref: str, employee: str
         os.close(descriptor)
 
 
-def _resolver(args: argparse.Namespace) -> Any:
+def _resolver(args: argparse.Namespace, *, environ: Mapping[str, str] | None = None) -> Any:
     from .case_console import employee_resolver
 
     policy, portal = args.employee_policy, args.portal_access
     max_age = None
+    entra_directory = False
     if args.host_config is not None:
         from operating.host import HostConfig, HostError
         try:
@@ -172,11 +173,15 @@ def _resolver(args: argparse.Namespace) -> Any:
             raise TicketRefused(error.code) from None
         policy, portal = config.employee_policy, config.portal_access
         max_age = config.portal_access_max_age_hours
+        entra_directory = bool(config.entra_directory)
     if policy is None:
         raise TicketRefused("employee_policy_not_configured")
     try:
+        # deploy/ops/plx-mint-link runs inside an ``env -i`` sandbox without Graph creds;
+        # plx-api enforces ``require_directory=True`` on every sign-in.
         return employee_resolver(policy, portal, getattr(args, "state_dir", None),
-                                 max_age_hours=max_age)
+                                 max_age_hours=max_age, entra_directory=entra_directory,
+                                 require_directory=False, environ=environ)
     except ValueError:
         raise TicketRefused("employee_policy_unusable") from None
 
@@ -187,7 +192,7 @@ def mint(args: argparse.Namespace, environ: Mapping[str, str]) -> dict[str, Any]
     if secret is None:
         raise TicketRefused("session_secret_unavailable")
     claims = reader_claims(environ, args.reader_env)
-    resolver = _resolver(args)
+    resolver = _resolver(args, environ=environ)
     try:
         ticket = session_identity.mint_session_ticket(
             uid=claims["uid"], email=claims["email"], tenant_id=claims["entraTenantId"],

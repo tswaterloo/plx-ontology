@@ -2316,7 +2316,7 @@ class PackageTools:
         ships = _fetch_dicts(
             pg,
             "SELECT customer_handle, shipment_number, ship_date, order_number, required_date, "
-            "on_time, days_late, carrier, status, pilot, handle, withheld "
+            "on_time, days_late AS shipment_days_late, carrier, status, pilot, handle, withheld "
             "FROM ("
             "  SELECT customer_handle, shipment_number, ship_date, order_number, required_date, "
             "         on_time, days_late, carrier, status, pilot, handle, withheld, "
@@ -2331,6 +2331,8 @@ class PackageTools:
         )
         ships_by_c: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for s in ships:
+            if "days_late" in s and "shipment_days_late" not in s:
+                s["shipment_days_late"] = s.pop("days_late")
             ships_by_c[s["customer_handle"]].append(s)
 
         # Batched pre-tax invoiced sales summary (YTD + last 6 months by YYYY-MM & currency)

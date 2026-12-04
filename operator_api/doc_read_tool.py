@@ -428,6 +428,23 @@ def _format_sp_refusal(raw_code: str, *, status: str) -> dict[str, Any]:
     return _error(safe_code, _SP_REFUSAL_MESSAGES[safe_code])
 
 
+def _normalize_sharepoint_citation(citation: str) -> str:
+    """Canonicalize URL-encoding of a ``sharepoint://<drive>/<item>@<etag>[#frag]`` handle
+    (e.g. unencoded quotes/braces/commas in ``@etag``) so drive/item/version resolution
+    matches the capture store's ``l1_handle`` cleanly. Malformed handles stay unchanged."""
+    if not isinstance(citation, str) or not citation.startswith("sharepoint://"):
+        return citation
+    base, sep, frag = citation.partition("#")
+    try:
+        from integrations import capture_sharepoint as cs
+        from integrations.live_source_guard import parse_handle
+        (drive, item), version, _extra = parse_handle(base, "sharepoint", 2)
+        canon = cs.version_handle(drive, item, version)
+    except ValueError:  # malformed handle fails closed downstream
+        return citation
+    return f"{canon}#{frag}" if sep else canon
+
+
 def _open(backend: Any, reader: Any, citation: str) -> Any:
     """(name, bytes) of the document as this reader may read it, or an error result."""
     if citation.startswith("file:"):
@@ -438,9 +455,15 @@ def _open(backend: Any, reader: Any, citation: str) -> Any:
         import base64
         return str(own["name"]), base64.b64decode(own["content_b64"])
     if citation.startswith("sharepoint://"):
+        citation = _normalize_sharepoint_citation(citation)
         sp_exc: Optional[Exception] = None
         try:
-            got = backend._pw_doc_bytes(reader, citation)
+            try:
+                got = backend._pw_doc_bytes(reader, citation, allow_current_fallback=True)
+            except TypeError as te:
+                if "allow_current_fallback" not in str(te):
+                    raise
+                got = backend._pw_doc_bytes(reader, citation)
         except Exception as exc:  # noqa: BLE001 - not readable here: said, never guessed
             sp_exc = exc
             got = None
@@ -448,7 +471,12 @@ def _open(backend: Any, reader: Any, citation: str) -> Any:
             # the original was dropped (or never held) but the capture kept the text it
             # extracted: the same gates, read from that text, and said so
             try:
-                kept = backend._pw_doc_text(reader, citation)
+                try:
+                    kept = backend._pw_doc_text(reader, citation, allow_current_fallback=True)
+                except TypeError as te:
+                    if "allow_current_fallback" not in str(te):
+                        raise
+                    kept = backend._pw_doc_text(reader, citation)
             except Exception as exc:  # noqa: BLE001 - not readable here: said, never guessed
                 sp_exc = sp_exc or exc
                 kept = None

@@ -1212,6 +1212,78 @@ def _strings(value: Any) -> Iterable[str]:
         yield format(Decimal(repr(value)) if isinstance(value, float) else Decimal(value), "f")
 
 
+_BRAND_PRODUCT_NUMBER = re.compile(  # guard-ok: excludes fixed software/standard brand numerals (Sage 300, Microsoft 365, ISO 9001) from untraced-figure checks
+    r"\b(?:Sage\s+300|(?:Microsoft|Office|Dynamics)\s+365|M365|ISO\s+\d{4,5})\b",
+    re.I,
+)
+
+
+def _add_column_sums(back: Backing, got: Mapping[str, Any]) -> None:
+    """Add exact overall and per-currency column sums of a tabular tool result into
+    ``back.numbers`` so valid summed totals (e.g. per-currency measure sums across rows)
+    are recognized as grounded in <1ms without relaxing fabricated-figure detection."""
+    cols = got.get("columns")
+    rows = got.get("rows")
+    if not isinstance(cols, (list, tuple)) or not isinstance(rows, (list, tuple)) or len(rows) < 2:
+        return
+    col_names = [str(c or "").strip().lower() for c in cols]
+    curr_idx = next(
+        (i for i, name in enumerate(col_names) if name == "currency" or name.endswith("_currency")),
+        None,
+    )
+    col_sums: dict[int, Decimal] = {}
+    col_counts: dict[int, int] = {}
+    curr_sums: dict[tuple[int, str], Decimal] = {}
+    curr_counts: dict[tuple[int, str], int] = {}
+    for row in rows:
+        cells = row.get("cells") if isinstance(row, Mapping) else row
+        if not isinstance(cells, (list, tuple)):
+            continue
+        curr = ""
+        if curr_idx is not None and curr_idx < len(cells) and cells[curr_idx] is not None:
+            curr = str(cells[curr_idx]).strip().upper()
+        for i, cell in enumerate(cells):
+            if i == curr_idx or isinstance(cell, bool) or cell is None:
+                continue
+            num: Optional[Decimal] = None
+            if isinstance(cell, Decimal):
+                num = cell
+            elif isinstance(cell, int):
+                num = Decimal(cell)
+            elif isinstance(cell, float):
+                num = Decimal(repr(cell))
+            elif isinstance(cell, str):
+                num = _number(cell)
+            elif isinstance(cell, Mapping) and "value" in cell:
+                v = cell.get("value")
+                if isinstance(v, (int, float, Decimal)) and not isinstance(v, bool):
+                    num = Decimal(repr(v)) if isinstance(v, float) else Decimal(v)
+                elif isinstance(v, str):
+                    num = _number(v)
+            if num is None or not num.is_finite():
+                continue
+            col_sums[i] = col_sums.get(i, Decimal(0)) + num
+            col_counts[i] = col_counts.get(i, 0) + 1
+            if curr:
+                key = (i, curr)
+                curr_sums[key] = curr_sums.get(key, Decimal(0)) + num
+                curr_counts[key] = curr_counts.get(key, 0) + 1
+    cent = Decimal("0.01")
+    for total, cnt in (
+        *((col_sums[i], col_counts[i]) for i in col_sums),
+        *((curr_sums[k], curr_counts[k]) for k in curr_sums),
+    ):
+        if cnt < 2:
+            continue
+        back.numbers.update({total, abs(total)})
+        try:
+            q = total.quantize(cent, rounding=ROUND_HALF_UP)
+        except InvalidOperation:
+            pass
+        else:
+            back.numbers.update({q, abs(q)})
+
+
 def backing(events: Sequence[Mapping[str, Any]], asked: Sequence[str] = (),
             files: Sequence[str] = (), today: Optional[dt.date] = None) -> Backing:
     back = Backing()
@@ -1222,6 +1294,8 @@ def backing(events: Sequence[Mapping[str, Any]], asked: Sequence[str] = (),
         got = _parsed(event.get("result"))
         if isinstance(got, Mapping) and got.get("error"):
             continue
+        if isinstance(got, Mapping):
+            _add_column_sums(back, got)
         for text in _strings(got):
             back.read(text)
             number = _number(text)
@@ -1286,6 +1360,9 @@ def typed(text: str, back: Backing) -> list[str]:
             spans.append(m.span())
             if not back.holds_date(mo, d, y):
                 miss(m.group(0).strip())
+    for m in _BRAND_PRODUCT_NUMBER.finditer(plain):
+        if free(*m.span()):
+            spans.append(m.span())
     for m in _RATE_NUMBER.finditer(plain):
         if not free(*m.span()):
             continue

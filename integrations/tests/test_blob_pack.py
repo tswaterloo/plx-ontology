@@ -417,9 +417,9 @@ class BlobPermissionAndReadErrorTests(unittest.TestCase):
                     d = sp.put_blob(b"hello sharepoint", kind="text")
                     shard = sp.blobs / d[:2]
                     blob = shard / d
-                    self.assertEqual(stat.S_IMODE(sp.blobs.stat().st_mode), 0o700)
-                    self.assertEqual(stat.S_IMODE(shard.stat().st_mode), 0o700)
-                    self.assertEqual(stat.S_IMODE(blob.stat().st_mode), 0o600)
+                    self.assertEqual(stat.S_IMODE(sp.blobs.stat().st_mode), 0o2750)
+                    self.assertEqual(stat.S_IMODE(shard.stat().st_mode), 0o2750)
+                    self.assertEqual(stat.S_IMODE(blob.stat().st_mode), 0o640)
                 finally:
                     sp.close()
 
@@ -433,9 +433,9 @@ class BlobPermissionAndReadErrorTests(unittest.TestCase):
                     d = mail.put_blob(payload, sha256(payload).hexdigest(), kind="attachment")
                     shard = mail.blobs / d[:2]
                     blob = shard / d
-                    self.assertEqual(stat.S_IMODE(mail.blobs.stat().st_mode), 0o700)
-                    self.assertEqual(stat.S_IMODE(shard.stat().st_mode), 0o700)
-                    self.assertEqual(stat.S_IMODE(blob.stat().st_mode), 0o600)
+                    self.assertEqual(stat.S_IMODE(mail.blobs.stat().st_mode), 0o2750)
+                    self.assertEqual(stat.S_IMODE(shard.stat().st_mode), 0o2750)
+                    self.assertEqual(stat.S_IMODE(blob.stat().st_mode), 0o640)
                 finally:
                     mail.close()
         finally:

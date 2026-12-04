@@ -68,6 +68,34 @@ describe("chain of custody", () => {
     expect(x(0)).toBe(0);
     expect(x(62)).toBe(100);
   });
+
+  it("marks stale historical orders (>120d with >=80% received or open_state=stale) as historical instead of an active emergency", () => {
+    const obj = {
+      object_id: "PurchaseOrder:stale-1",
+      type: "PurchaseOrder",
+      label: "PO 104210",
+      freshness: { as_of: "2026-12-03T12:00:00Z" },
+      open_state: "stale",
+      facts: [
+        { text: "Ordered: 100", sources: [] },
+        { text: "Received: 83", sources: [] },
+      ],
+      trail: {
+        kind: "purchase_order", title: "Evidence", steps: [], materials: [], gaps: [], hidden_steps: 0,
+        trails: [{
+          subject: { object_id: "PurchaseOrder:stale-1", type: "PurchaseOrder", label: "PO 104210" },
+          state: "late", days_late: 257, hidden_steps: 0, may_hide_more: false, not_found: [],
+          steps: [
+            { kind: "due_date", at: "2026-03-21", title: "Needed by", check: "x" },
+            { kind: "po_issued", at: "2026-01-10", title: "PO issued", check: "x", source: src("bc://po") },
+          ],
+        }],
+      },
+    } as unknown as ObjectPage;
+    const c = custodyOf(obj, new Date("2026-12-03T12:00:00Z"))!;
+    expect(c.historical).toBe(true);
+    expect(c.historicalLabel).toBe("Stale · 83% received · needs closing");
+  });
 });
 
 describe("the late list, drawn", () => {

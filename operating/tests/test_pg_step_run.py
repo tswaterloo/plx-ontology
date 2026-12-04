@@ -475,8 +475,7 @@ class OverlayNumberingTests(unittest.TestCase):
         name, dsn = pg_testdb.create_db()
         self.addCleanup(pg_testdb.drop_db, name)
         with psycopg.connect(dsn, autocommit=True) as conn:
-            for m in MIGRATIONS:
-                conn.execute(m.read_text(encoding="utf-8"))
+            pg_testdb.apply_migrations(conn, MIGRATIONS)
         pg = PgCompatConnection(dsn, statement_timeout_ms=0)
         self.addCleanup(pg.close)
         overlay = ip.Overlay(pg)
@@ -522,8 +521,7 @@ class BatchedReadsTests(unittest.TestCase):
         name, dsn = pg_testdb.create_db()
         self.addCleanup(pg_testdb.drop_db, name)
         with psycopg.connect(dsn, autocommit=True) as conn:
-            for m in MIGRATIONS:
-                conn.execute(m.read_text(encoding="utf-8"))
+            pg_testdb.apply_migrations(conn, MIGRATIONS)
         self.pg = PgCompatConnection(dsn, statement_timeout_ms=0)
         self.addCleanup(self.pg.close)
         self.overlay = ip.Overlay(self.pg)
@@ -636,8 +634,7 @@ class OwnLinksLocalTests(unittest.TestCase):
         name, self.dsn = pg_testdb.create_db()
         self.addCleanup(pg_testdb.drop_db, name)
         with psycopg.connect(self.dsn, autocommit=True) as conn:
-            for m in MIGRATIONS:
-                conn.execute(m.read_text(encoding="utf-8"))
+            pg_testdb.apply_migrations(conn, MIGRATIONS)
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root)
 

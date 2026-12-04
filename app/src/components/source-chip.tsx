@@ -141,7 +141,13 @@ export function sourceName(source: Source, record?: string | null): string {
   if (record) return record;
   const kind = recordKind(source.handle, source.label);
   const sys = system ? SHORT[system] : "Source";
-  return kind ? `${sys} · ${kind}` : system ? SYSTEM_LABEL[system] : source.label;
+  if (kind) {
+    if (kind.toLowerCase() === sys.toLowerCase() || kind.toLowerCase().startsWith(`${sys.toLowerCase()} `)) {
+      return kind;
+    }
+    return `${sys} · ${kind}`;
+  }
+  return system ? SYSTEM_LABEL[system] : source.label;
 }
 
 /** Fields a preview shows before "Show all". */

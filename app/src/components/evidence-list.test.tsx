@@ -411,4 +411,94 @@ describe("EvidenceList & Chain of Custody", () => {
     fireEvent.click(screen.getByTestId("evidence-inspect"));
     expect(screen.getByTestId("mock-evidence-drawer")).toHaveTextContent("Invoice IN00000366 · CUST01");
   });
+
+  it("strips email reply-header noise from snippets and suppresses repetitive Opened while answering boilerplate", () => {
+    const noisyMail: EvidenceItem[] = [
+      {
+        handle: "graph-mail://mbx-1/NOISY@v1",
+        system: "Email",
+        kind: "Email",
+        title: "Stork freight invoice",
+        who: "Venessa",
+        when: "2026-10-05T12:00:00Z",
+        excerpt: "On Wed, Oct 4, 2026 at 3:12 PM Alice wrote:\nFrom: Alice\nSent: Tuesday, Oct 4, 2026\nTo: Venessa\nSubject: Stork freight\nHi Venessa, please find invoice 1752 attached.",
+        opened: true,
+        why: "Opened while answering",
+        open_url: "/source?handle=graph-mail%3A%2F%2Fmbx-1%2FNOISY%40v1",
+        external_url: null,
+        external_label: null,
+      },
+    ];
+    render(<EvidenceList items={noisyMail} />);
+    const quote = screen.getByTestId("evidence-quote");
+    expect(quote).toHaveTextContent("Hi Venessa, please find invoice 1752 attached.");
+    expect(quote).not.toHaveTextContent(/On Wed,|Sent:|From:/i);
+    expect(screen.queryByTestId("evidence-why")).toBeNull();
+  });
+
+  it("labels FileMaker records as FileMaker (desktop) and sql:// items as In-app calculation without Copy/broken noise", () => {
+    const items: EvidenceItem[] = [
+      {
+        handle: "fm://batches/10829",
+        system: "FileMaker",
+        kind: "Production batch",
+        title: "Batch BC-26101A",
+        who: null,
+        when: "2026-12-01",
+        excerpt: null,
+        opened: true,
+        open_url: "/source?handle=fm%3A%2F%2Fbatches%2F10829",
+        external_url: null,
+        external_label: null,
+        opens_copy: true,
+        no_link: "FileMaker (desktop) has no web page to link to; this is the FileMaker record as read, opened here.",
+      },
+      {
+        handle: "sql://0123456789abcdef0123",
+        system: "Sage",
+        kind: "Sales invoice",
+        title: "Sales invoices (42 rows)",
+        who: null,
+        when: "2026-12-04",
+        excerpt: "42 rows read from sales_invoices",
+        opened: true,
+        open_url: "/source?handle=sql%3A%2F%2F0123456789abcdef0123",
+        external_url: null,
+        external_label: null,
+        opens_copy: true,
+        no_link: "A calculation over the records, not a record in another system: it opens here.",
+      },
+    ];
+
+    render(<EvidenceList items={items} />);
+
+    // FileMaker shows clean desktop label, not Copy or broken no-link text
+    expect(screen.getByTestId("evidence-onprem-badge")).toHaveTextContent("FileMaker (desktop)");
+    expect(screen.queryByTestId("evidence-copy-badge")).toBeNull();
+    expect(screen.queryByTestId("evidence-no-link")).toBeNull();
+
+    // sql:// shows In-app calculation badge + View calculation button opening the drawer
+    const badges = screen.getAllByTestId("evidence-source-badge").map((el) => el.textContent);
+    expect(badges).toContain("In-app calculation");
+    fireEvent.click(screen.getByTestId("evidence-open-calculation"));
+    expect(screen.getByTestId("mock-evidence-drawer")).toHaveTextContent("Sales invoices (42 rows)");
+
+    // SourceDocument also labels FileMaker as FileMaker (desktop)
+    const fmView: SourceViewType = {
+      handle: "fm://batches/10829",
+      system: "FileMaker",
+      label: "Production batch",
+      kind: "record",
+      title: "Batch BC-26101A",
+      text: null,
+      text_offset: 0,
+      next_offset: null,
+      changed_since: false,
+      external_url: null,
+      external_label: null,
+      fields: { batch_code: "BC-26101A" },
+    };
+    render(<SourceDocument view={fmView} text="" />);
+    expect(screen.getByTestId("source-onprem-badge")).toHaveTextContent("FileMaker (desktop)");
+  });
 });

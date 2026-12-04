@@ -333,6 +333,12 @@ Changed:
 Changed:
 - Wave 21E: Deep-links & source schemes rescue (fix 2102 corrupt BC PO line URLs, 4880 BC Customer erp_code links, OData quote escaping, planner-task/sharepoint-list/calendar-event /api/source & URLs, Sage vs BC ask_evidence) + Pass-B P0s — Neon-reviewed PASS (0/0), 25/25 Spark PASS
 
+## Update 2026-12-04
+Changed:
+- Wave 31A: Frontend UX, readability & visual overhaul (prepared-change, exact record links, false conflict suppression, calm stale POs, Excel default data sheet & collapsible revisions, .ask-dock flex flow, consolidated provenance, clean Evidence/Timeline/Table/Proof sql:// humanizer, follow-up Evidence, auto-scroll to bottom, SVG & escaping, chat title proper-noun preservation, Home/Team/Data-Health polish)
+- Wave 32A: Stefan bugs, Portal/BC source links, grounding opener strip, SSE 404 recovery, team alerts
+- Wave 32B: Whole-ontology Bucket C linking & Door-v2 view projections (receipt_lines, freight_bills, batches, lots, purchase_order_lines, supplier_invoices, receivable_documents, quotes, certificates_of_analysis, attachments, sharepoint_files)
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.
