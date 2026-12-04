@@ -25,11 +25,6 @@ const DANGLING_TAIL_WORDS = new Set([
   "make", "right", "now", "please", "last", "next", "very", "most", "all",
 ]);
 
-const MINOR_TITLE_WORDS = new Set([
-  "a", "an", "and", "as", "at", "by", "for", "from", "in", "into", "of",
-  "on", "or", "per", "the", "to", "vs", "with",
-]);
-
 const ACRONYM_MAP: Record<string, string> = {
   usd: "USD",
   cad: "CAD",
@@ -43,6 +38,8 @@ const ACRONYM_MAP: Record<string, string> = {
   qa: "QA",
   erp: "ERP",
   bc: "BC",
+  bol: "BOL",
+  bols: "BOLs",
   ytd: "YTD",
   mtd: "MTD",
   qtd: "QTD",
@@ -68,7 +65,20 @@ const ACRONYM_MAP: Record<string, string> = {
   q2: "Q2",
   q3: "Q3",
   q4: "Q4",
+  sharepoint: "SharePoint",
+  onedrive: "OneDrive",
+  powerpoint: "PowerPoint",
 };
+
+const DURATION_OR_UNIT_RE =
+  /^\d+(?:d|h|m|s|w|y|mo|mos|wk|wks|yr|yrs|hr|hrs|min|mins|sec|secs|st|nd|rd|th|x|k|kb|mb|gb|tb|kg|lb|lbs|oz|ml|l|g|mg)$/i;
+
+const PRONOUN_I_RE = /^i(?:'(?:m|ve|ll|d))?$/;
+
+const MINOR_TITLE_WORDS = new Set([
+  "a", "an", "and", "as", "at", "by", "for", "from", "in", "into", "of",
+  "on", "or", "per", "the", "to", "vs", "with",
+]);
 
 function formatTitleWord(word: string, index: number): string {
   if (!word) return word;
@@ -78,17 +88,22 @@ function formatTitleWord(word: string, index: number): string {
   if (!core) return word;
   const low = core.toLowerCase();
   if (ACRONYM_MAP[low]) return `${lead}${ACRONYM_MAP[low]}${trail}`;
-  if (/\d/.test(core) && /[A-Za-z]/.test(core)) return `${lead}${core.toUpperCase()}${trail}`;
-  if (core.length >= 2 && core === core.toUpperCase() && /[A-Z]/.test(core)) return `${lead}${core}${trail}`;
-  if (index > 0 && MINOR_TITLE_WORDS.has(low)) return `${lead}${low}${trail}`;
+  if (PRONOUN_I_RE.test(low)) return `${lead}I${low.slice(1)}${trail}`;
+  if (DURATION_OR_UNIT_RE.test(core)) return `${lead}${low}${trail}`;
   if (core.includes("-")) {
     const parts = core.split("-").map((p) => {
       const pl = p.toLowerCase();
       if (ACRONYM_MAP[pl]) return ACRONYM_MAP[pl];
+      if (DURATION_OR_UNIT_RE.test(p)) return pl;
+      if (/\d/.test(p) && /[A-Za-z]/.test(p)) return p.toUpperCase();
+      if (p.length >= 2 && p === p.toUpperCase() && /[A-Z]/.test(p)) return p;
       return p ? p[0].toUpperCase() + p.slice(1).toLowerCase() : "";
     });
     return `${lead}${parts.join("-")}${trail}`;
   }
+  if (/\d/.test(core) && /[A-Za-z]/.test(core)) return `${lead}${core.toUpperCase()}${trail}`;
+  if (core.length >= 2 && core === core.toUpperCase() && /[A-Z]/.test(core)) return `${lead}${core}${trail}`;
+  if (index > 0 && MINOR_TITLE_WORDS.has(low)) return `${lead}${low}${trail}`;
   return `${lead}${core[0].toUpperCase()}${core.slice(1)}${trail}`;
 }
 
@@ -97,6 +112,42 @@ function toTitleCase(text: string): string {
     .split(" ")
     .filter(Boolean)
     .map((w, i) => formatTitleWord(w, i))
+    .join(" ");
+}
+
+function formatSentenceWord(word: string, index: number): string {
+  if (!word) return word;
+  const m = /^([^A-Za-z0-9]*)(.*?)([^A-Za-z0-9]*)$/.exec(word);
+  if (!m) return word;
+  const [, lead, core, trail] = m;
+  if (!core) return word;
+  const low = core.toLowerCase();
+  if (ACRONYM_MAP[low]) return `${lead}${ACRONYM_MAP[low]}${trail}`;
+  if (PRONOUN_I_RE.test(low)) return `${lead}I${low.slice(1)}${trail}`;
+  if (DURATION_OR_UNIT_RE.test(core)) return `${lead}${low}${trail}`;
+  if (core.includes("-")) {
+    const parts = core.split("-").map((p, pi) => {
+      const pl = p.toLowerCase();
+      if (ACRONYM_MAP[pl]) return ACRONYM_MAP[pl];
+      if (DURATION_OR_UNIT_RE.test(p)) return pl;
+      if (/\d/.test(p) && /[A-Za-z]/.test(p)) return p.toUpperCase();
+      if (p.length >= 2 && p === p.toUpperCase() && /[A-Z]/.test(p)) return p;
+      if (index === 0 && pi === 0 && p) return p[0].toUpperCase() + p.slice(1).toLowerCase();
+      return pl;
+    });
+    return `${lead}${parts.join("-")}${trail}`;
+  }
+  if (/\d/.test(core) && /[A-Za-z]/.test(core)) return `${lead}${core.toUpperCase()}${trail}`;
+  if (core.length >= 2 && core === core.toUpperCase() && /[A-Z]/.test(core)) return `${lead}${core}${trail}`;
+  if (index === 0) return `${lead}${core[0].toUpperCase()}${core.slice(1).toLowerCase()}${trail}`;
+  return `${lead}${low}${trail}`;
+}
+
+function toSentenceCase(text: string): string {
+  return text
+    .split(" ")
+    .filter(Boolean)
+    .map((w, i) => formatSentenceWord(w, i))
     .join(" ");
 }
 
@@ -121,13 +172,11 @@ function capOnWordBoundary(text: string, maxChars = TITLE_MAX_CHARS): string {
   return trimDanglingTail(clipped, 2) || clipped;
 }
 
-/**
- * Client-side title cleaner (mirrored 1:1 in `operator_api/chat_titles.py`):
- * turns raw conversational prompts into short topic titles capped at ~36 chars on word boundaries.
- */
-export function cleanChatTitle(raw: string, named = false): string {
+function formatCleanTitle(raw: string, named: boolean, mode: "sentence" | "title"): string {
+  const sentence = mode === "sentence";
+  const formatCase = sentence ? toSentenceCase : toTitleCase;
   const collapsed = raw.trim().replace(/\s+/g, " ");
-  if (!collapsed) return "Untitled Chat";
+  if (!collapsed) return sentence ? "Untitled chat" : "Untitled Chat";
   if (named) return collapsed;
 
   const withoutPort = stripPortedContextPrefix(raw).cleanQuestion.replace(/\s+/g, " ").trim();
@@ -143,28 +192,28 @@ export function cleanChatTitle(raw: string, named = false): string {
   cleaned = cleaned.replace(/[?!.]+$/, "").trim();
   cleaned = cleaned.replace(TRAILING_FILLER, "").trim();
 
-  if (TODAY_PRIORITIES_RE.test(cleaned)) return "Today's Priorities";
-  if (NEEDS_ATTENTION_RE.test(cleaned)) return "Items Needing Attention";
+  if (TODAY_PRIORITIES_RE.test(cleaned)) return sentence ? "Today's priorities" : "Today's Priorities";
+  if (NEEDS_ATTENTION_RE.test(cleaned)) return sentence ? "Items needing attention" : "Items Needing Attention";
 
   const overviewMatch = CHART_OVERVIEW_RE.exec(cleaned);
   if (overviewMatch) {
-    const subj = capOnWordBoundary(toTitleCase(trimDanglingTail(overviewMatch[1], 1)), TITLE_MAX_CHARS - 9);
-    if (subj) return `${subj} Overview`;
+    const subj = capOnWordBoundary(formatCase(trimDanglingTail(overviewMatch[1], 1)), TITLE_MAX_CHARS - 9);
+    if (subj) return sentence ? `${subj} overview` : `${subj} Overview`;
   }
 
   const docMatch = PREPARE_DOC_RE.exec(cleaned);
   if (docMatch) {
-    const subj = capOnWordBoundary(toTitleCase(trimDanglingTail(docMatch[1], 1)), TITLE_MAX_CHARS - 9);
-    if (subj) return `${subj} Document`;
+    const subj = capOnWordBoundary(formatCase(trimDanglingTail(docMatch[1], 1)), TITLE_MAX_CHARS - 9);
+    if (subj) return sentence ? `${subj} document` : `${subj} Document`;
   }
 
   const statusMatch = WHATS_GOING_ON_RE.exec(cleaned);
   if (statusMatch) {
     const subj = capOnWordBoundary(
-      toTitleCase(trimDanglingTail(statusMatch[1].replace(TRAILING_FILLER, "").trim(), 1)),
+      formatCase(trimDanglingTail(statusMatch[1].replace(TRAILING_FILLER, "").trim(), 1)),
       TITLE_MAX_CHARS - 7,
     );
-    if (subj) return `${subj} Status`;
+    if (subj) return sentence ? `${subj} status` : `${subj} Status`;
   }
 
   const chartMatch = BAR_CHART_RE.exec(cleaned);
@@ -173,14 +222,14 @@ export function cleanChatTitle(raw: string, named = false): string {
       .replace(TRAILING_FILLER, "")
       .split(/\b(?:for\s+the|over\s+the|in\s+the)\b/i)[0]
       .trim();
-    const subj = capOnWordBoundary(toTitleCase(trimDanglingTail(core, 1)), TITLE_MAX_CHARS - 6);
-    if (subj) return `${subj} Chart`;
+    const subj = capOnWordBoundary(formatCase(trimDanglingTail(core, 1)), TITLE_MAX_CHARS - 6);
+    if (subj) return sentence ? `${subj} chart` : `${subj} Chart`;
   }
 
   const invMatch = INVOICE_CURRENCY_RE.exec(cleaned);
-  if (invMatch) return `${invMatch[1].toUpperCase()} Invoicing`;
+  if (invMatch) return sentence ? `${invMatch[1].toUpperCase()} invoicing` : `${invMatch[1].toUpperCase()} Invoicing`;
 
-  if (TOP_SUPPLIER_RE.test(cleaned)) return "Top Supplier Comparison";
+  if (TOP_SUPPLIER_RE.test(cleaned)) return sentence ? "Top supplier comparison" : "Top Supplier Comparison";
 
   const whichAreMatch = WHICH_ARE_RE.exec(cleaned);
   if (whichAreMatch) {
@@ -222,8 +271,24 @@ export function cleanChatTitle(raw: string, named = false): string {
   cleaned = trimDanglingTail(cleaned, 2);
   cleaned = capOnWordBoundary(cleaned, TITLE_MAX_CHARS);
 
-  const finalTitle = toTitleCase(cleaned || collapsed.slice(0, TITLE_MAX_CHARS));
-  return finalTitle || "Untitled Chat";
+  const finalTitle = formatCase(cleaned || collapsed.slice(0, TITLE_MAX_CHARS));
+  return finalTitle || (sentence ? "Untitled chat" : "Untitled Chat");
+}
+
+/**
+ * Ask chat history title formatter in calm normal sentence case
+ * (only first letter + known acronyms PO/SO/AR/AP/BC/QC/SKU/USD/CAD/BOL/COA/YTD/ETA capitalized).
+ */
+export function sentenceChatTitle(raw: string, named = false): string {
+  return formatCleanTitle(raw, named, "sentence");
+}
+
+/**
+ * Client-side title cleaner (mirrored 1:1 in `operator_api/chat_titles.py`):
+ * turns raw conversational prompts into short topic titles capped at ~36 chars on word boundaries.
+ */
+export function cleanChatTitle(raw: string, named = false): string {
+  return formatCleanTitle(raw, named, "title");
 }
 
 /** Compact age label for sidebar rows ("now", "12m", "2h", "3d", "1w", "2mo"). */

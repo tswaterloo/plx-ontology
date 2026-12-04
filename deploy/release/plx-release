@@ -288,7 +288,7 @@ migrate() {
     raise_alarm release-migrate "release $id not deployed: applied migrations differ from its files ($drift)"
     die "release $id: applied migrations differ from the release's files ($drift): not migrated, not switched"
   fi
-  [ -n "$pend" ] || { echo "migrations: none pending"; return 0; }
+  [ -n "$pend" ] || { echo "migrations: none pending"; clear_alarm release-migrate; return 0; }
   why=$(pg_window)
   if [ -n "$why" ]; then
     log "migrate $id held ($pend): $why"
@@ -318,6 +318,7 @@ migrate() {
     die "release $id: Postgres migrate failed ($(mig_field "$out" error) $(mig_field "$out" detail)); still pending: $what. Not switched: the current release keeps serving"
   fi
   log "migrate $id: applied $(mig_field "$out" applied_now)"
+  clear_alarm release-migrate
   echo "migrations applied: $(mig_field "$out" applied_now)"
 }
 
@@ -490,6 +491,12 @@ relink() {  # relink <name> <target id>: atomic (rename over the old link)
 raise_alarm() {
   python3 "$here/../ops/host/unit_alarm.py" --ops-dir "$HOST_OPS" raise "$1" "$2" >/dev/null 2>&1 \
     || echo "plx-release: alarm not recorded: $2" >&2
+}
+
+# clear_alarm KEY: remove a resolved host alarm under KEY (deploy/ops/host/unit_alarm.py clear)
+clear_alarm() {
+  python3 "$here/../ops/host/unit_alarm.py" --ops-dir "$HOST_OPS" clear "$1" >/dev/null 2>&1 \
+    || echo "plx-release: alarm not cleared: $1" >&2
 }
 
 preflight() {  # preflight <id>: the API's own configuration check of release <id>
@@ -750,6 +757,14 @@ restart() {
     case " $ALWAYS_UP " in *" $u "*) up="$up $u"; continue ;; esac
     if [ "$(systemctl show "$u" -p Type --value 2>/dev/null)" = oneshot ]; then one="$one $u"; else svc="$svc $u"; fi
   done
+  # Dynamically discover active templated plan-resident instances (e.g. plx-plan-resident@0-of-4..@3-of-4)
+  # so resident workers always reload the new release without hardcoding instance names.
+  local residents
+  residents=$(systemctl list-units --plain --no-legend --state=active 'plx-plan-resident@*.service' 2>/dev/null | awk '{print $1}' | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+  if [ -n "$residents" ]; then
+    units="$units $residents"
+    svc="$svc $residents"
+  fi
   local api="" kept_app=""
   # plx-app serving the same app tree keeps serving (a restart drops the pages under way)
   if [ "$cold" = 0 ] && case " $up " in *" plx-app "*) true ;; *) false ;; esac \
@@ -855,6 +870,7 @@ deploy() {
   # switched to restarts its units with its own copy of this tool (current_tool)
   local tool
   if tool=$(current_tool); then "$tool" restart 8>&-; else restart; fi
+  clear_alarm release-migrate
   # Auto-prune stale releases after a healthy deploy so frequent deploys never exhaust /data;
   # run in a subshell so an unreadable /proc or prune error never fails a healthy deploy.
   if [ "${PLX_RELEASE_KEEP:-5}" != 0 ]; then

@@ -7,7 +7,7 @@
 import Link from "next/link";
 import { useMemo, useState } from "react";
 import { ArrowUpRight, ExternalLink, Sparkles } from "@/lib/icons";
-import { formatDate } from "@/lib/format";
+import { formatDate, safeHref } from "@/lib/format";
 import type {
   RunCheckState,
   RunVerdict,
@@ -58,16 +58,18 @@ const LINK_CLASS =
   "inline-flex items-center gap-1 rounded-md border border-border bg-bg px-2 py-0.5 text-[11.5px] font-medium text-fg hover:bg-hover";
 
 export function RecordLink({ href, label = "Open record" }: { href: string; label?: string }) {
-  if (href.startsWith("http")) {
+  const safe = safeHref(href);
+  if (!safe) return null;
+  if (safe.startsWith("https://")) {
     return (
-      <a href={href} target="_blank" rel="noopener noreferrer" className={LINK_CLASS}>
+      <a href={safe} target="_blank" rel="noopener noreferrer" className={LINK_CLASS}>
         {label}
         <ArrowUpRight className="size-3" aria-hidden />
       </a>
     );
   }
   return (
-    <Link href={href} className={LINK_CLASS}>
+    <Link href={safe} className={LINK_CLASS}>
       {label}
       <ArrowUpRight className="size-3" aria-hidden />
     </Link>
@@ -445,17 +447,20 @@ export function OrdersPanel({
                   <td className="whitespace-nowrap px-4 py-2.5 text-right">
                     <div className="inline-flex gap-1.5">
                       <RecordLink href={o.open_url} />
-                      {o.external_url && (
-                        <a
-                          href={o.external_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center rounded-md border border-border bg-bg px-1.5 py-0.5 text-muted hover:bg-hover hover:text-fg"
-                        >
-                          <ExternalLink className="size-3" aria-hidden />
-                          <span className="sr-only">Open in Portal</span>
-                        </a>
-                      )}
+                      {(() => {
+                        const ext = safeHref(o.external_url);
+                        return ext ? (
+                          <a
+                            href={ext}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center rounded-md border border-border bg-bg px-1.5 py-0.5 text-muted hover:bg-hover hover:text-fg"
+                          >
+                            <ExternalLink className="size-3" aria-hidden />
+                            <span className="sr-only">Open in Portal</span>
+                          </a>
+                        ) : null;
+                      })()}
                       <AskButton onClick={() => onAsk(o)} label="Status" />
                     </div>
                   </td>

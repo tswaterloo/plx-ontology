@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { getActionStates, getAlertPlaybook } from "@/lib/api";
 import { actionChip } from "@/lib/actions";
 import { plainError } from "@/lib/errors";
+import { safeHref } from "@/lib/format";
 import type { ActionResult, AlertPlaybook } from "@/lib/types";
 import { CardActions } from "./card-actions";
 
@@ -60,19 +61,24 @@ export function AlertPlaybookPanel({ alertId }: { alertId: string }) {
         </p>
       )}
       <ul className="flex flex-wrap gap-x-3">
-        {(book.links ?? []).map((l, i) =>
-          l.url && l.url.startsWith("/") ? (
-            <li key={i}>
-              <Link href={l.url} className="font-medium text-fg hover:underline">Open in Workbench</Link>
-            </li>
-          ) : l.url ? (
-            <li key={i}>
-              <a href={l.url} target="_blank" rel="noreferrer noopener" className="font-medium text-fg hover:underline">Open in {l.system}</a>
-            </li>
-          ) : (
-            <li key={i} className="text-muted">{l.system}: {l.reason}</li>
-          ),
-        )}
+        {(book.links ?? []).map((l, i) => {
+          const href = safeHref(l.url);
+          if (href && href.startsWith("/")) {
+            return (
+              <li key={i}>
+                <Link href={href} className="font-medium text-fg hover:underline">Open in Workbench</Link>
+              </li>
+            );
+          }
+          if (href) {
+            return (
+              <li key={i}>
+                <a href={href} target="_blank" rel="noreferrer noopener" className="font-medium text-fg hover:underline">Open in {l.system}</a>
+              </li>
+            );
+          }
+          return <li key={i} className="text-muted">{l.system}: {l.reason}</li>;
+        })}
       </ul>
       {(book.missing ?? []).length > 0 && <p className="text-muted">Not available to you: {(book.missing ?? []).join("; ")}.</p>}
       <CardActions card={card} state={state} onDone={setState} />

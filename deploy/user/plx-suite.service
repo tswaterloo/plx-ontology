@@ -12,8 +12,8 @@ Nice=5
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
 # the suite yields the cores to services; a stuck module is killed after 15 min by main_ci
-CPUWeight=50
-IOWeight=20
+CPUWeight=20
+IOWeight=15
 MemoryHigh=12G
 MemoryMax=16G
 MemorySwapMax=1G

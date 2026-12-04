@@ -6,6 +6,7 @@ import { ArrowUp, Clock, MessagesSquare, PanelLeftOpen, PanelRightClose, PanelRi
 import { useRouter, useSearchParams } from "next/navigation";
 import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AskBox, type Pin as AskPin } from "@/components/ask-box";
+import type { AskDrawerFile } from "@/components/ask-chats";
 import { type AskOptionalityState } from "@/components/ask-command-bar";
 import { ASK_SPACES, AskStart, spaceById, type AskSpaceId } from "@/components/ask-start";
 import {
@@ -298,7 +299,7 @@ function Ask() {
   const [spaceId, setSpaceId] = useState<AskSpaceId>("all");
   const [draftQuery, setDraftQuery] = useState("");
   const [activeArtifact, setActiveArtifact] = useState<CanvasArtifact | null>(null);
-  const [panelWidth, setPanelWidth] = useState(480);
+  const [panelWidth, setPanelWidth] = useState(560);
   const resizing = useRef(false);
   const [ported, setPorted] = useState<AskPortPayload | null>(null);
   const [portPrefill, setPortPrefill] = useState<{ key: string; text: string } | null>(null);
@@ -662,7 +663,7 @@ function Ask() {
     setChatsOpen(false);
   }, [resumeId]);
   const [isCompactViewport, setIsCompactViewport] = useState(false);
-  const [railOpen, setRailOpen] = useState(true);
+  const [railOpen, setRailOpen] = useState(false);
   // the chat list steps aside while a side panel is open (the thread keeps its width) and comes back after,
   // but never auto-re-expands below 1280px (Tailwind xl:) so compact viewports keep full reading room
   const railBefore = useRef<boolean | null>(null);
@@ -721,22 +722,62 @@ function Ask() {
     return null;
   }, [turns]);
 
+  const sessionFiles = useMemo<AskDrawerFile[]>(() => {
+    const out: AskDrawerFile[] = [];
+    const seen = new Set<string>();
+    const nowIso = new Date().toISOString();
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const docs = turns[i]?.answer?.documents ?? [];
+      for (const doc of docs) {
+        if (!doc.download_url || seen.has(doc.download_url)) continue;
+        seen.add(doc.download_url);
+        out.push({
+          id: doc.download_url,
+          name: doc.name,
+          kind: doc.kind,
+          size: doc.size,
+          downloadUrl: doc.download_url,
+          date: nowIso,
+          conversationId: liveConversationId ?? null,
+        });
+      }
+    }
+    return out;
+  }, [turns, liveConversationId]);
+
+  const handleOpenDrawerFile = useCallback((artifact: CanvasArtifact) => {
+    setActiveArtifact(artifact);
+    setChatsOpen(false);
+  }, []);
+
+  const handleOpenDrawerChat = useCallback(
+    (id: string) => {
+      setChatsOpen(false);
+      router.push(`/ask?c=${encodeURIComponent(id)}`);
+    },
+    [router],
+  );
+
   // Drag resize for the desktop Split Canvas Panel.
   useEffect(() => {
     const onMove = (e: PointerEvent) => {
       if (!resizing.current) return;
-      const maxWidth = Math.min(640, Math.floor(window.innerWidth * 0.42));
-      const next = Math.min(maxWidth, Math.max(340, window.innerWidth - e.clientX));
+      const maxWidth = Math.min(760, Math.floor(window.innerWidth * 0.5));
+      const next = Math.min(maxWidth, Math.max(380, window.innerWidth - e.clientX));
       setPanelWidth(next);
     };
-    const onUp = () => {
+    const stopResize = () => {
       resizing.current = false;
     };
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointerup", stopResize);
+    window.addEventListener("pointercancel", stopResize);
+    window.addEventListener("blur", stopResize);
     return () => {
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointerup", stopResize);
+      window.removeEventListener("pointercancel", stopResize);
+      window.removeEventListener("blur", stopResize);
     };
   }, []);
 
@@ -897,7 +938,16 @@ function Ask() {
   return (
     <div className="flex h-[calc(100dvh-20px)] max-h-[calc(100dvh-20px)] min-h-0 flex-1 flex-col overflow-hidden bg-bg" data-own-scroll>
       <Sheet open={chatsOpen} onOpenChange={setChatsOpen} title="Chats" bodyClassName="p-0">
-        <AskChatList current={current} liveChats={liveChats} refreshKey={`${current}#${answered}#${busy ? 1 : 0}`} onNew={newChat} className="h-full" />
+        <AskChatList
+          current={current}
+          liveChats={liveChats}
+          sessionFiles={sessionFiles}
+          refreshKey={`${current}#${answered}#${busy ? 1 : 0}`}
+          onNew={newChat}
+          onOpenFile={handleOpenDrawerFile}
+          onOpenChat={handleOpenDrawerChat}
+          className="h-full"
+        />
       </Sheet>
       {activeArtifact && isCompactViewport && (
         <Sheet open={!!activeArtifact} onOpenChange={(v) => { if (!v) setActiveArtifact(null); }} title={activeArtifact.title} bodyClassName="p-0">
@@ -910,8 +960,11 @@ function Ask() {
             <AskChatList
               current={current}
               liveChats={liveChats}
+              sessionFiles={sessionFiles}
               refreshKey={`${current}#${answered}#${busy ? 1 : 0}`}
               onNew={newChat}
+              onOpenFile={handleOpenDrawerFile}
+              onOpenChat={handleOpenDrawerChat}
               onCollapse={() => setRailOpen(false)}
               className="w-full"
             />
@@ -973,7 +1026,7 @@ function Ask() {
               never stretch the page under it and make it scroll as a whole on a phone */}
           <div
             ref={scroller}
-            className="relative min-h-0 flex-1 overflow-y-auto"
+            className="relative min-h-0 flex-1 overflow-y-auto scroll-pb-44"
             onScroll={(e) => {
               const el = e.currentTarget;
               (el.closest(".ask-main") as HTMLElement | null)?.toggleAttribute("data-scrolled", el.scrollTop > 24);
@@ -1040,7 +1093,7 @@ function Ask() {
               <div
                 className={cn(
                   streamFrame,
-                  "min-w-0 space-y-8 pt-6 pb-12",
+                  "min-w-0 space-y-8 pt-6 pb-44",
                 )}
                 aria-live="off"
               >
@@ -1215,17 +1268,21 @@ function Ask() {
             </div>
           )}
         </div>
-        {!empty && activeArtifact && !isCompactViewport && (
+        {activeArtifact && !isCompactViewport && (
           <>
             <div
               role="separator"
               aria-orientation="vertical"
               aria-label="Resize side panel"
-              onPointerDown={() => {
+              data-testid="side-panel-resize-handle"
+              onPointerDown={(e) => {
+                e.preventDefault();
                 resizing.current = true;
               }}
-              className="hidden w-1 shrink-0 cursor-col-resize bg-border/60 transition-colors hover:bg-accent/60 xl:block"
-            />
+              className="group relative hidden w-1.5 shrink-0 touch-none select-none cursor-col-resize bg-border/50 transition-colors hover:bg-accent/55 xl:flex xl:items-center xl:justify-center"
+            >
+              <span className="h-8 w-0.5 rounded bg-border-strong/80 transition-colors group-hover:bg-accent" aria-hidden />
+            </div>
             <aside
               style={{ width: `${panelWidth}px` }}
               className="ask-panel glass hidden min-h-0 shrink-0 flex-col plx-drawer-animate xl:flex"

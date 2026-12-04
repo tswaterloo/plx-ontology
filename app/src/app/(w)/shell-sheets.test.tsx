@@ -1,6 +1,7 @@
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { setViewingAs } from "@/lib/view-as";
 import type { BizPage, SourceView, SuggestResponse } from "@/lib/types";
 
 beforeAll(() => {
@@ -489,5 +490,30 @@ describe("RecordSheet Sage 300 executive cleanup & always-clickable exact links"
     expect(within(peek).getByText("Also numbered")).toBeInTheDocument();
     expect(within(peek).getByText("PO5482")).toBeInTheDocument();
     expect(within(peek).queryByText("PO100414")).toBeNull();
+  });
+
+  it("surfaces Quotes & Pricing, Quality Holds & Batches, and Meetings & Briefs in Cmd+K Browse Records, and hides Quotes/Quality/Artifacts in View-As", async () => {
+    render(<SearchSheet open onOpen={vi.fn()} onRecord={vi.fn()} tell={vi.fn()} nav={NAV} />);
+    expect(await screen.findByText("Quotes & Pricing")).toBeInTheDocument();
+    expect(screen.getByText("Quality Holds & Batches")).toBeInTheDocument();
+    expect(screen.getByText("Deliverables & Form Fill")).toBeInTheDocument();
+    expect(screen.getByText("Meetings & Briefs")).toBeInTheDocument();
+
+    const input = await screen.findByRole("combobox", { name: "Search or ask" });
+    await userEvent.type(input, "qc");
+    expect(await screen.findByText("Quality Holds & Batches")).toBeInTheDocument();
+    cleanup();
+
+    // During View-As, /quotes, /quality and /artifacts are filtered out of Cmd+K Browse Records while /meetings stays
+    setViewingAs({ key: "0123456789abcdef0123", name: "Vince" });
+    try {
+      render(<SearchSheet open onOpen={vi.fn()} onRecord={vi.fn()} tell={vi.fn()} nav={NAV} />);
+      expect(await screen.findByText("Meetings & Briefs")).toBeInTheDocument();
+      expect(screen.queryByText("Quotes & Pricing")).toBeNull();
+      expect(screen.queryByText("Quality Holds & Batches")).toBeNull();
+      expect(screen.queryByText("Deliverables & Form Fill")).toBeNull();
+    } finally {
+      setViewingAs(null);
+    }
   });
 });

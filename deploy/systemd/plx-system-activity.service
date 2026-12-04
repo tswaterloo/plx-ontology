@@ -24,8 +24,10 @@ ExecStart=@PLX_CURRENT@/deploy/spark/system_activity.sh \
   /data/plx-state/system-activity.json \
   /data/scratch/plx-system-activity \
   --weeks 13
-Nice=10
+Slice=plx-bg.slice
+Nice=15
 CPUWeight=20
+CPUQuota=200%
 IOSchedulingClass=idle
 MemoryHigh=3G
 MemoryMax=4G

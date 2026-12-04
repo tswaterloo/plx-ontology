@@ -836,7 +836,7 @@ export function AskBox({
               {actionControls}
             </>
           ) : (
-            <div className={cn("flex items-center gap-1.5 border-t border-border/40", big ? "pt-2" : "pt-1.5")}>
+            <div className={cn("flex flex-nowrap items-center gap-1.5 border-t border-border/40", big ? "pt-2" : "pt-1.5")}>
               {attachable && (
                 <input
                   ref={picker}

@@ -18,7 +18,7 @@ from operating.pg.business_views import (
     PILOT_DOC, Cell, Reader, Rec, Row, Thing, _rep_handle, _text, fill, handle_col,
     name_linked, party_handle, pick, pilot_binding, to_currency, to_date, to_decimal, view)
 from operating.pg.business_views_supply import (
-    PO_PROPS, hold_of, product_things, supplier_things)
+    PO_PROPS, hold_of, product_things, purchase_model, record_first, supplier_things)
 
 # --------------------------------------------------------------------------- shared helpers
 
@@ -102,8 +102,8 @@ PO_SUPPLIER_LINK = "PurchaseOrder.ordered_from"
         "handle), when uniquely linked"),
        handle_col("supplier", f"the receipt's {RECEIPT_SUPPLIER_LINK} link (else linked PO's)")],
       reads=("Receipt", "ReceiptLine", "PurchaseOrder", "Supplier"),
-      memos=("suppliers",),
-      covers=False, version=2)   # keep Receipt in generic records too so source measures keep working
+      memos=("suppliers", "purchase_orders"),
+      covers=False, version=3)   # keep Receipt in generic records too so source measures keep working
 def _receipts(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records("Receipt", RECEIPT_PROPS)
     if not recs:
@@ -112,9 +112,10 @@ def _receipts(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     suppliers, sthings = supplier_things(rd)
     supplied_by = rd.linked(RECEIPT_SUPPLIER_LINK, recs, suppliers)
 
-    po_recs = rd.records("PurchaseOrder", PO_PROPS)
-    po_things = rd.clusters("PurchaseOrder", po_recs)
-    po_by_id = {r.object_id: t for t in po_things for r in t.members}
+    po_orders = purchase_model(rd, as_of)["orders"]
+    po_by_id = {r.object_id: po.thing for po in po_orders.values() for r in po.thing.members}
+    po_pilot_by_rep = {po.thing.rep.object_id: po.pilot for po in po_orders.values()}
+    po_recs = {r.object_id: r for po in po_orders.values() for r in po.thing.members}
     receives_po = rd.linked(RECEIPT_PO_LINK, recs, po_recs)
     po_ordered_from = rd.linked(PO_SUPPLIER_LINK, po_recs, suppliers)
 
@@ -138,9 +139,10 @@ def _receipts(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             row, [e for m in thing.members for e in receives_po.get(m.object_id, ())], po_by_id)
         if po_thing is not None:
             row.values["po_handle"] = _rep_handle(po_thing.rep)
-            if fill(row, po_thing, "po_number", "po_number") is None:
-                if fill(row, po_thing, "po_number", "sage_po_number") is None:
-                    fill(row, po_thing, "po_number", "fm_po_number")
+            numbered_po = Thing(record_first(po_thing, po_pilot_by_rep.get(po_thing.rep.object_id, False)))
+            if fill(row, numbered_po, "po_number", "po_number") is None:
+                if fill(row, numbered_po, "po_number", "sage_po_number") is None:
+                    fill(row, numbered_po, "po_number", "fm_po_number")
         else:
             row.values["po_handle"] = None
             row.values["po_number"] = None

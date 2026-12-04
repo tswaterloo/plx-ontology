@@ -2259,7 +2259,7 @@ class SourceMirror:
         with self._write():
             self._pin_binding(tenant)
             self._check_owner(progress)
-            self._sync_lineage(relation, in_transaction=True)
+            lineage_res = self._sync_lineage(relation, in_transaction=True, defer_capture=True)
             self._sync_soft_deletes(relation, columns, in_transaction=True)
             remaining = (self._db.execute("SELECT COUNT(*) FROM stage_row WHERE capture_id = ?",
                                           (capture_id,)).fetchone()[0]
@@ -2371,6 +2371,21 @@ class SourceMirror:
                  capture_id if full else (prior["seen_through_capture"] if prior else None),
                  now_iso if full else (prior["seen_through_at"] if prior else None)))
             self._db.execute("DELETE FROM sync_progress WHERE relation = ?", (relation,))
+            if lineage_res.get("current_keys"):
+                # Reclassified keys that were NOT already rewritten by this capture's
+                # merge still sit at an older capture_id/rowid; emit a dedicated
+                # lineage_reclassification capture so delta.py and project_incremental.py
+                # observe them.
+                pending_keys = [
+                    k for k in lineage_res["current_keys"]
+                    if self._db.execute(
+                        "SELECT 1 FROM row_current WHERE relation = ? AND key_json = ? "
+                        "AND capture_id < ? LIMIT 1",
+                        (relation, k, capture_id),
+                    ).fetchone() is not None
+                ]
+                if pending_keys:
+                    self._emit_lineage_capture(relation, pending_keys, now_iso)
         if seen_left or reindex:   # the capture stands whatever this meets; a sync goes on
             with contextlib.suppress(MirrorError, sqlite3.OperationalError):
                 self._drop_stage_seen(deadline)
@@ -2477,33 +2492,232 @@ class SourceMirror:
 
     # -- lineage -----------------------------------------------------------
 
-    def _sync_lineage(self, relation: str, *, in_transaction: bool = False) -> None:
+    def _emit_lineage_capture(
+        self, relation: str, keys: Sequence[str], now_iso: str
+    ) -> int | None:
+        """Mint a complete ``lineage_reclassification`` capture for ``keys`` whose
+        ``row_current`` lineage changed, archiving the superseded rows into
+        ``row_version`` and deleting/re-inserting them into ``row_current`` at the
+        new ``capture_id`` (preserving all other columns and advancing SQLite
+        ``rowid`` so ``ontology/delta.py:portal_changes()`` discovers them).
+        Must be called inside ``self._write()`` when no capture is ``in_progress``."""
+        state = self._state(relation)
+        if state is None or not keys:
+            return None
+        cols = [row["name"] for row in self._db.execute("PRAGMA table_info(row_current)")]
+        if not cols or "capture_id" not in cols:
+            return None
+        col_sql = ", ".join(cols)
+        placeholders = ", ".join("?" for _ in cols)
+        cap_idx = cols.index("capture_id")
+        staged: list[tuple[str, list[sqlite3.Row]]] = []
+        total_rows = 0
+        for key_json in keys:
+            rows = self._db.execute(
+                f"SELECT {col_sql} FROM row_current WHERE relation = ? AND key_json = ? "
+                "ORDER BY run_index",
+                (relation, key_json),
+            ).fetchall()
+            if rows:
+                staged.append((key_json, rows))
+                total_rows += len(rows)
+        if not staged:
+            return None
+        cur = self._db.execute(
+            """INSERT INTO capture (
+                   relation, mode, reason, started_at, finished_at, since_sent,
+                   catalog_revision, columns_json, page_count, rows_received,
+                   keys_new, keys_changed, keys_unchanged, keys_absent,
+                   health_before_json, health_after_json
+               ) VALUES (?, 'incremental', 'lineage_reclassification', ?, ?, NULL,
+                         ?, ?, 0, ?, 0, ?, 0, 0, ?, ?)""",
+            (
+                relation,
+                now_iso,
+                now_iso,
+                state["catalog_revision"],
+                state["columns_json"],
+                total_rows,
+                len(staged),
+                state["health_before_json"],
+                state["health_after_json"],
+            ),
+        )
+        new_capture_id = int(cur.lastrowid)
+        self._db.execute(
+            "INSERT INTO capture_state (capture_id, state, note) "
+            "VALUES (?, 'complete', 'lineage_reclassification')",
+            (new_capture_id,),
+        )
+        for key_json, rows in staged:
+            self._db.executemany(
+                """INSERT OR IGNORE INTO row_version (
+                       relation, key_json, capture_id, run_index, run_length,
+                       row_json, row_digest, last_seen_capture, last_seen_at,
+                       superseded_by_capture, lineage, lineage_basis
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        r["relation"],
+                        r["key_json"],
+                        r["capture_id"],
+                        r["run_index"],
+                        r["run_length"],
+                        r["row_json"],
+                        r["row_digest"],
+                        r["last_seen_capture"],
+                        r["last_seen_at"],
+                        new_capture_id,
+                        r["lineage"],
+                        r["lineage_basis"],
+                    )
+                    for r in rows
+                ],
+            )
+            self._db.execute(
+                "DELETE FROM row_current WHERE relation = ? AND key_json = ?",
+                (relation, key_json),
+            )
+            reinserts = []
+            for r in rows:
+                vals = list(r)
+                vals[cap_idx] = new_capture_id
+                reinserts.append(tuple(vals))
+            self._db.executemany(
+                f"INSERT INTO row_current ({col_sql}) VALUES ({placeholders})",
+                reinserts,
+            )
+        self._db.execute(
+            "UPDATE relation_state SET last_capture_id = ? WHERE relation = ?",
+            (new_capture_id, relation),
+        )
+        self._records.pop(relation, None)
+        return new_capture_id
+
+    def _sync_lineage(
+        self,
+        relation: str,
+        *,
+        in_transaction: bool = False,
+        defer_capture: bool = False,
+    ) -> dict[str, Any]:
         """Classify every stored row of ``relation`` with the rules in force.
 
         A relation's rows are always classified by one rule set, recorded by
         digest; another rule set (a new configuration, or a file filled before
-        lineage existed) reclassifies the whole relation once.
+        lineage existed) reclassifies the whole relation once. Whenever any
+        stored row's ``lineage`` or ``lineage_basis`` actually changes, emits a
+        ``lineage_reclassification`` capture (archiving old rows into
+        ``row_version`` and re-inserting current rows at a new ``capture_id``
+        and ``rowid``) and ensures ``relation_change`` advances so both
+        ``ontology/delta.py`` and ``ontology/project_incremental.py`` re-project
+        the reclassified rows.
         """
         digest = _rules_digest(self._lineage_rules, relation)
         stored = self._db.execute("SELECT rules_digest FROM relation_lineage WHERE relation = ?",
                                   (relation,)).fetchone()
         if stored is not None and stored[0] == digest:
-            return
+            return {"rows_changed": 0, "current_rows_changed": 0,
+                    "version_rows_changed": 0, "current_keys": [], "capture_id": None}
         if not in_transaction:
             with self._write():
-                return self._sync_lineage(relation, in_transaction=True)
-        for table, key in (("row_current", "key_json, run_index"),
-                           ("row_version", "key_json, capture_id, run_index")):
+                return self._sync_lineage(relation, in_transaction=True,
+                                          defer_capture=defer_capture)
+        current_changed = 0
+        version_changed = 0
+        changed_current_keys: set[str] = set()
+        for table in ("row_current", "row_version"):
             updates = []
             for record in self._db.execute(
-                    f"SELECT rowid, row_json FROM {table} WHERE relation = ?", (relation,)):
-                updates.append((*classify_lineage(self._lineage_rules, relation,
-                                                  json.loads(record["row_json"])),
-                                record["rowid"]))
-            self._db.executemany(f"UPDATE {table} SET lineage = ?, lineage_basis = ? "
-                                 "WHERE rowid = ?", updates)
+                    f"SELECT rowid, key_json, lineage, lineage_basis, row_json "
+                    f"FROM {table} WHERE relation = ?", (relation,)):
+                new_lineage, new_basis = classify_lineage(
+                    self._lineage_rules, relation, json.loads(record["row_json"]))
+                if new_lineage != record["lineage"] or new_basis != record["lineage_basis"]:
+                    updates.append((new_lineage, new_basis, record["rowid"]))
+                    if table == "row_current":
+                        changed_current_keys.add(record["key_json"])
+            if updates:
+                self._db.executemany(
+                    f"UPDATE {table} SET lineage = ?, lineage_basis = ? WHERE rowid = ?",
+                    updates)
+                if table == "row_current":
+                    current_changed += len(updates)
+                else:
+                    version_changed += len(updates)
+        total_changed = current_changed + version_changed
+        emitted_capture_id: int | None = None
+        if changed_current_keys and not defer_capture:
+            in_progress = self._db.execute(
+                "SELECT 1 FROM capture_state s JOIN capture c ON c.capture_id = s.capture_id "
+                "WHERE c.relation = ? AND s.state = 'in_progress' LIMIT 1",
+                (relation,),
+            ).fetchone() is not None
+            if not in_progress:
+                emitted_capture_id = self._emit_lineage_capture(
+                    relation, sorted(changed_current_keys), _iso(self._now())
+                )
+        manual_bump = version_changed if emitted_capture_id is not None else total_changed
+        if manual_bump > 0:
+            has_rc = self._db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'relation_change'"
+            ).fetchone() is not None
+            if has_rc:
+                self._db.execute(
+                    "INSERT INTO relation_change (relation, n) VALUES (?, ?) "
+                    "ON CONFLICT(relation) DO UPDATE SET n = n + excluded.n",
+                    (relation, manual_bump))
         self._db.execute("INSERT OR REPLACE INTO relation_lineage VALUES (?, ?)",
                          (relation, digest))
+        return {"rows_changed": total_changed,
+                "current_rows_changed": current_changed,
+                "version_rows_changed": version_changed,
+                "current_keys": sorted(changed_current_keys),
+                "capture_id": emitted_capture_id}
+
+    def reclassify_lineage(self, relations: Sequence[str] | None = None, *,
+                           include_keys: bool = False) -> dict[str, Any]:
+        """Re-apply the active lineage rules across ``relations`` (default: all stored
+        relations) and return per-relation change counts and ``relation_change`` counters."""
+        if relations is None:
+            targets = sorted({
+                row[0] for row in self._db.execute(
+                    "SELECT relation FROM relation_state "
+                    "UNION SELECT DISTINCT relation FROM row_current")
+            })
+        else:
+            targets = list(dict.fromkeys(relations))
+        has_rc = self._db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'relation_change'"
+        ).fetchone() is not None
+        out_relations: dict[str, dict[str, Any]] = {}
+        total_rows = 0
+        total_keys = 0
+        for rel in targets:
+            res = self._sync_lineage(rel)
+            rc_n = None
+            if has_rc:
+                row = self._db.execute(
+                    "SELECT n FROM relation_change WHERE relation = ?", (rel,)).fetchone()
+                rc_n = int(row[0]) if row is not None else 0
+            entry: dict[str, Any] = {
+                "rows_changed": res["rows_changed"],
+                "current_rows_changed": res["current_rows_changed"],
+                "version_rows_changed": res["version_rows_changed"],
+                "current_keys_changed": len(res["current_keys"]),
+                "capture_id": res.get("capture_id"),
+                "relation_change_n": rc_n,
+            }
+            if include_keys:
+                entry["current_keys"] = res["current_keys"]
+            out_relations[rel] = entry
+            total_rows += res["rows_changed"]
+            total_keys += len(res["current_keys"])
+        return {
+            "relations": out_relations,
+            "total_rows_changed": total_rows,
+            "total_current_keys_changed": total_keys,
+        }
 
     def _sync_rows(self, relation: str) -> None:
         """Lineage and soft-delete labels of ``relation``'s rows under the rules in force."""
@@ -5029,11 +5243,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     prune_cmd.add_argument("--enable-incremental-vacuum", action="store_true",
                            help="one-time full VACUUM to switch auto_vacuum to INCREMENTAL")
     prune_cmd.add_argument("--dry-run", action="store_true")
+    lineage_cmd = commands.add_parser(
+        "sync-lineage", help="re-apply active lineage rules and emit relation_change counters")
+    lineage_cmd.add_argument("--db", dest="lineage_db", type=Path,
+                             help="path to source-mirror.sqlite")
+    lineage_cmd.add_argument("--relation", action="append",
+                             help="limit reclassification to this relation (repeatable)")
+    lineage_cmd.add_argument("--include-keys", action="store_true",
+                             help="include changed key_json values per relation in output")
     rows.add_argument("--include-missing", action="store_true")
     parser.add_argument("--ingest-config", type=Path,
                         help="ingest configuration "
                              "(default integrations/source_mirror_ingest.json)")
     args = parser.parse_args(argv)
+    if args.command == "sync-lineage":
+        target_db = args.lineage_db or args.db
+        if target_db is None:
+            parser.error("--db is required")
+        try:
+            if not target_db.is_file():
+                raise FileNotFoundError(f"mirror database not found: {target_db}")
+            with SourceMirror(target_db, None, AudienceMap({}, tenant=args.tenant),
+                              tenant=args.tenant,
+                              **mirror_options(load_ingest_config(args.ingest_config))) as mirror:
+                result = mirror.reclassify_lineage(
+                    relations=args.relation, include_keys=args.include_keys)
+        except (MirrorError, ValueError, OSError, sqlite3.Error) as exc:
+            print(json.dumps({"error": "sync_lineage_failed", "message": str(exc)}),
+                  file=sys.stderr)
+            return 2
+        print(json.dumps(result, indent=1, sort_keys=True, ensure_ascii=False))
+        return 0
     if args.command == "prune":
         target_db = args.prune_db or args.db
         if target_db is None:

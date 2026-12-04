@@ -397,17 +397,22 @@ class TestPgOntologyReaderFastPaths(unittest.TestCase):
         self.assertIn("evidence_handles IS NOT NULL", sql)
 
     def test_owned_link_slice_reads_only_its_links_skeletons(self) -> None:
-        """12-01: a delta layer's objects' link summary merge-joined every skeleton (500
-        objects 25-28 s live); the owned read joins only the skeletons its links name. The
-        whole-table slice (the kept facts' digest input) is unchanged."""
-        only = "FROM ontology.link_skeletons WHERE id IN (SELECT evidence_id FROM lr)"
-        owned = self.pg_or.link_slice_sql(owned=True)
-        self.assertEqual(owned.count(only), 3)
-        self.assertNotIn("FROM ontology.link_skeletons)", owned)
-        for other in (self.pg_or.LINK_SLICE_SQL, self.pg_or.link_slice_sql(ranged=True),
-                      self.pg_or.link_slice_sql(typed=True)):
-            self.assertNotIn(only, other)
-            self.assertEqual(other.count("FROM ontology.link_skeletons)"), 3)
+        """Single-pass link_slice_sql parses only the skeletons referenced by packed rows
+        in ``base`` once via the ``skel`` CTE (zero unfiltered full-table skeleton scans
+        across all modes)."""
+        filtered = (
+            "FROM ontology.link_skeletons "
+            "WHERE id IN (SELECT DISTINCT evidence_id FROM base WHERE evidence_id IS NOT NULL)"
+        )
+        for sql in (
+            self.pg_or.LINK_SLICE_SQL,
+            self.pg_or.link_slice_sql(ranged=True),
+            self.pg_or.link_slice_sql(owned=True),
+            self.pg_or.link_slice_sql(typed=True),
+        ):
+            self.assertEqual(sql.count(filtered), 1)
+            self.assertNotIn("FROM ontology.link_skeletons)", sql)
+            self.assertIn("skel AS MATERIALIZED (", sql)
 
     def test_migrate_chunks_refreshes_and_stales_link_marks(self) -> None:
         from operating.pg import change_feed, migrate_chunks
@@ -944,8 +949,9 @@ class TestSimpleAskFastAndCover(unittest.TestCase):
         self.assertTrue(sync_trunc)
         self.assertEqual(why_t, "direct_read_truncated")
 
-    def test_checking_fast_mode_skips_blocking_sync_cover(self) -> None:
-        from operator_api import ask_cover, simple_ask
+    def test_checking_never_blocks_with_sync_cover(self) -> None:
+        """Wave 28A: ``Checking.hook`` never blocks on synchronous ``ask_cover.check``."""
+        from operator_api import ask_check, ask_cover, simple_ask
 
         asker = SimpleNamespace(_ask_cover_mode="auto")
         emitted: list[tuple[str, dict]] = []
@@ -953,23 +959,22 @@ class TestSimpleAskFastAndCover(unittest.TestCase):
             asker, "What is the purchase order status?",
             lambda e, d: emitted.append((e, dict(d))), fast=True,
         )
+        self.assertFalse(checker.fast)
         with (
-            mock.patch.object(ask_cover, "cover_mode", return_value="smart"),
-            mock.patch.object(ask_cover, "needs_sync_check", return_value=(True, "multi_step_synthesis")),
-            mock.patch.object(ask_cover, "meta_framing", return_value=False),
-            mock.patch("operator_api.ask_refs.render", return_value=SimpleNamespace(untraced=[], bad=[])),
-            mock.patch("operator_api.simple_ask.threading.Thread") as th_cls,
+            mock.patch.dict("os.environ", {ask_check.ENABLE_ENV: "cover"}),
+            mock.patch.object(ask_cover, "check") as cover_check,
         ):
             ran = SimpleNamespace(
+                final_text="The purchase order is open.",
                 events=[
                     {"type": "tool_call", "name": "plx.open", "arguments": {}, "result": {"ok": True}},
                     {"type": "tool_call", "name": "plx.sql", "arguments": {}, "result": {"rows": []}},
                 ],
-                untraced=(),
+                usage={},
             )
-            out = checker._cover(ran, "The purchase order is open.", "The purchase order is open.", send=True)
+            out = checker.hook(ran, None, send=True)
         self.assertIsNone(out)
-        th_cls.assert_called_once()
+        cover_check.assert_not_called()
 
 
 class TestRouteSpeedCachingAndQueries(unittest.TestCase):

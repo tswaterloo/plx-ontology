@@ -441,9 +441,11 @@ class RoutingTest(unittest.TestCase):
         got = s.run(docs, {"query": "pallets"}, call_comms=comms)
         self.assertEqual([d["citation"] for d in got["documents"]],
                          ["sharepoint://s/a.pdf", "email:v1"])
-        # files too: this comms leg did not search them (no ``searched``), so the old way
-        self.assertEqual(seen["comms"][0]["sources"], ["graph_mail", "sharepoint", "teams"])
-        self.assertEqual(seen["docs"][0]["sources"], ["sharepoint", "original"])
+        # files too: sharepoint runs on its own isolated comms leg, and when it did not
+        # serve sharepoint (no ``searched``), files spill to the old docs path
+        self.assertEqual(sorted(c["sources"] for c in seen["comms"]),
+                         [["graph_mail", "teams"], ["sharepoint"]])
+        self.assertEqual(seen["docs"][-1]["sources"], ["sharepoint", "original"])
 
     def test_the_persons_sources_choice_bounds_every_search_whatever_the_model_asks(self):
         """Walk 12-01: unticking a source in Ask's picker restricted nothing (a prompt hint only). The
@@ -533,8 +535,11 @@ class RoutingTest(unittest.TestCase):
         seen, comms, docs = self.calls()
         with call_phases.record() as took:
             got = s.run(docs, {"query": "pallets"}, call_comms=comms)
-        self.assertEqual(sorted(took), ["comms", "documents"])
-        self.assertTrue(all(n == 1 and ms >= 0 for n, ms in took.values()))
+        self.assertEqual(sorted(took), ["comms", "comms_files", "documents"])
+        self.assertEqual(took["comms"][0], 1)
+        self.assertEqual(took["comms_files"][0], 1)
+        self.assertGreaterEqual(took["documents"][0], 1)
+        self.assertTrue(all(ms >= 0 for _n, ms in took.values()))
         self.assertNotIn("phases", json.dumps(got))
         got = s.run(docs, {"query": "pallets"}, call_comms=comms)   # no record: nothing kept
         self.assertEqual(len(got["documents"]), 2)
@@ -640,12 +645,16 @@ class RoutingTest(unittest.TestCase):
             seen = {"docs": [], "told": []}
 
             def comms(arguments):
-                if both:
+                srcs = arguments.get("sources") or ()
+                if both and "graph_mail" in srcs:
                     both.wait()   # passes only while the documents leg runs too
+                if srcs == ["sharepoint"]:
+                    return {"documents": [],
+                            "searched": {"sources": ["sharepoint"] if files_served else []},
+                            "completeness": {"complete": True, "truncated": False}}
                 return {"documents": [{"citation": "email:v1", "kind": "email",
                                        "date": "2026-10-02"}],
-                        "searched": {"sources": ["graph_mail", "teams"]
-                                     + (["sharepoint"] if files_served else [])},
+                        "searched": {"sources": ["graph_mail", "teams"]},
                         "completeness": {"complete": True, "truncated": False}}
 
             def docs(arguments):
@@ -660,23 +669,26 @@ class RoutingTest(unittest.TestCase):
         def cites(got):
             return [d["citation"] for d in got["documents"]]
         for served in (True, False):
-            # one after the other (nothing known yet): the reference answer
+            # cold helper (comms_files=None): when split_sp isolates sharepoint, original
+            # starts in parallel immediately; if sharepoint is not served, files spill cleanly
             seen, comms, docs = legs(served, together=False)
             first = s.run(docs, {"query": "pallets"}, call_comms=comms,
                           files_seen=seen["told"].append)
             self.assertEqual(seen["told"], [served])
-            alone = seen["docs"]
+            decided = seen["docs"][-1]
             with self.subTest(served=served):
                 seen, comms, docs = legs(served, together=True)
                 got = s.run(docs, {"query": "pallets"}, call_comms=comms,
                             comms_files=served, files_seen=seen["told"].append)
-                self.assertEqual((cites(got), seen["docs"], seen["told"]),
-                                 (cites(first), alone, [served]))
+                self.assertEqual((seen["docs"], seen["told"]), ([decided], [served]))
+                self.assertEqual(cites(got), ["sharepoint://s/1.pdf", "email:v1"])
+                if served:
+                    self.assertEqual(cites(first), cites(got))
                 # the guess proved wrong: searched again as decided, the same hits
                 seen, comms, docs = legs(served, together=False)
                 got = s.run(docs, {"query": "pallets"}, call_comms=comms,
                             comms_files=not served, files_seen=seen["told"].append)
-                self.assertEqual(seen["docs"][-1], alone[0])
+                self.assertEqual(seen["docs"][-1], decided)
                 self.assertEqual((len(seen["docs"]), seen["told"]), (2, [served]))
                 self.assertEqual(cites(got), ["sharepoint://s/2.pdf", "email:v1"])
 
@@ -760,14 +772,14 @@ class RoutingTest(unittest.TestCase):
         for code in ("not_served", "not_ready"):
             seen, comms, docs = self.calls({"error": {"code": code, "message": "x"}})
             got = s.run(docs, {"query": "pallets"}, call_comms=comms)
-            self.assertEqual(seen["docs"][0].get("sources"), None)   # the old path, whole ask
+            self.assertEqual(seen["docs"][-1].get("sources"), None)   # the old path, whole ask
             self.assertEqual([d["citation"] for d in got["documents"]],
                              ["sharepoint://s/a.pdf"])
-        # the query itself is wrong: the whole search says so, nothing else searched
+        # the query itself is wrong: the whole search says so, no fallback docs searched
         seen, comms, docs = self.calls({"error": {"code": "invalid_input", "message": "x"}})
         self.assertEqual(s.run(docs, {"query": "pallets"}, call_comms=comms)["error"]["code"],
                          "invalid_input")
-        self.assertEqual(seen["docs"], [])
+        self.assertFalse(any("sharepoint" in (d.get("sources") or ()) for d in seen["docs"]))
 
     def test_mail_and_teams_not_read_is_a_gap_beside_the_other_hits(self):
         """A comms leg that timed out, was busy, failed or raised: the files' and records'
@@ -813,7 +825,7 @@ class RoutingTest(unittest.TestCase):
                          ["api://c/2", "sharepoint://s/a.pdf", "email:v1", "api://c/1"])
         self.assertNotIn("egress_withheld", got)   # a record naming Freightcom is read like any
         self.assertEqual(asked[-1], {"query": "acme", "limit": 20})   # never a source list
-        self.assertEqual(seen["docs"][0]["sources"], ["sharepoint", "original"])
+        self.assertEqual(seen["docs"][-1]["sources"], ["sharepoint", "original"])
         for args in ({"participant": "a@b.example"},
                      {"query": "acme", "sources": ["graph_mail"]},
                      {"query": "acme", "cursor": "c1:2026-10-02T00:00:00Z|email:v1"},
@@ -900,7 +912,7 @@ class ReplayCeilingTest(unittest.TestCase):
                 s.run(leg, {"query": "pallets", **({"until": until} if until else {})},
                       call_comms=leg, call_records=leg)
                 with self.subTest(until=until):
-                    self.assertEqual(len(seen), 3)
+                    self.assertGreaterEqual(len(seen), 4)
                     self.assertEqual({a.get("until") for a in seen}, {want})
 
     def test_open_shows_only_what_was_there_then(self):

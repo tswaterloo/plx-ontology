@@ -328,6 +328,94 @@ class ReferenceCaptureTests(unittest.TestCase):
                                        limit=100)["items"]
                 self.assertEqual(len({r["row"]["No"] for r in refs}), n)
 
+    def test_empty_purchase_orders_company_completes_without_odata_call(self):
+        # Consolidation/distribution companies with 0 purchaseOrders complete
+        # purchaseOrderReferences cleanly without calling ODataV4 Page 50 (which raises
+        # 400 Application_CallbackNotAllowed on empty companies in BC).
+        fake = FakeBc({"purchaseOrders": 0})
+        h = harness(self, fake)
+        report = h.run(entity_sets=("purchaseOrders",))
+        unit = h.unit(report, CO[1], REFERENCE_SET)
+        self.assertEqual((unit["state"], unit["complete"]), ("complete", True))
+        self.assertEqual(unit["references"]["stored"], 0)
+        self.assertEqual(odata_gets(h), [])
+        self.assertEqual(report["units_complete"], report["units_total"])
+
+    def test_application_callback_not_allowed_is_unserved_when_another_company_serves(self):
+        # If a non-empty secondary company refuses ODataV4 Page 50 with BC 400
+        # Application_CallbackNotAllowed while another company serves it, the refusing
+        # unit stays failed/source_refused but is accounted as an unserved gap.
+        callback_400 = (400, {}, b'{"error":{"code":"Application_CallbackNotAllowed"}}')
+        two_books = {"production": {CO[0]: "consol", CO[1]: "manufacturing"}}
+        two_names = {"production": {CO[0]: "PLX Consol", CO[1]: PINNED}}
+        fake = FakeBc({"purchaseOrders": 2}, companies=CO[:2],
+                      names={CO[0]: "PLX Consol", CO[1]: PINNED})
+        fake.fail(r"PLX Consol'\)/PurchaseOrder", callback_400)
+        h = Harness(self, fake)
+        h.capture.books = two_books
+        h.capture.names = two_names
+        report = h.run(entity_sets=("purchaseOrders",))
+        refused = h.unit(report, CO[0], REFERENCE_SET)
+        served = h.unit(report, CO[1], REFERENCE_SET)
+        self.assertEqual((served["state"], served["complete"]), ("complete", True))
+        self.assertEqual((refused["state"], refused["reason"], refused["error"],
+                          refused["complete"], refused["later_ask"], refused["accounted"]),
+                         ("failed", "source_refused",
+                          "http_400:application_callback_not_allowed",
+                          False, bc_read.UNSERVED_LATER_ASK, True))
+        self.assertEqual(report["units_unserved"], 1)
+        self.assertTrue(report["all_complete"])
+        # When EVERY company refuses with Application_CallbackNotAllowed, it stays an error.
+        fake_all = FakeBc({"purchaseOrders": 2}, companies=CO[:2],
+                          names={CO[0]: "PLX Consol", CO[1]: PINNED})
+        fake_all.fail(r"/PurchaseOrder\?", callback_400, callback_400)
+        h_all = Harness(self, fake_all)
+        h_all.capture.books = two_books
+        h_all.capture.names = two_names
+        report_all = h_all.run(entity_sets=("purchaseOrders",))
+        self.assertEqual(report_all["units_unserved"], 0)
+        self.assertFalse(report_all["all_complete"])
+
+    def test_empty_parent_short_circuit_does_not_prove_upstream_served(self):
+        # Production topology: PLX Consol has 0 POs (empty_parent short-circuit, no ODataV4
+        # request) while My Company has POs and fails ODataV4 Page 50 with 400
+        # Application_CallbackNotAllowed. The empty-parent company MUST NOT count as proving
+        # BC served purchaseOrderReferences, neither on the initial run nor when reused.
+        callback_400 = (400, {}, b'{"error":{"code":"Application_CallbackNotAllowed"}}')
+        two_books = {"production": {CO[0]: "consol", CO[1]: "manufacturing"}}
+        two_names = {"production": {CO[0]: "PLX Consol", CO[1]: PINNED}}
+        fake = FakeBc({"purchaseOrders": 2}, companies=CO[:2],
+                      names={CO[0]: "PLX Consol", CO[1]: PINNED})
+        fake.data[(CO[0], "purchaseOrders")] = []
+        fake.fail(r"My Company'\)/PurchaseOrder", callback_400, callback_400)
+        h = Harness(self, fake)
+        h.capture.books = two_books
+        h.capture.names = two_names
+        report = h.run(entity_sets=("purchaseOrders",))
+        consol = h.unit(report, CO[0], REFERENCE_SET)
+        refused = h.unit(report, CO[1], REFERENCE_SET)
+        self.assertEqual((consol["state"], consol["complete"], consol.get("empty_parent")),
+                         ("complete", True, True))
+        self.assertEqual((refused["state"], refused["reason"], refused["error"],
+                          refused["complete"], refused["accounted"]),
+                         ("failed", "source_refused",
+                          "http_400:application_callback_not_allowed", False, False))
+        self.assertNotIn("later_ask", refused)
+        self.assertEqual(report["units_unserved"], 0)
+        self.assertFalse(report["all_complete"])
+        # Re-running with fresh_since reuses PLX Consol's empty-parent run; reused empty_parent
+        # still MUST NOT satisfy `served` for My Company's refusal.
+        report2 = h.capture.capture(SERVICE, entity_sets=("purchaseOrders",), page_size=2,
+                                    fresh_since=consol["started_at"])
+        consol2 = h.unit(report2, CO[0], REFERENCE_SET)
+        refused2 = h.unit(report2, CO[1], REFERENCE_SET)
+        self.assertTrue(consol2.get("reused"))
+        self.assertTrue(consol2.get("empty_parent"))
+        self.assertFalse(refused2["accounted"])
+        self.assertNotIn("later_ask", refused2)
+        self.assertEqual(report2["units_unserved"], 0)
+        self.assertFalse(report2["all_complete"])
+
 
 if __name__ == "__main__":
     unittest.main()

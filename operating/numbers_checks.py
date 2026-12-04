@@ -243,14 +243,16 @@ def late_pos(ctx: Ctx):
 def order_booked(t: str = "") -> str:
     """The SQL condition "this row is a sales order" over ``biz.sales_orders`` (alias ``t``)."""
     p = f"{t}." if t else ""
-    return f"{p}of_record IS TRUE AND {p}order_type IS DISTINCT FROM 'quote'"
+    return (f"{p}of_record IS TRUE AND {p}order_type IS DISTINCT FROM 'quote' "
+            f"AND NOT coalesce({p}is_test, false)")
 
 
 def order_open(t: str = "") -> str:
     """The SQL condition "this row is an open sales order" over ``biz.sales_orders``."""
     p = f"{t}." if t else ""
     return (f"{p}status = 'open' AND {p}order_type IS DISTINCT FROM 'quote' AND {p}of_record "
-            f"IS NOT NULL AND coalesce({p}source_systems, '') <> 'filemaker'")
+            f"IS NOT NULL AND coalesce({p}source_systems, '') <> 'filemaker' "
+            f"AND NOT coalesce({p}is_test, false)")
 
 
 ORDER_BOOKED, ORDER_OPEN = order_booked(), order_open()

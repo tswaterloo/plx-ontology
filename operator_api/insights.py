@@ -260,7 +260,9 @@ def measure_specs(taken: Sequence[str] = ()) -> tuple[Spec, ...]:
         ]
         excl_note = f" Excludes {'; '.join(exclusions)}." if exclusions else ""
         about = str(entry.get("definition") or "") + excl_note + (
-            (f" By month: {TILE_MONTHS_SAID}." if tile_by == "month" else f" By {tile_by}, the last {entry.get('days', 30)} days.") if dated else "")
+            (f" By month: {TILE_MONTHS_SAID}." if tile_by == "month"
+             else f" By day, the last {ms.TREND_DAYS} days." if tile_by == "day"
+             else f" By {tile_by}, the last {entry.get('days', 30)} days.") if dated else "")
         out.append(Spec(id=f"{MEASURE_TILE}{name}", title=str(entry.get("name") or name), about=about,
                         sql=sql, chart=_chart_spec(chart),
                         group=f"Measures: {entry.get('owner') or 'Company'}", scope="everyone",
@@ -1578,7 +1580,8 @@ class InsightsMixin:
             for mi in measure_list(getattr(self, "state_dir", None))
         ]
         return m.InsightList(scope="everyone" if everyone else "self",
-                             items=items_out, saving=store is not None,
+                             items=items_out,
+                             saving=(store is not None and not _viewing_as(reader)),
                              measures=measures_out, hidden=hidden_out,
                              customised=customised, layout_problem=problem, home=home)
 
@@ -2157,11 +2160,11 @@ class InsightsMixin:
                     return maker.get(spec)
                 except fast.Unserved as exc:
                     # said, never silent: the live read below answers, and the answer
-                    # carries why the shared copy did not (C1 status ``failed``)
+                    # carries a bounded code while the raw detail stays in server logs
                     log.warning("insight %s: fast copy not served (%s); read live",
                                  ref(spec), exc)
                     out = read_now(self, reader, spec.sql, seconds, ahead=ahead)
-                    return {**out, "fast": {"status": "failed", "reason": str(exc)}}
+                    return {**out, "fast": {"status": "failed", "reason": "fast_copy_unavailable"}}
         if not spec.saved and spec.id.startswith(MEASURE_TILE) and hasattr(self, "doors"):
             fast_got = self._measure_stored_now(reader, spec, seconds=min(seconds, 5.0),
                                                 with_access=False)

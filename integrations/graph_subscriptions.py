@@ -1,7 +1,8 @@
 """Keeps the Graph change-notification subscriptions alive (AUD-05).
 
-Mail and Teams subscriptions expire (mail at most 10,080 minutes, Teams chat and channel
-messages at most 4,320). ``integrations.graph_notifications`` only receives; this renewer,
+Mail and Teams subscriptions expire (mail at most 4,230 minutes without ``lifecycle_url``
+or 10,070 with ``lifecycle_url``; Teams chat and channel messages at most 60 minutes without
+``lifecycle_url`` or 4,320 with ``lifecycle_url``). ``integrations.graph_notifications`` only receives; this renewer,
 a separate short run (``plx-graph-subscriptions.timer``, every 10 minutes), keeps each
 configured subscription registered:
 
@@ -30,11 +31,11 @@ Config file::
     {"subscriptions": [{"name": "mail-ops", "source": "mail",
       "resource": "users/<id>/mailFolders('inbox')/messages",
       "notification_url": "EventHub:https://<vault>/keyVaults/<v>/secrets/<s>?tenantId=<t>",
-      "lifecycle_url": "(required for Teams, same form)", "change_type": "created,updated",
+      "lifecycle_url": "(required for mail > 4230 min and Teams > 60 min, same form)", "change_type": "created,updated",
       "lifetime_minutes": 4200}]}
 
-``lifetime_minutes`` defaults to 4200 (mail) or 4000 (Teams) and may not exceed Graph's
-maximum for the source.
+``lifetime_minutes`` defaults to 4200 (mail) or 4000 (Teams with ``lifecycle_url``; 55 without)
+and may not exceed Graph's maximum for the source.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ import json
 import os
 import re
 import sys
+import time
 import types
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -60,13 +62,16 @@ ALLOWED_CREDENTIAL_PREFIXES = ("AZURE", "MICROSOFT_GRAPH")
 ENV_CLIENT_ID, ENV_CLIENT_SECRET = "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET"
 STATUS_FILE = Path("host") / "graph-subscriptions.json"
 STATUS_SCHEMA = "plx-graph-subscriptions/v1"
-MAX_MINUTES = {"mail": 10080, "teams": 4320}
+MAX_MINUTES = {"mail": 10070, "teams": 4320}
 DEFAULT_MINUTES = {"mail": 4200, "teams": 4000}
+DEFAULT_MINUTES_WITHOUT_LIFECYCLE = {"mail": 4200, "teams": 55}
 MIN_MINUTES = 15
 LIFECYCLE_REQUIRED_OVER_MINUTES = 60
+LIFECYCLE_REQUIRED_OVER_BY_SOURCE = {"mail": 4230, "teams": LIFECYCLE_REQUIRED_OVER_MINUTES}
 RENEW_AT = 0.5                    # renew when this share of the lifetime or less remains
 ALARM_AT = 0.25                   # ops alarm when this share or less remains
 REQUEST_SECONDS = 15
+RETRY_DELAYS: tuple[float, ...] = (5.0, 5.0)   # 2 retries with 5s backoff on transient errors/5xx
 Request = Callable[[str, str, Mapping[str, str], "bytes | None", float], "tuple[int, bytes]"]
 
 
@@ -145,7 +150,8 @@ class Settings:
             name, source = row.get("name"), row.get("source")
             resource, url = row.get("resource"), row.get("notification_url")
             life_url, kind = row.get("lifecycle_url"), row.get("change_type", "created,updated")
-            minutes = row.get("lifetime_minutes", DEFAULT_MINUTES.get(source))
+            default_minutes = (DEFAULT_MINUTES if life_url else DEFAULT_MINUTES_WITHOUT_LIFECYCLE).get(source)
+            minutes = row.get("lifetime_minutes", default_minutes)
             if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", name) \
                     or any(w.name == name for w in wanted):
                 raise SettingsInvalid("config_name_invalid")
@@ -159,7 +165,7 @@ class Settings:
                 raise SettingsInvalid(f"config_entry_invalid:{name}")
             if type(minutes) is not int or not MIN_MINUTES <= minutes <= MAX_MINUTES[source]:
                 raise SettingsInvalid(f"config_lifetime_invalid:{name}")
-            if source == "teams" and minutes > LIFECYCLE_REQUIRED_OVER_MINUTES and not life_url:
+            if minutes > LIFECYCLE_REQUIRED_OVER_BY_SOURCE[source] and not life_url:
                 raise SettingsInvalid(f"config_lifecycle_url_required:{name}")
             if any(_norm(w.resource) == _norm(resource)
                    and _norm_url(w.notification_url) == _norm_url(url) for w in wanted):
@@ -218,9 +224,13 @@ class Renewer:
     """One pass over the wanted subscriptions. ``request`` is injected in tests."""
 
     def __init__(self, settings: Settings, state: Path, request: Request | None = None,
-                 now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> None:
+                 now: Callable[[], datetime] = lambda: datetime.now(timezone.utc), *,
+                 retry_delays: Sequence[float] = RETRY_DELAYS,
+                 sleep: Callable[[float], None] = time.sleep) -> None:
         self.settings, self.state, self.now = settings, Path(state), now
         self.request = request or sender.send_subscription
+        self._retry_delays = tuple(float(d) for d in retry_delays)
+        self._sleep = sleep
         self._token: str | None = None
 
     # -- transport ---------------------------------------------------------------------
@@ -238,12 +248,21 @@ class Renewer:
             return status, {}
 
     def _send(self, method, url, headers, body) -> tuple[int, bytes]:
-        try:
-            return self.request(method, url, headers, body, REQUEST_SECONDS)
-        except sender.SenderRefused:
-            raise _Failed("request_refused") from None
-        except Exception:  # noqa: BLE001 - no connection, timeout: a code, never a message
-            raise _Failed("graph_unreachable") from None
+        for attempt in range(len(self._retry_delays) + 1):
+            try:
+                status, raw = self.request(method, url, headers, body, REQUEST_SECONDS)
+            except sender.SenderRefused:
+                raise _Failed("request_refused") from None
+            except Exception:  # noqa: BLE001 - no connection, timeout: retry transient errors
+                if attempt < len(self._retry_delays):
+                    self._sleep(self._retry_delays[attempt])
+                    continue
+                raise _Failed("graph_unreachable") from None
+            if 500 <= status < 600 and attempt < len(self._retry_delays):
+                self._sleep(self._retry_delays[attempt])
+                continue
+            return status, raw
+        raise _Failed("graph_unreachable")
 
     def _bearer(self) -> str:
         if self._token:

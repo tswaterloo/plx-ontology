@@ -1329,6 +1329,25 @@ class ScreensMixin:
             return m.SourceRecords(handle=handle, records=[], truncated=False, served=False)
         if isinstance(handle, str) and handle.startswith("record://"):
             handle = self._row_record(handle)
+        from operating.pg.mail_calendar import is_mail_vevent_handle
+        if isinstance(handle, str) and (
+            handle.startswith("calendar-event://") or is_mail_vevent_handle(handle)
+        ):
+            pg_cal = self._pg_calendar_source(reader, handle, 0)
+            if pg_cal is not None:
+                return self._labelled(
+                    reader,
+                    m.SourceRecords(handle=handle, records=[], truncated=False, served=True),
+                    "/api/source/records",
+                )
+        if isinstance(handle, str) and handle.startswith(("planner-task://", "sharepoint-list://")):
+            pg_rec = self._pg_record_source(reader, handle, 0)
+            if pg_rec is not None:
+                return self._labelled(
+                    reader,
+                    m.SourceRecords(handle=handle, records=[], truncated=False, served=True),
+                    "/api/source/records",
+                )
         return self._labelled(reader, self.reads.run(
             reader, lambda view: source_records(view, handle),
             timeout=READ_TIMEOUT_SECONDS), "/api/source/records")
@@ -1580,12 +1599,13 @@ class ScreensMixin:
         return out
 
     def _pg_record_source(self, reader: Reader, handle: str, text_offset: int) -> Optional[m.SourceView]:
-        """Fast door-scoped read of an ``api://`` or ``bc://`` structured business record
-        through ``biz_page.records`` (<5ms via btree handle index, enforcing reader door
-        access_class, col_class, and excluded people) without blocking on read workers."""
+        """Fast door-scoped read of an ``api://``, ``bc://``, ``planner-task://``, or
+        ``sharepoint-list://`` record through ``biz_page.records`` (<5ms via btree handle index,
+        enforcing reader door access_class, col_class, and excluded people) without blocking on
+        read workers."""
         doors = getattr(self, "doors", None)
         if doors is None or text_offset > 0 or not isinstance(handle, str) or not handle.startswith(
-                ("api://", "bc://")):
+                ("api://", "bc://", "planner-task://", "sharepoint-list://")):
             return None
         held = doors.get(reader)
         if held is None and callable(getattr(doors, "record_door_now", None)):
@@ -1596,6 +1616,7 @@ class ScreensMixin:
             return None
         door, dsn = held[0], held[1]
         from contextlib import nullcontext
+        from urllib.parse import quote, unquote
         from operating import call_limits
         from operating.ontology_tools_sql import Busy, Door, ToolError, scoped_read
         from operating.page_reads import pool_for
@@ -1605,13 +1626,31 @@ class ScreensMixin:
         base = handle.split("@", 1)[0]
         base_at = base + "@"
         base_hi = base + "A"
+        params: dict[str, str] = {"h": handle, "b": base, "b_at": base_at, "b_hi": base_hi}
+        where = (
+            "handle = %(h)s OR handle = %(b)s "
+            "OR (handle >= %(b_at)s AND handle < %(b_hi)s)"
+        )
+        if handle.startswith("sharepoint-list://"):
+            rest = base[len("sharepoint-list://"):]
+            segs = rest.split("/")
+            if len(segs) == 3:
+                decoded = [unquote(s) for s in segs]
+                canon_base = "sharepoint-list://" + "/".join(
+                    quote(p.lower() if i < 2 else p, safe="") for i, p in enumerate(decoded)
+                )
+                if canon_base != base:
+                    params["cb"] = canon_base
+                    params["cb_at"] = canon_base + "@"
+                    params["cb_hi"] = canon_base + "A"
+                    where += " OR handle = %(cb)s OR (handle >= %(cb_at)s AND handle < %(cb_hi)s)"
 
         def _read_rec(conn: Any) -> Optional[dict[str, Any]]:
             row = conn.execute(
                 f"SELECT type, label, fields, changed_at, handle FROM {page_schema}.records "
-                "WHERE handle = %(h)s OR (handle >= %(b_at)s AND handle < %(b_hi)s) "
+                f"WHERE {where} "
                 "ORDER BY (handle = %(h)s) DESC, changed_at DESC NULLS LAST LIMIT 1",
-                {"h": handle, "b_at": base_at, "b_hi": base_hi},
+                params,
             ).fetchone()
             if row is None or not isinstance(row[2], Mapping) or not row[2]:
                 return None
@@ -1710,7 +1749,9 @@ class ScreensMixin:
         door (enforcing all reader permissions and people exclusion) before falling back to
         the capture store or agent host."""
         from operating.pg.mail_calendar import is_mail_vevent_handle
-        if isinstance(handle, str) and is_mail_vevent_handle(handle):
+        if isinstance(handle, str) and (
+            handle.startswith("calendar-event://") or is_mail_vevent_handle(handle)
+        ):
             pg_cal = self._pg_calendar_source(reader, handle, text_offset)
             if pg_cal is not None:
                 return pg_cal
@@ -1718,7 +1759,11 @@ class ScreensMixin:
             pg_teams = self._pg_teams_source(reader, handle, text_offset)
             if pg_teams is not None:
                 return pg_teams
-        if isinstance(handle, str) and handle.startswith(("api://", "bc://")) and text_offset == 0:
+        if (
+            isinstance(handle, str)
+            and handle.startswith(("api://", "bc://", "planner-task://", "sharepoint-list://"))
+            and text_offset == 0
+        ):
             pg_rec = self._pg_record_source(reader, handle, text_offset)
             if pg_rec is not None:
                 return pg_rec

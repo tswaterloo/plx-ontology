@@ -354,7 +354,6 @@ describe("R6 portals, custom insight creation, dark tokens, and chart labels", (
       "src/components/insights/genie-one-bar.tsx",
       "src/components/insights/glass-box-inspector.tsx",
       "src/components/autopilot/assist-workflows.tsx",
-      "src/components/autopilot/suggestions-tab.tsx",
       "src/components/artifacts/artifacts-studio.tsx",
     ];
     for (const rel of filesToCheck) {

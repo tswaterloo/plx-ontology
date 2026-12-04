@@ -571,11 +571,11 @@ def note_session(ran: Any) -> None:
 
 
 def session_tools(tools: Sequence[Any] = ()) -> list[Any]:
-    """A session on the Ask's prompt (``simple_ask.system_prompt``): ``plx.legs`` and
-    ``tools`` each printing the session's references before it acts
-    (``ask_refs.rendering``): one prompt, one renderer."""
-    from . import ask_refs, simple_ask
-    return [simple_ask.legs_tool(), *(ask_refs.rendering(t) for t in tools)]
+    """A session on the Ask's prompt (``simple_ask.system_prompt``): ``tools`` each
+    printing the session's references before it acts (``ask_refs.rendering``): one prompt,
+    one renderer."""
+    from . import ask_refs
+    return [ask_refs.rendering(t) for t in tools]
 
 
 class _SessionDocBackend:
@@ -584,11 +584,31 @@ class _SessionDocBackend:
 
     def __init__(self, state: Path, host: Any) -> None:
         self._state = Path(state)
-        self.sharepoint_capture_dir = self._state / "sharepoint-capture"
-        self.mail_capture_dir = self._state / "mail-capture"
+        self.state_dir = self._state
+        self.sharepoint_capture_dir = self._state
+        self.mail_capture_dir = self._state
         self.prepared_doc_read = None
+        self.prepared_doc_text = None
         self.prepared_mail_attachment = None
         self._host = host
+
+    def _sp_store_dir(self) -> Any:
+        from .prepared_area import DocumentEditMixin
+        return DocumentEditMixin._sp_store_dir(self)  # type: ignore[arg-type]
+
+    def _mail_store_dir(self) -> Any:
+        from .prepared_area import DocumentEditMixin
+        return DocumentEditMixin._mail_store_dir(self)  # type: ignore[arg-type]
+
+    @staticmethod
+    def _read_sp_blob(store: Any, digest: Any) -> Any:
+        from .prepared_area import DocumentEditMixin
+        return DocumentEditMixin._read_sp_blob(store, digest)
+
+    @staticmethod
+    def _sp_row_name(row: Any) -> str:
+        from .prepared_area import DocumentEditMixin
+        return DocumentEditMixin._sp_row_name(row)
 
     def _host_opens(self, _reader: Any, citation: str) -> bool:
         try:

@@ -238,6 +238,29 @@ class RenewerTest(unittest.TestCase):
         (self.dir / "subs.json").write_text(json.dumps({"subscriptions": [
             dict(CONFIG["subscriptions"][0])]}))                              # mail: optional
         self.assertEqual(len(gs.Settings.from_env(self.env).wanted), 1)
+        # Mail over 4230 min requires lifecycle_url, and caps at 10070 (under Graph's 7d wall).
+        mail_long = dict(CONFIG["subscriptions"][0], lifetime_minutes=4231)
+        (self.dir / "subs.json").write_text(json.dumps({"subscriptions": [mail_long]}))
+        with self.assertRaises(gs.SettingsInvalid) as caught:
+            gs.Settings.from_env(self.env)
+        self.assertEqual(str(caught.exception), "config_lifecycle_url_required:mail-ops")
+        (self.dir / "subs.json").write_text(json.dumps({"subscriptions": [
+            dict(mail_long, lifetime_minutes=10070, lifecycle_url=HUB)]}))
+        self.assertEqual(gs.Settings.from_env(self.env).wanted[0].lifetime_minutes, 10070)
+        (self.dir / "subs.json").write_text(json.dumps({"subscriptions": [
+            dict(mail_long, lifetime_minutes=10071, lifecycle_url=HUB)]}))
+        with self.assertRaises(gs.SettingsInvalid) as caught:
+            gs.Settings.from_env(self.env)
+        self.assertEqual(str(caught.exception), "config_lifetime_invalid:mail-ops")
+        # Omitted lifetime_minutes picks a lifecycle-safe default (55 for teams without lifecycle_url).
+        teams_no_life_no_min = {k: v for k, v in CONFIG["subscriptions"][1].items()
+                                if k not in ("lifecycle_url", "lifetime_minutes")}
+        (self.dir / "subs.json").write_text(json.dumps({"subscriptions": [teams_no_life_no_min]}))
+        self.assertEqual(gs.Settings.from_env(self.env).wanted[0].lifetime_minutes, 55)
+        teams_life_no_min = {k: v for k, v in CONFIG["subscriptions"][1].items()
+                             if k != "lifetime_minutes"}
+        (self.dir / "subs.json").write_text(json.dumps({"subscriptions": [teams_life_no_min]}))
+        self.assertEqual(gs.Settings.from_env(self.env).wanted[0].lifetime_minutes, 4000)
 
     def test_an_invalid_config_on_the_very_first_run_raises_the_ops_alarm(self) -> None:
         teams = {k: v for k, v in CONFIG["subscriptions"][1].items() if k != "lifecycle_url"}

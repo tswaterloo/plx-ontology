@@ -43,7 +43,7 @@ log = logging.getLogger(__name__)
 HERE = Path(__file__).resolve().parent
 CATALOGUE = HERE / "measures.json"
 REPORTS = HERE.parent / "operator_api" / "insights_builtin.json"
-TIME_DIMENSIONS = ("week", "month")
+TIME_DIMENSIONS = ("day", "week", "month")
 MAX_DAYS = 3650
 TREND_DAYS = 365          # a breakdown by week or month with no period named
 # a measure's value: one plain aggregate over one of its view's columns (or rows)
@@ -91,20 +91,56 @@ def governed_exclusions(view: str, columns: Sequence[str]) -> list[dict[str, Any
     return list(out.values())
 
 
+def default_filters_summary(m: Mapping[str, Any], on: Mapping[str, Any] = {}) -> dict[str, Any]:
+    """Explicit summary of every active default filter and default-off exclusion applied
+    to a measure (e.g. ``open_state='live'``, ``pilot=false``, ``of_record=true``,
+    ``is_test=false``), surfaced prominently at the top of ``plx.sql {"measure": ...}`` so
+    a narrow measure is never conflated with an unfiltered view."""
+    base_where = str(m.get("_where") if "_where" in m else (m.get("where") or "")).strip()
+    active_exclusions: list[dict[str, str]] = []
+    bits: list[str] = []
+    if base_where:
+        bits.append(base_where)
+    for p in parameters_of(m):
+        pid = str(p.get("id") or "")
+        enabled = bool(on.get(pid, p.get("default", False)))
+        if not enabled:
+            cond = str(p.get("excludes_where") or "").strip()
+            says = str(p.get("says") or "").strip()
+            active_exclusions.append({"parameter": pid, "excludes": cond, "says": says})
+            bits.append(f"{pid}=false (excludes {cond}: {says})" if says else f"{pid}=false (excludes {cond})")
+    return {
+        "view": str(m.get("view") or ""),
+        "base_where": base_where,
+        "effective_where": effective_where(
+            {**m, "where": base_where}, on,
+        ),
+        "active_exclusions": active_exclusions,
+        "summary": "; ".join(bits) if bits else "no extra row filters beyond reader ACL",
+    }
+
+
 def effective_where(m: Mapping[str, Any], on: Mapping[str, Any] = {},
                     only: Optional[str] = None) -> str:
     """The rows the measure counts: its ``where`` and, for each parameter not switched on
-    (``on``: id -> true counts its rows in), NOT its ``excludes_where``. ``only``: the rows
-    that one parameter leaves out (its excluded count), nothing else."""
+    (``on``: id -> true counts its rows in), ``(<excludes_where>) IS NOT TRUE`` (SQL 3-valued
+    NULL-safe so rows with a NULL column are never silently dropped).
+
+    ``only``: the ordered disjoint waterfall bucket of rows that one parameter leaves out —
+    rows matching that parameter's ``excludes_where`` and NOT already claimed by any earlier
+    active (switched-off) exclusion in parameter order. Together, ``included`` plus every
+    active ``excluded[]`` bucket form an exact disjoint partition of the measure's base
+    ``where`` (no double-counting and no vanishing overlap rows)."""
     parts = [f"({m['where']})"] if m.get("where") else []
     for p in parameters_of(m):
         if only is not None:
             if p["id"] == only:
                 parts.append(f"({p['excludes_where']})")
-            elif not on.get(p["id"], p.get("default", False)):
-                parts.append(f"NOT ({p['excludes_where']})")
+                break
+            if not on.get(p["id"], p.get("default", False)):
+                parts.append(f"({p['excludes_where']}) IS NOT TRUE")
         elif not on.get(p["id"], p.get("default", False)):
-            parts.append(f"NOT ({p['excludes_where']})")
+            parts.append(f"({p['excludes_where']}) IS NOT TRUE")
     return " AND ".join(parts)
 
 
@@ -339,6 +375,8 @@ def version(m: Mapping[str, Any]) -> str:
         said["source"] = m["source"]       # only a source measure has one: older versions stand
     if m.get("sql"):
         said["sql"] = m["sql"]             # only a saved-SQL approved measure has one
+    if m.get("point_in_time"):
+        said["point_in_time"] = True       # point-in-time snapshot semantics change what the measure counts
     said = json.dumps(said, sort_keys=True, default=str)
     return "v" + hashlib.sha256(said.encode("utf-8")).hexdigest()[:8]
 
@@ -912,13 +950,23 @@ def _scan(n: int, without: frozenset = frozenset()) -> tuple[str, dict[str, Any]
     alias = {v: f"w{i}" for i, v in enumerate(views)}
     known = _view_columns()
     reads = []
+    row_json_views: set[str] = set()
     for v in views:
         mine = [m for m in dated if m["view"] == v]
-        words = set(re.findall(r"[a-z_]+", " ".join(
+        to_jsonb_re = re.compile(rf"\bto_jsonb\(\s*{re.escape(v)}\s*\)")
+        to_jsonb_key_re = re.compile(rf"\bto_jsonb\(\s*{re.escape(v)}\s*\)\s*->>\s*'[a-z_]+'")
+        ew_texts = [effective_where(m) for m in mine]
+        uses_row_json = any(to_jsonb_re.search(t) for t in ew_texts)
+        raw_exprs = to_jsonb_key_re.sub(" ", " ".join(
             " ".join(str(m.get(k) or "") for k in ("value", "where", "per", "date",
                                                     "rate_value", "rate_where"))
-            + " " + effective_where(m) for m in mine)))
+            + " " + ew_text
+            for m, ew_text in zip(mine, ew_texts)))
+        words = set(re.findall(r"[a-z_]+", raw_exprs))
         cols = sorted(words & known[v]) if v in known else ["*"]
+        if uses_row_json and cols != ["*"]:
+            cols.append(f"to_jsonb({v}) AS _j")
+            row_json_views.add(v)
         window = " OR ".join(sorted({f"({m['date']}>now()-{span} AND {m['date']}<=now())"
                                      for m in mine}))
         reads.append(f"{alias[v]} AS MATERIALIZED (SELECT {','.join(cols)} FROM {v} "
@@ -929,7 +977,11 @@ def _scan(n: int, without: frozenset = frozenset()) -> tuple[str, dict[str, Any]
         # the view's read is already its one date's window; a view read on two dates
         # (mail received and sent) keeps each measure to its own
         # the rows the measure counts: its where and its stated exclusions at their defaults
-        where = " AND ".join(([f"({effective_where(m)})"] if effective_where(m) else [])
+        ew = effective_where(m)
+        if ew:
+            repl = "_j" if m["view"] in row_json_views else f"to_jsonb({alias[m['view']]})"
+            ew = re.sub(rf"\bto_jsonb\(\s*{re.escape(m['view'])}\s*\)", repl, ew)
+        where = " AND ".join(([f"({ew})"] if ew else [])
                              + ([f"{d}>now()-{span}", f"{d}<=now()"]
                                 if len(dates[m["view"]]) > 1 else [])) or "true"
         per = f"{m['per']}::text" if m["per"] else "NULL"
@@ -1201,18 +1253,42 @@ def statement(name: Any, by: Any = None, days: Any = None,
         # reads every row, ~20 s for mail; the first record is read only when it matters)
         covered = f"EXISTS (SELECT 1 FROM {view} WHERE {m['date']} <= {start})"
         first = f"(SELECT min({m['date']}) FROM {view} WHERE {m['date']} > {start})"
+        snap_cte = ""
+        cur_agg, prev_agg, prev_full_agg = cur, prev, (prev_full if named else prev)
+        from_clause = view
+        inner_where = list(where)
+        if m.get("point_in_time") and not trend:
+            # Point-in-time snapshot measure: compare the single latest snapshot_date in
+            # each compared period (never sum ~30 daily snapshots across a month/window).
+            # Computed via a CTE + CROSS JOIN so FILTER clauses use plain column equality
+            # (PostgreSQL rejects subqueries inside FILTER).
+            has_full = bool(named and full_earlier is not None)
+            snap_cols = [
+                f"max({d}) FILTER (WHERE {cur}) AS cur_d",
+                f"max({d}) FILTER (WHERE {prev}) AS prev_d",
+            ]
+            if has_full:
+                snap_cols.append(f"max({d}) FILTER (WHERE {prev_full}) AS prev_full_d")
+            snap_cte = (f"_snap AS (SELECT {', '.join(snap_cols)} FROM {view} "
+                        f"WHERE {' AND '.join(where)}), ")
+            cur_agg = f"{d} = _snap.cur_d"
+            prev_agg = f"{d} = _snap.prev_d"
+            prev_full_agg = f"{d} = _snap.prev_full_d" if has_full else prev_agg
+            from_clause = f"{view} CROSS JOIN _snap"
+            snap_keep = [cur_agg, prev_agg] + ([prev_full_agg] if has_full else [])
+            inner_where.append(f"({' OR '.join(snap_keep)})")
         # the earlier period cut to the days gone by: the whole earlier period beside it
-        beside = (f"CASE WHEN {covered} THEN {_agg(m, prev_full)} END AS previous_full, "
+        beside = (f"CASE WHEN {covered} THEN {_agg(m, prev_full_agg)} END AS previous_full, "
                   if named and full_earlier is not None else "")
         inner = (f"SELECT {', '.join(keys + [''])}"
-                 f"{_agg(m, cur)} AS current, "
-                 f"CASE WHEN {covered} THEN {_agg(m, prev)} END AS previous, {beside}"
-                 f"count(*) FILTER (WHERE {cur}) AS current_rows, "
-                 f"count(*) FILTER (WHERE {prev}) AS previous_rows, "
+                 f"{_agg(m, cur_agg)} AS current, "
+                 f"CASE WHEN {covered} THEN {_agg(m, prev_agg)} END AS previous, {beside}"
+                 f"count(*) FILTER (WHERE {cur_agg}) AS current_rows, "
+                 f"count(*) FILTER (WHERE {prev_agg}) AS previous_rows, "
                  f"{unread} AS unread_cells, "
                  f"(CASE WHEN NOT {covered} THEN {first} END)::date AS data_from, "
                  f"{covered} AS covered "
-                 f"FROM {view} WHERE {' AND '.join(where)}"
+                 f"FROM {from_clause} WHERE {' AND '.join(inner_where)}"
                  + (" GROUP BY GROUPING SETS (" + ", ".join(
                      "(" + ", ".join([x] + ([per] if per else [])) + ")" for x in dims) + ")"
                     if every else f" GROUP BY {', '.join(names)}" if names else ""))
@@ -1239,7 +1315,7 @@ def statement(name: Any, by: Any = None, days: Any = None,
         if trend:
             sql = _trend_compare(m, by, named, earlier, where, cur, prev, covered, per)
         elif every and why:
-            sql = _why(inner, shown, change, per)
+            sql = _why(inner, shown, change, per, prefix=snap_cte)
         elif every:
             # per dimension (and currency or unit) every part, the largest change first:
             # each dimension's rows add up to the whole change, a rate's parts are its own
@@ -1248,7 +1324,7 @@ def statement(name: Any, by: Any = None, days: Any = None,
             cols = ["dimension", "part", *([per] if per else []), "current", "previous",
                     "current_rows", "previous_rows", "unread_cells", "data_from", "covered",
                     "change", "share_of_change_pct", "incomplete"]
-            ranked = (f"WITH p AS ({inner}), c AS ({shown}, sum({change}){part} AS whole, "
+            ranked = (f"WITH {snap_cte}p AS ({inner}), c AS ({shown}, sum({change}){part} AS whole, "
                       f"row_number() OVER (PARTITION BY {', '.join(within)} ORDER BY "
                       f"abs({change}) DESC NULLS FIRST, part) AS rank FROM p) ")
             sql = (ranked + f"SELECT {', '.join(cols)} FROM c "
@@ -1257,10 +1333,10 @@ def statement(name: Any, by: Any = None, days: Any = None,
             # every part, the largest change first (rate parts are each their own rate, never
             # summed); the rows add up to the whole change, shares computed over all of them;
             # a long list is paged by the reader ("show all"), never cut here
-            sql = (f"WITH p AS ({inner}) {shown} FROM p ORDER BY abs({change}) DESC "
+            sql = (f"WITH {snap_cte}p AS ({inner}) {shown} FROM p ORDER BY abs({change}) DESC "
                    f"NULLS FIRST, {by}")
         else:
-            sql = f"WITH p AS ({inner}) {shown} FROM p"
+            sql = f"WITH {snap_cte}p AS ({inner}) {shown} FROM p"
         said = (f"{period} ({_said(named)}) against "
                 + (f"{against} ({_said(earlier)})" if against is not None
                    else f"the same days of last year ({_said(earlier)})"
@@ -1300,6 +1376,27 @@ def statement(name: Any, by: Any = None, days: Any = None,
             where.append(f"{d} >= {first} AND {d} < {after}")
         elif dated:
             where.append(f"{m['date']} >= {since}")
+        if dated and m.get("point_in_time"):
+            # Point-in-time daily snapshot table (e.g. ar_daily_snapshots): never sum
+            # multiple daily snapshots across a week, month, or multi-day window (~30x
+            # inflation). For week/month take the latest snapshot_date per bucket; for
+            # non-time breakdowns or ungrouped totals take the latest snapshot_date in
+            # the window.
+            snap_where = " AND ".join(where) if where else ""
+            if by in ("week", "month") and second != "day":
+                sub = (f"SELECT max({d}) FROM {view}"
+                       + (f" WHERE {snap_where}" if snap_where else "")
+                       + f" GROUP BY date_trunc('{by}', {d})")
+                where.append(f"{d} IN ({sub})")
+            elif second in ("week", "month") and by != "day":
+                sub = (f"SELECT max({d}) FROM {view}"
+                       + (f" WHERE {snap_where}" if snap_where else "")
+                       + f" GROUP BY date_trunc('{second}', {d})")
+                where.append(f"{d} IN ({sub})")
+            elif by != "day" and second != "day":
+                sub = (f"SELECT max({d}) FROM {view}"
+                       + (f" WHERE {snap_where}" if snap_where else ""))
+                where.append(f"{d} = ({sub})")
         vcol = _VALUE.match(value).group(3)
         # a value cell the reader may not read (or never recorded) is NULL: said as a count
         # beside the value, never silently left out of it
@@ -1335,6 +1432,7 @@ def statement(name: Any, by: Any = None, days: Any = None,
                  "defined_on": defined_on(m),
                  "unit": m["unit"],
                  "source": m["view"], "period": period, "by": by,
+                 "default_filters": default_filters_summary(m, on),
                  **({"fill_unchecked": unchecked_note} if unchecked_note else {}),
                  **_cited_filter(filter), **(_rate_note(m) if rate else {}), "sql": sql}
 
@@ -1351,7 +1449,7 @@ def _period_start(day: dt.date, bucket: str) -> dt.date:
     return day - dt.timedelta(days=day.weekday())   # weeks start on Mondays, as date_trunc
 
 
-def _why(inner: str, shown: str, change: str, per: Optional[str]) -> str:
+def _why(inner: str, shown: str, change: str, per: Optional[str], *, prefix: str = "") -> str:
     """Which dimension holds the change: per dimension (and currency or unit) the parts it
     has, the fewest parts whose changes make up half of the dimension's movement (the
     fewer, the more the change sits in a few members: that dimension explains it), the
@@ -1360,7 +1458,7 @@ def _why(inner: str, shown: str, change: str, per: Optional[str]) -> str:
     comparison's own and each dimension's parts add up to the same whole change."""
     keys = "dimension" + (f", {per}" if per else "")
     win = f"PARTITION BY {keys}"
-    return (f"WITH p AS ({inner}), c AS ({shown} FROM p), "
+    return (f"WITH {prefix}p AS ({inner}), c AS ({shown} FROM p), "
             f"d AS (SELECT {keys}, part, change, "
             f"sum(abs(change)) OVER ({win}) AS moved, "
             f"sum(abs(change)) OVER ({win} ORDER BY abs(change) DESC NULLS LAST, part) AS run, "
@@ -1398,6 +1496,9 @@ def _trend_compare(m: Mapping[str, Any], by: str, named: Period, earlier: Period
             return f"(extract(year from {x})*12 + extract(month from {x}))::int"
         step = f"({mi(local)} - {mi(f'CASE WHEN {cur} THEN {cf} ELSE {pf} END')})"
         label = lambda f: f"to_char({f} + {{s}} * interval '1 month', 'YYYY-MM')"   # noqa: E731
+    elif by == "day":
+        step = f"({local}::date - (CASE WHEN {cur} THEN {cf} ELSE {pf} END))"
+        label = lambda f: f"to_char({f} + {{s}}, 'YYYY-MM-DD')"   # noqa: E731
     else:
         step = (f"((date_trunc('week', {local})::date - date_trunc('week', CASE WHEN {cur} "
                 f"THEN {cf} ELSE {pf} END)::date) / 7)")
@@ -1405,6 +1506,12 @@ def _trend_compare(m: Mapping[str, Any], by: str, named: Period, earlier: Period
     pre = f"{per}, " if per else ""
     grp = f"{step}" + (f", {per}" if per else "")
     cond = " AND ".join(where)
+    if m.get("point_in_time") and by in ("week", "month"):
+        # Point-in-time snapshot measure: pick the single latest snapshot_date in each
+        # week/month bucket across both compared periods so daily snapshots never sum.
+        sub = (f"SELECT max({d}) FROM {view} WHERE {cond} "
+               f"GROUP BY date_trunc('{by}', {d})")
+        cond = f"{cond} AND {d} IN ({sub})"
     inner = (f"SELECT {step} AS step, {pre}{_agg(m, cur)} AS current, "
              f"CASE WHEN {covered} THEN {_agg(m, prev)} END AS previous, "
              f"count(*) FILTER (WHERE {cur}) AS current_rows, "
@@ -1427,7 +1534,7 @@ def forecast_statement(name: Any, horizon: Any, by: Any = None, filter: Any = No
     period left out; ``filter`` as ``statement``. ``horizon`` periods are forecast from it
     by ``forecasted``."""
     bucket = "month" if by is None else by
-    if bucket not in TIME_DIMENSIONS:
+    if bucket not in FORECAST_MAX:
         raise _bad("a forecast reads the measure by month or week")
     most = FORECAST_MAX[bucket]
     if isinstance(horizon, bool) or not isinstance(horizon, int) or not 1 <= horizon <= most:

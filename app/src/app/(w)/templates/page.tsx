@@ -13,13 +13,14 @@ import { deleteTemplate, fillTemplate, getAnswerBank, getLearnedTemplates, getTe
 import { OneList } from "@/components/record/document-lists";
 import { eastern, formatDate } from "@/lib/format";
 import { plainError } from "@/lib/errors";
+import { onViewingAs, viewingAs, type ViewingAs } from "@/lib/view-as";
 import type { DocList, LearnedTemplate, LearnedTemplates, Template, TemplateFilled, TemplateList } from "@/lib/types";
 
 const NEW_BODY = "Hello {{customer_name}},\n\nYour order {{sales_order_number}} (your PO {{po_number}}) is confirmed.\n\n{{items}}\n";
 
 /** One template: its type, who it is shared with, how often used; use it on a record, change
  * or delete it (yours only). */
-function Row({ t, list, onChanged }: { t: Template; list: TemplateList; onChanged: () => void }) {
+function Row({ t, list, onChanged, readOnly = false }: { t: Template; list: TemplateList; onChanged: () => void; readOnly?: boolean }) {
   const [mode, setMode] = useState<"view" | "edit" | "use">("view");
   const [record, setRecord] = useState("");
   const [filled, setFilled] = useState<TemplateFilled | null>(null);
@@ -27,6 +28,12 @@ function Row({ t, list, onChanged }: { t: Template; list: TemplateList; onChange
   const [filling, setFilling] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  useEffect(() => {
+    if (readOnly) {
+      setConfirmDelete(false);
+      setMode("view");
+    }
+  }, [readOnly]);
   const use = async () => {
     setProblem(null);
     setFilling(true);
@@ -61,10 +68,12 @@ function Row({ t, list, onChanged }: { t: Template; list: TemplateList; onChange
           {t.last_used_at ? `, last ${eastern(t.last_used_at)}` : ""}
         </p>
         <div className="ml-auto flex flex-wrap items-center gap-1">
-          <button type="button" className="h-7 rounded-md px-2 text-[12px] font-medium hover:bg-hover cursor-pointer" onClick={() => setMode(mode === "use" ? "view" : "use")} data-testid="template-use">
-            Use
-          </button>
-          {t.mine && !confirmDelete && (
+          {!readOnly && (
+            <button type="button" className="h-7 rounded-md px-2 text-[12px] font-medium hover:bg-hover cursor-pointer" onClick={() => setMode(mode === "use" ? "view" : "use")} data-testid="template-use">
+              Use
+            </button>
+          )}
+          {t.mine && !readOnly && !confirmDelete && (
             <>
               <button type="button" className="h-7 rounded-md px-2 text-[12px] font-medium hover:bg-hover cursor-pointer" onClick={() => setMode(mode === "edit" ? "view" : "edit")}>
                 Edit
@@ -74,7 +83,7 @@ function Row({ t, list, onChanged }: { t: Template; list: TemplateList; onChange
               </button>
             </>
           )}
-          {t.mine && confirmDelete && (
+          {t.mine && !readOnly && confirmDelete && (
             <>
               <button type="button" disabled={deleting} className="h-7 rounded-md bg-late/10 px-2 text-[12px] font-medium text-late hover:bg-late/20 cursor-pointer disabled:opacity-50" onClick={remove} data-testid="template-delete-confirm">
                 {deleting ? "Deleting..." : "Confirm delete"}
@@ -86,8 +95,8 @@ function Row({ t, list, onChanged }: { t: Template; list: TemplateList; onChange
           )}
         </div>
       </div>
-      {mode === "view" && <p className="line-clamp-2 whitespace-pre-wrap text-[13px] leading-5 text-muted">{t.body}</p>}
-      {mode === "edit" && (
+      {(mode === "view" || readOnly) && <p className="line-clamp-2 whitespace-pre-wrap text-[13px] leading-5 text-muted">{t.body}</p>}
+      {mode === "edit" && !readOnly && (
         <TemplateForm
           initial={t}
           list={list}
@@ -98,7 +107,7 @@ function Row({ t, list, onChanged }: { t: Template; list: TemplateList; onChange
           onCancel={() => setMode("view")}
         />
       )}
-      {mode === "use" && (
+      {mode === "use" && !readOnly && (
         <div className="space-y-2">
           <div className="flex flex-wrap gap-2">
             <input
@@ -240,8 +249,16 @@ function AnswerBank() {
 }
 
 export default function TemplatesPage() {
+  const [va, setVa] = useState<ViewingAs | null>(() => viewingAs());
+  useEffect(() => {
+    setVa(viewingAs());
+    return onViewingAs(() => setVa(viewingAs()));
+  }, []);
   const { data: list, error: problem, retry: load, at } = useRead<TemplateList>("/api/templates", (s) => getTemplates(s));
   const [adding, setAdding] = useState(false);
+  useEffect(() => {
+    if (va) setAdding(false);
+  }, [va]);
   const [filterText, setFilterText] = useState("");
   const needle = filterText.trim().toLowerCase();
   const mineAll = (list?.templates ?? []).filter((t) => t.mine);
@@ -249,13 +266,14 @@ export default function TemplatesPage() {
   const matches = (t: Template) => !needle || t.name.toLowerCase().includes(needle) || t.body.toLowerCase().includes(needle) || DOC_TYPE_LABEL[t.doc_type].toLowerCase().includes(needle);
   const mine = mineAll.filter(matches);
   const shared = sharedAll.filter(matches);
+  const readOnly = Boolean(va);
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-list">
       <Toolbar
         heading
         title="Templates"
         actions={
-          list?.available ? (
+          list?.available && !readOnly ? (
             <button type="button" className="inline-flex h-8 items-center rounded-lg bg-[color-mix(in_srgb,var(--fg)_6%,transparent)] px-3 text-[13px] font-medium hover:bg-[color-mix(in_srgb,var(--fg)_10%,transparent)] cursor-pointer" onClick={() => setAdding(true)} data-testid="template-new">
               New template
             </button>
@@ -286,7 +304,7 @@ export default function TemplatesPage() {
         {problem ? <LoadProblem message={plainError(problem)} onRetry={load} /> : null}
         {!list && !problem && <Pending label="Reading your templates" />}
         {list && !list.available && <LoadProblem message="Your templates couldn't be read just now." onRetry={load} />}
-        {list?.available && adding && (
+        {list?.available && !readOnly && adding && (
           <section className="rounded-[14px] border border-border/70 bg-bg/95 p-5 shadow-xs">
             <h2 className="mb-2 text-[15px] font-semibold">New template</h2>
             <TemplateForm
@@ -309,14 +327,14 @@ export default function TemplatesPage() {
               ) : mine.length === 0 ? (
                 <p className="mt-2 text-[13px] text-muted">No saved templates match &ldquo;{filterText.trim()}&rdquo;.</p>
               ) : (
-                <ul className="divide-y divide-border">{mine.map((t) => <Row key={t.id} t={t} list={list} onChanged={load} />)}</ul>
+                <ul className="divide-y divide-border">{mine.map((t) => <Row key={t.id} t={t} list={list} onChanged={load} readOnly={readOnly} />)}</ul>
               )}
             </section>
             <Learned />
             {shared.length > 0 && (
               <section aria-labelledby="shared-title" className="rounded-[14px] border border-border/70 bg-bg/95 p-5 shadow-xs">
                 <h2 id="shared-title" className="text-[15px] font-semibold">Shared with you</h2>
-                <ul className="divide-y divide-border">{shared.map((t) => <Row key={t.id} t={t} list={list} onChanged={load} />)}</ul>
+                <ul className="divide-y divide-border">{shared.map((t) => <Row key={t.id} t={t} list={list} onChanged={load} readOnly={readOnly} />)}</ul>
               </section>
             )}
           </>

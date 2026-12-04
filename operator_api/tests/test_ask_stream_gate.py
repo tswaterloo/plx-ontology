@@ -109,7 +109,11 @@ class CheckedFirstTest(unittest.TestCase):
         before, texts = self._run([{"kind": "A", "sentence": "Every currency is complete.",
                                     "why": "two currencies read", "would_settle": "count"}])
         self.assertEqual([t for k, t in before if k == "text"], [])
-        self.assertEqual(texts, ["October was 703,058.44 CAD."])
+        # Wave 26A: read-only verification releases the full answer intact without
+        # withholding or splicing flagged sentences.
+        self.assertEqual(texts, [
+            "October was 703,058.44 CAD. Every currency is complete. USD was 701,688.25 USD."
+        ])
 
     def test_an_answer_the_check_passes_shows_whole_at_its_verdict(self):
         before, texts = self._run([])

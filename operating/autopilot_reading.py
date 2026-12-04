@@ -246,7 +246,7 @@ def digest(items: Sequence[Mapping[str, Any]], now: datetime) -> dict[str, Any]:
             "due_today": len(today), "brief": aw.brief(items, now),
             "mc_approvals": md.digest(items, now),
             "nudges": [{"item_id": i["item_id"], "title": i["title"], "due_at": i["due_at"],
-                        "text": f"Waiting since {i['created_at'][:16].replace('T', ' ')} UTC: "
+                        "text": f"Waiting since {str(i['created_at']).strip()}: "
                                 f"{i['title']}"} for i in late[:20]]}
 
 

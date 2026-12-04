@@ -20,8 +20,10 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
+import time
 from typing import Any, Iterable, Mapping, Optional
 from urllib.parse import quote, unquote
+import weakref
 
 from . import models as m
 from .page_core import (
@@ -1673,10 +1675,44 @@ def _reader_identities(reader: Any) -> set[str]:
     return {str(v).strip().lower() for v in raw if v and str(v).strip().lower() != "unknown"}
 
 
+_STAFF_ROWS_CACHE_LOCK = threading.Lock()
+_STAFF_ROWS_CACHE: weakref.WeakKeyDictionary[Any, tuple[int, str, float, list[dict[str, Any]]]] = weakref.WeakKeyDictionary()
+_STAFF_ROWS_CACHE_EPOCH = 0
+_STAFF_ROWS_ATTR = "_home_staff_rows_cache"
+_STAFF_ROWS_CACHE_TTL_SECONDS = 60.0
+
+
+def _clear_staff_rows_cache() -> None:
+    global _STAFF_ROWS_CACHE_EPOCH
+    with _STAFF_ROWS_CACHE_LOCK:
+        _STAFF_ROWS_CACHE_EPOCH += 1
+        _STAFF_ROWS_CACHE.clear()
+
+
 def _load_staff_rows(backend: Any) -> list[dict[str, Any]]:
     from operating import autopilot_roster as roster
+    pg_dsn = getattr(backend, "pg_dsn", None) if backend is not None else None
+    dsn_key = str(pg_dsn) if pg_dsn else None
+    if backend is not None and dsn_key is not None:
+        now_m = time.monotonic()
+        with _STAFF_ROWS_CACHE_LOCK:
+            epoch = _STAFF_ROWS_CACHE_EPOCH
+            cached = getattr(backend, _STAFF_ROWS_ATTR, None)
+            if cached is None:
+                try:
+                    cached = _STAFF_ROWS_CACHE.get(backend)
+                except TypeError:
+                    cached = None
+            if (
+                isinstance(cached, tuple)
+                and len(cached) == 4
+                and cached[0] == epoch
+                and cached[1] == dsn_key
+                and (now_m - cached[2]) < _STAFF_ROWS_CACHE_TTL_SECONDS
+            ):
+                return list(cached[3])
     rows: list[dict[str, Any]] = []
-    if backend is not None and getattr(backend, "pg_dsn", None) and callable(getattr(backend, "pg", None)):
+    if backend is not None and dsn_key is not None and callable(getattr(backend, "pg", None)):
         try:
             with backend.pg().connection() as conn:
                 if conn.execute("SELECT to_regclass('biz.staff') IS NOT NULL").fetchone()[0]:
@@ -1699,7 +1735,18 @@ def _load_staff_rows(backend: Any) -> list[dict[str, Any]]:
                         })
         except Exception:  # guard-ok: best-effort staff lookup falls back to org capture
             rows = []
-    return rows or roster._load_staff_rows()
+    result = rows or roster._load_staff_rows()
+    if backend is not None and dsn_key is not None and rows:
+        with _STAFF_ROWS_CACHE_LOCK:
+            entry = (_STAFF_ROWS_CACHE_EPOCH, dsn_key, time.monotonic(), list(rows))
+            try:
+                setattr(backend, _STAFF_ROWS_ATTR, entry)
+            except (AttributeError, TypeError):
+                try:
+                    _STAFF_ROWS_CACHE[backend] = entry
+                except TypeError:
+                    pass
+    return result
 
 
 ALL_BROADCAST_SCOPES = frozenset({"qc", "purchasing", "sales"})
@@ -2176,6 +2223,8 @@ def _broadcast_scope_of_event(event_type: str, alert_kind: str = "") -> Optional
     if (
         ev in SALES_BROADCAST_EVENTS
         or ak in SALES_BROADCAST_EVENTS
+        or ev in PRICING_EVENTS
+        or ak in PRICING_EVENTS
         or ev.startswith(("customer_order_", "price_below_"))
         or ak.startswith(("customer_order_", "price_below_"))
     ):

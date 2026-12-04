@@ -64,7 +64,7 @@ describe("Today's your-turn line", () => {
     api.getMemoryPeople.mockResolvedValue({ available: true, people: [], threads: [thread("yours"), thread("yours"), thread("theirs")] });
     render(<YourTurn />);
     const link = await screen.findByRole("link", { name: "Your turn in 2 conversations" });
-    expect(link.getAttribute("href")).toBe("/memory#memory-threads");
+    expect(link.getAttribute("href")).toBe("/assist?tab=memory#memory-threads");
   });
 
   it("shows nothing when none are yours, the mail is not read, or viewing as someone", async () => {

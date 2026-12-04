@@ -36,7 +36,7 @@ live-unverified.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 import hashlib
 import json
@@ -1519,13 +1519,73 @@ class CalendarAdapter(Adapter):
              "Calendars.Read today), scoped by an Exchange ApplicationAccessPolicy to the "
              "owners' mailboxes",
              "the calendar opened to approved writes (PLX_WRITES_LIVE_SYSTEMS=calendar)")
-    FIELDS = ("subject", "body", "start", "end", "location", "attendees")
+    FIELDS = ("subject", "body", "start", "end", "location", "attendees",
+              "isReminderOn", "reminderMinutesBeforeStart")
+    UPDATE_FIELDS = ("subject", "body", "start", "end", "location",
+                     "isReminderOn", "reminderMinutesBeforeStart")
+    DEFAULT_TIMEZONE = "America/New_York"
+    DEFAULT_DURATION_MINUTES = 30
+    MAX_REMINDER_MINUTES = 40320
     TARGET_KEYS = frozenset({"user", "event_id"})
     # an invitation's answer: Graph's own action per response, with the comment it carries
     RESPONSES = {"accept": "accept", "decline": "decline", "tentative": "tentativelyAccept"}
     RESPOND_FIELDS = ("response", "comment")
 
-    def _graph(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    @classmethod
+    def _when(cls, when: Any, key: str) -> dict[str, str]:
+        """Normalize a Graph ``dateTimeTimeZone`` mapping or an ISO 8601 datetime string
+        (e.g. ``"2026-12-05T09:00:00"`` or ``"2026-12-05T09:00:00-05:00"``) into
+        Graph-valid ``{"dateTime": ..., "timeZone": ...}`` (converting any offset/Z into
+        ``ZoneInfo(tz)`` and stripping the offset so Graph never rejects offset+timeZone)."""
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        if isinstance(when, str):
+            raw = when.strip()
+            if not raw or not _instant_text(raw):
+                raise AdapterRefused([f"calendar: {key} needs dateTime and timeZone"])
+            try:
+                parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                if parsed.tzinfo is not None:
+                    parsed = parsed.astimezone(ZoneInfo(cls.DEFAULT_TIMEZONE)).replace(tzinfo=None)
+                return {"dateTime": parsed.isoformat(), "timeZone": cls.DEFAULT_TIMEZONE}
+            except (ValueError, OverflowError):
+                raise AdapterRefused([f"calendar: {key} needs a valid dateTime"]) from None
+        if isinstance(when, Mapping):
+            raw_dt = when.get("dateTime")
+            if not _instant_text(raw_dt):
+                raise AdapterRefused([f"calendar: {key} needs dateTime and timeZone"])
+            raw_tz = when.get("timeZone")
+            if raw_tz is None or (isinstance(raw_tz, str) and not raw_tz.strip()):
+                tz = cls.DEFAULT_TIMEZONE
+            else:
+                tz = _text(raw_tz, 64)
+                if not tz:
+                    raise AdapterRefused([f"calendar: {key} needs dateTime and timeZone"])
+            try:
+                parsed = datetime.fromisoformat(str(raw_dt).strip().replace("Z", "+00:00"))
+                if parsed.tzinfo is not None:
+                    try:
+                        zone = ZoneInfo(tz)
+                    except (ZoneInfoNotFoundError, ValueError, KeyError):
+                        raise AdapterRefused([f"calendar: {key} timeZone is not valid"]) from None
+                    parsed = parsed.astimezone(zone).replace(tzinfo=None)
+                    return {"dateTime": parsed.isoformat(), "timeZone": tz}
+            except AdapterRefused:
+                raise
+            except (ValueError, OverflowError):
+                raise AdapterRefused([f"calendar: {key} needs a valid dateTime"]) from None
+            return {"dateTime": str(raw_dt), "timeZone": tz}
+        raise AdapterRefused([f"calendar: {key} needs dateTime and timeZone"])
+
+    @classmethod
+    def _default_end(cls, start_norm: Mapping[str, str]) -> dict[str, str]:
+        try:
+            parsed = datetime.fromisoformat(str(start_norm["dateTime"]).replace("Z", "+00:00"))
+            end_dt = parsed + timedelta(minutes=cls.DEFAULT_DURATION_MINUTES)
+        except (ValueError, OverflowError):
+            raise AdapterRefused(["calendar: start dateTime is out of range for default end"]) from None
+        return {"dateTime": end_dt.isoformat(), "timeZone": str(start_norm["timeZone"])}
+
+    def _graph(self, payload: Mapping[str, Any], *, default_end: bool = False) -> dict[str, Any]:
         out: dict[str, Any] = {}
         if "subject" in payload:
             if _text(payload["subject"], 255) is None:
@@ -1537,11 +1597,9 @@ class CalendarAdapter(Adapter):
             out["body"] = {"contentType": "text", "content": payload["body"]}
         for key in ("start", "end"):
             if key in payload:
-                when = payload[key]
-                if not isinstance(when, Mapping) or not _instant_text(when.get("dateTime")) \
-                        or not _text(when.get("timeZone"), 64):
-                    raise AdapterRefused([f"calendar: {key} needs dateTime and timeZone"])
-                out[key] = {"dateTime": when["dateTime"], "timeZone": when["timeZone"]}
+                out[key] = self._when(payload[key], key)
+        if default_end and "start" in out and "end" not in out:
+            out["end"] = self._default_end(out["start"])
         if "location" in payload:
             if _text(payload["location"], 255) is None:
                 raise AdapterRefused(["calendar: location empty or longer than 255"])
@@ -1554,6 +1612,18 @@ class CalendarAdapter(Adapter):
                 raise AdapterRefused(["calendar: attendees are 0..10 addresses"])
             out["attendees"] = [{"emailAddress": {"address": a.lower()}, "type": "required"}
                                 for a in found]
+        if "isReminderOn" in payload:
+            if not isinstance(payload["isReminderOn"], bool):
+                raise AdapterRefused(["calendar: isReminderOn must be true or false"])
+            out["isReminderOn"] = payload["isReminderOn"]
+        if "reminderMinutesBeforeStart" in payload:
+            mins = payload["reminderMinutesBeforeStart"]
+            if isinstance(mins, bool) or not isinstance(mins, int) \
+                    or not (0 <= mins <= self.MAX_REMINDER_MINUTES):
+                raise AdapterRefused([
+                    f"calendar: reminderMinutesBeforeStart must be an integer 0..{self.MAX_REMINDER_MINUTES}"
+                ])
+            out["reminderMinutesBeforeStart"] = mins
         return out
 
     def people(self, action: Mapping[str, Any]) -> list[str]:
@@ -1584,12 +1654,12 @@ class CalendarAdapter(Adapter):
                     "body": {"comment": comment.strip(), "sendResponse": True}}
         if operation == "event_create":
             _only(payload, self.FIELDS, "calendar", operation)
-            if not all(k in payload for k in ("subject", "start", "end")):
-                raise AdapterRefused(["calendar: subject, start and end are required"])
+            if not all(k in payload for k in ("subject", "start")):
+                raise AdapterRefused(["calendar: subject and start are required"])
             return {"method": "POST", "url": f"{GRAPH}/users/{user}/events",
                     "headers": {"Content-Type": "application/json"},
-                    "body": self._graph(payload)}
-        _only(payload, ("subject", "body", "start", "end", "location"), "calendar", operation)
+                    "body": self._graph(payload, default_end=True)}
+        _only(payload, self.UPDATE_FIELDS, "calendar", operation)
         if not payload:
             raise AdapterRefused(["calendar: the update sets nothing"])
         event = str((action.get("target") or {}).get("event_id") or "")

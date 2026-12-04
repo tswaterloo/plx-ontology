@@ -279,6 +279,7 @@ class CensusTest(unittest.TestCase):
         "operating.needs_rank": "author_kind and is_bulk flags only",
         "operating.numbers_checks": "dates, mailbox counts, and message ids only",
         "operating.record_quality": "handles and timestamps only",
+        "operating.ontology_tools_sql": "handle and object_ids joins only; comms text read via guarded views",
         "operator_api.briefs": "one handle and exclusion check (no comms column)",
     }
 

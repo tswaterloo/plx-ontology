@@ -263,6 +263,30 @@ def refusal(job: str, directory: str | os.PathLike | None = None,
     return found[1] if found else None
 
 
+def job_running(job: str, directory: str | os.PathLike | None = None,
+                state_dir: str | os.PathLike | None = None) -> bool:
+    """True when ``job`` currently holds its running lock (``LOCK_SH`` on
+    ``running/<job>.lock``), e.g. ``pg-upkeep`` running REINDEX CONCURRENTLY."""
+    check_job(job)
+    path = window_dir(directory, state_dir) / "running" / f"{job}.lock"
+    if not path.is_file():
+        return False
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 # --- the job side --------------------------------------------------------------------------
 
 def _lock_fd(base: Path, job: str) -> int:

@@ -52,7 +52,7 @@ import {
 import { tomorrowMorningIso } from "../../_core/run";
 import { startJob } from "../../_core/search";
 import { GlassSelect, LiquidGlidePill, SlideSeg, useGlass } from "../glass";
-import { cleanLeadingHandle, formatPersonName } from "@/lib/format";
+import { cleanLeadingHandle, formatPersonName, humanizeIsoTimestamps } from "@/lib/format";
 import { pinToHome } from "@/lib/home-pins";
 import { Chip } from "../parts";
 import { useW, Who } from "../shell";
@@ -195,12 +195,14 @@ function whyLine(i: PreparedItem): string {
     .split("\n")
     .map((l) => l.replace(/\s+/g, " ").trim())
     .filter((l) => l && !/^(hi|hello|hey|dear|good (morning|afternoon|evening))\b[^.!?]*[,!]?$/i.test(l));
-  const quote = lines
-    .join(" ")
-    .replace(/\bRequest\s+Id\s*:\s*[0-9a-f-]{8,}\b/gi, "")
-    .replace(/\bCorrelation\s+Id\s*:\s*[0-9a-f-]{8,}\b/gi, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  const quote = humanizeIsoTimestamps(
+    lines
+      .join(" ")
+      .replace(/\bRequest\s+Id\s*:\s*[0-9a-f-]{8,}\b/gi, "")
+      .replace(/\bCorrelation\s+Id\s*:\s*[0-9a-f-]{8,}\b/gi, "")
+      .replace(/\s+/g, " ")
+      .trim(),
+  );
   if (quote) return quote.length > 140 ? `“${quote.slice(0, 138).trimEnd()}…”` : `“${quote}”`;
   return "";
 }
@@ -268,12 +270,12 @@ export function rowOf(
 ): TRow {
   if (x.acted) {
     const { item: i, status, at: actedAt, until, label } = x.acted;
-    const rawTitle = itemTitle(i);
+    const rawTitle = humanizeIsoTimestamps(itemTitle(i));
     const title = cleanLeadingHandle(rawTitle) || rawTitle;
     const sub =
       status === "snoozed" && until
         ? `Snoozed until ${at(until)}`
-        : label || (status === "dismissed" ? "Dismissed" : "Completed");
+        : humanizeIsoTimestamps(label || (status === "dismissed" ? "Dismissed" : "Completed"));
     return {
       s: { kind: "item", id: i.item_id },
       title,
@@ -291,11 +293,12 @@ export function rowOf(
   }
   if (x.suggestion) {
     const s = x.suggestion;
-    const title =
+    const title = humanizeIsoTimestamps(
       stripPreparedLead(s.headline) ||
       stripPreparedLead(s.subject?.label) ||
       stripPreparedLead(s.action?.text) ||
-      "Suggested follow-up";
+      "Suggested follow-up",
+    );
     const to = s.draft?.to as { name?: string | null; address?: string | null } | string | string[] | null | undefined;
     const who =
       typeof to === "string"
@@ -303,7 +306,7 @@ export function rowOf(
         : Array.isArray(to)
           ? to[0] ?? null
           : to?.name || to?.address || null;
-    const sub = s.draft?.subject || s.action?.text || "Draft ready to review";
+    const sub = humanizeIsoTimestamps(s.draft?.subject || s.action?.text || "Draft ready to review");
     const rec = RECORD.exec(`${title} ${s.subject?.label ?? ""} ${s.subject?.object_id ?? ""}`)?.[1]?.toUpperCase() ?? null;
     return {
       s: { kind: "suggestion", id: s.id },
@@ -331,8 +334,8 @@ export function rowOf(
           : `${rc} of ${j.pieces.length} ready for approval${recCount ? `, ${recCount} records read` : ""}`;
     return {
       s: { kind: "job", id: j.job_id },
-      title: jobTitle(j.text, j),
-      sub,
+      title: humanizeIsoTimestamps(jobTitle(j.text, j)),
+      sub: humanizeIsoTimestamps(sub),
       who: null,
       at: j.requested_at,
       source: "assist",
@@ -347,13 +350,15 @@ export function rowOf(
   const ask = stripPreparedLead(i.ask);
   const summary = stripPreparedLead(i.summary);
   // reply/forward prefixes ("Re: Re: RE:") say nothing to a person scanning a list
-  const rawTitle = (ask || summary || itemTitle(i)).replace(/^(?:\s*(?:re|fw|fwd|aw|tr)\s*:\s*)+/i, "") || itemTitle(i);
+  const rawTitle = humanizeIsoTimestamps(
+    (ask || summary || itemTitle(i)).replace(/^(?:\s*(?:re|fw|fwd|aw|tr)\s*:\s*)+/i, "") || itemTitle(i),
+  );
   const capped = rawTitle.length > 140 ? `${rawTitle.slice(0, 138).trimEnd()}…` : rawTitle;
   const title = cleanLeadingHandle(capped) || capped;
   const whyRaw = whyLine(i);
   // a why that only repeats the title ("yes you are" / "“yes you are”") adds nothing
   const why = whyRaw.replace(/^“|”$|…”$/g, "").trim().toLowerCase() === rawTitle.trim().toLowerCase() ? "" : whyRaw;
-  const subject = stripPreparedLead(i.subject);
+  const subject = humanizeIsoTimestamps(stripPreparedLead(i.subject));
   const rawSub = why || (subject && subject !== title ? subject : i.channel === "teams" ? "In Teams" : i.channel === "system" ? "Record check" : "By email");
   const sub = cleanLeadingHandle(rawSub, i.sender);
   return {
@@ -594,9 +599,28 @@ export function Triage({
       const undo =
         succeeded.length > 0
           ? async () => {
-              await Promise.all(succeeded.map((r) => reopenAutopilotItem(r.s.id, "undo").catch(() => undefined)));
-              succeeded.forEach((r) => a.restore(r.s.id));
+              let reopenFailed = 0;
+              const reopened: TRow[] = [];
+              await Promise.all(
+                succeeded.map(async (r) => {
+                  try {
+                    await reopenAutopilotItem(r.s.id, "undo");
+                    reopened.push(r);
+                  } catch {
+                    reopenFailed++;
+                  }
+                }),
+              );
+              reopened.forEach((r) => a.restore(r.s.id));
               a.items.retry();
+              if (reopenFailed > 0) {
+                tell({
+                  text:
+                    reopenFailed === succeeded.length
+                      ? "Could not undo that change. Try reopening it from Done."
+                      : `Undid ${reopened.length} of ${succeeded.length}. ${reopenFailed} could not be reopened.`,
+                });
+              }
             }
           : undefined;
       tell({
@@ -638,8 +662,12 @@ export function Triage({
           undo:
             how === "not_task"
               ? async () => {
-                  await reopenAutopilotItem(r.s.id, "undo").catch(() => undefined);
-                  a.restore(r.s.id);
+                  try {
+                    await reopenAutopilotItem(r.s.id, "undo");
+                    a.restore(r.s.id);
+                  } catch {
+                    tell({ text: "Could not undo that change. Try reopening it from Done." });
+                  }
                 }
               : undefined,
         });

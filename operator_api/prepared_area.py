@@ -24,6 +24,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 from pathlib import Path
 import re
 from typing import Any, Mapping, Optional
@@ -36,11 +37,31 @@ from .errors import UserFacing
 from .teams_connect import TeamsConnectMixin
 from .service_login import outside_world
 
+LOG = logging.getLogger(__name__)
+
 
 # the spec is the desk's (an autopilot job proposes edits with the same one)
 DOC_TOOL = pw.DOC_TOOL_SPEC
 # what one edit names (``doc_edit.edit``)
-EDIT_KEYS = ("find", "replace", "sheet", "cell", "value", "changes", "fields")
+EDIT_KEYS = (
+    "find", "replace", "sheet", "cell", "value", "changes", "fields",
+    "add_sheet", "append_rows", "named_cells",
+)
+
+
+def _flatten_change_text(value: Any) -> list[str]:
+    """Extract every string key/value from nested change payloads for people-exclusion checks."""
+    out: list[str] = []
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            out.append(str(k))
+            out.extend(_flatten_change_text(v))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            out.extend(_flatten_change_text(item))
+    elif value is not None:
+        out.append(str(value))
+    return out
 
 
 class DocumentEditMixin:
@@ -53,27 +74,128 @@ class DocumentEditMixin:
     prepared_doc_read: Any = None   # tests: (reader, citation) -> (name, bytes, etag) | None
     prepared_doc_text: Any = None   # tests: (reader, citation) -> (name, text, etag) | None
 
+    def _sp_store_dir(self) -> Optional[Path]:
+        """Resolve the state directory containing ``sharepoint-capture/capture.db`` whether
+        ``sharepoint_capture_dir`` points to the state root or directly to the
+        ``sharepoint-capture`` subdirectory, falling back to ``state_dir``."""
+        from integrations import capture_sharepoint as cs
+        candidates = [
+            getattr(self, "sharepoint_capture_dir", None),
+            getattr(self, "state_dir", None),
+            getattr(getattr(self, "agent_ask", None), "state_dir", None),
+        ]
+        for raw in candidates:
+            if not raw:
+                continue
+            p = Path(raw).expanduser()
+            if cs.store_exists(p):
+                return p
+            if p.name == cs.STORE_DIR and (p / cs.DB_FILE).is_file() and cs.store_exists(p.parent):
+                return p.parent
+        return None
+
+    def _mail_store_dir(self) -> Optional[Path]:
+        """Resolve the state directory containing ``mail-capture/capture.db`` whether
+        ``mail_capture_dir`` points to the state root or directly to ``mail-capture``."""
+        from integrations import capture_mail as cm
+        candidates = [
+            getattr(self, "mail_capture_dir", None),
+            getattr(self, "state_dir", None),
+            getattr(getattr(self, "agent_ask", None), "state_dir", None),
+        ]
+        for raw in candidates:
+            if not raw:
+                continue
+            p = Path(raw).expanduser()
+            if cm.store_exists(p):
+                return p
+            if p.name == cm.STORE_DIR and (p / cm.DB_FILE).is_file() and cm.store_exists(p.parent):
+                return p.parent
+        return None
+
+    @staticmethod
+    def _read_sp_blob(store: Any, digest: Any) -> Optional[bytes]:
+        """Read a SharePoint capture blob by SHA-256 from ``store`` (raw or compressed),
+        falling back to the configured offload blob directory if present, always verifying
+        exact SHA-256 integrity."""
+        import os
+        from integrations import capture_sharepoint as cs
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return None
+        try:
+            return store.blob(digest)
+        except cs.CaptureError as exc:
+            if "mismatch" in str(exc):
+                return None
+        except PermissionError as exc:
+            LOG.warning("sharepoint blob permission denied for sha256=%s: %s", digest[:12], exc)
+        except OSError:
+            pass
+        offload_root = os.environ.get(
+            "PLX_SHAREPOINT_OFFLOAD_BLOBS",
+            "/data2/plx-offload/sharepoint-capture-blobs",
+        )
+        if offload_root:
+            offload_sha = Path(offload_root) / "sha256"
+            try:
+                if offload_sha.is_dir() and offload_sha.resolve() != store.blobs.resolve():
+                    raw = cs.blob_path(offload_sha, digest)
+                    packed = cs.blob_path(offload_sha, digest, cs.COMPRESSED_SUFFIX)
+                    content: Optional[bytes] = None
+                    if raw.is_file():
+                        content = raw.read_bytes()
+                    elif packed.is_file():
+                        content = cs.inflate(packed.read_bytes())
+                    if content is not None and hashlib.sha256(content).hexdigest() == digest:
+                        return content
+            except PermissionError as exc:
+                LOG.warning(
+                    "sharepoint offload blob permission denied for sha256=%s: %s",
+                    digest[:12],
+                    exc,
+                )
+                return None
+            except (OSError, cs.CaptureError):
+                return None
+        return None
+
+    @staticmethod
+    def _sp_row_name(row: Mapping[str, Any]) -> str:
+        record = json.loads(row.get("record") or "{}")
+        return str(record.get("name") or str(row.get("path") or "").rsplit("/", 1)[-1])
+
     def _pw_doc_bytes(self, reader: Reader, citation: str) -> Optional[tuple[str, bytes, str]]:
         if self.prepared_doc_read is not None:
             return self.prepared_doc_read(reader, citation)
         from integrations import capture_sharepoint as cs
         from integrations.live_source_guard import parse_handle
         (drive, item), version, _x = parse_handle(citation.split("#", 1)[0], "sharepoint", 2)
-        folder = getattr(self, "sharepoint_capture_dir", None)
-        if not folder or not cs.store_exists(Path(folder)) \
-                or not self._host_opens(reader, citation):  # type: ignore[attr-defined]
+        folder = self._sp_store_dir()
+        if not folder or not self._host_opens(reader, citation):  # type: ignore[attr-defined]
             return None
-        store = cs.SharePointCaptureStore.open_read_only(Path(folder))
+        store = cs.SharePointCaptureStore.open_read_only(folder)
         try:
-            from urllib.parse import unquote
-            row = store.current(unquote(drive), unquote(item))
-            version = unquote(version)
-            if row is None or row.get("etag") != version or not row.get("content_sha256") \
-                    or store.original_dropped(row["content_sha256"]):
-                return None
-            record = json.loads(row.get("record") or "{}")
-            name = str(record.get("name") or str(row.get("path") or "").rsplit("/", 1)[-1])
-            return name, store.blob(row["content_sha256"]), version
+            cur = store.current(drive, item)
+            if cur is not None and cur.get("etag") == version:
+                row: Optional[dict[str, Any]] = cur
+            else:
+                raw_row = store._latest(cs.version_handle(drive, item, version))
+                row = dict(raw_row) if raw_row is not None else None
+            if row is not None and row.get("removed_reason") is not None:
+                row = None
+            data = self._read_sp_blob(store, row.get("content_sha256")) if row is not None else None
+            if data is not None and row is not None:
+                return self._sp_row_name(row), data, str(row.get("etag") or version)
+            # If the exact cited version's original was pruned after a newer version was
+            # captured, allow reading the current non-removed version ONLY when the reader's
+            # own host explicitly opens that current handle too (same ACL + exclusion gates).
+            if (cur is not None and cur.get("removed_reason") is None
+                    and cur.get("etag") != version and cur.get("l1_handle")
+                    and self._host_opens(reader, str(cur["l1_handle"]))):  # type: ignore[attr-defined]
+                cur_data = self._read_sp_blob(store, cur.get("content_sha256"))
+                if cur_data is not None:
+                    return self._sp_row_name(cur), cur_data, str(cur.get("etag") or version)
+            return None
         finally:
             close = getattr(store, "close", None)
             if close is not None:
@@ -89,25 +211,73 @@ class DocumentEditMixin:
         from integrations import capture_sharepoint as cs
         from integrations.live_source_guard import parse_handle
         (drive, item), version, _x = parse_handle(citation.split("#", 1)[0], "sharepoint", 2)
-        folder = getattr(self, "sharepoint_capture_dir", None)
-        if not folder or not cs.store_exists(Path(folder)) \
-                or not self._host_opens(reader, citation):  # type: ignore[attr-defined]
+        folder = self._sp_store_dir()
+        if not folder or not self._host_opens(reader, citation):  # type: ignore[attr-defined]
             return None
-        store = cs.SharePointCaptureStore.open_read_only(Path(folder))
+        store = cs.SharePointCaptureStore.open_read_only(folder)
         try:
-            from urllib.parse import unquote
-            row = store.current(unquote(drive), unquote(item))
-            version = unquote(version)
-            if row is None or row.get("etag") != version or not row.get("text_sha256") \
-                    or not str(row.get("text_status") or "").startswith("extracted") \
-                    or store.original_dropped(row["text_sha256"]):
-                return None
-            text = store.blob(row["text_sha256"]).decode("utf-8", "replace")
-            if not text.strip():
-                return None
-            record = json.loads(row.get("record") or "{}")
-            name = str(record.get("name") or str(row.get("path") or "").rsplit("/", 1)[-1])
-            return name, text, version
+            cur = store.current(drive, item)
+            if cur is not None and cur.get("etag") == version:
+                row: Optional[dict[str, Any]] = cur
+            else:
+                raw_row = store._latest(cs.version_handle(drive, item, version))
+                row = dict(raw_row) if raw_row is not None else None
+            if row is not None and row.get("removed_reason") is not None:
+                row = None
+            candidates = []
+            if row is not None:
+                candidates.append(row)
+            if (cur is not None and cur.get("removed_reason") is None
+                    and cur.get("etag") != version and cur.get("l1_handle")
+                    and self._host_opens(reader, str(cur["l1_handle"]))):  # type: ignore[attr-defined]
+                candidates.append(cur)
+            for cand in candidates:
+                if not cand.get("text_sha256") \
+                        or not str(cand.get("text_status") or "").startswith("extracted"):
+                    continue
+                raw = self._read_sp_blob(store, cand.get("text_sha256"))
+                if raw is None:
+                    continue
+                text = raw.decode("utf-8", "replace")
+                if text.strip():
+                    return self._sp_row_name(cand), text, str(cand.get("etag") or version)
+            # Final read-only fallback: if local text blob wasn't directly readable, read
+            # paginated ACL-cleared text from the reader's own host (agent_ask.read_source).
+            agent_ask = getattr(self, "agent_ask", None)
+            read_source = getattr(agent_ask, "read_source", None)
+            if callable(read_source) and agent_ask.serves(reader.session):
+                from contextlib import nullcontext
+                orig_ctx = getattr(self, "_original_reads", None)
+                chunks: list[str] = []
+                offset = 0
+                # P0: never touch raw ``cur`` without ACL + non-removed verification;
+                # only use already-verified ``candidates[0]`` or ``read_source``'s own row name.
+                fallback_name = self._sp_row_name(candidates[0]) if candidates else ""
+                with (orig_ctx(reader) if callable(orig_ctx) else nullcontext()):
+                    for _ in range(32):
+                        try:
+                            got = read_source(reader.session, citation, offset)
+                        except Exception:  # noqa: BLE001
+                            break
+                        if not isinstance(got, Mapping):
+                            break
+                        row_obj = got.get("row") if isinstance(got.get("row"), Mapping) else {}
+                        if not fallback_name and isinstance(row_obj.get("name"), str) \
+                                and row_obj["name"].strip():
+                            fallback_name = row_obj["name"].strip()
+                        piece = (got.get("text") if isinstance(got.get("text"), str) else None) \
+                            or (row_obj.get("content_text") if isinstance(row_obj.get("content_text"), str) else None)
+                        if not piece:
+                            break
+                        chunks.append(piece)
+                        nxt = got.get("next_offset")
+                        if not isinstance(nxt, int) or nxt <= offset:
+                            break
+                        offset = nxt
+                full_text = "".join(chunks)
+                if full_text.strip():
+                    return fallback_name or item, full_text, version
+            return None
         finally:
             close = getattr(store, "close", None)
             if close is not None:
@@ -126,12 +296,12 @@ class DocumentEditMixin:
             return self.prepared_mail_attachment(reader, citation)
         from integrations import capture_mail as cm
         from ontology.mentions import cited_page
-        folder = getattr(self, "mail_capture_dir", None)
+        folder = self._mail_store_dir()
         base = cited_page(citation)[0]
-        if not folder or not cm.store_exists(Path(folder)) or "#attachment=" not in base \
+        if not folder or "#attachment=" not in base \
                 or not self._host_opens(reader, citation):  # type: ignore[attr-defined]
             return None
-        store = cm.MailCaptureStore.open_read_only(Path(folder))
+        store = cm.MailCaptureStore.open_read_only(folder)
         try:
             row = store.db.execute(
                 "SELECT metadata, content_sha256, text_status, text_sha256 FROM attachments "
@@ -144,12 +314,20 @@ class DocumentEditMixin:
             if not store.original_dropped(row["content_sha256"]):
                 try:
                     data = store.blob(row["content_sha256"])
+                except PermissionError as exc:
+                    LOG.warning("prepared_area: mail attachment blob unreadable (%s): %s",
+                                str(row["content_sha256"])[:12], exc)
+                    data = None
                 except (cm.CaptureError, OSError):
                     data = None
             if data is None and row["text_sha256"] \
                     and str(row["text_status"] or "").startswith("extracted"):
                 try:
                     text = store.blob(row["text_sha256"]).decode("utf-8", "replace")
+                except PermissionError as exc:
+                    LOG.warning("prepared_area: mail attachment text blob unreadable (%s): %s",
+                                str(row["text_sha256"])[:12], exc)
+                    text = None
                 except (cm.CaptureError, OSError):
                     text = None
             return (name, data, text) if (data is not None or (text or "").strip()) else None
@@ -192,8 +370,6 @@ class DocumentEditMixin:
                 (drive, item), _v, _x = parse_handle(citation.split("#", 1)[0], "sharepoint", 2)
             except ValueError:
                 return {"refused": ["Give the document's sharepoint:// citation as read."]}
-            from urllib.parse import unquote
-            drive, item = unquote(drive), unquote(item)
             read = self._pw_doc_bytes(reader, citation)
             if read is None:
                 return {"refused": ["That document is not one you can read here as that "
@@ -212,7 +388,7 @@ class DocumentEditMixin:
             except Exception:  # noqa: BLE001 - undecidable: refused
                 guard = None
             withheld = self._pw_withheld(" \n".join(
-                [name, text, *(str(v) for v in change.values()),
+                [name, text, *_flatten_change_text(change),
                  str(arguments.get("reason") or "")]), guard)
             if withheld:
                 return {"refused": [withheld]}
@@ -220,6 +396,8 @@ class DocumentEditMixin:
                 new, diff = doc_edit.edit(name, data, change)
             except doc_edit.Refused as refused:
                 return {"refused": [str(refused)]}
+            from operating.card_text import mask_served_in
+            diff = mask_served_in(diff)
             request = {"system": "sharepoint", "operation": "file_replace",
                        # the file's name is the card's record (as read), not a target key
                        "target": {"drive_id": drive, "item_id": item},
@@ -233,12 +411,46 @@ class DocumentEditMixin:
                 card = desk.prepare(person, request, citations=[citation], diff=diff,
                                     read={"name": name})
             except pw.Refused as refused:
+                # For authorized Office documents (.docx/.xlsx/.pptx) that already passed
+                # ACL + people-exclusion checks, fall back to creating a reader-only
+                # downloadable edited copy ONLY when SharePoint write-back itself was
+                # refused for lack of SharePoint write permissions (never on exclusion,
+                # rate-limit, or malformed-request refusals; never writing to SharePoint).
+                _sp_perm_only = (
+                    refused.status != 429
+                    and bool(refused.problems)
+                    and all(
+                        any(tok in str(p).lower() for tok in (
+                            "sharepoint does not record a write or owner role of yours there",
+                            "its sharepoint permissions are not known",
+                            "you hold no write grant for that sharepoint list",
+                        ))
+                        for p in refused.problems
+                    )
+                )
+                if kind in (doc_edit.DOCX, doc_edit.XLSX, doc_edit.PPTX) and _sp_perm_only:
+                    copy = self._pw_edited_copy(reader, name, kind, new)
+                    if copy:
+                        return {
+                            "diff": diff,
+                            "edited_copy": copy,
+                            "edited_from": citation,
+                            "citation": f"file:{copy['download_url'].rsplit('/', 1)[-1]}",
+                            "sharepoint_write_refused": list(refused.problems),
+                            "note": (
+                                "Edited copy made for the person only; nothing in SharePoint "
+                                "changed (no write-back prepared). It is shown under your "
+                                "answer to download: say so, never its link. A further change: "
+                                "call again with this result's citation."
+                            ),
+                        }
                 return {"refused": refused.problems}
             out = {"prepared_id": card["prepared_id"], "diff": card["diff"],
                    "note": "Prepared, not done: the person confirms it in the app."}
             copy = self._pw_edited_copy(reader, name, kind, new)
             if copy:
                 out["edited_copy"] = copy
+                out["citation"] = f"file:{copy['download_url'].rsplit('/', 1)[-1]}"
                 out["note"] = ("Prepared, not done: the file in SharePoint changes only when "
                                "the person confirms it in the app. The edited copy is kept "
                                "for them only and shown under your answer to download now: "
@@ -273,7 +485,7 @@ class DocumentEditMixin:
         except Exception:  # noqa: BLE001 - undecidable: refused
             guard = None
         withheld = self._pw_withheld(" \n".join(
-            [name, text, *(str(v) for v in change.values()),
+            [name, text, *_flatten_change_text(change),
              str(arguments.get("reason") or "")]), guard)
         if withheld:
             return {"refused": [withheld.replace(": edit it in SharePoint.", ".")]}
@@ -281,6 +493,8 @@ class DocumentEditMixin:
             new, diff = doc_edit.edit(name, data, change)
         except doc_edit.Refused as refused:
             return {"refused": [str(refused)]}
+        from operating.card_text import mask_served_in
+        diff = mask_served_in(diff)
         copy = self._pw_edited_copy(reader, name, kind, new)
         if not copy:
             return {"refused": ["The edited copy could not be kept: nothing was changed."]}
@@ -354,12 +568,19 @@ class DocumentEditMixin:
         """The edited bytes kept as the reader's own file (the made documents' store,
         ``instruct_files.UploadDesk``: theirs only, the people it names cleared again before
         a download), so the edit can be downloaded at once while the write-back waits for
-        its confirm. Word, Excel and PowerPoint only (the answer's file kinds); None when it cannot be
-        kept (the edit stands without it)."""
+        its confirm. Supports Word, Excel, PowerPoint, and text files (.txt, .csv, .md);
+        None when it cannot be kept (the edit stands without it)."""
         from operating import doc_edit
         from operating.instruct_files import file_name
         from .feedback import _ADDRESS
-        kind = {doc_edit.DOCX: "docx", doc_edit.XLSX: "xlsx", doc_edit.PPTX: "pptx"}.get(mime)
+        kind = {
+            doc_edit.DOCX: "docx",
+            doc_edit.XLSX: "xlsx",
+            doc_edit.PPTX: "pptx",
+            "text/plain": "txt",
+            "text/csv": "csv",
+            "text/markdown": "md",
+        }.get(mime)
         uploads = getattr(self, "_uploads", None)
         if kind is None or not callable(uploads):
             return None

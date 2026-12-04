@@ -63,8 +63,13 @@ describe("answer tables", () => {
     expect(poTotalHeader?.className).toContain("px-2");
     const supplierCell = screen.getByText("Actera Ingredients & Specialty Chemicals Corp.").closest("td");
     expect(supplierCell?.className).toContain("break-words");
-    expect(supplierCell?.className).toContain("max-w-[190px]");
+    expect(supplierCell?.className).toContain("min-w-[140px]");
+    expect(supplierCell?.className).toContain("max-w-[260px]");
     expect(screen.getAllByText("19,662.00 USD")).toHaveLength(2);
+    // Quiet hover-only Copy icon button sits top-right (zero ugly bordered footer bar)
+    const copyBtn = screen.getByTestId("table-copy-md-btn");
+    expect(copyBtn.className).toContain("opacity-0");
+    expect(copyBtn.className).toContain("group-hover/table:opacity-100");
   });
 });
 
@@ -107,7 +112,8 @@ describe("simple Ask answer", () => {
     expect(card.querySelector("table")).not.toBeNull();
     expect(card).toHaveTextContent("12,400.00 CAD");
     expect(card).toHaveTextContent("could not be checked");
-    for (const gone of ["Partly answered", "Still to confirm", "Checked", "General knowledge", "Show all"]) expect(card).not.toHaveTextContent(gone);
+    for (const gone of ["Partly answered", "Still to confirm", "General knowledge", "Show all"]) expect(card).not.toHaveTextContent(gone);
+    expect(screen.getByTestId("thought-process-summary")).toHaveTextContent("Checked 2 sources");
     expect(screen.queryByTestId("answer-card")).toBeNull();
     const sources = screen.getByTestId("simple-sources");
     expect(sources).toHaveTextContent("Sources (3 records)");
@@ -486,15 +492,19 @@ describe("Ask chart placement and streaming", () => {
     const thought = screen.getByTestId("thought-process");
     expect(thought).not.toHaveAttribute("open");
     expect(thought.querySelector(".skeleton-shimmer")).toBeNull();
-    expect(screen.getByTestId("thought-process-summary")).toHaveTextContent("Thought process");
-    expect(screen.getByTestId("thought-process-summary")).toHaveTextContent("2 steps");
-    expect(screen.getByTestId("thought-process-summary")).toHaveTextContent("1 measure");
+    expect(screen.getByTestId("thought-process-summary")).toHaveTextContent("Checked 2 sources");
+    expect(screen.getByTestId("thought-process-summary")).not.toHaveTextContent("Thought process");
 
     await userEvent.click(screen.getByTestId("thought-process-summary"));
     expect(thought).toHaveAttribute("open");
     expect(screen.getByTestId("thought-process-steps")).toHaveTextContent("Queried sales_invoices by month");
     expect(screen.getByTestId("thought-process-sources")).toHaveTextContent("supplier balances");
     expect(screen.getByTestId("thought-process-measures")).toHaveTextContent("Net invoiced revenue");
+
+    // Copy CSV and Download CSV are tucked cleanly inside the More menu (zero header clutter)
+    await userEvent.click(screen.getByTestId("answer-more-actions"));
+    expect(screen.getByTestId("answer-copy-csv-menu")).toBeInTheDocument();
+    expect(screen.getByTestId("answer-download-csv-menu")).toBeInTheDocument();
 
     // Inline chart exposes side-panel open right in its header toolbar (never double-rendered as a bottom ArtifactStreamCard)
     expect(screen.queryByTestId("artifact-card")).toBeNull();
@@ -770,6 +780,83 @@ describe("Ask chart placement and streaming", () => {
     expect(upMenu.className).toContain("bottom-full");
     expect(upMenu.className).toContain("z-50");
     expect(upMenu.className).toContain("overflow-y-auto");
+  });
+
+  it("suppresses the duplicate footer document list when a single generated document is already shown in the Open in side panel card, while keeping multi-file downloads", () => {
+    const doc1 = {
+      name: "Robertet Sage AP and Stork Freight - Sidia fragrance 2025-2026.xlsx",
+      kind: "xlsx" as const,
+      size: 8192,
+      download_url: "/api/instruct/files/f_0123456789abcdef01234567",
+    };
+    const doc2 = {
+      name: "Freight Summary.docx",
+      kind: "docx" as const,
+      size: 4096,
+      download_url: "/api/instruct/files/f_0123456789abcdef01234568",
+    };
+
+    const { rerender } = render(
+      <AnswerCard
+        turn={{ id: "t-single", question: "Build workbook", phase: "done", streamed: "", answer: { ...simple, documents: [doc1] } }}
+        onOpenArtifact={() => undefined}
+      />,
+    );
+    expect(screen.getByTestId("artifact-card")).toHaveTextContent("Open in side panel");
+    expect(screen.queryByTestId("simple-documents")).toBeNull();
+
+    // Multi-file answers still render individual download rows
+    rerender(
+      <AnswerCard
+        turn={{ id: "t-multi", question: "Build files", phase: "done", streamed: "", answer: { ...simple, documents: [doc1, doc2] } }}
+        onOpenArtifact={() => undefined}
+      />,
+    );
+    expect(screen.getByTestId("artifact-card")).toBeInTheDocument();
+    expect(screen.getByTestId("simple-documents")).toHaveTextContent(doc1.name);
+    expect(screen.getByTestId("simple-documents")).toHaveTextContent(doc2.name);
+  });
+
+  it("keeps the More menu open briefly to display 'Copied CSV' feedback before auto-closing", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    render(
+      <AnswerCard
+        turn={{
+          id: "t-csv",
+          question: "Show overdue POs",
+          phase: "done",
+          streamed: "",
+          answer: {
+            ...simple,
+            cited: [
+              {
+                about: "Overdue POs",
+                as_of: "2026-12-03",
+                query: "SELECT po, amount FROM pos",
+                records: 2,
+                columns: ["PO", "Amount"],
+                rows: [
+                  ["PO1001", "1200"],
+                  ["PO1002", "800"],
+                ],
+              },
+            ],
+          },
+        }}
+      />,
+    );
+
+    await user.click(screen.getByTestId("answer-more-actions"));
+    await user.click(screen.getByTestId("answer-copy-csv-menu"));
+
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(await screen.findByTestId("answer-copy-csv-menu")).toHaveTextContent("Copied CSV");
+    await waitFor(() => expect(screen.queryByTestId("answer-more-menu")).toBeNull(), { timeout: 1500 });
   });
 });
 

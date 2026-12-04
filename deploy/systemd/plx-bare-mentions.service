@@ -23,9 +23,11 @@ UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SEC
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PGAPPNAME=%N
 ExecCondition=/bin/sh -c '/data/venv/bin/python3 -c "import ontology.window_lock" 2>/dev/null || exit 0; exec /data/venv/bin/python3 -m ontology.window_lock check delta'
-ExecStart=/data/venv/bin/python3 -m operating.pg.bare_mentions build --if-migrated --state ${PLX_INGEST_STATE} --workers 16
+ExecStart=/data/venv/bin/python3 -m operating.pg.bare_mentions build --if-migrated --state ${PLX_INGEST_STATE} --workers 4
+Slice=plx-bg.slice
 Nice=19
 CPUWeight=20
+CPUQuota=200%
 IOWeight=20
 IOSchedulingClass=idle
 MemoryHigh=6G

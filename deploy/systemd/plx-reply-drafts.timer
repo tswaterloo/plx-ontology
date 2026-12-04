@@ -1,12 +1,11 @@
 [Unit]
-Description=PLX open-replies drafts 3 minutes after the last run ended
+Description=PLX open-replies drafts (hourly; no-op prepares_on_open unless PLX_ASSIST_PREPARE_AHEAD=1)
 
 [Timer]
 OnBootSec=15min
-OnUnitInactiveSec=3min
-AccuracySec=30s
-OnCalendar=*:8/15
+OnCalendar=*:08:00
 RandomizedDelaySec=45
+AccuracySec=30s
 
 [Install]
 WantedBy=timers.target

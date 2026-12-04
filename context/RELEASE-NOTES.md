@@ -329,6 +329,10 @@ Changed:
 - Wave 15B: Fix /api/files?carrying= 503 (plx_page_reader + 525x CTE), Ross/Jesse /api/source 404 (0.13ms vs 22.8s), view-swap Busy retries & 499 client-abort logging, and Assist duplicate reply-thread dedup
 - Wave 14B: Eliminate ontology_delta 10.1 GB RAM blowup via server-side cursor streaming for link_marks & range slices, early cap folding, memory reclamation, SQLite close & MALLOC_ARENA_MAX=4
 
+## Update 2026-12-04
+Changed:
+- Wave 21E: Deep-links & source schemes rescue (fix 2102 corrupt BC PO line URLs, 4880 BC Customer erp_code links, OData quote escaping, planner-task/sharepoint-list/calendar-event /api/source & URLs, Sage vs BC ask_evidence) + Pass-B P0s — Neon-reviewed PASS (0/0), 25/25 Spark PASS
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

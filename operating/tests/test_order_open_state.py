@@ -90,10 +90,10 @@ class OneDefinitionOfLate(unittest.TestCase):
     def test_the_orders_measure_counts_only_live_open_orders_and_every_system(self):
         where = measures.where_sql("late_orders")
         # only live orders by default: the not-live ones are a stated parameter, counted in on request
-        self.assertIn("NOT (coalesce(to_jsonb(sales_orders) ->> 'open_state', 'live') <> 'live')",
+        self.assertIn("(coalesce(to_jsonb(sales_orders) ->> 'open_state', 'live') <> 'live') IS NOT TRUE",
                       where)
         m = measures.measures()["late_orders"]
-        self.assertEqual([p["id"] for p in measures.parameters_of(m)], ["not_live", "order_entry_forms"])
+        self.assertEqual([p["id"] for p in measures.parameters_of(m)], ["order_entry_forms", "not_live"])
         self.assertNotIn("open_state", measures.effective_where(m, {"not_live": True}))
         self.assertNotIn("AND of_record)", where)   # a copy-only order counts like any other
         self.assertIn("of_record IS NOT NULL", where)   # (names the column: no default filter)

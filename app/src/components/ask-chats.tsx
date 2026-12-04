@@ -2,18 +2,20 @@
 
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import dynamic from "next/dynamic";
-import { Ellipsis, Layers, Loader2, MessageSquare, PanelLeftClose, Pin, Plus, Search, Users, X } from "@/lib/icons";
+import { Ellipsis, FileSpreadsheet, FileText, Layers, Loader2, MessageSquare, PanelLeftClose, Pin, Plus, Search, Users, X } from "@/lib/icons";
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { getAskChats, getSharedAskChats, peekAskChats, prefetchWorkThread, updateAskChat, type AskSharedChatItem } from "@/lib/api";
-import { cleanChatTitle, compactAge } from "@/lib/chat-format";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getAskChats, getSharedAskChats, getWorkThread, peekAskChats, prefetchWorkThread, updateAskChat, type AskSharedChatItem } from "@/lib/api";
+import type { CanvasArtifact } from "@/components/ask-answer-helpers";
+import { compactAge, sentenceChatTitle as cleanChatTitle } from "@/lib/chat-format";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
-import { formatDateTime } from "@/lib/format";
+import { formatDateTime, safeHref } from "@/lib/format";
 import { useShortcut } from "@/lib/platform";
 import { hoverPrefetchProps } from "@/lib/prefetch";
+import { onSessionReset } from "@/lib/session-cache";
 import { useAskRunning } from "@/lib/thread";
-import type { AskChat, AskChats } from "@/lib/types";
+import type { Answer, AskChat, AskChats } from "@/lib/types";
 
 const AskShareDialog = dynamic(() =>
   import("@/components/ask-share-dialog").then((m) => m.AskShareDialog),
@@ -90,26 +92,99 @@ function ChatListSkeleton() {
  * relative timestamps in the right column and a Liquid Glass hover action pill that fades cleanly
  * without ever colliding with title text.
  */
+export interface AskDrawerFile {
+  id: string;
+  name: string;
+  kind: "docx" | "xlsx" | "pdf" | "pptx" | "csv" | "txt" | "md";
+  size: number;
+  downloadUrl: string;
+  date: string;
+  conversationId?: string | null;
+}
+
+const DELIVERABLE_CHAT_RE =
+  /\b(?:xlsx|docx|pptx|pdf|excel|spreadsheet|workbook|word\s+doc(?:ument)?|powerpoint|slide\s*deck|deck|presentation|report|brief|memo|proposal|audit|export|sheet|template|summary\s+doc)\b/i;
+const TEST_CHAT_RE = /\b(?:smoke\s*test|e2e\s*test|playwright|vitest|dummy\s*test)\b/i;
+
+function isDeliverableChat(chat: AskChat): boolean {
+  const raw = chat.title || "";
+  if (TEST_CHAT_RE.test(raw)) return false;
+  return DELIVERABLE_CHAT_RE.test(raw);
+}
+
+function fileExtKind(name: string): "xlsx" | "pdf" | "docx" {
+  const lower = name.toLowerCase();
+  if (lower.endsWith(".xlsx") || lower.endsWith(".csv") || /\b(?:xlsx|excel|spreadsheet|workbook|sheet)\b/i.test(lower)) {
+    return "xlsx";
+  }
+  if (lower.endsWith(".pdf") || /\bpdf\b/i.test(lower)) return "pdf";
+  return "docx";
+}
+
+function toDocumentArtifact(file: AskDrawerFile): CanvasArtifact {
+  const sizeKb = file.size > 0 ? Math.max(1, Math.round(file.size / 1024)) : 0;
+  return {
+    id: `doc:${file.id}`,
+    kind: "document",
+    title: file.name,
+    subtitle: sizeKb > 0 ? `${sizeKb} KB` : "Generated file",
+    question: file.name,
+    documents: [
+      {
+        name: file.name,
+        kind: file.kind,
+        size: file.size,
+        download_url: file.downloadUrl,
+      },
+    ],
+  };
+}
+
 /** Session-local fallback cache so a live chat that just finished streaming never vanishes from Today if the server index lags. */
 const SESSION_CHATS = new Map<string, AskChat>();
 /** Chats whose live stream completed locally in this session so stale server `running: true` flags never keep the spinner stuck. */
 const SESSION_FINISHED = new Set<string>();
+/** Generated files observed in this browser session (keyed by downloadUrl). */
+const SESSION_FILES = new Map<string, AskDrawerFile>();
+
+onSessionReset(() => {
+  SESSION_CHATS.clear();
+  SESSION_FINISHED.clear();
+  SESSION_FILES.clear();
+});
 
 export function AskChatList({
   current,
   liveChats,
+  sessionFiles,
   refreshKey,
   onNew,
+  onOpenFile,
+  onOpenChat,
   onCollapse,
   className,
 }: {
   current?: string | null;
   liveChats?: AskChat[];
+  sessionFiles?: AskDrawerFile[];
   refreshKey?: unknown;
   onNew: () => void;
+  onOpenFile?: (artifact: CanvasArtifact) => void;
+  onOpenChat?: (conversationId: string) => void;
   onCollapse?: () => void;
   className?: string;
 }) {
+  const [drawerTab, setDrawerTab] = useState<"chats" | "files">("chats");
+  const [openingFileId, setOpeningFileId] = useState<string | null>(null);
+  const [sessionFilesVersion, setSessionFilesVersion] = useState(0);
+  const mountedRef = useRef(true);
+  const openFileReqRef = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [q, setQ] = useState("");
   // Keep initial render identical between SSR and client hydration (skeleton); hydrate cached
   // chats immediately on mount in useEffect to prevent React #418 hydration mismatches.
@@ -375,6 +450,142 @@ export function AskChatList({
       );
     });
   })();
+  useEffect(() => {
+    let added = false;
+    for (const sf of sessionFiles ?? []) {
+      if (sf.downloadUrl) {
+        const prev = SESSION_FILES.get(sf.downloadUrl);
+        if (!prev || prev.name !== sf.name || prev.size !== sf.size) added = true;
+        SESSION_FILES.set(sf.downloadUrl, sf);
+      }
+    }
+    if (added) setSessionFilesVersion((v) => v + 1);
+  }, [sessionFiles]);
+
+  type FileRowEntry =
+    | { source: "doc"; id: string; name: string; ext: "xlsx" | "pdf" | "docx"; date: string; file: AskDrawerFile }
+    | { source: "chat"; id: string; name: string; ext: "xlsx" | "pdf" | "docx"; date: string; chat: AskChat };
+
+  const fileEntries = useMemo<FileRowEntry[]>(() => {
+    void sessionFilesVersion;
+    const out: FileRowEntry[] = [];
+    const seenUrls = new Set<string>();
+    const seenChatIds = new Set<string>();
+
+    const allSessionDocs: AskDrawerFile[] = [];
+    for (const sf of sessionFiles ?? []) {
+      if (sf.downloadUrl && !seenUrls.has(sf.downloadUrl)) {
+        seenUrls.add(sf.downloadUrl);
+        allSessionDocs.push(sf);
+      }
+    }
+    for (const sf of SESSION_FILES.values()) {
+      if (sf.downloadUrl && !seenUrls.has(sf.downloadUrl)) {
+        seenUrls.add(sf.downloadUrl);
+        allSessionDocs.push(sf);
+      }
+    }
+    allSessionDocs.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    for (const sf of allSessionDocs) {
+      if (sf.conversationId) seenChatIds.add(sf.conversationId);
+      out.push({
+        source: "doc",
+        id: sf.id || sf.downloadUrl,
+        name: sf.name,
+        ext: fileExtKind(sf.name),
+        date: sf.date,
+        file: sf,
+      });
+    }
+
+    const deliverableChats = [...chats].filter(isDeliverableChat).sort(newestFirst);
+    for (const chat of deliverableChats) {
+      if (seenChatIds.has(chat.conversation_id)) continue;
+      seenChatIds.add(chat.conversation_id);
+      const label = cleanChatTitle(chat.title, chat.named);
+      out.push({
+        source: "chat",
+        id: `chat:${chat.conversation_id}`,
+        name: label,
+        ext: fileExtKind(chat.title),
+        date: chat.last_at,
+        chat,
+      });
+    }
+
+    const needle = q.trim().toLowerCase();
+    if (!needle) return out;
+    return out.filter((item) => item.name.toLowerCase().includes(needle));
+  }, [chats, q, sessionFiles, sessionFilesVersion]);
+
+  const handleOpenDrawerFile = useCallback(
+    async (entry: FileRowEntry) => {
+      const reqId = ++openFileReqRef.current;
+      if (entry.source === "doc") {
+        setOpeningFileId(null);
+        if (onOpenFile) {
+          onOpenFile(toDocumentArtifact(entry.file));
+          return;
+        }
+        const href = safeHref(entry.file.downloadUrl);
+        if (href && typeof window !== "undefined") {
+          window.open(href, "_blank", "noopener,noreferrer");
+        }
+        return;
+      }
+
+      const convId = entry.chat.conversation_id;
+      setOpeningFileId(entry.id);
+      try {
+        const thread = await getWorkThread(`ask:${convId}`);
+        if (!mountedRef.current || openFileReqRef.current !== reqId) return;
+        const turns = thread.resume?.turns ?? [];
+        for (let i = turns.length - 1; i >= 0; i--) {
+          const ans = turns[i]?.answer as unknown as Answer | null | undefined;
+          const docs = ans?.documents ?? [];
+          if (docs.length > 0) {
+            const doc = docs[docs.length - 1];
+            const found: AskDrawerFile = {
+              id: doc.download_url,
+              name: doc.name,
+              kind: doc.kind,
+              size: doc.size,
+              downloadUrl: doc.download_url,
+              date: entry.chat.last_at,
+              conversationId: convId,
+            };
+            SESSION_FILES.set(found.downloadUrl, found);
+            setSessionFilesVersion((v) => v + 1);
+            if (onOpenFile) {
+              onOpenFile(toDocumentArtifact(found));
+            } else {
+              const href = safeHref(found.downloadUrl);
+              if (href && typeof window !== "undefined") window.open(href, "_blank", "noopener,noreferrer");
+            }
+            return;
+          }
+        }
+        if (onOpenChat) {
+          onOpenChat(convId);
+        } else if (typeof window !== "undefined") {
+          window.location.assign(`/ask?c=${encodeURIComponent(convId)}`);
+        }
+      } catch {
+        if (!mountedRef.current || openFileReqRef.current !== reqId) return;
+        if (onOpenChat) {
+          onOpenChat(convId);
+        } else if (typeof window !== "undefined") {
+          window.location.assign(`/ask?c=${encodeURIComponent(convId)}`);
+        }
+      } finally {
+        if (mountedRef.current && openFileReqRef.current === reqId) {
+          setOpeningFileId((cur) => (cur === entry.id ? null : cur));
+        }
+      }
+    },
+    [onOpenChat, onOpenFile],
+  );
+
   const heading = "px-2.5 pb-1 text-[11px] font-semibold tracking-[0.02em] text-faint";
   const loading = list === null && !problem;
 
@@ -409,14 +620,55 @@ export function AskChatList({
         )}
       </div>
 
+      {/* Whisper-quiet 2-tab hairline toggle: Chats | Files */}
+      <div
+        role="tablist"
+        aria-label="Ask drawer view"
+        className="mx-2.5 mb-2 flex shrink-0 items-center gap-4 border-b border-border/55"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={drawerTab === "chats"}
+          data-testid="ask-drawer-tab-chats"
+          onClick={() => setDrawerTab("chats")}
+          className={cn(
+            "-mb-px border-b-[1.5px] pb-1.5 text-[12px] transition-colors cursor-pointer",
+            drawerTab === "chats"
+              ? "border-fg font-medium text-fg"
+              : "border-transparent text-muted hover:text-fg",
+          )}
+        >
+          Chats
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={drawerTab === "files"}
+          data-testid="ask-drawer-tab-files"
+          onClick={() => setDrawerTab("files")}
+          className={cn(
+            "-mb-px inline-flex items-baseline gap-1 border-b-[1.5px] pb-1.5 text-[12px] transition-colors cursor-pointer",
+            drawerTab === "files"
+              ? "border-fg font-medium text-fg"
+              : "border-transparent text-muted hover:text-fg",
+          )}
+        >
+          <span>Files</span>
+          {fileEntries.length > 0 && (
+            <span className="num text-[10.5px] text-faint tabular-nums">{fileEntries.length}</span>
+          )}
+        </button>
+      </div>
+
       <div className="shrink-0 px-2.5 pb-2.5">
         <label className="flex h-8 items-center gap-2 rounded-lg border border-border bg-surface/80 px-2.5 text-[12.5px] text-fg transition-colors duration-150 focus-within:border-border-strong focus-within:bg-surface focus-within:ring-2 focus-within:ring-fg/10">
           <Search className="size-3.5 shrink-0 text-faint" strokeWidth={2} aria-hidden />
           <input
             value={q}
             onChange={(e) => setQ(e.target.value.slice(0, 200))}
-            placeholder="Search chats"
-            aria-label="Search chats"
+            placeholder={drawerTab === "files" ? "Search files" : "Search chats"}
+            aria-label={drawerTab === "files" ? "Search files" : "Search chats"}
             className="min-w-0 flex-1 bg-transparent text-[12.5px] text-fg outline-none focus-visible:outline-none placeholder:text-faint"
           />
           {q && (
@@ -439,6 +691,51 @@ export function AskChatList({
           </p>
         )}
         {loading && <ChatListSkeleton />}
+        {drawerTab === "files" ? (
+          !loading && (
+            fileEntries.length === 0 ? (
+              <div className="flex flex-col items-center gap-1.5 px-4 py-10 text-center" data-testid="ask-files-empty">
+                <FileText className="size-4 text-faint" strokeWidth={1.8} aria-hidden />
+                <p className="text-[12.5px] leading-5 text-muted">
+                  {q ? "No file matches that." : "Workbooks and documents you create in Ask appear here."}
+                </p>
+              </div>
+            ) : (
+              <ul className="space-y-0.5" data-testid="ask-files-list">
+                {fileEntries.map((item) => {
+                  const age = compactAge(item.date);
+                  const opening = openingFileId === item.id;
+                  const Icon = item.ext === "xlsx" ? FileSpreadsheet : FileText;
+                  return (
+                    <li key={item.id}>
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenDrawerFile(item)}
+                        disabled={opening}
+                        data-testid={`ask-file-row-${item.id}`}
+                        title={item.name}
+                        className="flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[13px] leading-5 text-muted transition-colors duration-150 hover:bg-hover hover:text-fg disabled:opacity-60 cursor-pointer"
+                      >
+                        {opening ? (
+                          <Loader2 className="size-3.5 shrink-0 animate-spin text-accent" strokeWidth={2} aria-hidden />
+                        ) : (
+                          <Icon className="size-3.5 shrink-0 text-faint" strokeWidth={1.9} aria-hidden />
+                        )}
+                        <span className="min-w-0 flex-1 truncate">{item.name}</span>
+                        {age && (
+                          <span className="shrink-0 text-[11px] font-normal text-faint tabular-nums">
+                            {age}
+                          </span>
+                        )}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )
+          )
+        ) : (
+          <>
         {list && list.available === false && (
           <p className="px-2.5 py-2 text-[12px] text-muted">Your chats can&apos;t be listed just now.</p>
         )}
@@ -515,6 +812,8 @@ export function AskChatList({
           })}
         </div>
         {entries.length > drawn && <div ref={more} className="h-4" data-testid="more-chats" aria-hidden />}
+          </>
+        )}
       </div>
       {sharing && (
         <AskShareDialog

@@ -45,7 +45,7 @@ class Statements(unittest.TestCase):
         sql, _ = M.statement("ledger_posted", by="account", period="year_to_date",
                              filter={"account": "41900310001"}, unchecked=True)
         self.assertIn("41900310001", sql)
-        self.assertIn("NOT (coalesce(entry_type = 'CL', false))", sql)          # closing entries: stated exclusion
+        self.assertIn("(coalesce(entry_type = 'CL', false)) IS NOT TRUE", sql)          # closing entries: stated exclusion
         with_closing, _ = M.statement("ledger_posted", period="year_to_date", unchecked=True,
                                       parameters={"closing_entries": True})
         self.assertNotIn("entry_type = 'CL'", with_closing)

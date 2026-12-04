@@ -378,6 +378,16 @@ async function call(path: string, init: RequestInit & { json?: unknown; ahead?: 
   return watched;
 }
 
+/** Shared JSON request helper backed by `call()` (View-As guard/header, Entra cold-load 401 retry,
+ * idle stall guard, write invalidation, and `apiErrorFrom` incident IDs). */
+export async function apiJson<T>(
+  path: string,
+  init: { method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE"; json?: unknown; signal?: AbortSignal } = {},
+): Promise<T> {
+  const res = await call(path, init);
+  return (await res.json()) as T;
+}
+
 /** A read the shell and a page both ask for on a first visit (/api/me, /api/ops/status):
  * callers asking while it is under way share its one request (`shared`, as the Today lists
  * do); each caller's abort lets go of only its own wait. Asked after it answered, it is read

@@ -2,14 +2,16 @@
 // Source: the production structure (a structure-only dump restored into a
 // throwaway cluster), which equals operating/pg/migrations plus
 // PRODUCTION_ONLY_INDEXES in tools/gen_prisma.py.
-// Migrations: sha256 f373a3ec470ab4ea6f8710c266ce25d25603a0cae6c3c2d0ad0c11a241771a20 (operating/pg/migrations).
+// Migrations: sha256 9d5c11c22f1cccc5fc1e5d97589aa9dda59c4e7d61c6fc05817cbed56e2cfab5 (operating/pg/migrations).
 // The Workbench does not use Prisma Client: this file describes the database for
 // readers who know Prisma. Reads go through operating/ (docs/data-model.md).
 //
 // Functions:
 //   ontology.link_cite_value(p_cite jsonb) -> TABLE(value text, version text)
 //   ontology.link_keys(p_link_type text) -> TABLE(link_id text, link_type text, from_object text, to_object text, tier text, binding_kind text, markings text, feature text, compare text, identifier_kind text, outcome text, from_field text, from_handle text, from_value text, to_field text, to_handle text, to_value text, matched_value text)
+//   ontology.link_marks_bump() -> trigger
 //   ontology.link_marks_counter() -> text
+//   ontology.link_marks_ensure_triggers() -> integer
 //   ontology.link_marks_generation() -> text
 //   ontology.link_marks_leaf_set() -> SETOF oid
 //   ontology.link_marks_stale(why text) -> void
@@ -79,6 +81,7 @@ model applied_owned {
   object_id String
 
   @@index([layer])
+  @@index([object_id])
   @@schema("ontology")
 }
 
@@ -289,12 +292,22 @@ model link_marks_state {
 }
 
 /// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// check link_marks_write_slots_slot_check: CHECK (((slot >= 0) AND (slot <= 63)))
+model link_marks_write_slots {
+  slot      Int    @id @db.SmallInt
+  write_seq BigInt @default(0)
+
+  @@schema("ontology")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
 /// This model contains an expression index which requires additional setup for migrations. Visit https://pris.ly/d/expression-indexes for more info.
 /// check link_rows_check: CHECK (((reason_id IS NULL) = (reason IS NOT NULL)))
 /// check link_rows_check1: CHECK (((evidence_id IS NULL) = (evidence_handles IS NOT NULL)))
 /// index not expressible in Prisma: CREATE INDEX link_rows_contra_from ON ONLY ontology.link_rows USING btree (from_object) INCLUDE (to_object, link_type) WHERE (tier = 'contradicted'::text)
 /// index not expressible in Prisma: CREATE INDEX link_rows_lead_from ON ONLY ontology.link_rows USING btree (from_object, link_id COLLATE "C") WHERE ((tier = 'lead'::text) AND (superseded_at IS NULL))
 /// index not expressible in Prisma: CREATE INDEX link_rows_odd_slots ON ONLY ontology.link_rows USING gin ((slots[1:ek])) WHERE (evidence_id IS NOT NULL)
+/// trigger: CREATE TRIGGER link_marks_bump AFTER INSERT OR DELETE OR UPDATE OR TRUNCATE ON ontology.link_rows FOR EACH STATEMENT EXECUTE FUNCTION ontology.link_marks_bump()
 /// Relations below are logical (relationMode "prisma"): the database declares no foreign key and does not enforce them.
 model link_rows {
   link_id           String
@@ -338,6 +351,7 @@ model link_rows {
 /// index not expressible in Prisma: CREATE INDEX link_rows_default_0_from_object_link_id_idx ON ontology.link_rows_default_0 USING btree (from_object, link_id COLLATE "C") WHERE ((tier = 'lead'::text) AND (superseded_at IS NULL))
 /// index not expressible in Prisma: CREATE INDEX link_rows_default_0_from_object_to_object_link_type_idx ON ontology.link_rows_default_0 USING btree (from_object) INCLUDE (to_object, link_type) WHERE (tier = 'contradicted'::text)
 /// index not expressible in Prisma: CREATE INDEX link_rows_odd_slots_d0 ON ontology.link_rows_default_0 USING gin ((slots[1:ek])) WHERE (evidence_id IS NOT NULL)
+/// trigger: CREATE TRIGGER link_marks_bump AFTER INSERT OR DELETE OR UPDATE OR TRUNCATE ON ontology.link_rows_default_0 FOR EACH STATEMENT EXECUTE FUNCTION ontology.link_marks_bump()
 model link_rows_default_0 {
   link_id          String
   link_type        String

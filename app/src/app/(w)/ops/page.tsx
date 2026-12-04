@@ -259,6 +259,7 @@ function CheckStateTag({ state }: { state: OpsCheck["state"] }) {
 
 export default function OpsPage() {
   const { data: alarms, error, retry, at } = useRead<OpsAlarms>("/api/ops/status", (signal) => getOpsAlarms(signal));
+  const refused = error instanceof ApiError && (error.status === 403 || error.status === 404);
   const [learningScope, setLearningScope] = useState<"me" | "company">("company");
   const {
     data: learningHealth,
@@ -267,13 +268,13 @@ export default function OpsPage() {
   } = useRead<LearningHealthResponse>(
     learningScope === "company" ? "/api/assist/learning-health?scope=company" : "/api/assist/learning-health",
     (signal) => getLearningHealth(learningScope, signal),
+    Boolean(alarms) && !refused,
   );
   const checks = alarms?.checks ?? [];
   const count = (s: OpsCheck["state"]) => checks.filter((c) => c.state === s).length;
   const [detail, setDetail] = useState(false);
   const [onlyFailingChecks, setOnlyFailingChecks] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const refused = error instanceof ApiError && (error.status === 403 || error.status === 404);
   useEffect(() => {
     setRefreshing(false);
   }, [alarms, error, at]);

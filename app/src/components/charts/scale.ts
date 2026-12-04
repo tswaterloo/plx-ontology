@@ -213,7 +213,8 @@ export function waterfall(values: (number | null | undefined)[]): { from: number
   let run = 0;
   const out = values.map((v) => {
     const from = run;
-    run += v ?? 0;
+    const delta = typeof v === "number" && Number.isFinite(v) ? v : 0;
+    run += delta;
     return { from, to: run, total: false };
   });
   out.push({ from: 0, to: run, total: true });

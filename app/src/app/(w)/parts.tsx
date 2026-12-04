@@ -8,7 +8,7 @@ import { DecisionOptions } from "@/components/decision-options";
 import { CardEvidencePanel } from "@/components/card-evidence";
 import { plainError, userMessage } from "@/lib/errors";
 import { assistItemPortPayload, portToAsk } from "@/lib/ask-port";
-import { safeHref } from "@/lib/format";
+import { humanizeIsoTimestamps, safeHref } from "@/lib/format";
 import type { PreparedWrite } from "@/lib/types";
 import { onViewingAs, viewingAs } from "@/lib/view-as";
 import { at, money, plain } from "../(main)/live";
@@ -84,7 +84,11 @@ export function Chip({ id, large, tightLeft, tightRight }: { id: string; large?:
         background: "var(--w-canvas)",
         boxShadow: "inset 0 0 0 1px var(--w-line-2)",
       };
-  if (k === "task") return <a href={MC_TASKS + id} target="_blank" rel="noreferrer" title={`Open ${id} in Mission Control`} className={cls} style={style}><i />{id}</a>;
+  if (k === "task") {
+    const taskHref = safeHref(MC_TASKS + encodeURIComponent(id));
+    if (!taskHref) return <span className={cls} style={style}><i />{id}</span>;
+    return <a href={taskHref} target="_blank" rel="noreferrer" title={`Open ${id} in Mission Control`} className={cls} style={style}><i />{id}</a>;
+  }
   return (
     <button type="button" title={`${KIND_WORD[k]} ${id}: open the record`} disabled={busy} className={cls} style={style}
       onClick={async () => { setBusy(true); try { const r = await suggest(id, undefined, 3); const hit = r.suggestions.find((s) => s.match === "exact") ?? r.suggestions[0]; if (hit) openRecord(hit.object_id, hit.open_url); } finally { setBusy(false); } }}>
@@ -97,25 +101,26 @@ export function Chip({ id, large, tightLeft, tightRight }: { id: string; large?:
  *  Opening/closing punctuation sticks directly to the chip inside a non-breaking inline span
  *  with zero intervening space so commas and parentheses never detach or orphan onto new lines. */
 export function Inline({ text }: { text: string }) {
+  const cleanText = humanizeIsoTimestamps(text);
   const parts: React.ReactNode[] = [];
   let last = 0;
-  for (const m of text.matchAll(ENTITY)) {
+  for (const m of cleanText.matchAll(ENTITY)) {
     let start = m.index!;
     let end = start + m[0].length;
     // Strip markdown bold wrappers directly hugging the entity token (e.g. "**BC-19094B**,")
-    if (start >= last + 2 && text.slice(start - 2, start) === "**" && text.slice(end, end + 2) === "**") {
+    if (start >= last + 2 && cleanText.slice(start - 2, start) === "**" && cleanText.slice(end, end + 2) === "**") {
       start -= 2;
       end += 2;
     }
     let leadPunct = "";
-    const before = text.slice(last, start);
+    const before = cleanText.slice(last, start);
     const openMatch = /([(\[])\s*$/.exec(before);
     if (openMatch) {
       leadPunct = openMatch[1];
       start -= openMatch[0].length;
     }
-    if (start > last) parts.push(bolded(text.slice(last, start), parts.length));
-    const after = text.slice(end);
+    if (start > last) parts.push(bolded(cleanText.slice(last, start), parts.length));
+    const after = cleanText.slice(end);
     const punctMatch = /^\s*([,.;:!?)\]]+)/.exec(after);
     const trailPunct = punctMatch ? punctMatch[1] : "";
     const chip = <Chip id={m[0]} tightLeft={Boolean(leadPunct)} tightRight={Boolean(trailPunct)} />;
@@ -132,7 +137,7 @@ export function Inline({ text }: { text: string }) {
     }
     last = punctMatch ? end + punctMatch[0].length : end;
   }
-  if (last < text.length) parts.push(bolded(text.slice(last), parts.length));
+  if (last < cleanText.length) parts.push(bolded(cleanText.slice(last), parts.length));
   return <>{parts}</>;
 }
 const bolded = (s: string, k: number) => {
@@ -323,7 +328,7 @@ function RecordLine({ r, labelOverride, onOpen }: { r: RecordRef; labelOverride?
       {inApp ? <button type="button" onClick={onOpen} title={label} className="min-w-0 flex-1 truncate text-left text-[15px] font-medium">{label}</button>
         : <span title={label} className="min-w-0 flex-1 truncate text-left text-[15px] font-medium">{label}</span>}
       {r.failed && <span className="badge g-slate shrink-0">Unavailable</span>}
-      {r.href ? <a href={r.href} target="_blank" rel="noreferrer" title={`Open in ${r.system}${r.via ? " search" : ""}`} className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[7px] px-2 text-[13px] font-semibold text-[var(--w-accent)] hover:bg-[var(--w-accent-tint)]">{r.system}<ExternalLink className="size-3.5" /></a>
+      {safeHref(r.href) ? <a href={safeHref(r.href)!} target="_blank" rel="noreferrer" title={`Open in ${r.system}${r.via ? " search" : ""}`} className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[7px] px-2 text-[13px] font-semibold text-[var(--w-accent)] hover:bg-[var(--w-accent-tint)]">{r.system}<ExternalLink className="size-3.5" /></a>
           : <span className="inline-flex h-7 shrink-0 items-center px-2 text-[13px] text-[var(--w-ink-3)]">{r.system}</span>}
     </li>
   );
@@ -618,9 +623,9 @@ function resolvePieceRecipients(
 const INTERNAL_OPAQUE_ID_RE = /^(?:apg|pw|evt|itm|run|act|req|trk|job|chk|msg)_[a-z0-9]{6,}$|^[a-f0-9]{16,}$/i;
 const INLINE_INTERNAL_ID_RE = /\b(?:apg|pw|evt|itm|run|act|req|trk)_[a-z0-9]{6,}\b/gi;
 
-/** Remove raw internal IDs (e.g. `apg_861c65b5005ebf4f`) from user-facing copy. */
+/** Remove raw internal IDs (e.g. `apg_861c65b5005ebf4f`) and raw ISO timestamps from user-facing copy. */
 export function stripInternalIds(text: string): string {
-  return text
+  return humanizeIsoTimestamps(text)
     .replace(INLINE_INTERNAL_ID_RE, "")
     .replace(/\(\s*\)/g, "")
     .replace(/,\s*,+/g, ",")
@@ -936,7 +941,7 @@ export function Piece({
         onJob(updatedJob);
         setStructuredDirty(false);
       } catch (e) {
-        setStructuredError(e instanceof Error ? e.message : String(e));
+        setStructuredError(plainError(e));
         setSavingStructured(false);
         return;
       } finally {
@@ -1554,10 +1559,10 @@ export function Piece({
             : ""
         }`}
       >
-        {blockedExternal && (pending || hasMissing) ? (
+        {blockedExternal && safeHref(blockedExternal.href) && (pending || hasMissing) ? (
           <>
             <a
-              href={blockedExternal.href}
+              href={safeHref(blockedExternal.href)!}
               target="_blank"
               rel="noopener noreferrer"
               className="btn btn-primary inline-flex items-center gap-1.5"
@@ -2204,9 +2209,9 @@ export function Item({
           )}
           <div data-testid="item-task-action-bar" className="sticky bottom-0 z-10 -mx-5 flex flex-wrap items-center gap-2 border-t border-border bg-surface px-5 py-2.5">
             {r.error && <p role="alert" className="w-full rounded-[10px] bg-[var(--w-red-tint)] px-3 py-2 text-[15px] font-medium text-[var(--w-red)]">{r.error}</p>}
-            {externalAction && (
+            {externalAction && safeHref(externalAction.href) && (
               <a
-                href={externalAction.href}
+                href={safeHref(externalAction.href)!}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="btn btn-primary inline-flex items-center gap-1.5"

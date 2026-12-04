@@ -127,6 +127,34 @@ def _capture_sig(capture_db: Path | str) -> list[int] | None:
     return [st.st_mtime_ns, st.st_size, wal_sig[0], wal_sig[1]]
 
 
+def _capture_items_sig(capture_db: Path | str) -> list[int] | None:
+    """Cheap read-only signature of the ``items`` table (inode, max rowid, total rows,
+    active non-superseded/non-removed rows). Unchanged when SharePoint capture only touches
+    ``runs`` / ``last_seen_at`` / WAL, and changes immediately whenever a SharePoint file
+    version is added, superseded, removed, or the DB is recreated."""
+    p = Path(capture_db)
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    con: sqlite3.Connection | None = None
+    try:
+        con = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=2.0)
+        row = con.execute(
+            "SELECT coalesce(max(rowid), 0), count(*), "
+            "coalesce(sum(CASE WHEN superseded_at IS NULL AND removed_reason IS NULL "
+            "THEN 1 ELSE 0 END), 0) FROM items"
+        ).fetchone()
+        if row is None:
+            return None
+        return [int(st.st_ino), int(row[0] or 0), int(row[1] or 0), int(row[2] or 0)]
+    except sqlite3.Error:
+        return None
+    finally:
+        if con is not None:
+            con.close()
+
+
 def _read_watermark(conn: Any) -> dict[str, Any] | None:
     if conn.execute(f"SELECT to_regclass('{bv.SCHEMA}.state') IS NOT NULL").fetchone()[0]:
         row = conn.execute(
@@ -147,13 +175,16 @@ def _write_watermark(conn: Any, rows_n: int, notes: Mapping[str, Any]) -> None:
         (STATE_VIEW, now, int(rows_n), json.dumps(dict(notes), sort_keys=True)))
 
 
-def shared_addresses(conn: Any, only_new: bool = False, *, since_src: int | None = None
+def shared_addresses(conn: Any, only_new: bool = False, *, since_src: int | None = None,
+                     skip_messages: Iterable[str] | None = None
                      ) -> dict[str, set]:
     """Teams message object id -> the decoded addresses of its attachments; ``only_new``:
-    only messages with no link row yet (a message whose file is not captured yet is read
-    again each run until it links). ``since_src``: when normalized value tables are present,
-    read only ``value_cells.src > since_src`` via ``value_cells_sharepoint_val (field, src)``."""
+    only messages with no link row yet. ``since_src``: when normalized value tables are
+    present, read only ``value_cells.src > since_src`` via ``value_cells_sharepoint_val
+    (field, src)``. ``skip_messages``: already-checked unmatched message object ids to
+    skip until new SharePoint files arrive."""
     out: dict[str, set] = {}
+    skip_set = set(skip_messages) if skip_messages else set()
     fresh = (f" AND NOT EXISTS (SELECT 1 FROM {LINKS} l WHERE l.message_object_id = "
              "v.object_id)") if only_new else ""
     if _has_value_cells(conn):
@@ -172,6 +203,8 @@ def shared_addresses(conn: Any, only_new: bool = False, *, since_src: int | None
             "'attachments' AND v.object_id LIKE 'TeamsChatMessage:%%' AND v.value LIKE "
             "'%%sharepoint.com%%'" + fresh)
     for oid, raw in cur:
+        if oid in skip_set:
+            continue
         try:
             items = json.loads(raw)
         except (TypeError, ValueError):
@@ -311,46 +344,78 @@ def run(dsn: str, capture_db: Path | str = CAPTURE, new: bool = False, **guard_k
     """One pass: derive from the capture and the served attachments, write, report counts.
     ``new``: only messages not linked yet, nothing removed (after each comms refresh); a
     full pass also drops links no longer derived. When ``new`` and neither the SharePoint
-    capture nor any Teams SharePoint attachment changed since the watermark in ``biz.state``,
-    the full scan and SQLite capture read are skipped cleanly with exact parity."""
+    capture items watermark nor any Teams SharePoint attachment changed since the watermark
+    in ``biz.state``, already-checked unmatched messages and the SQLite capture scan are
+    skipped cleanly with exact parity."""
     import psycopg
     from operating.pg import sql_views
     sig = _capture_sig(capture_db)
+    items_sig: list[int] | None = None
     with psycopg.connect(dsn, autocommit=True) as pg:
         pg.execute("SET statement_timeout = '600s'")
         has_cells = _has_value_cells(pg)
         has_table = pg.execute("SELECT to_regclass(%s) IS NOT NULL", (LINKS,)).fetchone()[0]
         cur_src = _max_sharepoint_attachment_src(pg) if has_cells else None
         since_src: int | None = None
-        if new and has_cells and has_table and sig is not None:
+        skip_messages: set[str] | None = None
+        if new and has_table and sig is not None:
             mark = _read_watermark(pg)
             dst = sql_views.guarded_schema(None)
             view_ok = bool(pg.execute(
                 "SELECT to_regclass(%s) IS NOT NULL", (f"{dst}.{VIEW}",)).fetchone()[0])
             cur_links = int(pg.execute(f"SELECT count(*) FROM {LINKS}").fetchone()[0])
-            if (mark is not None and view_ok
-                    and mark.get("capture_sig") == sig
-                    and isinstance(mark.get("max_src"), int)
-                    and cur_links >= int(mark.get("links_count", 0))):
-                if cur_src is None or cur_src <= mark["max_src"]:
-                    return {"addresses": 0, "matched": 0, "ambiguous": 0, "links": 0,
-                            "unmatched": 0, "written": 0, "view": True, "skipped": True}
-                since_src = mark["max_src"]
-        messages = shared_addresses(pg, new, since_src=since_src)
+            if mark is not None and view_ok and cur_links >= int(mark.get("links_count", 0)):
+                capture_unchanged = mark.get("capture_sig") == sig
+                if not capture_unchanged and mark.get("items_sig") is not None:
+                    items_sig = _capture_items_sig(capture_db)
+                    capture_unchanged = items_sig is not None and items_sig == mark.get("items_sig")
+                if capture_unchanged:
+                    if has_cells and isinstance(mark.get("max_src"), int):
+                        if cur_src is None or cur_src <= mark["max_src"]:
+                            if mark.get("capture_sig") != sig and items_sig is not None:
+                                with pg.transaction():
+                                    _write_watermark(pg, cur_links, {
+                                        **mark, "capture_sig": sig, "items_sig": items_sig,
+                                        "links_count": cur_links})
+                            return {"addresses": 0, "matched": 0, "ambiguous": 0, "links": 0,
+                                    "unmatched": 0, "written": 0, "view": True, "skipped": True}
+                        since_src = mark["max_src"]
+                    elif not has_cells and isinstance(mark.get("checked_unmatched"), list):
+                        skip_messages = {str(x) for x in mark["checked_unmatched"]}
+        messages = shared_addresses(pg, new, since_src=since_src, skip_messages=skip_messages)
         if new and not messages and has_table:
             stats: dict[str, Any] = {"addresses": 0, "matched": 0, "ambiguous": 0,
                                      "links": 0, "unmatched": 0, "written": 0}
+            unmatched_oids: set[str] = set()
         else:
+            if items_sig is None and sig is not None:
+                items_sig = _capture_items_sig(capture_db)
             exact, rebuilt = capture_addresses(capture_db)
             links, stats = derive(messages, exact, rebuilt)
             stats["written"] = write_links(pg, links, keep=new, **guard_kw)
+            matched_oids = {m for m, _f in links}
+            unmatched_oids = set(messages) - matched_oids
         with pg.transaction():
             stats["view"] = create_view(pg)
-            if (has_cells and has_table and sig is not None and cur_src is not None
+            if (has_table and sig is not None
                     and stats.get("written", 0) >= stats.get("links", 0)):
+                if items_sig is None:
+                    items_sig = _capture_items_sig(capture_db)
                 total_links = int(pg.execute(f"SELECT count(*) FROM {LINKS}").fetchone()[0])
-                _write_watermark(pg, total_links, {
-                    "max_src": cur_src, "capture_sig": sig, "links_count": total_links})
+                note_payload: dict[str, Any] = {
+                    "capture_sig": sig,
+                    "links_count": total_links,
+                }
+                if items_sig is not None:
+                    note_payload["items_sig"] = items_sig
+                if has_cells and cur_src is not None:
+                    note_payload["max_src"] = cur_src
+                elif not has_cells:
+                    prev_unmatched = skip_messages or set()
+                    combined = sorted(prev_unmatched | unmatched_oids)
+                    if len(combined) <= 10_000:
+                        note_payload["checked_unmatched"] = combined
+                _write_watermark(pg, total_links, note_payload)
     return stats
 
 

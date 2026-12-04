@@ -559,6 +559,9 @@ class Owner(unittest.TestCase):
         patcher = mock.patch("operating.briefs.env_people", return_value=people)
         patcher.start()
         self.addCleanup(patcher.stop)
+        bg = mock.patch.object(self.backend, "people_guard", return_value=people)
+        bg.start()
+        self.addCleanup(bg.stop)
 
     def items_of(self, person: str, reader: str = OWNER):
         found = self.client(reader).get(f"/api/team/{tv.key_of(person)}")

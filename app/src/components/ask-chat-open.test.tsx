@@ -203,6 +203,10 @@ describe("Ask sidebar chat-open deterministic switching (Wave 17A)", () => {
     const user = userEvent.setup();
     render(<AskPage />);
 
+    // Chats rail defaults collapsed behind the Chats toggle so reading canvas stays spacious
+    expect(screen.queryByTestId("ask-chats-rail")).toBeNull();
+    await user.click(screen.getByTestId("expand-ask-chats"));
+
     // Wait for sidebar chats to appear
     await screen.findByText("Topic 1 summary");
 
@@ -263,6 +267,7 @@ describe("Ask sidebar chat-open deterministic switching (Wave 17A)", () => {
 
     const user = userEvent.setup();
     render(<AskPage />);
+    await user.click(screen.getByTestId("expand-ask-chats"));
     await screen.findByText("Topic 1 summary");
 
     // Load chat-1 first
@@ -329,6 +334,7 @@ describe("Ask sidebar chat-open deterministic switching (Wave 17A)", () => {
 
     const user = userEvent.setup();
     render(<AskPage />);
+    await user.click(screen.getByTestId("expand-ask-chats"));
     await screen.findByText("Topic 2 summary");
 
     // 1. Start a fresh chat on /ask (no ?c=) -> Effect 2 stamps ?c=<freshId> and notifies useSearchParams

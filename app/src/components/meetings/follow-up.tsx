@@ -196,7 +196,7 @@ export function MeetingFollowUpView({ followUp }: { followUp: FollowUp }) {
           <div className="min-w-0 flex-1 space-y-1">
             <p className="text-[12px] font-medium text-muted">Meeting follow-up</p>
             <h1 className="text-[20px] leading-7 font-semibold tracking-[-0.02em] text-fg">{meeting.title}</h1>
-            <p className="text-[13px] text-muted">{meeting.start.slice(0, 10)}{meeting.organizer?.name ? `, organised by ${meeting.organizer.name}` : ""}</p>
+            <p className="text-[13px] text-muted">{formatDate(meeting.start.slice(0, 10))}{meeting.organizer?.name ? `, organised by ${meeting.organizer.name}` : ""}</p>
           </div>
           <Link
             href="/ask?port=1"

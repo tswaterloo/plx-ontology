@@ -57,9 +57,14 @@ TEST_MARK = re.compile(r"(?:\binvoice ?test|\btest ?invoice|(?:\b|-)uat(?:-[a-z0
                        r"\bdemo-|[- ]demo\b|pipeline[- ]proof|\bo2c[- ]proof|\bbanktest|"
                        r"\bproof line\b|\bplx-val-|\btest ?po\b|\be2e[- ])", re.I)
 NAME_RULE = re.compile(r"\(\s*DO\s+NOT\s+USE\s*\)", re.I)
-# "TEST" exactly as the placeholder names write it, upper case only: a real "XYZ Lab Test"
-# or "Covid test" stays
-TEST_NAME = re.compile(r"(?:^|\s)TEST\s*$")
+# "TEST" exactly as placeholder names write it (upper-case trailing TEST, e.g. "Laura TEST"),
+# or an explicit placeholder party/account name ("Test Customer", "Test Account", "Test Vendor",
+# "Test Supplier", "Test Client"). Real business names with "test"/"testing" ("Test Kitchen Inc",
+# "Materials Testing Lab", "Latest Trends", "XYZ Lab Test", "Covid test") stay untouched.
+TEST_NAME = re.compile(
+    r"(?:^|\s)TEST\s*$"
+    r"|(?i:^\s*test\s+(?:customer|account|vendor|supplier|client)\b)"
+)
 ENVIRONMENT_PREFIX = re.compile(r"^\s*UAT-", re.I)
 LIST_FILE = "test-records.json"
 GO_LIVE_ENV = "PLX_BC_GO_LIVE_DATE"

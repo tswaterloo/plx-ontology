@@ -11,7 +11,7 @@ import { useAuth } from "@/components/auth";
 import { isOpsReader } from "@/components/shell-access";
 import { getSource } from "@/lib/api";
 import { plainError } from "@/lib/errors";
-import { fieldLabel, formatDateTime } from "@/lib/format";
+import { fieldLabel, formatDateTime, safeHref } from "@/lib/format";
 import type { SourceView } from "@/lib/types";
 import { ErrorNotice } from "./ui/notice";
 
@@ -193,28 +193,36 @@ export function QuerySource({ view, headingLevel = 1, titleId }: { view: SourceV
                   </tr>
                 </thead>
                 <tbody>
-                  {records.map((r) => (
-                    <tr key={r.handle} className="border-t border-border/60" data-testid="query-record">
-                      {recordCols.map((c, i) => (
-                        <td key={c} className="px-2 py-1.5 tabular-nums">
-                          {i === 0 ? (
-                            <Link href={r.open_url} className="text-accent hover:underline">
-                              {r.cells[0] ?? r.label}
-                            </Link>
-                          ) : (
-                            (r.cells[i] ?? "")
-                          )}
+                  {records.map((r) => {
+                    const openHref = safeHref(r.open_url);
+                    const extHref = safeHref(r.external_url);
+                    return (
+                      <tr key={r.handle} className="border-t border-border/60" data-testid="query-record">
+                        {recordCols.map((c, i) => (
+                          <td key={c} className="px-2 py-1.5 tabular-nums">
+                            {i === 0 ? (
+                              openHref ? (
+                                <Link href={openHref} className="text-accent hover:underline">
+                                  {r.cells[0] ?? r.label}
+                                </Link>
+                              ) : (
+                                (r.cells[0] ?? r.label)
+                              )
+                            ) : (
+                              (r.cells[i] ?? "")
+                            )}
+                          </td>
+                        ))}
+                        <td className="px-2 py-1.5 whitespace-nowrap">
+                          {extHref ? (
+                            <a href={extHref} target="_blank" rel="noreferrer" className="text-accent hover:underline">
+                              {r.external_label ?? "Open original"}
+                            </a>
+                          ) : null}
                         </td>
-                      ))}
-                      <td className="px-2 py-1.5 whitespace-nowrap">
-                        {r.external_url ? (
-                          <a href={r.external_url} target="_blank" rel="noreferrer" className="text-accent hover:underline">
-                            {r.external_label ?? "Open original"}
-                          </a>
-                        ) : null}
-                      </td>
-                    </tr>
-                  ))}
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

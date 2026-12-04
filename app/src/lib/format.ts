@@ -369,11 +369,19 @@ export function sourceHref(handle: string): string {
   return `/source?handle=${encodeURIComponent(handle)}`;
 }
 
-/** Replaces raw ISO-8601 timestamps (including microseconds + timezone) in server notices with readable ET time. */
+/** Replaces raw ISO-8601 timestamps (with or without seconds/microseconds/timezone, compact ±HHMM, or trailing UTC) with readable ET time. */
 export function humanizeIsoTimestamps(text: string): string {
   return text.replace(
-    /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b/g,
-    (iso) => eastern(iso),
+    /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}|\s+UTC)?\b/g,
+    (iso) => {
+      let normalized = iso.replace(/\s+UTC$/i, "Z");
+      if (/[+-]\d{4}$/.test(normalized)) {
+        normalized = `${normalized.slice(0, -2)}:${normalized.slice(-2)}`;
+      } else if (!/(?:Z|[+-]\d{2}:\d{2})$/i.test(normalized)) {
+        normalized = `${normalized}Z`;
+      }
+      return eastern(normalized) || iso;
+    },
   );
 }
 

@@ -20,6 +20,7 @@ vi.mock("@/components/auth", () => ({
         principal: "employee:o4",
         display_name: "Alex",
         owner: true,
+        ops_reader: true,
         roles: ["owner", "purchasing"],
       },
     },
@@ -81,6 +82,7 @@ import { isAllowedInViewAs, publishAssistReady, WShell } from "./shell";
 import WHome from "./page";
 import { clearSidebarPins, pinToSidebar } from "@/lib/sidebar-pins";
 import { clearSavedFor, setSavedUser } from "@/lib/saved";
+import { setViewingAs } from "@/lib/view-as";
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -113,8 +115,8 @@ afterEach(() => {
   clearSavedFor("employee:o4");
 });
 
-describe("Track O4-FE: Sidebar meetings fold, sidebar pins, and Home Full week sheet + Weekly review", () => {
-  it("omits Meetings from the sidebar while keeping Team, and renders + unpins sidebar-pins cleanly", async () => {
+describe("Track O4-FE: Clean 6-item sidebar, sidebar pins, Cmd+K Workspaces, and Home Full week sheet", () => {
+  it("keeps the sidebar to the exact 6 core items (Home, Ask, Assist, Insights, Team, Admin) with no Workspaces group, and renders + unpins sidebar-pins cleanly", async () => {
     pinToSidebar(
       {
         id: "workflow:wf_late_po",
@@ -132,14 +134,22 @@ describe("Track O4-FE: Sidebar meetings fold, sidebar pins, and Home Full week s
     );
 
     const navEl = await screen.findByRole("navigation", { name: "Workbench" });
-    expect(within(navEl).queryByRole("link", { name: "Meetings" })).toBeNull();
-    expect(within(navEl).queryByRole("link", { name: "Documents" })).toBeNull();
+    // Sidebar has zero Workspaces group and exact core 6 items
+    expect(navEl.querySelector('[data-group="workspaces"]')).toBeNull();
+    for (const gone of ["Quotes", "Quality", "Artifacts", "Meetings", "Documents", "Records", "Data"]) {
+      expect(within(navEl).queryByRole("link", { name: gone })).toBeNull();
+    }
+    expect(within(navEl).getByRole("link", { name: /^Home/ })).toHaveAttribute("href", "/");
+    expect(within(navEl).getByRole("link", { name: "Ask" })).toHaveAttribute("href", "/ask");
+    expect(within(navEl).getByRole("link", { name: /^Assist/ })).toHaveAttribute("href", "/assist");
+    expect(within(navEl).getByRole("link", { name: "Insights" })).toHaveAttribute("href", "/insights");
     expect(within(navEl).getByRole("link", { name: "Team" })).toHaveAttribute("href", "/team");
-    // one flat list (pilot 12-02): no section header over a single item; no Records list (owner 12-02)
-    expect(within(navEl).queryByRole("link", { name: "Records" })).toBeNull();
-    expect(within(navEl).queryByRole("link", { name: "Data" })).toBeNull();
-    expect(navEl.querySelector("[data-group=\"people\"], [data-group=\"admin\"]")).toBeNull();
+    expect(within(navEl).getByRole("link", { name: "Admin" })).toHaveAttribute("href", "/ops");
+    expect(navEl.querySelector('[data-group="people"], [data-group="admin"]')).toBeNull();
     expect(within(navEl).queryByText("People")).toBeNull();
+
+    // Glide pill is mounted cleanly inside the sidebar nav
+    expect(navEl.querySelector("[data-lg-glide-pill]")).not.toBeNull();
 
     const searchBtn = within(navEl).getByTestId("sidebar-search-trigger");
     expect(searchBtn).toHaveTextContent("Search orders, suppliers, files...");
@@ -212,6 +222,47 @@ describe("Track O4-FE: Sidebar meetings fold, sidebar pins, and Home Full week s
     expect(isAllowedInViewAs("/team", null)).toBe(false);
     expect(isAllowedInViewAs("/ops", null)).toBe(false);
     expect(isAllowedInViewAs("/ask", null)).toBe(false);
+    expect(isAllowedInViewAs("/quotes", null)).toBe(false);
+  });
+
+  it("keeps Quotes and Team hidden in the sidebar during View-As while keeping Home, Assist, and Insights visible", async () => {
+    setViewingAs({ key: "0123456789abcdef0123", name: "Alex" });
+    try {
+      render(
+        <WShell>
+          <div>Body</div>
+        </WShell>,
+      );
+      const navEl = await screen.findByRole("navigation", { name: "Workbench" });
+      await waitFor(() => {
+        expect(within(navEl).queryByRole("link", { name: "Quotes" })).toBeNull();
+        expect(within(navEl).queryByRole("link", { name: "Team" })).toBeNull();
+      });
+      expect(within(navEl).getByRole("link", { name: /^Home/ })).toHaveAttribute("href", "/");
+      expect(within(navEl).getByRole("link", { name: /^Assist/ })).toHaveAttribute("href", "/assist");
+      expect(within(navEl).getByRole("link", { name: "Insights" })).toHaveAttribute("href", "/insights");
+    } finally {
+      setViewingAs(null);
+    }
+  });
+
+  it("surfaces matching Pages & Workspaces (Quality, Artifacts, Meetings, Quotes) at the top of Cmd+K when searching", async () => {
+    Element.prototype.scrollIntoView = () => undefined;
+    render(
+      <WShell>
+        <div>Body</div>
+      </WShell>,
+    );
+    const searchBtn = await screen.findByTestId("sidebar-search-trigger");
+    await userEvent.click(searchBtn);
+    const box = await screen.findByRole("combobox", { name: "Search or ask" });
+    await userEvent.type(box, "Quality");
+    const pagesGroup = await screen.findByTestId("cmdk-pages-group");
+    expect(within(pagesGroup).getByText("Quality Holds & Batches")).toBeInTheDocument();
+
+    await userEvent.clear(box);
+    await userEvent.type(box, "Artifacts");
+    expect(within(await screen.findByTestId("cmdk-pages-group")).getByText("Deliverables & Form Fill")).toBeInTheDocument();
   });
 
   it("opens search on a ?find= address (an old Records, Files or Projects link) and drops the param", async () => {
@@ -253,5 +304,30 @@ describe("Track O4-FE: Sidebar meetings fold, sidebar pins, and Home Full week s
     await waitFor(() => expect(screen.getByTestId("nav-count-assist")).toHaveTextContent("4"));
     publishAssistReady("", 0);
     await waitFor(() => expect(screen.queryByTestId("nav-count-assist")).toBeNull());
+  });
+
+  it("catches async toast undo rejections and surfaces the error in a toast", async () => {
+    const { useW } = await import("./shell");
+    const { plainError } = await import("@/lib/errors");
+    const boom = new Error("Undo timed out");
+    const undoErr = vi.fn(() => Promise.reject(boom));
+    function Trigger() {
+      const { tell } = useW();
+      return (
+        <button type="button" onClick={() => tell({ text: "Archived item", undo: undoErr })}>
+          Trigger toast
+        </button>
+      );
+    }
+    render(
+      <WShell>
+        <Trigger />
+      </WShell>,
+    );
+    await userEvent.click(await screen.findByRole("button", { name: "Trigger toast" }));
+    const undoBtn = await screen.findByRole("button", { name: "Undo" });
+    await userEvent.click(undoBtn);
+    await waitFor(() => expect(undoErr).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByTestId("shell-toast-host")).toHaveTextContent(plainError(boom)));
   });
 });

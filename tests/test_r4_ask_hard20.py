@@ -33,77 +33,14 @@ class UnneuteredDefaultsTest(unittest.TestCase):
             self.assertEqual(argv[argv.index("--effort") + 1], "high")
 
     def test_cover_uses_capable_model_and_non_starved_timeouts(self):
-        with mock.patch.dict("os.environ", {ac.MODEL_ENV: "", ac.SECONDS_ENV: "", sa.COVER_REPAIR_SECONDS_ENV: ""}):
+        with mock.patch.dict("os.environ", {ac.MODEL_ENV: "", ac.SECONDS_ENV: ""}):
             self.assertEqual(ac.model(), "claude-sonnet-5-5")
             self.assertGreaterEqual(ac.cover_seconds(), 30.0)
-            self.assertGreaterEqual(sa.cover_repair_seconds(), 45.0)
         self.assertIn("Do NOT flag a sentence if it already states", ac.PROMPT)
         self.assertIn("meaning_continue or attachments_continue", ac.PROMPT)
-        self.assertIn("Do not drop requested line-item details", ac.patch_message([
-            mock.MagicMock(where="x", quote="All failed.", why="incomplete", would_settle="")
-        ]))
 
 
 class MetaFramingAndLegsTest(unittest.TestCase):
-    def test_meta_framing_catches_process_narration_without_false_positives(self):
-        for bad in (
-            "I've rewritten the Croda memo after reading the rest of the mail.",
-            "Second pass: Dandylion is still waiting on Smooth Coat.",
-            "On a second pass through the mail, Ross leads.",
-            "After reading the rest of the emails, two items changed.",
-            "Update: Three Ships confirmed PO 367.",
-            "Correction: 106001 is in Portal too.",
-        ):
-            self.assertTrue(ac.meta_framing(bad), bad)
-        for clean in (
-            "PO100109 is open and 130 days past its requested date.",
-            "Yes. Sage shows CAD 873,942.99 overdue across 54 payees.",
-            "Ross Pennino leads on open POs referenced in mail (31 of 112).",
-            "**21 Nov 2026 update on Sidia:** bottles arrived.",
-        ):
-            self.assertFalse(ac.meta_framing(clean), clean)
-
-    def test_warm_turn_retries_standalone_when_replaced_figure_repair_leaks_meta_framing(self):
-        prompts = []
-
-        class _Session:
-            alive = True
-
-            def turn(self, message, on_line, cancel, **_kw):
-                prompts.append(message)
-                if len(prompts) == 1:
-                    return _FakeRun("Wrong number.", usage={"subtype": "success"})
-                if len(prompts) == 2:
-                    return _FakeRun("Second pass: 5 orders are open.", usage={"subtype": "success"})
-                return _FakeRun("5 orders are open.", usage={"subtype": "success"})
-
-            def close(self):
-                self.alive = False
-
-        class _Host:
-            def close(self):
-                pass
-
-        asker = SimpleNamespace(
-            _reader_key=lambda _s: "r1",
-            _scope_digest=lambda _s: "d1",
-            _start_digest=lambda _s: "s1",
-            _host_for=lambda _s: _Host(),
-            _agent_for=lambda _on: SimpleNamespace(open_session=lambda _h: _Session()),
-        )
-        warm = sa.WarmSessions()
-        try:
-            with mock.patch.object(sa, "spares_per_reader", return_value=0):
-                ran = warm.turn(
-                    asker, object(), "conv1", "Open orders?", [], lambda _l: None, None,
-                    redo=lambda _r: ("fix figure", sa.replaced),
-                )
-        finally:
-            warm.close_all()
-        self.assertEqual(ran.final_text, "5 orders are open.")
-        self.assertEqual(len(prompts), 3)
-        self.assertEqual(prompts[2], ac.STANDALONE_RETRY)
-
     def test_unfollowed_ignores_widened_meaning_and_attachment_cursors_only(self):
         def search_ev(cursor, *, reason=None, cont=None, since="2026-11-01"):
             comp = {"complete": False, "truncated": True, "returned": 10}

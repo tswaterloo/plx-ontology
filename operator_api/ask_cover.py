@@ -29,7 +29,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from . import ask_patch, ask_refs
+from . import ask_refs
 from .ask_check import _args, _evidence, _name
 
 LOG = logging.getLogger("operator_api.ask")
@@ -98,7 +98,7 @@ def punt_flags(text: str, events: Sequence[Mapping[str, Any]] = ()) -> list[dict
         return []
     out: list[dict[str, str]] = []
     seen: set[str] = set()
-    for a, b in ask_patch.spans(text):
+    for a, b in ask_refs.sentence_spans(text):
         sent = text[a:b].strip()
         if not sent or sent in seen:
             continue
@@ -127,7 +127,7 @@ def handoff_stub_flags(text: str, events: Sequence[Mapping[str, Any]] = ()) -> l
     has_data_reads = bool(_evidence(events))
     if assistant_tools.handed_off(events) and not has_data_reads:
         return []
-    spans = ask_patch.spans(text)
+    spans = ask_refs.sentence_spans(text)
     sent = text[spans[0][0]:spans[0][1]].strip() if spans else str(text).strip()
     if not sent:
         return []
@@ -152,7 +152,7 @@ def currency_flags(text: str) -> list[dict[str, str]]:
         return []
     out: list[dict[str, str]] = []
     seen: set[str] = set()
-    for a, b in ask_patch.spans(text):
+    for a, b in ask_refs.sentence_spans(text):
         sent = text[a:b].strip()
         if not sent or sent in seen:
             continue
@@ -278,12 +278,188 @@ def needs_sync_check(printed: str, events: Sequence[Mapping[str, Any]],
     if data_reads == 0:
         return False, "no_reads"
     prose = _TABLE_LINE.sub(" ", str(printed or ""))
+    prose = _strip_package_backed_empty_claims(prose, ev_list)
     if has_scoped_or_agg and _RISK_CLAIMS.search(prose):
         return True, "scoped_universal_or_aggregate"
     return False, "low_risk_reads_complete"
 
 
 _BARE_INT = re.compile(r"(?<![\w.,/:-])(\d{1,6})(?![\w.,/:%-]|\s*%)")
+# Non-count numeric tokens in opening prose that must NEVER be mistaken for table row
+# counts by ``headline_vs_table``: dates/date-ranges, years, fiscal quarters, record/doc
+# IDs ("PO 5482", "invoice 96718"), currency figures, durations ("90 days"), and physical
+# measurements ("792 kg").
+_HEADLINE_NON_COUNT = re.compile(
+    r"(?:"
+    r"(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?:[T ][0-9:.+Z-]{4,})?|"
+    r"\b(?:3[01]|[12]\d|0?[1-9])\s*[–—-]\s*(?:3[01]|[12]\d|0?[1-9])\s+"
+    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?(?:,?\s+(?:19|20)\d{2})?\b|"
+    r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+"
+    r"(?:3[01]|[12]\d|0?[1-9])\s*[–—-]\s*(?:3[01]|[12]\d|0?[1-9])(?:,?\s+(?:19|20)\d{2})?\b|"
+    r"\b(?:3[01]|[12]\d|0?[1-9])\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?(?:,?\s+(?:19|20)\d{2})?\b|"
+    r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+(?:3[01]|[12]\d|0?[1-9])(?:st|nd|rd|th)?(?:,?\s+(?:19|20)\d{2})?\b|"
+    r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+(?:19|20)\d{2}\b|"
+    r"\b(?:Q[1-4]|H[12]|FY)\s*(?:19|20)?\d{2}\b|"
+    r"\b(?:19|20)\d{2}\b|"
+    r"\b(?:PO|SO|INV|WO|MO|AP|AR|RFQ|SKU|REF|NO\.?)(?:\s*#|\s*-|\s+)\d[\d-]*\b|"
+    r"\b(?:QUOTE|INVOICE|ORDER|BATCH|LOT|ITEM|TICKET|TASK|CASE|CLAIM|"
+    r"SHIPMENT|CONTAINER|TRACKING|NUMBER)(?:\s*#\s*\d[\d-]*|\s*-\s*\d[\d-]*|\s+\d{3,}[\d-]*)\b|"
+    r"#\d[\d-]*\b|"
+    r"(?:CA|US|C|U)?\$\s*\d[\d,]*(?:\.\d+)?|"
+    r"\b(?:CAD|USD|EUR|GBP|AUD|CHF)\s+\d[\d,]*(?:\.\d+)?|"
+    r"\d[\d,]*(?:\.\d+)?\s*(?:CAD|USD|EUR|GBP|AUD|CHF)\b|"
+    r"\b\d+\s*(?:days?|weeks?|months?|years?|hours?|hrs?|mins?|minutes?|secs?|seconds?)\b|"
+    r"\b\d+(?:\.\d+)?\s*(?:kg|g|mg|lb|lbs|oz|ml|l|litres?|liters?|cm|mm|ft)\b|"
+    r"\b\d+\s+of\s+\d[\d,]*(?:\s+(?:units?|pcs?|received|shipped|ordered|invoiced|delivered|filled|produced|kg|lbs?))\b"
+    r")",
+    re.I,
+)
+_EMPTY_RECEIPT_PHRASES = re.compile(
+    r"\b(?:no\s+(?:goods?\s+|recorded\s+|posted\s+)?receipts?|"
+    r"0\s+receipts?|"
+    r"not\s+(?:yet\s+)?received\s+on\s+(?:this|the)\s+PO)\b",
+    re.I,
+)
+
+
+def _strip_package_backed_empty_claims(prose: str, ev_list: Sequence[Mapping[str, Any]]) -> str:
+    """When ALL evidence reads are clean, non-truncated ``plx.purchase_order_package``
+    (plus optional clean ``plx.open`` / schema-describe reads, with zero ``plx.search`` or
+    data ``plx.sql`` reads) and EVERY PO package has non-empty ``purchase_orders`` with
+    explicitly empty ``receipts`` (and empty ``receipt_lines`` / ``pilot_purchase_orders``),
+    do not treat explicit PO-receipt absence phrases (``no receipt``, ``0 receipts``,
+    ``not yet received on this PO``) as unbacked risk claims in ``needs_sync_check``."""
+    po_pkgs = 0
+    for e in ev_list:
+        name = _name(e)
+        args = _args(e)
+        got = ask_refs._parsed(e.get("result"))
+        got_map = got if isinstance(got, Mapping) else {}
+        if _is_schema_describe(name, args, e, got_map):
+            continue
+        if e.get("is_error") or not isinstance(got, Mapping) or got.get("error"):
+            return prose
+        if (got.get("truncated") or got.get("partial") or got.get("more")
+                or got.get("next_cursor") is not None):
+            return prose
+        if name == "plx.purchase_order_package":
+            pos = got.get("purchase_orders")
+            receipts = got.get("receipts")
+            if not (isinstance(pos, list) and len(pos) > 0):
+                return prose
+            if not (isinstance(receipts, list) and len(receipts) == 0):
+                return prose
+            if got.get("receipt_lines"):
+                return prose
+            if got.get("pilot_purchase_orders"):
+                return prose
+            po_pkgs += 1
+        elif name == "plx.open":
+            continue
+        else:
+            # Any plx.search, plx.sql, or other tool read keeps all risk phrases intact.
+            return prose
+    if po_pkgs > 0:
+        return _EMPTY_RECEIPT_PHRASES.sub(" ", prose)
+    return prose
+
+
+_SUMMARY_ROW_RX = re.compile(
+    r"^(?:\*\*|__)?\s*(?:grand\s+total|sub[- ]?total|total|all\s+total|overall)\b(?:\s*\([^)]*\))?\s*:?\s*(?:\*\*|__)?$",
+    re.I,
+)
+_GROUPED_HEADLINE_RX = re.compile(
+    r"\b(?:grouped\s+by|broken\s+down\s+by|breakdown\s+by|"
+    r"by\s+(?:status|customer|supplier|vendor|currency|month|quarter|year|system|category|"
+    r"product|region|department|stage|week|owner|warehouse))\b",
+    re.I,
+)
+_COUNT_COL_RX = re.compile(
+    r"^(?:\*\*|__)?\s*(?:count|n|#|qty|rows|items|orders|pos|batches|invoices|records|"
+    r"#\s*of\s+\w+|num(?:ber)?\s+of\s+\w+)\s*(?:\*\*|__)?$",
+    re.I,
+)
+
+
+def _headline_table_mismatch(printed: str) -> Optional[tuple[str, list[int], list[int]]]:
+    """Shared structural parser for ``headline_vs_table`` and ``headline_vs_table_flag``.
+
+    Returns ``(head_line, said_counts, table_row_counts)`` when the opening non-heading prose
+    line states bare integer count(s) that disagree with every non-grouped Markdown table's
+    data-row count; otherwise ``None``. Ignores fenced code blocks, ``Total``/``Subtotal``
+    summary footer rows, and grouped summary tables."""
+    lines = str(printed or "").splitlines()
+    tables: list[int] = []
+    head: Optional[str] = None
+    in_fence = False
+    cur_header: Optional[list[str]] = None
+    cur_data_rows: list[list[str]] = []
+
+    def _flush_table() -> None:
+        nonlocal cur_header, cur_data_rows
+        if cur_header is None:
+            return
+        header_blank = all(not c.strip() for c in cur_header)
+        if not header_blank:
+            data = list(cur_data_rows)
+            # Exclude trailing Total / Subtotal / Grand Total summary footer rows.
+            while data and _SUMMARY_ROW_RX.match(data[-1][0].strip()):
+                data.pop()
+            if data:
+                # If a grouped table has an explicit count column whose sum is tracked,
+                # record both row count and count-column total so grouped summaries do not
+                # false-positive against an overall headline count.
+                tables.append(len(data))
+                count_cols = [
+                    idx for idx, col in enumerate(cur_header)
+                    if _COUNT_COL_RX.match(col.strip())
+                ]
+                for cidx in count_cols:
+                    vals: list[int] = []
+                    ok = True
+                    for rcells in data:
+                        if cidx >= len(rcells):
+                            ok = False
+                            break
+                        raw = rcells[cidx].strip().replace(",", "")
+                        if re.fullmatch(r"\d+", raw):
+                            vals.append(int(raw))
+                        else:
+                            ok = False
+                            break
+                    if ok and vals:
+                        tables.append(sum(vals))
+        cur_header = None
+        cur_data_rows = []
+
+    for line in lines + [""]:
+        stripped = line.lstrip()
+        if stripped.startswith("```"):
+            _flush_table()
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if _TABLE_LINE.match(line):
+            if re.fullmatch(r"\s*\|[\s:|-]*-[\s:|-]*\|\s*", line):
+                continue
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if cur_header is None:
+                cur_header = cells
+            else:
+                cur_data_rows.append(cells)
+            continue
+        _flush_table()
+        if head is None and line.strip() and not stripped.startswith("#"):
+            head = line
+    counts = sorted({n for n in tables if n > 0})
+    if head is None or not counts or _GROUPED_HEADLINE_RX.search(head):
+        return None
+    cleaned_head = _HEADLINE_NON_COUNT.sub(" ", head)
+    said = sorted({int(n) for n in _BARE_INT.findall(cleaned_head)})
+    if not said or (set(said) & set(counts)):
+        return None
+    return head, said, counts
 
 
 def headline_vs_table(printed: str) -> bool:
@@ -291,25 +467,27 @@ def headline_vs_table(printed: str) -> bool:
     whole number and a table of the answer holds a different number of rows, none of them
     that number (live 12-03: "1 open purchase orders are late" over a 4-row table went out
     unchecked, the smart mode's screen having no word of its risk list in it). Structure
-    only (the table's rows, the number's digits): the check's model decides whether the
-    sentence contradicts the table; this only makes it run in time."""
-    lines = str(printed or "").splitlines()
-    tables, rows, head = [], 0, None
-    for line in lines + [""]:
-        if _TABLE_LINE.match(line):
-            if not re.fullmatch(r"\s*\|[\s:|-]+\|\s*", line):
-                rows += 1
-            continue
-        if rows:
-            tables.append(rows - 1)          # the header row is no data row
-            rows = 0
-        if head is None and line.strip() and not line.lstrip().startswith("#"):
-            head = line
-    counts = {n for n in tables if n > 0}
-    if head is None or not counts:
-        return False
-    said = {int(n) for n in _BARE_INT.findall(head)}
-    return bool(said) and not (said & counts)
+    only (the table's rows, the number's digits, excluding dates/years/record IDs/money/
+    durations/units, fenced code blocks, summary footer rows, and grouped summaries): the
+    check's model decides whether the sentence contradicts the table; this only makes it run
+    in time."""
+    return _headline_table_mismatch(printed) is not None
+
+
+def headline_vs_table_flag(printed: str) -> Optional[dict[str, Any]]:
+    """Deterministic read-only Kind D flag when the opening headline states a count that
+    disagrees with every table's data-row count (e.g. '4 open POs' followed by a 3-row table).
+    Never mutates or splices prose/tables; recorded purely as check metadata."""
+    got = _headline_table_mismatch(printed)
+    if got is None:
+        return None
+    head, said, counts = got
+    return {
+        "kind": "D",
+        "sentence": head.strip()[:240],
+        "why": f"headline count ({', '.join(map(str, said))}) differs from table row count ({', '.join(map(str, counts))})",
+        "would_settle": "",
+    }
 
 
 def as_claims(flags: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -359,12 +537,12 @@ def cover_seconds(environ: Mapping[str, str] = os.environ) -> float:
 
 PROMPT = """You check one answer a company data assistant wrote against a list of the reads it made. You have NO tools. For each read you get its statement or search, how many rows came back, and facts the host computed about it (limit reached, grouped by, how many rows each value of a column has). You do NOT get the rows.
 Find only these four kinds of statement in the answer:
-A. NONE / ALL / ONLY: the answer says something does not exist, was not found, or that all, every, only, none or both of some set are one way. It is BACKED only if a read's statement covers that whole set (its WHERE is no narrower than the claim, it did not stop at its own LIMIT) and its row count or value counts show it. Otherwise it is unbacked.
+A. NONE / ALL / ONLY: the answer makes a hard exclusivity or universal claim (e.g. "these are the only X", "all N orders", "none exist") that is directly undermined because the read stopped at LIMIT, errored, or used a narrower keyword/category filter than the claim. Do NOT flag normal absence summaries ("No email gives a reason", "Nobody confirmed", "Neither replied", "Nothing received", "I found no confirmation", "No payment emails", "No transcript") when the relevant search or read ran cleanly, and do NOT flag "its only invoice" when the read returned 1 row.
 B. PARTY: the answer says rows (orders, invoices, items, messages) belong to a named customer or supplier. It is BACKED only if the read those rows came from filters on that party or shows the party per row. A read that selects by item, description or number alone, with no party filter and no party column, does not back it.
-C. COUNT WITH A HIDDEN FILTER: the answer states a count or total as if of a whole set, and the read it comes from has an extra condition the sentence does not mention (an exclusion like <> or NOT, a date bound, a status), or another read in the list over the same set without that condition holds a different number.
+C. COUNT WITH A HIDDEN FILTER: the answer states a count or total that directly contradicts another read over the same set, or hides a material exclusion that is NEVER disclosed anywhere in the answer. Do NOT flag bullet headers, summary labels, or totals for omitting a filter/caveat (such as Business Central/pilot, Sage of_record, quote exclusion, or date window) already mentioned elsewhere in the answer, and NEVER ask to inject parenthetical caveats like "(excluding ...)" onto every bullet.
 D. SELF-CONTRADICTION: a sentence (most often the opening or a summary) states a count, verdict or conclusion that the answer's own table or list says otherwise: count the table's rows or verdicts yourself and compare. Reads are not needed for D.
-Only flag genuine factual contradictions, unbacked absolute claims, wrong party attribution, or material missing exclusions. Do NOT flag wording/phrasing nitpicks, do NOT ask to repeat a measure definition or caveat already stated elsewhere in the answer, and do NOT flag a sentence if it already states the filter, subset, date range, mailbox/source coverage, search hedge ("I could find", "in what I searched"), or data-gap caveat (for example, "for the 23 orders with a required date", "111 of 112 open POs have no purchaser", or "in the captured mailboxes"), or if it accurately summarizes a complete, untruncated query result with no hidden exclusion. Treat exact_matches_complete (only meaning_continue or attachments_continue remaining) as a complete exact word match for that search.
-Ignore everything else (wording, style, other figures, message content). Reply with ONLY a JSON object: {"flags": [{"kind": "A|B|C|D", "sentence": "<the answer's sentence, exact>", "why": "<what the read does not show, in plain words, short; no read numbers and no tool names>", "would_settle": "<the one read that would settle it>"}]}. An empty list is a good result."""
+Only flag verifiable hard factual or numeric contradictions, wrong party attribution, self-contradictions, or unbacked exclusivity claims over truncated/keyword-filtered reads. Ignore wording, style, absence-of-search-caveat disclaimers ("didn't search attachments", "subject lines only", "in captured mailboxes"), single-item phrasing, and partial-scope nuances. Treat exact_matches_complete (only meaning_continue or attachments_continue remaining) as a complete exact word match for that search.
+Reply with ONLY a JSON object: {"flags": [{"kind": "A|B|C|D", "sentence": "<the answer's sentence, exact>", "why": "<what the read does not show, in plain words, short; no read numbers and no tool names>", "would_settle": "<the one read that would settle it>"}]}. An empty list is a good result."""
 
 
 _SCOPE_HEDGE_RX = re.compile(
@@ -399,7 +577,15 @@ _DATE_MENTION_RX = re.compile(
     r"past\s+\d+|this\s+(?:week|month|year)|date\s+(?:range|window|bound))\b",
     re.I,
 )
-_SQL_WHERE_RX = re.compile(r"\bwhere\b", re.I)
+_SQL_NARROWING_FILTER_RX = re.compile(
+    r"(?:\b(?:name|item_name|product_name|description|item_description|category|subject|title)\s+(?:i?like|~[*]?|=)|"
+    r"\blower\s*\(\s*(?:name|item_name|product_name|description|item_description|category|subject|title)\s*\)\s*(?:i?like|=)|"
+    r"\b(?:status|category|line_type|item_type|order_type|document_type|verdict)\s*(?:=|in\s*\()|"
+    r"\b(?:\w*_date|received_at|created_at|sent_at|start_at|modified_at)\s*(?:>=|<=|>|<|between\b)|"
+    r"<>|!=|\bnot\s+(?:in|like|ilike)\b|\bis\s+not\s+true\b|\bis\s+distinct\s+from\b|"
+    r"\bnot\s*\(\s*pilot\b)",
+    re.I,
+)
 _DETERMINISTIC_WHYS = (
     "The draft punted on captured files or attachments",
     "The reply returned only a drafting-desk placeholder",
@@ -427,21 +613,30 @@ def _has_incomplete_or_error_read(events: Sequence[Mapping[str, Any]]) -> bool:
             if prof.get("limit_hit") or got.get("truncated"):
                 return True
         elif name == "plx.search":
+            if got.get("timed_out_sources"):
+                return True
+            if any(
+                isinstance(g, Mapping) and str(g.get("reason") or "") in ("timeout", "query_timeout")
+                for g in (got.get("gaps") or ())
+            ):
+                return True
             comp = got.get("completeness") if isinstance(got.get("completeness"), Mapping) else {}
             reason = str(comp.get("reason") or "")
             widened_only = reason in ("meaning_continue", "attachments_continue")
-            if (comp.get("truncated") or comp.get("next_cursor")) and not widened_only:
+            if (comp.get("truncated") or comp.get("next_cursor") or comp.get("complete") is False) \
+                    and not widened_only:
                 return True
         elif name in _DIRECT_COMPLETE_TOOLS:
-            if got.get("truncated") or got.get("partial") or got.get("next_cursor"):
+            if (got.get("truncated") or got.get("partial") or got.get("next_cursor")
+                    or got.get("truncated_sections") or got.get("pilot_truncated")):
                 return True
     return False
 
 
 def _has_unmentioned_narrowing_filter(events: Sequence[Mapping[str, Any]], sentence: str) -> bool:
-    """True when the session's reads were narrowed by a ``WHERE`` clause, ``since``/``until``
-    date bound, ``participant``, or narrow ``sources`` subset that ``sentence`` does not
-    acknowledge (so a hedged Kind A claim must NOT be silently dropped)."""
+    """True when the session's reads used a genuinely narrowing keyword/category/status/date/
+    exclusion SQL predicate or an unmentioned ``plx.search`` date/participant/narrow-source
+    restriction."""
     low = sentence.lower()
     for e in _evidence(events):
         args = _args(e)
@@ -454,7 +649,7 @@ def _has_unmentioned_narrowing_filter(events: Sequence[Mapping[str, Any]], sente
             continue
         if name == "plx.sql":
             sql_text = str(args.get("sql") or "")
-            if _SQL_WHERE_RX.search(sql_text) or args.get("filter"):
+            if _SQL_NARROWING_FILTER_RX.search(sql_text) or args.get("filter"):
                 return True
         elif name == "plx.search":
             if (args.get("since") or args.get("until")) and not _DATE_MENTION_RX.search(sentence):
@@ -489,26 +684,95 @@ _ABSOLUTE_CLAIM_RX = re.compile(
     r"received|in\s+the\s+system))\b|\b100\s*%)",
     re.I,
 )
+_HARD_CONTRADICTION_WHY_RX = re.compile(
+    r"\b(?:contradict|disagree|conflict|another\s+read|other\s+read|"
+    r"different\s+(?:number|count|total|amount|figure)|"
+    r"actually\s+\d|instead\s+of\s+\d|wrong\s+(?:count|total|number|figure|party)|"
+    r"mismatch|limit\s+(?:hit|reached)|truncat|timeout|timed\s+out)\b",
+    re.I,
+)
+_SEARCH_DISCLAIMER_WHY_RX = re.compile(
+    r"\b(?:attachments?|subject\s+lines?|mailbox(?:es)?|captured|"
+    r"in\s+the\s+mail\s+searched)\b",
+    re.I,
+)
+_STANDARD_SCOPE_PAIRS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
+    (
+        re.compile(r"\b(?:business\s+central|bc[\s-]only|pilot)\b", re.I),
+        re.compile(r"\b(?:business\s+central|bc[\s-]only|pilot)\b", re.I),
+    ),
+    (
+        re.compile(r"\b(?:of_record|of\s+record|sage\s+order\s+header)\b", re.I),
+        re.compile(r"\b(?:of\s+record|of_record|sage\s+order)\b", re.I),
+    ),
+    (
+        re.compile(r"\b(?:order_type|quotes?)\b", re.I),
+        re.compile(r"\b(?:quotes?|of\s+record)\b", re.I),
+    ),
+)
+_NATURAL_ABSENCE_SENT_RX = re.compile(
+    r"\b(?:no\s+(?:payment|supplier|customer|matching|other|further)?\s*"
+    r"(?:emails?|mail|messages?|threads?|replies?|reply|confirmation|confirmations|"
+    r"transcripts?|notes?|reason|evidence|record|invoice|invoices)|"
+    r"nobody\s+(?:has\s+)?confirmed|neither\s+(?:has\s+)?replied|"
+    r"nothing\s+(?:has\s+been\s+)?received|found\s+no\b|did\s+not\s+find\b|"
+    r"didn'?t\s+find\b|none\s+of\s+(?:them|the\s+\d+)\s+(?:has|have|mentions?|resolves?)|"
+    r"the\s+rest\s+is\s+routine|its\s+only\s+(?:invoice|order|po|line|message))\b",
+    re.I,
+)
+_HARD_EXCLUSIVITY_SENT_RX = re.compile(
+    r"\b(?:(?:is|are)\s+the\s+only\b|only\s+\d+\s+\w+(?:\s+\w+)?\s+exist|"
+    r"none\s+exist|no\s+other\s+\w+\s+exist)\b",
+    re.I,
+)
+_UNCHECKED_SET_WHY_RX = re.compile(
+    r"(?:\b(?:not\s+checked|never\s+checked|never\s+searched|did\s+not\s+check|"
+    r"didn'?t\s+check|timeout|timed\s+out|(?:was|were)\s+not\s+read|where\s+\w+\s*=|ilike|"
+    r"limit\s+(?:hit|reached)|truncat|"
+    r"contradict|disagree|conflict|wrong\s+(?:count|total|number|figure|party)|"
+    r"different\s+(?:number|count|total)|another\s+(?:customer|supplier|order|item|product|invoice|po))\b)",
+    re.I,
+)
+
+
+def _is_disclosed_standard_scope_caveat(why: str, answer_text: str) -> bool:
+    """True when a non-contradictory Kind C flag merely asks to repeat a pure search-scope
+    disclaimer (attachments/subject lines/captured mailboxes) or a standard ERP scope filter
+    (Business Central/pilot, of_record, quotes) that is ALREADY disclosed in ``answer_text``."""
+    if _SEARCH_DISCLAIMER_WHY_RX.search(why):
+        return True
+    if not answer_text:
+        return False
+    for why_rx, ans_rx in _STANDARD_SCOPE_PAIRS:
+        if why_rx.search(why) and ans_rx.search(answer_text):
+            return True
+    return False
 
 
 def actionable_flags(
     flags: Sequence[Mapping[str, Any]],
     events: Sequence[Mapping[str, Any]] = (),
     untraced: Sequence[str] = (),
+    *,
+    answer_text: str = "",
 ) -> list[dict[str, Any]]:
-    """Filter ``ask_cover`` flags down to genuine actionable factual defects before
-    triggering a blocking ``cover_repair`` / ``sentence_patch`` turn.
+    """Filter ``ask_cover`` flags down to verifiable hard factual/numeric defects before
+    triggering a blocking ``cover_repair`` turn.
 
     Always keeps:
     - deterministic defect flags (unopened-file punts, handoff stubs, currency formatting),
     - kind ``D`` (self-contradictions between headline/prose and table/list),
     - kind ``B`` (wrong party attribution),
-    - ALL flags when ``untraced`` is non-empty or reads had limit_hit/truncation/next_offset/errors,
-    - genuine kind ``A`` / ``C`` factual mismatches (unhedged absolute claims or material
-      omitted filters/exclusions on totals).
+    - ALL flags when ``untraced`` is non-empty or reads had limit_hit/truncation/timeout/
+      incomplete-search/truncated-package/next_offset/errors.
 
-    Drops style/caveat/disclaimer nitpicks and kind ``A`` flags on sentences that carry no
-    absolute claim or are already hedged over complete, unnarrowed reads.
+    Over complete, zero-error, zero-untraced reads, drops:
+    - style/wording/caveat/disclaimer nitpicks,
+    - kind ``C`` boilerplate scope-caveat spam ONLY when no hard numeric contradiction exists
+      and the specific excluded dimension (pilot/BC, of_record, quotes) is already disclosed
+      in ``answer_text`` (or is purely a search-scope disclaimer); never drops undisclosed
+      ``WHERE status/category`` or date-bound filters,
+    - kind ``A`` natural absence summaries over complete, unnarrowed reads.
     """
     if not flags:
         return []
@@ -526,13 +790,29 @@ def actionable_flags(
         if kind in ("B", "D") or any(why.startswith(p) for p in _DETERMINISTIC_WHYS):
             out.append(dict(raw))
             continue
-        # Any incomplete/truncated/errored read or untraced figure keeps EVERY flag intact.
+        # Any incomplete/truncated/timed-out/errored read or untraced figure keeps EVERY flag.
         if incomplete_or_untraced:
             out.append(dict(raw))
             continue
         # Pure style/wording/caveat nitpicks ONLY when why cites no hard factual/filter defect.
         if (_NITPICK_WHY_RX.search(why) or _CAVEAT_ONLY_WHY_RX.search(why)) \
                 and not _FACTUAL_WHY_RX.search(why):
+            continue
+        # Kind C scope-caveat spam: drop ONLY when there is no hard numeric contradiction and
+        # the specific standard scope exclusion is already disclosed in answer_text (or pure
+        # search disclaimer) — never drop undisclosed status/category/date-bound exclusions.
+        if (kind == "C"
+                and not _HARD_CONTRADICTION_WHY_RX.search(why)
+                and _is_disclosed_standard_scope_caveat(why, answer_text)):
+            continue
+        # Kind A natural absence / single-item wording over complete, unnarrowed reads: drop
+        # unless it is a hard exclusivity claim, reads had an unmentioned narrowing filter, or
+        # why names a genuine unchecked set / timeout / SQL filter defect.
+        if (kind == "A"
+                and _NATURAL_ABSENCE_SENT_RX.search(sentence)
+                and not _HARD_EXCLUSIVITY_SENT_RX.search(sentence)
+                and not _UNCHECKED_SET_WHY_RX.search(why)
+                and not _has_unmentioned_narrowing_filter(events, sentence)):
             continue
         # Kind A without any absolute/absence wording is a non-actionable caveat nitpick
         # ONLY when why cites no hard factual/filter defect and reads had no unmentioned filter.
@@ -763,268 +1043,7 @@ def check(asker: Any, question: str, answer: str, events: Sequence[Mapping[str, 
     return Cover("not_checked", [], time.monotonic() - started, why)
 
 
-def sentences(printed: str, cover: Cover) -> list[Mapping[str, Any]]:
-    """The listed sentences the answer really holds, each flag with the sentence as the
-    answer has it (the check read the answer as the person reads it, references printed). A
-    quoted sentence not found is skipped and logged: nothing is flagged on a guess."""
-    out = []
-    for f in cover.flags:
-        at = ask_patch.find(printed, f["sentence"])
-        if at is None:
-            LOG.info(json.dumps({"ask_cover_unplaced": f["kind"]}))
-            continue
-        out.append({**f, "sentence": printed[at[0]:at[1]].strip()})
-    return out
-
-
-def patches(written: str, printed: str, cover: Cover,
-            events: Sequence[Mapping[str, Any]] = ()
-            ) -> tuple[list[ask_patch.Patch], list[dict[str, Any]]]:
-    """Map ``cover`` flags (quoted from ``printed``) onto exact ``(start, end)`` spans in
-    ``written`` (raw session text with ``{{refs}}`` and chart fences intact).
-    Returns ``(matched_patches, unplaced_flags)``."""
-    flags = sentences(printed, cover)
-    if not flags:
-        return [], []
-    spans = ask_patch.spans(written)
-    rendered_spans: Optional[list[tuple[int, int, str]]] = None
-    reasons: dict[tuple[int, int], list[str]] = {}
-    asks: dict[tuple[int, int], list[str]] = {}
-    kinds_by_span: dict[tuple[int, int], list[str]] = {}
-    unplaced: list[dict[str, Any]] = []
-    for f in flags:
-        quoted = " ".join(str(f["sentence"] or "").split())
-        at = ask_patch.find(written, quoted)
-        if at is None and events:
-            if rendered_spans is None:
-                rendered_spans = [
-                    (a, b, " ".join(ask_refs.print_refs(written[a:b], events)[0].split()))
-                    for a, b in spans
-                ]
-            for a, b, s in rendered_spans:
-                if quoted == s:
-                    at = (a, b)
-                    break
-            if at is None:
-                for a, b, s in rendered_spans:
-                    if quoted in s:
-                        at = (a, b)
-                        break
-            if at is None:
-                for i, (a, b, s) in enumerate(rendered_spans):
-                    if len(s) > 12 and s in quoted:
-                        end_b = b
-                        j = i
-                        while j + 1 < len(rendered_spans):
-                            na, nb, ns = rendered_spans[j + 1]
-                            gap = written[end_b:na]
-                            if "\n\n" in gap or "\r\n\r\n" in gap:
-                                break
-                            if ns and ns in quoted:
-                                end_b = nb
-                                j += 1
-                            else:
-                                break
-                        at = (a, end_b)
-                        break
-        if at is None:
-            unplaced.append(dict(f))
-            continue
-        reasons.setdefault(at, []).append(f["why"] or "goes beyond what the reads cover")
-        if f.get("kind"):
-            kinds_by_span.setdefault(at, []).append(str(f["kind"]))
-        if f["would_settle"]:
-            asks.setdefault(at, []).append(f["would_settle"])
-    out = [
-        ask_patch.Patch(
-            a, b, written[a:b],
-            "; ".join(dict.fromkeys(reasons[(a, b)])),
-            "; ".join(dict.fromkeys(asks.get((a, b), ()))),
-            tuple(dict.fromkeys(kinds_by_span.get((a, b), ()))),
-        )
-        for (a, b) in sorted(reasons)
-    ]
-    return out, unplaced
-
-
-def patch_message(patched: Sequence[ask_patch.Patch]) -> str:
-    """Targeted sentence-patch turn for ``ask_cover`` flags (PLAN-A2: patch only the
-    flagged sentence(s), never rewrite the whole answer or regenerate chart blocks)."""
-    return ask_patch.message(
-        patched,
-        "A check of your answer against what you read lists these sentences: each says "
-        "something wider than the reading behind it covers, or something your own table or "
-        "list in the answer contradicts.",
-        "For each numbered sentence, narrow it to state only what your existing reads cover "
-        "and make it agree with your own table or list, or run at most one quick read if "
-        "needed to settle it. Give every figure as a "
-        "reference to the result it comes from ({{...}}), formatting money totals to 2 "
-        "decimal places (keep 3-4 decimals only for unit prices/rates) and naming currency "
-        "(CAD/USD) on every dollar figure when currencies are mixed. Write only the replacement "
-        "sentence itself (preserve any leading bullet/indent, keep markdown bold balanced, "
-        "never repeat a sentence that already appears before or after it, and obey any "
-        "user-requested bullet/length cap without adding sub-bullets): never frame it as a "
-        "revision or update, never mention checking, verifying, an earlier draft, or say "
-        "'still holds' / 'unchanged', and never mention checks, reads, tools, or handles. "
-        "Do not drop requested line-item details or recommendations, and never leave a "
-        "section heading empty. Do not rewrite the rest of your answer or any charts.",
-    )
-
-
-STANDS = "stands"
-
-# Opening phrases that signal a cover-rewritten reply leaked revision/update meta-commentary
-# or draft-referencing follow-up fragments instead of writing a standalone answer for the reader.
-_META_OPENINGS: tuple[str, ...] = (
-    "i've rewritten",
-    "i have rewritten",
-    "i've updated",
-    "i have updated",
-    "i've revised",
-    "i have revised",
-    "i've rechecked",
-    "i have rechecked",
-    "i've re-checked",
-    "i have re-checked",
-    "i've now checked",
-    "i have now checked",
-    "i've checked",
-    "i have checked",
-    "i checked",
-    "i just checked",
-    "i've also checked",
-    "i have also checked",
-    "i've verified",
-    "i have verified",
-    "i verified",
-    "i've confirmed",
-    "i have confirmed",
-    "i rechecked",
-    "i re-checked",
-    "short update:",
-    "brief update:",
-    "quick update:",
-    "update:",
-    "correction:",
-    "quick correction:",
-    "one correction:",
-    "follow-up correction:",
-    "second pass",
-    "on a second pass",
-    "after reading the rest",
-    "after checking",
-    "after verifying",
-    "after rechecking",
-    "after re-checking",
-    "having checked",
-    "having verified",
-    "having re-read",
-    "having reread",
-    "updated answer",
-    "revised answer",
-    "corrected answer",
-    "here is the updated",
-    "here is the revised",
-    "here is the corrected",
-    "here's the updated",
-    "here's the revised",
-    "here's the corrected",
-    "what changed:",
-    "nothing changed",
-    "no change to",
-    "only one thing changed",
-    "my earlier",
-    "my previous",
-    "in my earlier",
-    "in my previous",
-    "from my earlier",
-    "from my previous",
-    "the earlier answer",
-    "the previous answer",
-    "the earlier draft",
-    "the previous draft",
-    "the original answer",
-    "the first answer",
-    "as noted previously",
-    "as noted earlier",
-    "as noted above",
-    "as i noted",
-    "as i said before",
-    "as i said earlier",
-    "as stated earlier",
-    "as stated previously",
-    "as mentioned earlier",
-    "as mentioned previously",
-    "everything else in my earlier",
-    "everything else in the earlier",
-    "everything else in my previous",
-    "everything else still holds",
-    "everything else remains unchanged",
-    "everything else is unchanged",
-    "the rest of my earlier",
-    "the rest of the earlier",
-    "the rest of my previous",
-    "the rest of the answer",
-    "still holds as written",
-    "still holds for the rest",
-    "still holds —",
-    "still holds.",
-    "this still holds as written",
-    "that still holds as written",
-    "it still holds as written",
-    "unchanged from before",
-    "unchanged from my",
-    "unchanged from the earlier",
-    "unchanged from the previous",
-    "the step that records a question's parts",
-    "nothing was left unread",
-    "there was only one part to this question",
-    "there is only one part to this question",
-    "i couldn't use the tool for listing the parts",
-    "i could not use the tool for listing the parts",
-    "the tool for listing the parts",
-    "so i split the question myself",
-    "i split the question myself",
-)
-
-_EMAIL_DRAFT_HEAD = re.compile(
-    r"(?i)^(?:\*\*subject:\*\*|subject:|to:|from:|(?:hi|dear|hello)\s+[A-Z][\w.-]*(?:\s+[A-Z][\w.-]*)?[,:])"
-)
-
-_META_PHRASES = re.compile(
-    r"(?:"
-    r"\bmatch(?:es|ed|ing)?\s+what\s+i\s+(?:said|wrote|reported|listed|stated)\b|"
-    r"\b(?:my\s+(?:earlier|previous|prior|initial|original|first)\s+"
-    r"(?:answer|reply|response|draft|prep|summary|table|list|breakdown|note|pass|version)|"
-    r"the\s+(?:earlier|previous|prior|initial|original|first)\s+"
-    r"(?:answer|draft\s+answer|reply|response))\b|"
-    r"\bas\s+i\s+(?:said|wrote|noted|mentioned|stated)\s+(?:before|earlier|previously)\b|"
-    r"\bas\s+(?:noted|stated|mentioned)\s+(?:previously|earlier)\b|"
-    r"\b(?:everything\s+else|the\s+rest(?:\s+of\s+(?:my|the)\s+(?:earlier|previous|prior)?\s*"
-    r"(?:answer|reply|prep|summary|table|list|response)?)?)\s+"
-    r"(?:still\s+holds?|remains?\s+unchanged|is\s+unchanged|stands?)\b|"
-    r"\b(?:still\s+holds?\s+(?:as\s+written|for\s+the\s+rest|from\s+(?:before|earlier))|"
-    r"unchanged\s+from\s+(?:before|earlier|my\s+(?:earlier|previous)))\b|"
-    r"\bi(?:'ve|\s+have)?\s+(?:now\s+)?(?:re-?checked|checked|verified|confirmed)\s+"
-    r"(?:the\s+(?:rest|remaining|full|other|all)|again|back|those|them|it)\b|"
-    r"\b(?:the\s+)?(?:ranking|list|totals?|numbers?|counts?|answer|summary|conclusion)\s+"
-    r"(?:is|are|remains?)\s+unchanged\b"
-    r"(?:\s+from\s+(?:before|earlier|my\s+(?:earlier|previous))"
-    r"|(?![ \t]+(?:from|since|after|before|when|whether|across|over|between|for|in|"
-    r"vs\.?|versus|compared\s+to)\b))|"
-    r"\bthings?\s+changed:|changes?\s+made:|"
-    r"\bnothing\s+was\s+left\s+unread|"
-    r"\brecords\s+a\s+question's\s+parts\s+isn't\s+available|"
-    r"\bthere\s+(?:was|is)\s+only\s+one\s+part\s+to\s+this\s+question\b|"
-    r"\bboth\s+readings?\s+i\s+took\s+(?:had\s+)?already\s+covered\b|"
-    r"\bso\s+there\s+was\s+nothing\s+new\s+to\s+read\b|"
-    r"\bi\s+(?:couldn't|could\s+not|was\s+unable\s+to)\s+use\s+the\s+tool\s+for\s+listing\s+(?:the\s+)?parts\b|"
-    r"\bso\s+i\s+split\s+the\s+question\s+(?:myself\s+)?into\b"
-    r")",
-    re.I,
-)
-
-# Deterministic detector for leaked internal plx.legs / parts-splitting / reading-mechanics
+# Deterministic detector for leaked internal planning / parts-splitting / reading-mechanics
 # self-talk sentences (never matches business records or operational facts).
 _PLANNING_SELF_TALK_RX = re.compile(
     r"(?:"
@@ -1044,7 +1063,7 @@ _PLANNING_SELF_TALK_RX = re.compile(
 
 
 def strip_planning_preamble(text: str) -> tuple[str, int]:
-    """Deterministically strip leaked internal ``plx.legs`` / parts-splitting / reading-
+    """Deterministically strip leaked internal planning / parts-splitting / reading-
     mechanics self-talk sentences or paragraphs from ``text`` without touching business facts,
     tables, or fenced code blocks. Never returns empty text if ``text`` had non-empty content."""
     raw = str(text or "")
@@ -1072,7 +1091,7 @@ def strip_planning_preamble(text: str) -> tuple[str, int]:
                 if not line.strip() or line.lstrip().startswith("|") or not _PLANNING_SELF_TALK_RX.search(line):
                     kept_lines.append(line)
                     continue
-                sents = ask_patch.spans(line)
+                sents = ask_refs.sentence_spans(line)
                 if not sents:
                     removed += 1
                     continue
@@ -1095,95 +1114,3 @@ def strip_planning_preamble(text: str) -> tuple[str, int]:
     if not final:
         return raw, 0
     return final, removed
-
-_PRIOR_REF_RX = re.compile(
-    r"\b(?:listed\s+above|shown\s+above|noted\s+above|stated\s+above|covered\s+above|"
-    r"confirmed\s+above|as\s+noted\s+earlier|as\s+stated\s+earlier|as\s+mentioned\s+earlier|"
-    r"as\s+noted\s+previously|as\s+stated\s+previously|as\s+before|"
-    r"already\s+listed|already\s+shown|already\s+covered|"
-    r"everything\s+else|the\s+rest\s+of\s+(?:my|the)\s+(?:earlier|previous|answer|prep|table|list)|"
-    r"still\s+holds?\s+(?:as\s+written|for\s+the\s+rest)|"
-    r"unchanged\s+from\s+(?:before|earlier|my\s+(?:earlier|previous))|"
-    r"stands?\s+as\s+written)\b",
-    re.I,
-)
-_BULLET_LINE_RX = re.compile(r"(?m)^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\S")
-_HEADING_LINE_RX = re.compile(
-    r"(?m)^[ \t]*(?:#{1,6}[ \t]+\S|\*\*[^*\n]{1,120}?:?\*\*:?[ \t]*$)"
-)
-
-STANDALONE_RETRY = (
-    "Your previous reply opened with revision/update commentary or returned only a short "
-    "follow-up fragment instead of a complete standalone answer. Write the complete, "
-    "self-contained answer again for the person as if answering their question for the "
-    "first time — include every section, table, and bullet in full, never mention "
-    "checking, verifying, an earlier draft, or say 'still holds' / 'unchanged', and "
-    "never mention checks, reads, search passes, cursors, or filtering steps."
-)
-
-
-def meta_framing(text: str) -> bool:
-    """True when ``text`` opens with or leads with meta-revision, verification narration,
-    or draft-referencing follow-up framing (e.g. 'I've now checked... match what I said
-    before', 'The ranking is unchanged', 'Everything else in my earlier prep still holds').
-    Skips email/message draft bodies opening with ``Subject:`` or a greeting header."""
-    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
-    if not lines:
-        return False
-    if any(_EMAIL_DRAFT_HEAD.match(ln) for ln in lines[:3]):
-        return False
-    norm = lines[0].lstrip("#*_>`- ").casefold()
-    if any(norm.startswith(prefix) for prefix in _META_OPENINGS):
-        return True
-    head = " ".join(lines[:6])
-    return bool(_META_PHRASES.search(head))
-
-
-def is_truncated_fragment(original: str, candidate: str) -> bool:
-    """True when a whole-answer rewrite collapsed a substantial structured answer (holding
-    tables, multiple headings, or bullet lists) into a severely truncated fragment
-    (< 35% of original length) that references prior content (meta-framing or explicit
-    prior-reference phrase). Never flags a clean standalone zero-row correction."""
-    orig = str(original or "").strip()
-    cand = str(candidate or "").strip()
-    if len(orig) < 250 or not cand:
-        return False
-    if len(cand) >= 0.35 * len(orig):
-        return False
-    orig_has_table = bool(_TABLE_LINE.search(orig))
-    orig_headings = len(_HEADING_LINE_RX.findall(orig))
-    orig_bullets = len(_BULLET_LINE_RX.findall(orig))
-    orig_structured = orig_has_table or orig_headings >= 2 or orig_bullets >= 3
-    if not orig_structured:
-        return False
-    return bool(meta_framing(cand) or _PRIOR_REF_RX.search(cand))
-
-
-def message(flags: Sequence[Mapping[str, Any]]) -> str:
-    """The turn that sends the flags back. The session writes the whole answer again (the
-    host never writes into it): every flagged sentence corrected from the read that settles
-    it, every other sentence as it was. ``stands`` alone: every flag proved wrong, the
-    answer stays as it is."""
-    lines = ["A check of your answer against what you read lists these sentences: each says "
-             "something wider than the reading behind it covers."]
-    for n, f in enumerate(flags, 1):
-        lines.append(f'{n}. "{f["sentence"]}"\n   Why: {f["why"]}'
-                     + (f'\n   Settle it with: {f["would_settle"]}' if f["would_settle"] else ""))
-    lines.append("For each one run the read that settles it. Then write the complete answer "
-                 "again for the person as a standalone reply, as if answering their question "
-                 "for the first time: each of these sentences corrected, or kept where the "
-                 "read shows it holds, every other sentence as it was. Write the complete, "
-                 "self-contained answer as if answering the user for the first time — never "
-                 "mention checking, verifying, an earlier draft, or say 'still holds' / "
-                 "'unchanged' (the person never saw the earlier draft, so every section, "
-                 "table, and bullet must appear in full). Give every figure as a "
-                 "reference to the result it comes from, formatting money totals to 2 decimal "
-                 "places (keep 3-4 decimals only for unit prices/rates) and naming currency "
-                 "(CAD/USD) on every dollar figure when currencies are mixed. Write only the "
-                 "answer: never frame it as a revision, update, or diff (no \"I've rewritten\", "
-                 "\"I've now checked\", \"Updated answer\", \"Short update\", \"The ranking is "
-                 "unchanged\", or \"Three things changed\"), no mention of this check, "
-                 "of reads, search passes, cursors, filtering steps, reading mechanics, parts, "
-                 "tools, handles or references, and nothing about what you did to produce it. "
-                 f"If every sentence holds as written, reply with the single word {STANDS}.")
-    return "\n".join(lines)

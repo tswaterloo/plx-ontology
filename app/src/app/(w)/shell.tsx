@@ -2,7 +2,7 @@
 
 // The shell: a crystal-clear refractive Liquid Glass sidebar (@zakisheriff/liquid-glass Snell's-law
 // squircle bevel + baked specular rim), calm work canvas, and unified Cmd+K search.
-import { BookMarked, ChevronsLeft, ChevronsRight, Eye, FileText, HelpCircle, History, LogOut, Mail, MessageSquareText, MessageSquareWarning, PanelLeft, Pin, Search, Server, TriangleAlert, Workflow, X } from "@/lib/icons";
+import { BookMarked, ChevronDown, ChevronRight, ChevronsLeft, ChevronsRight, Eye, FileText, HelpCircle, History, LogOut, Mail, MessageSquareText, MessageSquareWarning, PanelLeft, Pin, Search, Server, TriangleAlert, Workflow, X } from "@/lib/icons";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
@@ -18,7 +18,7 @@ import { useSaved } from "@/lib/saved";
 import { unpinFromSidebar, useSidebarPins, type SidebarPinKind } from "@/lib/sidebar-pins";
 import { onViewingAs, viewingAs, type ViewingAs } from "@/lib/view-as";
 import { afterPageReads, cancelPrefetchRecords, getAssistJobs, getAutopilotDrafts, getHomeNeeds, getOpsAlarms, getSidebar, markShellHydrated, peekFresh, peekSessionFresh, prefetchRecord, prefetchRouteData, shouldSkipPrefetch, suggest, type AssistJobs, type DraftList, type OpsAlarms } from "@/lib/api";
-import { ApiError } from "@/lib/errors";
+import { ApiError, plainError } from "@/lib/errors";
 import { afterReady, resetReady, watchReady } from "@/lib/ready";
 import type { HomeNeeds, SidebarResponse } from "@/lib/types";
 import { useLoad } from "../(main)/live";
@@ -32,17 +32,15 @@ import { isDecision, useMe } from "../_core/data";
 const SearchSheet = dynamic(() => import("./shell-sheets").then((m) => m.SearchSheet));
 const RecordSheet = dynamic(() => import("./shell-sheets").then((m) => m.RecordSheet));
 
-export type Tell = { text: string; undo?: () => void; action?: { label: string; href: string } };
+export type Tell = { text: string; undo?: () => void | Promise<void>; action?: { label: string; href: string } };
 type Ctx = { tell: (t: Tell) => void; openRecord: (h: string, page?: string | null) => void; search: () => void };
 const C = createContext<Ctx>({ tell: () => {}, openRecord: () => {}, search: () => {} });
 export const useW = () => useContext(C);
 
 type Place = { href: string; label: string; icon: React.ComponentType<{ className?: string; weight?: "duotone" | "fill" | "regular"; strokeWidth?: number }>; tone: string; count?: "home" | "assist"; match?: (path: string, q: URLSearchParams) => boolean };
-/** One flat list (owner 12-02: a section header over a single item, "People" over Team and
- *  "Admin" over Admin, only added a word to read). Owner 12-02: no Records list in the sidebar (it
- *  duplicates the Portal and Mission Control); records and files are found with search (Cmd+K) and
- *  open as single-record pages. Team and Admin show to the readers they serve. */
-const GROUPS: { label: string | null; items: Place[] }[] = [
+/** One flat list of the 6 core destinations: Home, Ask, Assist, Insights, Team, Admin.
+ *  Workspaces (/quotes, /quality, /artifacts, /meetings) stay cleanly reachable via Cmd+K, Home cards, and Ask Tools. */
+const GROUPS: { label: string | null; collapsible?: boolean; items: Place[] }[] = [
   { label: null, items: [
     { href: "/", label: "Home", tone: "home", icon: House, count: "home", match: (p) => p === "/" },
     { href: "/ask", label: "Ask", tone: "ask", icon: ChatCircleText },
@@ -67,8 +65,8 @@ function useVisibleGroups() {
   const canTeam = !va && !!(authMe && (hasTeamGrant(authMe) || isOpsReader(authMe) || authMe.owner));
   const canOps = !va && isOpsReader(authMe);
   const canFeedbackAdmin = !va && !!authMe?.feedback_admin;
-  const VIEW_AS_UNSUPPORTED_NAV = useMemo(() => new Set(["/ask", "/artifacts"]), []);
-  const visibleGroups = useMemo<{ label: string | null; items: Place[] }[]>(() => GROUPS.map((g) => ({
+  const VIEW_AS_UNSUPPORTED_NAV = useMemo(() => new Set(["/ask", "/artifacts", "/quality", "/quotes"]), []);
+  const visibleGroups = useMemo<{ label: string | null; collapsible?: boolean; items: Place[] }[]>(() => GROUPS.map((g) => ({
     ...g,
     items: g.items.flatMap((p): Place[] => {
       if (va && VIEW_AS_UNSUPPORTED_NAV.has(p.href)) return [];
@@ -589,6 +587,15 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
   const currentHref = q.toString() ? `${path}?${q.toString()}` : path;
   const on = (p: Place) => (p.match ? p.match(path, q) : path === p.href || path.startsWith(p.href + "/"));
   const effectiveRail = rail && !mobileOpen;
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const toggleGroup = useCallback((key: string) => {
+    setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
+  const collapsedKey = Object.entries(collapsedGroups)
+    .filter(([, v]) => v)
+    .map(([k]) => k)
+    .sort()
+    .join(",");
   const [railTip, setRailTip] = useState<{ label: string; y: number } | null>(null);
   useEffect(() => {
     if (!effectiveRail) setRailTip(null);
@@ -648,12 +655,32 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
           variant="sidebar"
           stiffness={520}
           damping={38}
-          activeKey={`${currentHref}|${effectiveRail ? "1" : "0"}|${visibleGroups.length}|${shownPins.length}`}
+          activeKey={`${currentHref}|${effectiveRail ? "1" : "0"}|${visibleGroups.map((g) => g.items.length).join(",")}|${shownPins.length}|${collapsedKey}`}
         />
-        {visibleGroups.map((g) => (
-          <div key={g.label ?? "main"} data-group={(g.label ?? "main").toLowerCase()}>
-            {g.label && !effectiveRail && <p className="px-2.5 pb-1 text-[13px] font-semibold text-[var(--w-ink-3)]">{g.label}</p>}
+        {visibleGroups.map((g) => {
+          const groupKey = (g.label ?? "main").toLowerCase();
+          const hasActive = g.items.some((p) => on(p));
+          const isCollapsed = Boolean(g.collapsible && !effectiveRail && collapsedGroups[groupKey] && !hasActive);
+          return (
+          <div key={g.label ?? "main"} data-group={groupKey}>
+            {g.label && !effectiveRail && (
+              g.collapsible ? (
+                <button
+                  type="button"
+                  onClick={() => toggleGroup(groupKey)}
+                  aria-expanded={!isCollapsed}
+                  data-testid={`nav-group-toggle-${groupKey}`}
+                  className="flex w-full cursor-pointer items-center justify-between px-2.5 pb-1 text-[13px] font-semibold text-[var(--w-ink-3)] transition-colors hover:text-[var(--w-ink-2)]"
+                >
+                  <span>{g.label}</span>
+                  {isCollapsed ? <ChevronRight className="size-3.5" aria-hidden /> : <ChevronDown className="size-3.5" aria-hidden />}
+                </button>
+              ) : (
+                <p className="px-2.5 pb-1 text-[13px] font-semibold text-[var(--w-ink-3)]">{g.label}</p>
+              )
+            )}
             {g.label && effectiveRail && <div aria-hidden className="mx-3 mb-2 h-px bg-[var(--w-line)]" />}
+            {!isCollapsed && (
             <ul className="space-y-0.5">
               {g.items.map((p) => {
                 const active = on(p);
@@ -693,8 +720,10 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
                 );
               })}
             </ul>
+            )}
           </div>
-        ))}
+          );
+        })}
         {shownPins.length > 0 && (
           <div data-group="pinned" data-testid="nav-pinned">
             {!effectiveRail ? <p className="px-2.5 pb-1 text-[13px] font-semibold text-[var(--w-ink-3)]">Pinned</p> : <div aria-hidden className="mx-3 mb-2 h-px bg-[var(--w-line)]" />}
@@ -1225,7 +1254,23 @@ export function WShell({ children, fontClass }: { children: React.ReactNode; fon
                   {toast.action.label}
                 </Link>
               )}
-              {toast.undo && <button type="button" onClick={() => { toast.undo?.(); setToast(null); }} className="shrink-0 font-semibold text-[var(--w-accent-tint)]">Undo</button>}
+              {toast.undo && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const fn = toast.undo;
+                    setToast(null);
+                    if (fn) {
+                      void Promise.resolve()
+                        .then(() => fn())
+                        .catch((e) => tell({ text: plainError(e) }));
+                    }
+                  }}
+                  className="shrink-0 font-semibold text-[var(--w-accent-tint)]"
+                >
+                  Undo
+                </button>
+              )}
             </div>
           )}
         </div>

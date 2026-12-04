@@ -210,21 +210,26 @@ export function checked(text: string): ReactNode {
 type NestedItem = { inlines: Inline[]; level: number };
 type NestedBlock =
   | { kind: "p"; inlines: Inline[] }
+  | { kind: "h"; level: 1 | 2 | 3; inlines: Inline[] }
+  | { kind: "hr" }
   | { kind: "ul"; items: NestedItem[] }
+  | { kind: "ol"; items: NestedItem[] }
   | { kind: "quote"; lines: Inline[][] }
   | { kind: "code"; lang: string; code: string; closed: boolean };
 
-const BULLET_LINE_RE = /^(\s*)(?:[-*•]|\d{1,2}[.)])\s+(.*)$/;
-const HEADING_LINE_RE = /^\s{0,3}#{1,6}\s+(.*)$/;
+const UNORDERED_BULLET_RE = /^(\s*)[-*•]\s+(.*)$/;
+const ORDERED_BULLET_RE = /^(\s*)\d{1,2}[.)]\s+(.*)$/;
+const HEADING_LINE_RE = /^\s{0,3}(#{1,6})\s+(.*)$/;
+const HR_LINE_RE = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
 const BLOCKQUOTE_LINE_RE = /^\s*>\s?(.*)$/;
 const FENCE_OPEN_RE = /^\s*(`{3,})\s*([A-Za-z0-9_+-]*)\s*$/;
 
-/** Parse markdown while preserving nested bullet indentation levels (0, 1, 2), blockquotes, and fenced code/diagram blocks. */
+/** Parse markdown while preserving headings, dividers, nested bullet/numbered lists, blockquotes, and fenced code/diagram blocks. */
 export function parseNestedMarkdown(text: string | null | undefined): NestedBlock[] {
   if (!text) return [];
   const blocks: NestedBlock[] = [];
   let para: string[] = [];
-  let list: NestedItem[] | null = null;
+  let list: { kind: "ul" | "ol"; items: NestedItem[] } | null = null;
   let quote: Inline[][] | null = null;
   let fenceLen = 0;
   let fenceLang = "";
@@ -234,7 +239,7 @@ export function parseNestedMarkdown(text: string | null | undefined): NestedBloc
     para = [];
   };
   const flushList = () => {
-    if (list && list.length) blocks.push({ kind: "ul", items: list });
+    if (list && list.items.length) blocks.push({ kind: list.kind, items: list.items });
     list = null;
   };
   const flushQuote = () => {
@@ -270,6 +275,13 @@ export function parseNestedMarkdown(text: string | null | undefined): NestedBloc
       flushQuote();
       continue;
     }
+    if (HR_LINE_RE.test(line)) {
+      flushPara();
+      flushList();
+      flushQuote();
+      blocks.push({ kind: "hr" });
+      continue;
+    }
     const qm = BLOCKQUOTE_LINE_RE.exec(line);
     if (qm) {
       flushPara();
@@ -278,13 +290,17 @@ export function parseNestedMarkdown(text: string | null | undefined): NestedBloc
       if (body) (quote ??= []).push(inlines(body));
       continue;
     }
-    const bm = BULLET_LINE_RE.exec(line);
-    if (bm) {
+    const um = UNORDERED_BULLET_RE.exec(line);
+    const om = um ? null : ORDERED_BULLET_RE.exec(line);
+    if (um || om) {
       flushPara();
       flushQuote();
-      const spaces = bm[1].replace(/\t/g, "  ").length;
+      const match = (um ?? om)!;
+      const nextKind: "ul" | "ol" = um ? "ul" : "ol";
+      if (list && list.kind !== nextKind) flushList();
+      const spaces = match[1].replace(/\t/g, "  ").length;
       const level = spaces >= 4 ? 2 : spaces >= 2 ? 1 : 0;
-      (list ??= []).push({ inlines: inlines(bm[2].trim()), level });
+      (list ??= { kind: nextKind, items: [] }).items.push({ inlines: inlines(match[2].trim()), level });
       continue;
     }
     const hm = HEADING_LINE_RE.exec(line);
@@ -292,7 +308,12 @@ export function parseNestedMarkdown(text: string | null | undefined): NestedBloc
       flushPara();
       flushList();
       flushQuote();
-      blocks.push({ kind: "p", inlines: [{ text: hm[1].replace(/\*\*/g, "").trim(), bold: true }] });
+      const hashes = hm[1].length;
+      const level: 1 | 2 | 3 = hashes <= 1 ? 1 : hashes === 2 ? 2 : 3;
+      const headingText = hm[2].replace(/\*\*/g, "").trim();
+      if (headingText) {
+        blocks.push({ kind: "h", level, inlines: [{ text: headingText }] });
+      }
       continue;
     }
     if (quote) {
@@ -300,7 +321,7 @@ export function parseNestedMarkdown(text: string | null | undefined): NestedBloc
       continue;
     }
     if (list) {
-      const last = list[list.length - 1];
+      const last = list.items[list.items.length - 1];
       last.inlines = inlines(last.inlines.map((i) => (i.bold ? `**${i.text}**` : i.text)).join("") + " " + line.trim());
       continue;
     }
@@ -313,17 +334,19 @@ export function parseNestedMarkdown(text: string | null | undefined): NestedBloc
   flushList();
   flushQuote();
   return blocks.filter((b) =>
-    b.kind === "p"
-      ? b.inlines.some((i) => i.text.trim())
-      : b.kind === "quote"
-        ? b.lines.length > 0
-        : b.kind === "code"
-          ? b.code.length > 0 || !b.closed
-          : b.items.length > 0,
+    b.kind === "hr"
+      ? true
+      : b.kind === "p" || b.kind === "h"
+        ? b.inlines.some((i) => i.text.trim())
+        : b.kind === "quote"
+          ? b.lines.length > 0
+          : b.kind === "code"
+            ? b.code.length > 0 || !b.closed
+            : b.items.length > 0,
   );
 }
 
-/** Parsed markdown as React elements: paragraphs, blockquotes, and bullet lists (preserving nested indentation), bold and inline code kept, no HTML. */
+/** Parsed markdown as React elements: headings, paragraphs, dividers, blockquotes, and bullet/numbered lists, bold and inline code kept, no HTML. */
 export function RichText({
   blocks,
   rawText,
@@ -342,18 +365,36 @@ export function RichText({
     return (
       <div className={className}>
         {nested.map((b, i) =>
-          b.kind === "p" ? (
-            <p key={i} className={i > 0 ? "mt-3" : undefined}>
+          b.kind === "h" ? (
+            b.level <= 2 ? (
+              <h2
+                key={i}
+                className="mt-6 mb-2.5 text-[17px] leading-[1.35] font-semibold tracking-[-0.015em] text-fg first:mt-0"
+              >
+                <Inlines xs={b.inlines} map={map} linkRecords={linkRecords} />
+              </h2>
+            ) : (
+              <h3
+                key={i}
+                className="mt-5 mb-2 text-[15px] leading-[1.4] font-semibold text-fg first:mt-0"
+              >
+                <Inlines xs={b.inlines} map={map} linkRecords={linkRecords} />
+              </h3>
+            )
+          ) : b.kind === "hr" ? (
+            <hr key={i} className="my-5 border-border/60" />
+          ) : b.kind === "p" ? (
+            <p key={i} className={i > 0 ? "mt-3.5" : undefined}>
               <Inlines xs={b.inlines} map={map} linkRecords={linkRecords} />
             </p>
           ) : b.kind === "code" ? (
-            <div key={i} className={i > 0 ? "mt-3" : undefined}>
+            <div key={i} className={i > 0 ? "mt-3.5" : undefined}>
               <FencedBlock lang={b.lang} code={b.code} closed={b.closed} />
             </div>
           ) : b.kind === "quote" ? (
             <blockquote
               key={i}
-              className={`${i > 0 ? "mt-3 " : ""}space-y-1 border-l-2 border-border-strong pl-3 text-muted`}
+              className={`${i > 0 ? "mt-3.5 " : ""}space-y-1.5 border-l-2 border-border-strong pl-3.5 text-muted`}
             >
               {b.lines.map((ln, li) => (
                 <p key={li}>
@@ -361,8 +402,19 @@ export function RichText({
                 </p>
               ))}
             </blockquote>
+          ) : b.kind === "ol" ? (
+            <ol key={i} className={`${i > 0 ? "mt-3 " : ""}list-decimal space-y-1.5 pl-5`}>
+              {b.items.map((it, j) => (
+                <li
+                  key={j}
+                  className={it.level === 2 ? "ml-8" : it.level === 1 ? "ml-5" : undefined}
+                >
+                  <Inlines xs={it.inlines} map={map} linkRecords={linkRecords} />
+                </li>
+              ))}
+            </ol>
           ) : (
-            <ul key={i} className={`${i > 0 ? "mt-3 " : ""}list-disc space-y-1 pl-5`}>
+            <ul key={i} className={`${i > 0 ? "mt-3 " : ""}list-disc space-y-1.5 pl-5`}>
               {b.items.map((it, j) => (
                 <li
                   key={j}
@@ -388,7 +440,7 @@ export function RichText({
       {(blocks ?? []).map((b, i) => {
         if (b.kind === "code") {
           return (
-            <div key={i} className={i > 0 ? "mt-3" : undefined}>
+            <div key={i} className={i > 0 ? "mt-3.5" : undefined}>
               <FencedBlock lang={b.lang} code={b.code} closed={b.closed} />
             </div>
           );
@@ -400,7 +452,7 @@ export function RichText({
             return (
               <blockquote
                 key={i}
-                className={`${i > 0 ? "mt-3 " : ""}border-l-2 border-border-strong pl-3 text-muted`}
+                className={`${i > 0 ? "mt-3.5 " : ""}border-l-2 border-border-strong pl-3.5 text-muted`}
               >
                 <p>
                   <Inlines xs={stripped} map={map} linkRecords={linkRecords} />
@@ -409,13 +461,13 @@ export function RichText({
             );
           }
           return (
-            <p key={i} className={i > 0 ? "mt-3" : undefined}>
+            <p key={i} className={i > 0 ? "mt-3.5" : undefined}>
               <Inlines xs={b.inlines} map={map} linkRecords={linkRecords} />
             </p>
           );
         }
         return (
-          <ul key={i} className={`${i > 0 ? "mt-3 " : ""}list-disc space-y-1 pl-5`}>
+          <ul key={i} className={`${i > 0 ? "mt-3 " : ""}list-disc space-y-1.5 pl-5`}>
             {b.items.map((it, j) => (
               <li key={j}>
                 <Inlines xs={it} map={map} linkRecords={linkRecords} />

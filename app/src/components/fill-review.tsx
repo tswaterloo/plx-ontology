@@ -8,6 +8,7 @@
 // the message with the file attached and sends it themselves.
 
 import { useState } from "react";
+import { safeHref } from "@/lib/format";
 import type { ActionResult, FillField, InstructFill } from "@/lib/types";
 import { CardActions } from "./card-actions";
 import { SaveAsTemplate } from "./templates";
@@ -44,8 +45,9 @@ function ReplyActions({ reply }: { reply: NonNullable<InstructFill["reply"]> }) 
 function Source({ f }: { f: FillField }) {
   if (!SHOWS_SOURCE.has(f.status) || !f.citation) return <span className="text-muted">{LEFT[f.status] ?? f.reason}</span>;
   const where = `${f.status === "suggested" ? "Suggested, check: " : ""}${f.citation.record} · ${f.citation.field}`;
-  return f.citation.open_url ? (
-    <a className="text-accent hover:underline" href={f.citation.open_url}>
+  const citeHref = safeHref(f.citation.open_url);
+  return citeHref ? (
+    <a className="text-accent hover:underline" href={citeHref}>
       {where}
     </a>
   ) : (
@@ -55,13 +57,19 @@ function Source({ f }: { f: FillField }) {
 
 export function FillReview({ fill }: { fill: InstructFill }) {
   const filled = fill.counts.filled ?? 0;
+  const recordHref = safeHref(fill.record.open_url);
+  const downloadHref = safeHref(fill.download_url);
   return (
     <section className="space-y-2 border-l-2 border-accent pl-3" data-testid="fill-review">
       <p className="text-[13px] leading-5">
         <span className="font-medium">{fill.original}</span> for{" "}
-        <a className="text-accent hover:underline" href={fill.record.open_url ?? undefined}>
-          {fill.record.label}
-        </a>
+        {recordHref ? (
+          <a className="text-accent hover:underline" href={recordHref}>
+            {fill.record.label}
+          </a>
+        ) : (
+          <span>{fill.record.label}</span>
+        )}
         <span className="text-muted">
           {" "}
           · {filled} of {fill.fields.length} filled
@@ -110,9 +118,9 @@ export function FillReview({ fill }: { fill: InstructFill }) {
             }}
           />
         </ul>
-      ) : fill.download_url ? (
+      ) : downloadHref ? (
         <p className="text-[13px] leading-5">
-          <a className="font-medium text-accent hover:underline" href={fill.download_url} download={fill.name}>
+          <a className="font-medium text-accent hover:underline" href={downloadHref} download={fill.name}>
             {fill.name}
           </a>{" "}
           <span className="text-muted">to download. Open the form from its SharePoint folder to save the copy beside it.</span>

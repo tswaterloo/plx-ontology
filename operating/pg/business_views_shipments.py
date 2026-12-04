@@ -13,9 +13,10 @@ from collections import defaultdict
 from typing import Iterator
 
 from operating.pg.business_views import (
-    CARRIED_FROM_COVER, CHAIN_COL, ORDER_LINK, ORDER_RECORD_SYSTEM, PILOT_DOC, Reader, Row, Thing,
-    _rep_handle, _text, add_chain, customer_chains, customer_link, customer_things, fill,
-    handle_col, money, pick, pilot_binding, to_date, to_decimal, view)
+    CARRIED_FROM_COVER, CHAIN_COL, ORDER_LINK, ORDER_RECORD_SYSTEM, PARTY_MERGE, PILOT_DOC,
+    Reader, Row, Thing, _fill_order_customer_code, _rep_handle, _text, add_chain,
+    code_from_party, customer_chains, customer_link, customer_things, fill, handle_col,
+    money, pick, pilot_binding, to_date, to_decimal, view)
 
 SHIPMENT_PROPS = (
     "shipment_number", "sage_shipment_number", "bc_number",
@@ -52,16 +53,18 @@ SHIPMENT_CUSTOMER_LINK = "Shipment.shipped_to"
         "ship_date > required_date; NULL when either date is missing"),
        ("days_late", "integer", "ship_date - required_date in days (0 or less: on time; "
         "positive: late); NULL when either date is missing"),
-       ("customer", "text", "customer name (from Shipment.shipped_to, else the linked "
-        "sales order's customer)"),
-       CHAIN_COL,
-       ("pilot", "boolean", PILOT_DOC),
-       ("order_handle", "text", "handle of the linked sales order (join sales_orders on "
-        "handle), when linked"),
-       handle_col("customer", f"the shipment's {SHIPMENT_CUSTOMER_LINK} link")],
+        ("customer", "text", "customer name (from Shipment.shipped_to, else the linked "
+         "sales order's customer)"),
+        ("customer_code", "text", "customer's ERP code (from the linked sales order or "
+         "billed/shipped customer's Sage/ERP account code)"),
+        CHAIN_COL,
+        ("pilot", "boolean", PILOT_DOC),
+        ("order_handle", "text", "handle of the linked sales order (join sales_orders on "
+         "handle), when linked"),
+        handle_col("customer", f"the shipment's {SHIPMENT_CUSTOMER_LINK} link")],
       reads=("Shipment", "SalesOrder", "Customer"),
       memos=("customers", "chains"),
-      covers=False)   # keep Shipment in generic records too so source measures keep working
+      covers=False, version=2)   # keep Shipment in generic records too so source measures keep working
 def _shipments(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from operating import order_cover
     from operating import po_status
@@ -76,7 +79,10 @@ def _shipments(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     shipped_to = rd.linked(SHIPMENT_CUSTOMER_LINK, ships, customers)
 
     # Load SalesOrder headers for linked orders (far lighter than full _sales_orders_model)
-    so_props = tuple(dict.fromkeys(("order_number", "customer_po", "order_date", so.DATE_PROP, *so.OWN_DAYS)))
+    so_props = tuple(dict.fromkeys((
+        "order_number", "customer_po", "order_date", "erp_code", "fm_erp_code",
+        so.DATE_PROP, *so.OWN_DAYS,
+    )))
     so_recs = rd.records(so.TYPE, so_props)
     so_things = rd.clusters(so.TYPE, so_recs)
     so_by_id = {r.object_id: t for t in so_things for r in t.members}
@@ -218,6 +224,7 @@ def _shipments(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         cust = customer_link(row, thing, shipped_to, cthings, ORDER_RECORD_SYSTEM)
         if cust is None and order_thing is not None:
             cust = customer_link(row, order_thing, so_ordered_by, cthings, ORDER_RECORD_SYSTEM)
+        _fill_order_customer_code(row, order_thing, cust)
         add_chain(row, cust, chains)
         yield row
 

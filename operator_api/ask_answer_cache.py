@@ -37,7 +37,33 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from operating.time_window import BUSINESS_TZ
-from . import ask_legs, ask_refs
+from . import ask_refs
+
+_OPEN_SCHEME_SOURCE = {
+    "graph-mail": "graph_mail",
+    "teams-channel": "teams",
+    "teams-chat": "teams",
+    "sharepoint": "sharepoint",
+    "sharepoint-list": "sharepoint",
+    "original": "original",
+}
+
+
+def _opened_sources(value: Any) -> set[str]:
+    """Search sources touched by an open/read_document call's citations or handles."""
+    out: set[str] = set()
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            if k in ("citation", "handle", "source_citation") and isinstance(v, str) and "://" in v:
+                got = _OPEN_SCHEME_SOURCE.get(v.split("://", 1)[0])
+                if got:
+                    out.add(got)
+            else:
+                out |= _opened_sources(v)
+    elif isinstance(value, list):
+        for v in value:
+            out |= _opened_sources(v)
+    return out
 from .ask_refs import _parsed
 from .door_value import door_value
 
@@ -55,6 +81,10 @@ STORE_SOURCE = "store:data_as_of"
 MATTERS_SOURCE = "assist:matters"
 OPEN_WORK_STATE_SOURCE = "assist:notes_and_optin"
 READINGS_SOURCE = "assist:readings"
+FINDINGS_SOURCE = "assist:findings"
+PO_EVENTS_SOURCE = "assist:po_events"
+DAILY_CHANGES_SOURCE = "biz:daily_changes_mark"
+AR_SNAPSHOTS_SOURCE = "biz:ar_daily_snapshots"
 PROJECTS_STATE_SOURCE = "projects:overlay"
 WORK_LOG_SOURCE = "work_log:reader"
 WORK_LOG_NON_ASK_SOURCE = "work_log:reader_actions"
@@ -66,7 +96,27 @@ COMMS_VIEWS = frozenset({
     "meetings",
     "meeting_transcripts",
     "sharepoint_files",
+    "comms_findings",
+    "po_events",
+    "teams_message_files",
 })
+# Derived, generic-companion, and snapshot views that have no standalone watermark row in
+# ``biz.view_state`` / ``biz.state``: map each to its exact backing watermark sources
+# (including dedicated watermarks for assist.findings_feed, assist.po_events,
+# biz.daily_changes_mark, and biz.ar_daily_snapshots) so answers querying them are
+# properly cached and invalidated.
+DERIVED_VIEW_SOURCES: dict[str, tuple[str, ...]] = {
+    "record_links": (f"{VIEW_PREFIX}records",),
+    "comms_findings": (f"{VIEW_PREFIX}emails", f"{VIEW_PREFIX}teams_messages", FINDINGS_SOURCE),
+    "po_events": (f"{VIEW_PREFIX}emails", PO_EVENTS_SOURCE),
+    "teams_message_files": (
+        f"{VIEW_PREFIX}teams_file_links",
+        f"{VIEW_PREFIX}teams_messages",
+        f"{VIEW_PREFIX}sharepoint_files",
+    ),
+    "ar_daily_snapshots": (f"{VIEW_PREFIX}customer_balances", AR_SNAPSHOTS_SOURCE),
+    "daily_changes": (DAILY_CHANGES_SOURCE,),
+}
 COMMS_TOOLS = frozenset({
     "plx.search",
     "plx.open",
@@ -561,15 +611,28 @@ def _has_file_citation(value: Any) -> bool:
     return False
 
 
+def _add_view_source(sources: set[str], view: str) -> None:
+    """Record ``view`` in ``sources``, expanding derived/generic/snapshot views that have
+    no standalone row in ``biz.view_state`` / ``biz.state`` into their exact backing
+    watermark sources."""
+    clean = str(view or "").strip().lower()
+    if not clean:
+        return
+    mapped = DERIVED_VIEW_SOURCES.get(clean)
+    if mapped is not None:
+        sources.update(mapped)
+    else:
+        sources.add(f"{VIEW_PREFIX}{clean}")
+
+
 def _sql_views_from_statement(statement: str) -> list[str]:
-    from . import simple_ask
     try:
         from operating import ontology_tools_sql as sql_mod
-        known = set(sql_mod._dictionary())
+        known = set(sql_mod._dictionary()) | set(DERIVED_VIEW_SOURCES)
+        return sql_mod._referenced_views(statement, known)
     except Exception as exc:  # noqa: BLE001 - fallback to whole-store watermark
         LOG.warning("ask_answer_cache: sql dictionary unreadable: %s", type(exc).__name__)
         return []
-    return sorted({n.lower() for n in simple_ask._READS.findall(statement) if n.lower() in known})
 
 
 def extract_sources(ran: Any) -> tuple[Optional[frozenset[str]], str]:
@@ -635,17 +698,17 @@ def extract_sources(ran: Any) -> tuple[Optional[frozenset[str]], str]:
             if isinstance(views, list) and views:
                 for view in views:
                     if isinstance(view, str) and view.strip():
-                        sources.add(f"{VIEW_PREFIX}{view.strip().lower()}")
+                        _add_view_source(sources, view)
             elif "page" in args:
                 # Paging an earlier sql:// result already recorded in the initial call.
                 continue
             elif isinstance(args.get("describe"), str) and args["describe"].strip():
-                sources.add(f"{VIEW_PREFIX}{args['describe'].strip().lower()}")
+                _add_view_source(sources, args["describe"])
             elif isinstance(args.get("sql"), str):
                 inferred = _sql_views_from_statement(args["sql"])
                 if inferred:
                     for view in inferred:
-                        sources.add(f"{VIEW_PREFIX}{view}")
+                        _add_view_source(sources, view)
                 else:
                     sources.add(STORE_SOURCE)
             else:
@@ -657,7 +720,7 @@ def extract_sources(ran: Any) -> tuple[Optional[frozenset[str]], str]:
             if isinstance(views, list) and views:
                 for view in views:
                     if isinstance(view, str) and view.strip():
-                        sources.add(f"{VIEW_PREFIX}{view.strip().lower()}")
+                        _add_view_source(sources, view)
             else:
                 sources.add(STORE_SOURCE)
         elif name == "plx.search":
@@ -675,7 +738,7 @@ def extract_sources(ran: Any) -> tuple[Optional[frozenset[str]], str]:
             if _has_file_citation(args) or _has_file_citation(result):
                 return None, "attached_file_open"
             sources.add(STORE_SOURCE)
-            opened = ask_legs._opened_sources(result) | ask_legs._opened_sources(args)
+            opened = _opened_sources(result) | _opened_sources(args)
             for src in opened:
                 for view in SEARCH_SOURCE_VIEWS.get(src, ()):
                     sources.add(f"{VIEW_PREFIX}{view}")
@@ -726,7 +789,7 @@ def extract_sources(ran: Any) -> tuple[Optional[frozenset[str]], str]:
             if isinstance(views, list):
                 for view in views:
                     if isinstance(view, str) and view.strip():
-                        sources.add(f"{VIEW_PREFIX}{view.strip().lower()}")
+                        _add_view_source(sources, view)
 
     if not sources and saw_web_link:
         sources.add(STORE_SOURCE)
@@ -740,7 +803,7 @@ def needs_comms_scope(sources: Iterable[str], ran: Any = None) -> bool:
     ``plx.search``/``plx.open``/``plx.read_document`` and therefore requires a live comms
     access digest."""
     for src in sources:
-        if src == STORE_SOURCE:
+        if src in (STORE_SOURCE, FINDINGS_SOURCE, PO_EVENTS_SOURCE, DAILY_CHANGES_SOURCE):
             return True
         if src.startswith(VIEW_PREFIX) and src[len(VIEW_PREFIX):] in COMMS_VIEWS:
             return True
@@ -761,10 +824,24 @@ def _iso_or_none(value: Any) -> Optional[str]:
     return value.isoformat() if hasattr(value, "isoformat") else str(value)
 
 
+def _can_read_rel(pg: Any, rel: str) -> bool:
+    """True when relation ``rel`` exists and the current DB role holds SELECT privilege."""
+    row = pg.execute("SELECT to_regclass(%s)", (rel,)).fetchone()
+    if not row or row[0] is None:
+        return False
+    try:
+        priv = pg.execute("SELECT has_table_privilege(%s, 'SELECT')", (rel,)).fetchone()
+        if priv is not None and priv[0] is False:
+            return False
+    except Exception:  # noqa: BLE001 - test stubs without has_table_privilege
+        pass
+    return True
+
+
 def _read_readings_pg_watermark(pg: Any) -> Optional[dict[str, Any]]:
     """Read ``assist:readings`` watermark from ``assist.card_readings`` (preferred API
-    view), falling back to ``assist.readings`` or ``assist.reading_runs`` when absent.
-    Returns None if missing or unreadable (fail closed)."""
+    view), falling back to ``assist.readings``, ``assist.reading_runs``, or
+    ``assist.findings_feed`` when absent. Returns None if missing or unreadable (fail closed)."""
     for key, rel, query in (
         ("card_readings", "assist.card_readings",
          "SELECT max(read_at), count(*) FROM assist.card_readings"),
@@ -772,8 +849,10 @@ def _read_readings_pg_watermark(pg: Any) -> Optional[dict[str, Any]]:
          "SELECT max(read_at), count(*) FROM assist.readings WHERE status = 'ok'"),
         ("reading_runs", "assist.reading_runs",
          "SELECT max(run_at), count(*) FROM assist.reading_runs"),
+        ("findings_feed", "assist.findings_feed",
+         "SELECT max(said_at), count(*) FROM assist.findings_feed"),
     ):
-        if pg.execute("SELECT to_regclass(%s)", (rel,)).fetchone()[0] is not None:
+        if _can_read_rel(pg, rel):
             try:
                 row = pg.execute(query).fetchone()
                 if row is not None:
@@ -784,10 +863,80 @@ def _read_readings_pg_watermark(pg: Any) -> Optional[dict[str, Any]]:
     return None
 
 
+def _read_findings_pg_watermark(pg: Any) -> Optional[dict[str, Any]]:
+    """Dedicated watermark for ``comms_findings`` from ``assist.findings_feed`` (falls back
+    to ``_read_readings_pg_watermark`` only when ``assist.findings_feed`` is absent)."""
+    if _can_read_rel(pg, "assist.findings_feed"):
+        try:
+            row = pg.execute(
+                "SELECT max(said_at), count(*) FROM assist.findings_feed"
+            ).fetchone()
+            if row is not None:
+                return {"findings_feed": [_iso_or_none(row[0]), int(row[1] or 0)]}
+        except Exception as exc:  # noqa: BLE001 - fail closed on error
+            LOG.warning("ask_answer_cache: assist.findings_feed unreadable: %s", type(exc).__name__)
+            return None
+    return _read_readings_pg_watermark(pg)
+
+
+def _read_po_events_pg_watermark(pg: Any) -> Optional[dict[str, Any]]:
+    """Dedicated watermark for ``po_events`` from ``assist.po_events`` (falls back to
+    ``_read_readings_pg_watermark`` only when ``assist.po_events`` is absent or unprivileged)."""
+    if _can_read_rel(pg, "assist.po_events"):
+        try:
+            row = pg.execute(
+                "SELECT max(read_at), count(*) FROM assist.po_events"
+            ).fetchone()
+            if row is not None:
+                return {"po_events": [_iso_or_none(row[0]), int(row[1] or 0)]}
+        except Exception as exc:  # noqa: BLE001 - fail closed on error
+            LOG.warning("ask_answer_cache: assist.po_events unreadable: %s", type(exc).__name__)
+            return None
+    return _read_readings_pg_watermark(pg)
+
+
+def _read_daily_changes_pg_watermark(pg: Any, schema: str) -> Optional[dict[str, Any]]:
+    """Dedicated 1-row watermark for ``daily_changes`` from ``<schema>.daily_changes_mark``."""
+    rel = f"{schema}.daily_changes_mark"
+    if _can_read_rel(pg, rel):
+        try:
+            row = pg.execute(
+                f"SELECT ver, updated_at FROM {rel} WHERE id = 1"
+            ).fetchone()
+            if row is not None:
+                return {"daily_changes_mark": [row[0], _iso_or_none(row[1])]}
+            return {"daily_changes_mark": [0, None]}
+        except Exception as exc:  # noqa: BLE001 - fail closed on error
+            LOG.warning("ask_answer_cache: %s unreadable: %s", rel, type(exc).__name__)
+            return None
+    return None
+
+
+def _read_ar_snapshots_pg_watermark(pg: Any, schema: str) -> Optional[dict[str, Any]]:
+    """Dedicated watermark for ``ar_daily_snapshots`` from ``<schema>.ar_daily_snapshots``."""
+    rel = f"{schema}.ar_daily_snapshots"
+    if _can_read_rel(pg, rel):
+        try:
+            row = pg.execute(
+                f"SELECT max(snapshot_date), count(*) FROM {rel}"
+            ).fetchone()
+            if row is not None:
+                return {"ar_daily_snapshots": [_iso_or_none(row[0]), int(row[1] or 0)]}
+        except Exception as exc:  # noqa: BLE001 - fail closed on error
+            LOG.warning("ask_answer_cache: %s unreadable: %s", rel, type(exc).__name__)
+            return None
+    return None
+
+
 def _read_pg_watermarks(pg: Any, views: Sequence[str], *, need_matters: bool,
-                        need_store: bool, need_readings: bool = False
+                        need_store: bool, need_readings: bool = False,
+                        need_findings: bool = False, need_po_events: bool = False,
+                        need_daily_changes: bool = False, need_ar_snapshots: bool = False,
                         ) -> Optional[dict[str, str]]:
-    """Read exact watermarks for requested views/sources in one Postgres connection."""
+    """Read exact watermarks for requested views/sources in one Postgres connection.
+    Derived/generic/snapshot views listed in ``DERIVED_VIEW_SOURCES`` resolve to their
+    exact backing watermark sources (including ``assist.findings_feed``, ``assist.po_events``,
+    ``biz.daily_changes_mark``, and ``biz.ar_daily_snapshots``)."""
     from operating.pg import business_views as bv
     schema = bv.SCHEMA
     out: dict[str, str] = {}
@@ -797,14 +946,42 @@ def _read_pg_watermarks(pg: Any, views: Sequence[str], *, need_matters: bool,
     has_state = pg.execute("SELECT to_regclass(%s)", (f"{schema}.state",)).fetchone()[0] \
         is not None
 
-    if views:
+    backing_views: set[str] = set()
+    eff_need_readings = need_readings
+    eff_need_findings = need_findings
+    eff_need_po_events = need_po_events
+    eff_need_daily_changes = need_daily_changes
+    eff_need_ar_snapshots = need_ar_snapshots
+    eff_need_store = need_store
+    for view in views:
+        for src in DERIVED_VIEW_SOURCES.get(view, ()):
+            if src.startswith(VIEW_PREFIX):
+                backing_views.add(src[len(VIEW_PREFIX):])
+            elif src == READINGS_SOURCE:
+                eff_need_readings = True
+            elif src == FINDINGS_SOURCE:
+                eff_need_findings = True
+            elif src == PO_EVENTS_SOURCE:
+                eff_need_po_events = True
+            elif src == DAILY_CHANGES_SOURCE:
+                eff_need_daily_changes = True
+            elif src == AR_SNAPSHOTS_SOURCE:
+                eff_need_ar_snapshots = True
+            elif src == STORE_SOURCE:
+                eff_need_store = True
+    if eff_need_ar_snapshots:
+        backing_views.add("customer_balances")
+
+    all_views = sorted(set(views) | backing_views)
+    view_marks: dict[str, str] = {}
+    if all_views:
         vs_rows: dict[str, tuple[Any, ...]] = {}
         st_rows: dict[str, tuple[Any, ...]] = {}
         if has_vs:
             for r in pg.execute(
                 f"SELECT view, watermark, newest_source_at, last_ok_at, version "
                 f"FROM {schema}.view_state WHERE view = ANY(%s)",
-                (list(views),),
+                (all_views,),
             ).fetchall():
                 vs_rows[str(r[0])] = (
                     r[1], _iso_or_none(r[2]), _iso_or_none(r[3]), r[4],
@@ -812,17 +989,16 @@ def _read_pg_watermarks(pg: Any, views: Sequence[str], *, need_matters: bool,
         if has_state:
             for r in pg.execute(
                 f"SELECT view, built_at, digest FROM {schema}.state WHERE view = ANY(%s)",
-                (list(views),),
+                (all_views,),
             ).fetchall():
                 st_rows[str(r[0])] = (_iso_or_none(r[1]), r[2])
-        for view in views:
+        for view in all_views:
             vs = vs_rows.get(view)
             st = st_rows.get(view)
             has_vs_mark = vs is not None and any(x is not None for x in vs)
             has_st_mark = st is not None and st[0] is not None
-            if not has_vs_mark and not has_st_mark:
-                return None
-            out[f"{VIEW_PREFIX}{view}"] = _canonical_mark({"vs": vs, "st": st})
+            if has_vs_mark or has_st_mark:
+                view_marks[view] = _canonical_mark({"vs": vs, "st": st})
 
     if need_matters:
         if pg.execute("SELECT to_regclass('assist.matters_heartbeat')").fetchone()[0] is None:
@@ -832,13 +1008,48 @@ def _read_pg_watermarks(pg: Any, views: Sequence[str], *, need_matters: bool,
             return None
         out[MATTERS_SOURCE] = _canonical_mark(_iso_or_none(row[0]))
 
-    if need_readings:
+    readings_canon: Optional[str] = None
+    if eff_need_readings:
         readings_mark = _read_readings_pg_watermark(pg)
-        if readings_mark is None:
-            return None
-        out[READINGS_SOURCE] = _canonical_mark(readings_mark)
+        if readings_mark is not None:
+            readings_canon = _canonical_mark(readings_mark)
+        if need_readings:
+            if readings_canon is None:
+                return None
+            out[READINGS_SOURCE] = readings_canon
 
-    if need_store:
+    findings_canon: Optional[str] = None
+    if eff_need_findings:
+        findings_mark = _read_findings_pg_watermark(pg)
+        if findings_mark is not None:
+            findings_canon = _canonical_mark(findings_mark)
+        if need_findings:
+            if findings_canon is None:
+                return None
+            out[FINDINGS_SOURCE] = findings_canon
+
+    po_events_canon: Optional[str] = None
+    if eff_need_po_events:
+        po_events_mark = _read_po_events_pg_watermark(pg)
+        if po_events_mark is not None:
+            po_events_canon = _canonical_mark(po_events_mark)
+        if need_po_events:
+            if po_events_canon is None:
+                return None
+            out[PO_EVENTS_SOURCE] = po_events_canon
+
+    daily_changes_canon: Optional[str] = None
+    if eff_need_daily_changes:
+        dc_mark = _read_daily_changes_pg_watermark(pg, schema)
+        if dc_mark is not None:
+            daily_changes_canon = _canonical_mark(dc_mark)
+        else:
+            # Restricted role (e.g. plx_api) without SELECT on biz.daily_changes_mark:
+            # fall back to store watermark so daily_changes still invalidates on refresh.
+            eff_need_store = True
+
+    store_canon: Optional[str] = None
+    if eff_need_store:
         parts: dict[str, Any] = {}
         if has_vs:
             r = pg.execute(
@@ -864,9 +1075,62 @@ def _read_pg_watermarks(pg: Any, views: Sequence[str], *, need_matters: bool,
             ).fetchall()
             if rows:
                 parts["load"] = [[str(n), str(v)] for n, v in rows]
-        if not parts:
+        if parts:
+            store_canon = _canonical_mark(parts)
+        if need_store:
+            if store_canon is None:
+                return None
+            out[STORE_SOURCE] = store_canon
+
+    if eff_need_daily_changes:
+        if daily_changes_canon is None:
+            daily_changes_canon = store_canon
+        if need_daily_changes:
+            if daily_changes_canon is None:
+                return None
+            out[DAILY_CHANGES_SOURCE] = daily_changes_canon
+
+    ar_snapshots_canon: Optional[str] = None
+    if eff_need_ar_snapshots:
+        ar_mark = _read_ar_snapshots_pg_watermark(pg, schema)
+        if ar_mark is not None:
+            ar_snapshots_canon = _canonical_mark(ar_mark)
+        elif "customer_balances" in view_marks:
+            ar_snapshots_canon = view_marks["customer_balances"]
+        if need_ar_snapshots:
+            if ar_snapshots_canon is None:
+                return None
+            out[AR_SNAPSHOTS_SOURCE] = ar_snapshots_canon
+
+    special_canon = {
+        READINGS_SOURCE: readings_canon,
+        FINDINGS_SOURCE: findings_canon,
+        PO_EVENTS_SOURCE: po_events_canon,
+        DAILY_CHANGES_SOURCE: daily_changes_canon,
+        AR_SNAPSHOTS_SOURCE: ar_snapshots_canon,
+        STORE_SOURCE: store_canon,
+    }
+    for view in views:
+        if view in view_marks:
+            out[f"{VIEW_PREFIX}{view}"] = view_marks[view]
+            continue
+        backing = DERIVED_VIEW_SOURCES.get(view)
+        if not backing:
             return None
-        out[STORE_SOURCE] = _canonical_mark(parts)
+        composed: dict[str, str] = {}
+        for src in backing:
+            if src.startswith(VIEW_PREFIX):
+                bv_name = src[len(VIEW_PREFIX):]
+                if bv_name not in view_marks:
+                    return None
+                composed[src] = view_marks[bv_name]
+            elif src in special_canon:
+                if special_canon[src] is None:
+                    return None
+                composed[src] = special_canon[src]
+            else:
+                return None
+        out[f"{VIEW_PREFIX}{view}"] = _canonical_mark(composed)
 
     return out
 
@@ -1049,6 +1313,10 @@ def read_watermarks(sources: Iterable[str], *, asker: Any = None,
     views = [s[len(VIEW_PREFIX):] for s in wanted if s.startswith(VIEW_PREFIX)]
     need_matters = MATTERS_SOURCE in wanted
     need_readings = READINGS_SOURCE in wanted
+    need_findings = FINDINGS_SOURCE in wanted
+    need_po_events = PO_EVENTS_SOURCE in wanted
+    need_daily_changes = DAILY_CHANGES_SOURCE in wanted
+    need_ar_snapshots = AR_SNAPSHOTS_SOURCE in wanted
     need_store = STORE_SOURCE in wanted
     need_open_work_state = OPEN_WORK_STATE_SOURCE in wanted
     need_projects_state = PROJECTS_STATE_SOURCE in wanted
@@ -1057,6 +1325,10 @@ def read_watermarks(sources: Iterable[str], *, asker: Any = None,
     known_special = (
         MATTERS_SOURCE,
         READINGS_SOURCE,
+        FINDINGS_SOURCE,
+        PO_EVENTS_SOURCE,
+        DAILY_CHANGES_SOURCE,
+        AR_SNAPSHOTS_SOURCE,
         STORE_SOURCE,
         OPEN_WORK_STATE_SOURCE,
         PROJECTS_STATE_SOURCE,
@@ -1091,12 +1363,17 @@ def read_watermarks(sources: Iterable[str], *, asker: Any = None,
         if work_log_non_ask_mark is None:
             return None
 
-    if views or need_matters or need_readings or need_store:
+    if (views or need_matters or need_readings or need_findings or need_po_events
+            or need_daily_changes or need_ar_snapshots or need_store):
         try:
             with _pg_connection(backend) as pg:
                 pg_marks = _read_pg_watermarks(
                     pg, views, need_matters=need_matters,
-                    need_readings=need_readings, need_store=need_store,
+                    need_readings=need_readings, need_findings=need_findings,
+                    need_po_events=need_po_events,
+                    need_daily_changes=need_daily_changes,
+                    need_ar_snapshots=need_ar_snapshots,
+                    need_store=need_store,
                 )
         except Exception as exc:  # noqa: BLE001 - DB unreachable: fail closed
             LOG.warning("ask_answer_cache: reading watermarks failed: %s", type(exc).__name__)
@@ -1115,6 +1392,328 @@ def read_watermarks(sources: Iterable[str], *, asker: Any = None,
     if need_work_log_non_ask and work_log_non_ask_mark is not None:
         pg_marks[WORK_LOG_NON_ASK_SOURCE] = work_log_non_ask_mark
     return pg_marks
+
+
+_WATERMARK_RELS_LOCK = threading.Lock()
+_WATERMARK_RELS_TTL_S = 300.0
+_WATERMARK_RELS_CACHE: dict[tuple[str, str], tuple[float, frozenset[str]]] = {}
+
+
+def _watermark_rel_names(schema: str) -> tuple[str, ...]:
+    return (
+        f"{schema}.view_state",
+        f"{schema}.state",
+        f"{schema}.comm_text_state",
+        "ontology.load_state",
+        "assist.matters_heartbeat",
+        "assist.card_readings",
+        "assist.readings",
+        "assist.reading_runs",
+        "assist.findings_feed",
+        "assist.po_events",
+        f"{schema}.daily_changes_mark",
+        f"{schema}.ar_daily_snapshots",
+    )
+
+
+def _pg_cache_key(pg: Any, schema: str) -> Optional[tuple[str, str]]:
+    info = getattr(pg, "info", None)
+    dsn = getattr(info, "dsn", None) if info is not None else None
+    if not dsn:
+        return None
+    return (schema, str(dsn))
+
+
+def _probe_readable_watermark_rels(pg: Any, schema: str) -> frozenset[str]:
+    rels = list(_watermark_rel_names(schema))
+    rows = pg.execute(
+        "SELECT r, "
+        "CASE WHEN to_regclass(r) IS NOT NULL "
+        "THEN has_table_privilege(r, 'SELECT') ELSE false END "
+        "FROM unnest(%s::text[]) AS r",
+        (rels,),
+    ).fetchall()
+    return frozenset(str(r) for r, ok in rows if ok)
+
+
+def _build_single_snapshot_sql(schema: str, readable: frozenset[str]) -> Optional[str]:
+    """Build ONE single UNION ALL query reading every readable watermark source in one
+    Postgres round-trip with native PG types (matching ``_read_pg_watermarks`` byte-for-byte)."""
+    branches: list[str] = []
+    if f"{schema}.view_state" in readable:
+        branches.append(
+            "SELECT 'vs'::text AS kind, view::text AS k, watermark::bigint AS v_int, "
+            "newest_source_at::timestamptz AS v_ts1, last_ok_at::timestamptz AS v_ts2, "
+            "NULL::date AS v_date, version::text AS v_text, NULL::text AS v_text2, NULL::jsonb AS v_json "
+            f"FROM {schema}.view_state"
+        )
+    if f"{schema}.state" in readable:
+        # biz.state.built_at is text NOT NULL (migration 0041): preserve exact text value
+        # without timestamptz coercion so marks match _read_pg_watermarks byte-for-byte.
+        branches.append(
+            "SELECT 'st'::text, view::text, NULL::bigint, NULL::timestamptz, "
+            "NULL::timestamptz, NULL::date, built_at::text, digest::text, NULL::jsonb "
+            f"FROM {schema}.state"
+        )
+    if f"{schema}.comm_text_state" in readable:
+        branches.append(
+            "SELECT 'comm_text'::text, ''::text, max(built_field_id)::bigint, "
+            "max(built_at)::timestamptz, NULL::timestamptz, NULL::date, NULL::text, NULL::text, NULL::jsonb "
+            f"FROM {schema}.comm_text_state"
+        )
+    if "ontology.load_state" in readable:
+        branches.append(
+            "SELECT 'load'::text, name::text, NULL::bigint, NULL::timestamptz, "
+            "NULL::timestamptz, NULL::date, NULL::text, NULL::text, value::jsonb "
+            "FROM ontology.load_state "
+            "WHERE name IN ('change_seq', 'loaded_at', 'delta_at')"
+        )
+    if "assist.matters_heartbeat" in readable:
+        branches.append(
+            "SELECT 'matters'::text, ''::text, NULL::bigint, last_cycle_at::timestamptz, "
+            "NULL::timestamptz, NULL::date, NULL::text, NULL::text, NULL::jsonb "
+            "FROM assist.matters_heartbeat"
+        )
+    # Pick the single preferred readings source (exact priority order of _read_readings_pg_watermark)
+    readings_rel: Optional[str] = None
+    for key, rel, expr in (
+        ("card_readings", "assist.card_readings",
+         "SELECT 'card_readings'::text, ''::text, count(*)::bigint, max(read_at)::timestamptz, "
+         "NULL::timestamptz, NULL::date, NULL::text, NULL::text, NULL::jsonb FROM assist.card_readings"),
+        ("readings", "assist.readings",
+         "SELECT 'readings'::text, ''::text, count(*)::bigint, max(read_at)::timestamptz, "
+         "NULL::timestamptz, NULL::date, NULL::text, NULL::text, NULL::jsonb FROM assist.readings "
+         "WHERE status = 'ok'"),
+        ("reading_runs", "assist.reading_runs",
+         "SELECT 'reading_runs'::text, ''::text, count(*)::bigint, max(run_at)::timestamptz, "
+         "NULL::timestamptz, NULL::date, NULL::text, NULL::text, NULL::jsonb FROM assist.reading_runs"),
+        ("findings_feed", "assist.findings_feed",
+         "SELECT 'findings_feed'::text, ''::text, count(*)::bigint, max(said_at)::timestamptz, "
+         "NULL::timestamptz, NULL::date, NULL::text, NULL::text, NULL::jsonb FROM assist.findings_feed"),
+    ):
+        if rel in readable:
+            readings_rel = rel
+            branches.append(expr)
+            break
+    if "assist.findings_feed" in readable and readings_rel != "assist.findings_feed":
+        branches.append(
+            "SELECT 'findings_feed'::text, ''::text, count(*)::bigint, max(said_at)::timestamptz, "
+            "NULL::timestamptz, NULL::date, NULL::text, NULL::text, NULL::jsonb FROM assist.findings_feed"
+        )
+    if "assist.po_events" in readable:
+        branches.append(
+            "SELECT 'po_events'::text, ''::text, count(*)::bigint, max(read_at)::timestamptz, "
+            "NULL::timestamptz, NULL::date, NULL::text, NULL::text, NULL::jsonb FROM assist.po_events"
+        )
+    if f"{schema}.daily_changes_mark" in readable:
+        branches.append(
+            "SELECT 'daily_changes_mark'::text, ''::text, ver::bigint, updated_at::timestamptz, "
+            "NULL::timestamptz, NULL::date, NULL::text, NULL::text, NULL::jsonb "
+            f"FROM {schema}.daily_changes_mark WHERE id = 1"
+        )
+    if f"{schema}.ar_daily_snapshots" in readable:
+        branches.append(
+            "SELECT 'ar_daily_snapshots'::text, ''::text, count(*)::bigint, NULL::timestamptz, "
+            "NULL::timestamptz, max(snapshot_date)::date, NULL::text, NULL::text, NULL::jsonb "
+            f"FROM {schema}.ar_daily_snapshots"
+        )
+    if not branches:
+        return None
+    return " UNION ALL ".join(branches)
+
+
+def _assemble_single_snapshot(rows: Sequence[tuple[Any, ...]], schema: str,
+                              readable: frozenset[str]) -> Optional[dict[str, str]]:
+    """Assemble canonical watermarks from the single UNION ALL query result, matching
+    ``_read_pg_watermarks`` key-for-key and byte-for-byte."""
+    vs_rows: dict[str, tuple[Any, ...]] = {}
+    vs_raw_wm: list[Any] = []
+    vs_raw_ok: list[Any] = []
+    st_rows: dict[str, tuple[Any, ...]] = {}
+    st_raw_built: list[str] = []
+    comm_text_row: Optional[tuple[Any, Any]] = None
+    load_rows: list[tuple[str, Any]] = []
+    matters_ts: Any = None
+    readings_map: dict[str, tuple[Any, int]] = {}
+    dc_row: Optional[tuple[Any, Any]] = None
+    ar_row: Optional[tuple[Any, int]] = None
+
+    for kind, k, v_int, v_ts1, v_ts2, v_date, v_text, v_text2, v_json in rows:
+        if kind == "vs":
+            vs_rows[str(k)] = (v_int, _iso_or_none(v_ts1), _iso_or_none(v_ts2), v_text)
+            if v_int is not None:
+                vs_raw_wm.append(v_int)
+            if v_ts2 is not None:
+                vs_raw_ok.append(v_ts2)
+        elif kind == "st":
+            st_rows[str(k)] = (_iso_or_none(v_text), v_text2)
+            if v_text is not None:
+                st_raw_built.append(str(v_text))
+        elif kind == "comm_text":
+            if v_ts1 is not None or v_int is not None:
+                comm_text_row = (_iso_or_none(v_ts1), v_int)
+        elif kind == "load":
+            load_rows.append((str(k), v_json))
+        elif kind == "matters":
+            if v_ts1 is not None:
+                matters_ts = v_ts1
+        elif kind in ("card_readings", "readings", "reading_runs", "findings_feed", "po_events"):
+            readings_map[str(kind)] = (_iso_or_none(v_ts1), int(v_int or 0))
+        elif kind == "daily_changes_mark":
+            dc_row = (v_int, _iso_or_none(v_ts1))
+        elif kind == "ar_daily_snapshots":
+            ar_row = (_iso_or_none(v_date), int(v_int or 0))
+
+    snap: dict[str, str] = {}
+    all_views = sorted(set(vs_rows) | set(st_rows))
+    view_marks: dict[str, str] = {}
+    for view in all_views:
+        vs = vs_rows.get(view)
+        st = st_rows.get(view)
+        has_vs_mark = vs is not None and any(x is not None for x in vs)
+        has_st_mark = st is not None and st[0] is not None
+        if has_vs_mark or has_st_mark:
+            mark = _canonical_mark({"vs": vs, "st": st})
+            view_marks[view] = mark
+            snap[f"{VIEW_PREFIX}{view}"] = mark
+
+    store_parts: dict[str, Any] = {}
+    if f"{schema}.view_state" in readable and (vs_raw_wm or vs_raw_ok):
+        store_parts["vs"] = [
+            max(vs_raw_wm) if vs_raw_wm else None,
+            _iso_or_none(max(vs_raw_ok)) if vs_raw_ok else None,
+        ]
+    if f"{schema}.state" in readable and st_raw_built:
+        store_parts["st"] = max(st_raw_built)
+    if comm_text_row is not None:
+        store_parts["comm_text"] = [comm_text_row[0], comm_text_row[1]]
+    if load_rows:
+        store_parts["load"] = [[n, str(v)] for n, v in sorted(load_rows, key=lambda x: x[0])]
+    if not store_parts:
+        return None
+    store_canon = _canonical_mark(store_parts)
+    snap[STORE_SOURCE] = store_canon
+
+    if matters_ts is not None:
+        snap[MATTERS_SOURCE] = _canonical_mark(_iso_or_none(matters_ts))
+
+    readings_canon: Optional[str] = None
+    for key in ("card_readings", "readings", "reading_runs", "findings_feed"):
+        if key in readings_map:
+            readings_canon = _canonical_mark({key: [readings_map[key][0], readings_map[key][1]]})
+            break
+    if readings_canon is not None and any(
+        rel in readable for rel in ("assist.card_readings", "assist.readings", "assist.reading_runs")
+    ):
+        snap[READINGS_SOURCE] = readings_canon
+
+    if "findings_feed" in readings_map:
+        snap[FINDINGS_SOURCE] = _canonical_mark(
+            {"findings_feed": [readings_map["findings_feed"][0], readings_map["findings_feed"][1]]}
+        )
+    elif readings_canon is not None:
+        snap[FINDINGS_SOURCE] = readings_canon
+
+    if "po_events" in readings_map:
+        snap[PO_EVENTS_SOURCE] = _canonical_mark(
+            {"po_events": [readings_map["po_events"][0], readings_map["po_events"][1]]}
+        )
+    elif readings_canon is not None:
+        snap[PO_EVENTS_SOURCE] = readings_canon
+
+    if f"{schema}.daily_changes_mark" in readable:
+        if dc_row is not None:
+            snap[DAILY_CHANGES_SOURCE] = _canonical_mark({"daily_changes_mark": [dc_row[0], dc_row[1]]})
+        else:
+            snap[DAILY_CHANGES_SOURCE] = _canonical_mark({"daily_changes_mark": [0, None]})
+    else:
+        snap[DAILY_CHANGES_SOURCE] = store_canon
+
+    if ar_row is not None:
+        snap[AR_SNAPSHOTS_SOURCE] = _canonical_mark({"ar_daily_snapshots": [ar_row[0], ar_row[1]]})
+    elif "customer_balances" in view_marks:
+        snap[AR_SNAPSHOTS_SOURCE] = view_marks["customer_balances"]
+
+    return snap
+
+
+def _snapshot_pg_watermarks_single_query(pg: Any, schema: str) -> Optional[dict[str, str]]:
+    """Read every PG watermark in ONE single CTE/UNION round-trip on warm calls (1 catalog
+    probe cached per ``(schema, dsn)`` for 5 min, invalidated automatically on DDL/grant changes)."""
+    cache_key = _pg_cache_key(pg, schema)
+    readable: Optional[frozenset[str]] = None
+    now = time.monotonic()
+    if cache_key is not None:
+        with _WATERMARK_RELS_LOCK:
+            hit = _WATERMARK_RELS_CACHE.get(cache_key)
+            if hit is not None and now - hit[0] < _WATERMARK_RELS_TTL_S:
+                readable = hit[1]
+    if readable is None:
+        readable = _probe_readable_watermark_rels(pg, schema)
+        if cache_key is not None:
+            with _WATERMARK_RELS_LOCK:
+                _WATERMARK_RELS_CACHE[cache_key] = (now, readable)
+    query = _build_single_snapshot_sql(schema, readable)
+    if not query:
+        return None
+    try:
+        rows = pg.execute(query).fetchall()
+    except Exception as exc:  # noqa: BLE001 - retry once if a table was dropped/revoked since cache
+        exc_name = type(exc).__name__
+        if cache_key is not None and exc_name in ("UndefinedTable", "InsufficientPrivilege", "UndefinedColumn"):
+            try:
+                pg.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            readable = _probe_readable_watermark_rels(pg, schema)
+            with _WATERMARK_RELS_LOCK:
+                _WATERMARK_RELS_CACHE[cache_key] = (time.monotonic(), readable)
+            query = _build_single_snapshot_sql(schema, readable)
+            if not query:
+                return None
+            rows = pg.execute(query).fetchall()
+        else:
+            raise
+    return _assemble_single_snapshot(rows, schema, readable)
+
+
+def _snapshot_pg_watermarks_fallback(pg: Any, schema: str) -> Optional[dict[str, str]]:
+    """Legacy multi-query snapshot for lightweight mock PG stubs that do not parse UNION ALL."""
+    views: set[str] = set()
+    if pg.execute("SELECT to_regclass(%s)", (f"{schema}.view_state",)).fetchone()[0] is not None:
+        views.update(str(r[0]) for r in pg.execute(f"SELECT view FROM {schema}.view_state").fetchall())
+    if pg.execute("SELECT to_regclass(%s)", (f"{schema}.state",)).fetchone()[0] is not None:
+        views.update(str(r[0]) for r in pg.execute(f"SELECT view FROM {schema}.state").fetchall())
+    has_matters = pg.execute(
+        "SELECT to_regclass('assist.matters_heartbeat')"
+    ).fetchone()[0] is not None
+    has_readings = any(
+        pg.execute("SELECT to_regclass(%s)", (rel,)).fetchone()[0] is not None
+        for rel in ("assist.card_readings", "assist.readings", "assist.reading_runs")
+    )
+    snap = _read_pg_watermarks(
+        pg, sorted(views), need_matters=False, need_store=True,
+    )
+    if snap is None:
+        return None
+    if has_matters:
+        m = _read_pg_watermarks(pg, (), need_matters=True, need_store=False)
+        if m:
+            snap.update(m)
+    if has_readings:
+        r_mark = _read_pg_watermarks(
+            pg, (), need_matters=False, need_store=False, need_readings=True,
+        )
+        if r_mark:
+            snap.update(r_mark)
+    for flag in ("need_findings", "need_po_events", "need_daily_changes",
+                 "need_ar_snapshots"):
+        extra_mark = _read_pg_watermarks(
+            pg, (), need_matters=False, need_store=False, **{flag: True},
+        )
+        if extra_mark:
+            snap.update(extra_mark)
+    return snap
 
 
 def snapshot_all_watermarks(*, asker: Any = None, backend: Any = None,
@@ -1142,37 +1741,17 @@ def snapshot_all_watermarks(*, asker: Any = None, backend: Any = None,
         from operating.pg import business_views as bv
         schema = bv.SCHEMA
         with _pg_connection(backend) as pg:
-            views: set[str] = set()
-            if pg.execute("SELECT to_regclass(%s)", (f"{schema}.view_state",)).fetchone()[0] \
-                    is not None:
-                views.update(str(r[0]) for r in pg.execute(
-                    f"SELECT view FROM {schema}.view_state").fetchall())
-            if pg.execute("SELECT to_regclass(%s)", (f"{schema}.state",)).fetchone()[0] \
-                    is not None:
-                views.update(str(r[0]) for r in pg.execute(
-                    f"SELECT view FROM {schema}.state").fetchall())
-            has_matters = pg.execute(
-                "SELECT to_regclass('assist.matters_heartbeat')"
-            ).fetchone()[0] is not None
-            has_readings = any(
-                pg.execute("SELECT to_regclass(%s)", (rel,)).fetchone()[0] is not None
-                for rel in ("assist.card_readings", "assist.readings", "assist.reading_runs")
+            use_single = (
+                getattr(pg, "_single_query_watermarks", False)
+                or _pg_cache_key(pg, schema) is not None
             )
-            snap = _read_pg_watermarks(
-                pg, sorted(views), need_matters=False, need_store=True,
+            snap = (
+                _snapshot_pg_watermarks_single_query(pg, schema)
+                if use_single
+                else _snapshot_pg_watermarks_fallback(pg, schema)
             )
             if snap is None:
                 return None
-            if has_matters:
-                m = _read_pg_watermarks(pg, (), need_matters=True, need_store=False)
-                if m:
-                    snap.update(m)
-            if has_readings:
-                r_mark = _read_pg_watermarks(
-                    pg, (), need_matters=False, need_store=False, need_readings=True,
-                )
-                if r_mark:
-                    snap.update(r_mark)
             if backend is not None:
                 proj_mark = _read_projects_overlay(backend)
                 if proj_mark is not None:

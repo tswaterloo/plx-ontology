@@ -28,9 +28,9 @@ class PilotRecordsSaidAsTheyAre(unittest.TestCase):
                       "system did)", prompt)
         self.assertIn("Where a row is held is only its source_systems, every system named, "
                       "never inferred", prompt)
-        self.assertIn("a named or linked record is reported in full", prompt)
-        self.assertIn("The measures' exclusions (a result's governed) hold in every read "
-                      "unless asked, said beside", prompt)
+        self.assertIn("a named or linked record in full", prompt)
+        self.assertIn("Include all served rows (pilot = true and pilot = false) by default", prompt)
+        self.assertIn("never filter WHERE pilot IS NOT TRUE unless asked", prompt)
         self.assertLessEqual(len(prompt), sa.PROMPT_MOST)
         from operating.po_pilot import PILOT_WORDS
         po_says = [PILOT_WORDS]

@@ -1708,9 +1708,13 @@ function DetailContent({
           ? `Moved to tomorrow (8:00 AM): ${title} — in Done`
           : `${what}: ${title} — in Done`,
       undo: async () => {
-        await reopenAutopilotItem(id, "undo");
-        a.restore(id);
-        a.items.retry();
+        try {
+          await reopenAutopilotItem(id, "undo");
+          a.restore(id);
+          a.items.retry();
+        } catch {
+          tell({ text: "Could not undo that change. Try reopening it from Done." });
+        }
       },
     });
     move(1);

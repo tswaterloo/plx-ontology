@@ -198,6 +198,22 @@ class InstructMixin(ia.InstructAssistMixin):
             return None
         if guard is None or getattr(guard, "unavailable", "absent"):
             return None
+        try:
+            bind = getattr(self, "_bind_people_guard", None)
+            if callable(bind):
+                guard = bind(guard)
+            else:
+                from .backend_warm import bind_people_directory
+                guard = bind_people_directory(
+                    guard,
+                    getattr(self, "mail_capture_dir", None),
+                    getattr(self, "state_dir", None),
+                    getattr(getattr(self, "agent_ask", None), "state_dir", None),
+                )
+        except Exception:  # noqa: BLE001 - fail closed
+            return None
+        if guard is None or getattr(guard, "unavailable", "absent"):
+            return None
         return guard
 
     def _meeting_store(self) -> Any:
@@ -1596,6 +1612,53 @@ class InstructMixin(ia.InstructAssistMixin):
         except Exception:  # noqa: BLE001 - fall back to durable UploadDesk upload_id
             return upload_id
 
+    # Matches integrations.live_source_guard._W_DRIVE (no dots or path punctuation)
+    _SP_GRAPH_ID_RE = re.compile(r"^[A-Za-z0-9!_-]{2,120}$")
+
+    def _resolve_sharepoint_folder_id(self, drive_id: str, normalized_folder: str) -> tuple[str, str]:
+        """Look up a real SharePoint folder item ``parent_id`` (never ``'root'``) in the
+        local SharePoint capture store's ``walked_folders`` table for ``normalized_folder``.
+        When ``drive_id`` is explicitly provided, never cross-drive fall back to another drive."""
+        cap_dir = getattr(self, "sharepoint_capture_dir", None)
+        if not cap_dir or not normalized_folder:
+            return drive_id, ""
+        try:
+            from integrations import capture_sharepoint as cs
+            if not cs.store_exists(Path(cap_dir)):
+                return drive_id, ""
+            store = cs.SharePointCaptureStore.open_read_only(Path(cap_dir))
+            try:
+                if drive_id:
+                    row = store.db.execute(
+                        "SELECT drive_id, folder_id FROM walked_folders "
+                        "WHERE drive_id = ? AND lower(trim(replace(path, '\\', '/'), '/')) = lower(?) "
+                        "AND folder_id IS NOT NULL AND folder_id <> '' LIMIT 1",
+                        (drive_id, normalized_folder),
+                    ).fetchone()
+                else:
+                    row = store.db.execute(
+                        "SELECT drive_id, folder_id FROM walked_folders "
+                        "WHERE lower(trim(replace(path, '\\', '/'), '/')) = lower(?) "
+                        "AND folder_id IS NOT NULL AND folder_id <> '' LIMIT 1",
+                        (normalized_folder,),
+                    ).fetchone()
+            finally:
+                close = getattr(store, "close", None)
+                if close is not None:
+                    close()
+            if row:
+                found_drive = str(row[0] or "").strip() or drive_id
+                found_parent = str(row[1] or "").strip()
+                if (
+                    found_parent
+                    and found_parent.lower() != "root"
+                    and self._SP_GRAPH_ID_RE.fullmatch(found_parent)
+                ):
+                    return found_drive, found_parent
+        except Exception:  # noqa: BLE001 - optional lookup; caller fails closed to approval draft
+            pass
+        return drive_id, ""
+
     @outside_world
     def sharepoint_upload_artifact(
         self,
@@ -1608,13 +1671,24 @@ class InstructMixin(ia.InstructAssistMixin):
         content_markdown: str = "",
         artifact_id: Optional[str] = None,
         source_url: Optional[str] = None,
+        drive_id: Optional[str] = None,
+        parent_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """Generate or locate an artifact's file bytes and upload to SharePoint (creating missing
         folders when live SharePoint writes are enabled), or queue a durable Assist approval draft
         with an immediate download link when SharePoint writes are in pilot approval mode."""
         import base64
+        from operating import autopilot_write as aw
         from operating import autopilot_write_adapters as wa
         from operating.card_text import mask_served
+
+        # 0. View-As is strictly read-only: refuse all SharePoint uploads fail-closed
+        if getattr(getattr(reader, "session", None), "view_as", False) or getattr(reader, "view_as", False):
+            raise UserFacing(
+                "view_as_read_only",
+                "SharePoint uploads are disabled while viewing as another user.",
+                403,
+            )
 
         clean_title = str(title or "").strip()
         if not clean_title:
@@ -1660,12 +1734,13 @@ class InstructMixin(ia.InstructAssistMixin):
                     reader, title=clean_title, kind=kind,
                     folder_path=normalized_folder, artifact_id=artifact_id,
                 )
+            raw_people = {a.lower() for a in _ADDRESS.findall(raw_md)}
             guard = self._instruct_guard()
             if guard is not None:
                 from .feedback import clean
                 raw_md = clean(raw_md, guard, max(len(raw_md), 1)) or raw_md
             raw_md = mask_served(raw_md)
-            people = sorted({a.lower() for a in _ADDRESS.findall(raw_md)})
+            people = sorted(raw_people | {a.lower() for a in _ADDRESS.findall(raw_md)})
             try:
                 data = files.make(kind, raw_md)
             except files.FileRefused as refused:
@@ -1680,26 +1755,61 @@ class InstructMixin(ia.InstructAssistMixin):
         if wa.SharePointAdapter.file_name_refused(filename):
             filename = files.file_name(re.sub(r"[^A-Za-z0-9 ._()-]+", " ", clean_title), kind)
 
-        # 2. Resolve drive_id from known folders or configured SharePoint scope
-        known = self.sharepoint_folders(reader, limit=100)
+        # 2. Resolve drive_id and real folder parent_id from known folders or capture store
+        known = self.sharepoint_folders(reader, limit=200)
         matched = next((f for f in known if f["path"].lower() == normalized_folder.lower()), None)
+        ancestor = None
         if matched is None:
-            matched = next(
+            ancestor = next(
                 (f for f in known if f.get("drive_id") and normalized_folder.lower().startswith(f["path"].lower() + "/")),
                 None,
             )
-        drive_id = str((matched or {}).get("drive_id") or "").strip()
-        if not drive_id:
+        explicit_drive = str(drive_id or "").strip()
+        if explicit_drive and not self._SP_GRAPH_ID_RE.fullmatch(explicit_drive):
+            raise UserFacing("invalid_request", "SharePoint drive_id is malformed.", 422)
+        explicit_parent = str(parent_id or "").strip()
+        if explicit_parent and (
+            explicit_parent.lower() == "root" or not self._SP_GRAPH_ID_RE.fullmatch(explicit_parent)
+        ):
+            raise UserFacing("invalid_request", "SharePoint parent_id is malformed.", 422)
+
+        resolved_drive = (
+            explicit_drive
+            or str((matched or ancestor or {}).get("drive_id") or "").strip()
+        )
+        matched_parent = str((matched or {}).get("parent_id") or "").strip()
+        if matched_parent.lower() == "root" or (
+            matched_parent and not self._SP_GRAPH_ID_RE.fullmatch(matched_parent)
+        ):
+            matched_parent = ""
+        resolved_parent = explicit_parent or matched_parent
+        if not resolved_parent:
+            resolved_drive, resolved_parent = self._resolve_sharepoint_folder_id(
+                resolved_drive, normalized_folder,
+            )
+        if not resolved_drive:
             scopes = self._sharepoint_scope_drives()
-            drive_id = scopes[0]["drive_id"] if scopes else ""
+            resolved_drive = scopes[0]["drive_id"] if scopes else ""
+        drive_id = resolved_drive
 
         # Keep durable copy in UploadDesk so the reader can download immediately
+        from urllib.parse import quote as _sp_quote
+        sample_anchor = str((matched or {}).get("sample_handle") or "").strip()
+        if drive_id and resolved_parent:
+            sp_anchor = (
+                f"sharepoint://{_sp_quote(drive_id, safe='')}/"
+                f"{_sp_quote(resolved_parent, safe='')}@folder"
+            )
+        elif drive_id:
+            sp_anchor = f"sharepoint://{_sp_quote(drive_id, safe='')}/root@folder"
+        else:
+            sp_anchor = f"sharepoint://pending/{normalized_folder}"
         target_obj = files.Target(
-            anchor=f"sharepoint://{drive_id}/root" if drive_id else f"sharepoint://pending/{normalized_folder}",
+            anchor=sp_anchor,
             drive=drive_id,
             folder=normalized_folder,
             label=filename,
-            parent=str((matched or {}).get("parent_id") or "root"),
+            parent=resolved_parent or "root",
         )
         row = self._uploads().prepare(
             reader.key, name=filename, kind=kind, data=data, target=target_obj, people=people,
@@ -1709,7 +1819,7 @@ class InstructMixin(ia.InstructAssistMixin):
         download_url = f"/api/instruct/files/{file_id}"
         digest = str(row["digest"])
 
-        # 3. Check live SharePoint write gate (PLX_APPROVED_WRITES + Graph adapter readiness)
+        # 3. Check live SharePoint write gate (ACL, people exclusion, PLX_APPROVED_WRITES & adapter)
         missing_reasons: list[str] = []
         state = self._apa_state() if hasattr(self, "_apa_state") else None  # type: ignore[attr-defined]
         executor = self._apa_executor(state) if state is not None and hasattr(self, "_apa_executor") else None  # type: ignore[attr-defined]
@@ -1718,6 +1828,11 @@ class InstructMixin(ia.InstructAssistMixin):
 
         if not drive_id:
             missing_reasons.append("SharePoint target drive is not configured.")
+        if not resolved_parent:
+            missing_reasons.append(
+                "Target SharePoint folder does not yet have a resolved folder ID "
+                "(the live write guard permits fail-only uploads into existing resolved folders)."
+            )
         if executor is None:
             missing_reasons.append("SharePoint live write executor is not active on this server.")
         else:
@@ -1732,25 +1847,62 @@ class InstructMixin(ia.InstructAssistMixin):
             }
             if "sharepoint_write" not in executor.live_kinds(probe_item):
                 missing_reasons.append("SharePoint writes require approval (PLX_APPROVED_WRITES lacks sharepoint_write).")
+            may_fn = getattr(executor, "may", None)
+            if callable(may_fn) and not may_fn(me, "sharepoint_write"):
+                missing_reasons.append("Your account is not authorized for live SharePoint writes.")
             why = adapter.unavailable() if adapter is not None else "SharePoint write adapter unavailable."
             if why:
                 missing_reasons.append(str(why))
+
+            # Enforce people-exclusion policy fail-closed BEFORE any live upload
+            pguard = getattr(executor, "guard", None) if hasattr(executor, "guard") else self._instruct_guard()
+            if hasattr(executor, "guard") and pguard is None:
+                missing_reasons.append("People exclusion guard is unavailable.")
+            elif pguard is not None:
+                excl_reason = aw.excluded(pguard, owner, people)
+                if excl_reason:
+                    raise UserFacing(
+                        "action_refused",
+                        "This upload cannot run live under the people exclusion policy.",
+                        403,
+                    )
+
+            # Enforce reader SharePoint read + write ACL on (drive_id, resolved_parent)
+            if drive_id and resolved_parent:
+                target_dict = {
+                    "anchor": target_obj.anchor,
+                    "drive": drive_id,
+                    "parent": resolved_parent,
+                    "folder": normalized_folder,
+                }
+                writable = self._writes(reader)(target_dict)
+                if writable is False:
+                    raise UserFacing(
+                        "forbidden",
+                        "You do not have write permission on that SharePoint folder.",
+                        403,
+                    )
+                if writable is not True:
+                    missing_reasons.append(files.WRITE_UNKNOWN)
+                elif sample_anchor.startswith("sharepoint://") and "@" in sample_anchor:
+                    if not self._opens(reader)(sample_anchor):
+                        missing_reasons.append("You do not have read access to that SharePoint folder.")
+
             if not missing_reasons and adapter is not None:
                 live_ready = True
 
-        # 4. Live Graph upload (auto-creating missing nested folders when requested)
+        # 4. Live Graph upload (guard-compliant single-step fail-only upload into resolved parent_id)
         if live_ready and adapter is not None:
             action = {
                 "system": "sharepoint",
                 "operation": "upload_document",
-                "target": {"drive_id": drive_id, "parent_id": "root"},
+                "target": {"drive_id": drive_id, "parent_id": resolved_parent},
                 "payload": {
                     "name": filename,
                     "content_b64": base64.b64encode(data).decode("ascii"),
                     "content_type": files.MEDIA.get(kind, "application/octet-stream").split(";", 1)[0],
-                    "folder_path": normalized_folder,
-                    "create_folders": bool(create_folder_if_missing),
-                    "conflict_behavior": "rename",
+                    "create_folders": False,
+                    "conflict_behavior": "fail",
                 },
             }
             try:
@@ -1775,11 +1927,19 @@ class InstructMixin(ia.InstructAssistMixin):
                     "message": f"Uploaded {filename} to {normalized_folder}.",
                 }
             if result.get("status") != "not_performed":
-                detail = str(result.get("detail") or result.get("http_status") or "upload failed")
+                http_status = result.get("http_status")
+                detail = str(result.get("detail") or http_status or "upload failed")
                 self._uploads().record_outcome(reader.key, upload_id, str(result.get("status")), [detail])
+                if http_status == 409:
+                    raise UserFacing(
+                        "sharepoint_file_exists",
+                        f"A file named {filename} already exists in {normalized_folder}. "
+                        "Rename the artifact or download it locally.",
+                        409,
+                    )
                 raise UserFacing(
                     "sharepoint_upload_failed",
-                    f"SharePoint could not accept {filename} ({detail}). You can still download the file locally.",
+                    f"SharePoint could not accept {filename}. You can still download the file locally.",
                     502,
                 )
             missing_reasons.extend(str(m) for m in (result.get("missing") or ()))

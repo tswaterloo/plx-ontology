@@ -18,11 +18,12 @@ by the host, before the call answers:
   ``rollup.more_hits`` continues them from the host's own copy (no read again); those pages
   are there to read, never demanded: every hit is already counted in the rollup.
 
-Nothing is cut: the gather has no page, row or time bound (owner 11-23), a leg that fails
-part way says so (a gap, ``complete`` false, and the cursor that failed as
-``completeness.next_cursor``, so the repair asks for it again), and every hit stays
-reachable by its continuation. Meaning is never guessed: a subject line is the hit's own
-title text, a sender its own address text.
+Nothing is cut silently: the gather has no page or row cap (owner 11-23) and shares one
+outer wall-clock deadline (``_PAGED_DEADLINE`` / ``OUTER_TIMEOUT_SECONDS``), stopping
+cleanly before ``GATHER_DEADLINE_HEADROOM`` or on any failed/timed-out page (a gap,
+``complete`` false, and the unread cursor kept as ``completeness.next_cursor``, so the
+repair asks for it again), and every hit stays reachable by its continuation. Meaning is
+never guessed: a subject line is the hit's own title text, a sender its own address text.
 
 A gathered list is held by the session's host for its continuations (``Gathered``, the
 newest ``KEPT`` lists); a continuation of a list no longer held, or of one this host never
@@ -31,6 +32,7 @@ from __future__ import annotations
 
 import collections
 import json
+import re
 import threading
 import time
 import uuid
@@ -42,6 +44,41 @@ from operating import ontology_tools_search as search
 
 PREFIX = "g1:"            # a continuation of a gathered list (``Gathered``)
 GATHER_PAGE = 1000        # mail and Teams rows a gather statement reads at once (not a bound)
+# Stop issuing continuation pages once fewer than this many seconds remain in the shared
+# outer deadline (``ontology_tools_search._PAGED_DEADLINE`` / ``OUTER_TIMEOUT_SECONDS``),
+# preserving all hits gathered so far and returning the next unread cursor as ``failed``.
+GATHER_DEADLINE_HEADROOM = 1.5
+MAX_SUBJECT_SENDERS = 2   # distinct newest senders shown inline per subject line before (+N)
+MAX_AUTOMATED_SHOWN = 2   # representative hits kept in top-K documents per automated template
+ROLLUP_BASIS = (
+    "deduplicated unique messages matching the exact search filter "
+    "(differs from raw mailbox-copy rows in SQL emails; participant filter matches "
+    "direct participants only, not internal keyword mentions in Teams)"
+)
+_EMAIL_PARTICIPANT_SOURCES = ["graph_mail", "teams"]
+_AUTO_AMOUNT_RX = re.compile(
+    r"(?:(?:USD|CAD|EUR|GBP|AUD|MXN)\s*)?\$\s*\d[\d,]*(?:\.\d+)?|\b(?:USD|CAD|EUR|GBP)\s*\d[\d,]*(?:\.\d+)?",
+    re.IGNORECASE,
+)
+_AUTO_DATE_RX = re.compile(
+    r"\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4}|"
+    r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+\d{1,2},?\s+\d{4})\b",
+    re.IGNORECASE,
+)
+_AUTO_REF_RX = re.compile(r"#\s*[A-Za-z0-9][A-Za-z0-9_-]{2,}")
+_AUTO_PREFIX_RX = re.compile(
+    r"^(?:accepted|declined|tentative|cancell?ed|updated invitation|invitation|"
+    r"meeting forward notification|undeliverable|automatic reply|out of office|"
+    r"delivery status notification|read|not read|reminder|auto-?reply)\s*:",
+    re.IGNORECASE,
+)
+_AUTO_TEMPLATE_RX = re.compile(
+    r"(?:\bsent you \$<amount>|\byou (?:received|sent) \$<amount>|"
+    r"\b(?:interac e-?transfer|eft payment|direct deposit|wire transfer|remittance advice|"
+    r"payment (?:received|sent|confirmation|notification|advice)|automatic payment|auto-?pay|"
+    r"daily digest|weekly digest|automated notification|do not reply|no-?reply)\b)",
+    re.IGNORECASE,
+)
 # a list's id is a result set's handle (``set:``, ``agent_session._SET_HANDLE``): the
 # session's gate sends a continuation to the host that read the list (a helper host's lists
 # are its own)
@@ -78,85 +115,187 @@ def _text(value: Any) -> str:
     return " ".join(str(value).split()) if isinstance(value, str) else ""
 
 
+def _effective_gather_args(
+    arguments: Mapping[str, Any],
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """When ``participant`` is an email address or ``@domain`` and ``sources`` was not
+    explicitly specified, skip ``sharepoint`` (run ``graph_mail`` + ``teams`` only) so
+    mail-participant queries never stall behind SharePoint FTS."""
+    eff = dict(arguments)
+    notes: list[dict[str, str]] = []
+    participant = str(eff.get("participant") or "").strip()
+    raw_sources = eff.get("sources")
+    if "@" in participant and not raw_sources:
+        eff["sources"] = list(_EMAIL_PARTICIPANT_SOURCES)
+        notes.append({"source": "sharepoint", "reason": "skipped_email_participant"})
+    return eff, notes
+
+
+def _automated_subject_pattern(hit: Mapping[str, Any]) -> Optional[str]:
+    """Return a normalized subject template when ``hit`` is an automated notification email
+    (calendar responses/updates, payment/transfer notices, delivery/OOO notices); else None."""
+    if str(hit.get("kind") or "").lower() != "email":
+        return None
+    title = _text(hit.get("title"))
+    if not title:
+        return None
+    # Strip repeated reply/forward prefixes for normalization, preserving calendar prefixes
+    cleaned = re.sub(r"^(?:(?:re|fw|fwd)\s*:\s*)+", "", title, flags=re.IGNORECASE).strip()
+    if not cleaned:
+        return None
+    norm = _AUTO_AMOUNT_RX.sub("$<amount>", cleaned)
+    norm = _AUTO_DATE_RX.sub("<date>", norm)
+    norm = _AUTO_REF_RX.sub("#<ref>", norm)
+    norm = " ".join(norm.split())
+    if _AUTO_PREFIX_RX.search(norm) or _AUTO_TEMPLATE_RX.search(norm):
+        return norm[:300]
+    return None
+
+
+def _collapse_automated_hits(
+    hits: Sequence[dict[str, Any]],
+    *,
+    max_shown: int = MAX_AUTOMATED_SHOWN,
+) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]]]:
+    """Keep up to ``max_shown`` representative hits per repetitive automated notification
+    template (> ``max_shown`` hits) in the primary top-K list and defer the extra copies
+    behind substantive threads so human threads are not crowded out of ``documents``.
+    Every hit remains counted in ``rollup`` and reachable via ``more_hits``."""
+    patterns: list[Optional[str]] = [_automated_subject_pattern(h) for h in hits]
+    freq: collections.Counter[str] = collections.Counter(p for p in patterns if p is not None)
+    collapsible = {p for p, c in freq.items() if c > max_shown}
+    if not collapsible:
+        return list(hits), len(hits), []
+    seen_per_pat: collections.Counter[str] = collections.Counter()
+    primary: list[dict[str, Any]] = []
+    deferred: list[dict[str, Any]] = []
+    for hit, pat in zip(hits, patterns):
+        if pat is not None and pat in collapsible:
+            seen_per_pat[pat] += 1
+            if seen_per_pat[pat] <= max_shown:
+                primary.append(hit)
+            else:
+                deferred.append(hit)
+        else:
+            primary.append(hit)
+    collapsed = [
+        {"pattern": {"untrusted_text": pat}, "count": freq[pat], "shown": max_shown}
+        for pat in sorted(collapsible, key=lambda p: (-freq[p], p))
+    ][:20]
+    return primary + deferred, len(primary), collapsed
+
+
 def gather(run: Callable[[dict[str, Any]], Any], arguments: Mapping[str, Any]
            ) -> dict[str, Any]:
     """Every hit of the period search ``arguments`` (``run``: one ``plx.search`` leg read,
     ``ontology_tools_search.run``), in the order the search lists them, each once: its first
-    page, then each continuation (``continuations``) followed to its end. Returns
+    page, then each continuation (``continuations``) followed to its end within ONE shared
+    ``OUTER_TIMEOUT_SECONDS`` wall-clock deadline (``_PAGED_DEADLINE``). Returns
     ``{"first": <the first page's result>, "hits": [...], "gaps": [...], "failed": cursor or
     None, "pages": n}``; an error on the first page is returned as it is (``{"error"}``)."""
-    # the first page as large as one leg's page may be (fewer statements to the end)
-    first = run({**arguments, "limit": search.MAX_HITS})
-    if not isinstance(first, Mapping) or "error" in first:
-        return first if isinstance(first, Mapping) else search._error(
-            "search_failed", "the search gave no result")
-    hits: list[dict[str, Any]] = []
-    held: set[str] = set()
+    eff_args, source_notes = _effective_gather_args(arguments)
+    own_deadline = time.monotonic() + search.OUTER_TIMEOUT_SECONDS
+    parent_deadline = search._PAGED_DEADLINE.get()
+    deadline = min(own_deadline, parent_deadline) if parent_deadline is not None else own_deadline
+    token = search._PAGED_DEADLINE.set(deadline)
+    try:
+        # the first page as large as one leg's page may be (fewer statements to the end)
+        first = run({**eff_args, "limit": search.MAX_HITS})
+        if not isinstance(first, Mapping) or "error" in first:
+            return first if isinstance(first, Mapping) else search._error(
+                "search_failed", "the search gave no result")
+        hits: list[dict[str, Any]] = []
+        held: set[str] = set()
 
-    def keep(result: Mapping[str, Any]) -> None:
-        for hit in result.get("documents") or ():
-            cite = hit.get("citation") if isinstance(hit, Mapping) else None
-            if isinstance(cite, str) and cite in held:
-                continue      # a list's pages never overlap; a hit two legs share is one hit
-            if isinstance(cite, str):
-                held.add(cite)
-            hits.append(dict(hit))
-    keep(first)
-    others: list[dict[str, str]] = []
+        def keep(result: Mapping[str, Any]) -> None:
+            for hit in result.get("documents") or ():
+                cite = hit.get("citation") if isinstance(hit, Mapping) else None
+                if isinstance(cite, str) and cite in held:
+                    continue      # a list's pages never overlap; a hit two legs share is one hit
+                if isinstance(cite, str):
+                    held.add(cite)
+                hits.append(dict(hit))
+        keep(first)
+        others: list[dict[str, str]] = []
 
-    def widened(comp: Any) -> None:
-        # the widened streams a list names and the gather does not follow (the repair never
-        # demanded them): kept, so they can still be read on
-        comp = comp if isinstance(comp, Mapping) else {}
-        mine = set(search.continuations(comp))
-        listed = [c for c in comp.get("continue") or () if isinstance(c, Mapping)] or [
-            {"cursor": comp.get("next_cursor"), "reason": comp.get("reason")}]
-        for c in listed:
-            cursor = c.get("cursor")
-            if cursor and cursor not in mine and all(o["cursor"] != cursor for o in others):
-                others.append({"cursor": str(cursor),
-                               "reason": str(c.get("reason") or comp.get("reason") or "widened")})
-    widened(first.get("completeness"))
-    gaps = list(first.get("gaps") or [])
-    withheld = {k: int(first.get(k) or 0) for k in ("egress_withheld", "unchecked")}
-    todo = collections.deque(search.continuations(first.get("completeness")))
-    followed: set[str] = set()
-    pages, failed = 1, None
-    while todo:
-        cursor = todo.popleft()
-        if cursor in followed:
-            # a list that hands back a cursor it already gave would be read forever: said
-            # as a failed page (its cursor kept), never skipped unsaid
-            gaps.append({"state": "unknown", "reason": "cursor_repeated",
-                         "subject": "search pages", "detail": "a page of this search gave "
-                         "back a cursor already read; its cursor is completeness.next_cursor"})
-            failed = cursor
-            break
-        followed.add(cursor)
-        page = run({**arguments, "cursor": cursor,
-                    "limit": GATHER_PAGE if cursor.startswith("c1:") else search.MAX_HITS})
-        pages += 1
-        if not isinstance(page, Mapping) or "error" in page:
-            error = page.get("error") if isinstance(page, Mapping) else None
-            error = error if isinstance(error, Mapping) else {}
-            gaps.append({"state": "inaccessible",
-                         "reason": str(error.get("code") or "search_failed"),
-                         "subject": "search pages",
-                         "detail": limits.cut("a page of this search could not be read; "
-                                              "its cursor is completeness.next_cursor: "
-                                              + str(error.get("message") or "no result"),
-                                              GAP_DETAIL, say="the gap's detail").text})
-            failed = cursor
-            break
-        keep(page)
-        for key in withheld:
-            withheld[key] += int(page.get(key) or 0)
-        gaps += [g for g in page.get("gaps") or () if g not in gaps]
-        todo.extend(search.continuations(page.get("completeness")))
-        widened(page.get("completeness"))
-    return {"first": first, "hits": hits, "gaps": folded(gaps), "failed": failed,
-            "widened": others,
-            "pages": pages, "rest": list(todo), **{k: v for k, v in withheld.items() if v}}
+        def widened(comp: Any) -> None:
+            # the widened streams a list names and the gather does not follow (the repair never
+            # demanded them): kept, so they can still be read on
+            comp = comp if isinstance(comp, Mapping) else {}
+            mine = set(search.continuations(comp))
+            listed = [c for c in comp.get("continue") or () if isinstance(c, Mapping)] or [
+                {"cursor": comp.get("next_cursor"), "reason": comp.get("reason")}]
+            for c in listed:
+                cursor = c.get("cursor")
+                if cursor and cursor not in mine and all(o["cursor"] != cursor for o in others):
+                    others.append({"cursor": str(cursor),
+                                   "reason": str(c.get("reason") or comp.get("reason") or "widened")})
+        widened(first.get("completeness"))
+        gaps = list(first.get("gaps") or [])
+        withheld = {k: int(first.get(k) or 0) for k in ("egress_withheld", "unchecked")}
+        todo = collections.deque(search.continuations(first.get("completeness")))
+        followed: set[str] = set()
+        pages, failed = 1, None
+        while todo:
+            if deadline - time.monotonic() < GATHER_DEADLINE_HEADROOM:
+                failed = todo.popleft()
+                gaps.append({
+                    "state": "inaccessible",
+                    "reason": "timeout",
+                    "subject": "search pages",
+                    "detail": limits.cut(
+                        "the period search reached the shared wall-clock deadline before "
+                        "reading every continuation page; its cursor is "
+                        "completeness.next_cursor",
+                        GAP_DETAIL, say="the gap's detail",
+                    ).text,
+                })
+                break
+            cursor = todo.popleft()
+            if cursor in followed:
+                # a list that hands back a cursor it already gave would be read forever: said
+                # as a failed page (its cursor kept), never skipped unsaid
+                gaps.append({"state": "unknown", "reason": "cursor_repeated",
+                             "subject": "search pages", "detail": "a page of this search gave "
+                             "back a cursor already read; its cursor is completeness.next_cursor"})
+                failed = cursor
+                break
+            followed.add(cursor)
+            page = run({**eff_args, "cursor": cursor,
+                        "limit": GATHER_PAGE if cursor.startswith("c1:") else search.MAX_HITS})
+            pages += 1
+            if not isinstance(page, Mapping) or "error" in page:
+                error = page.get("error") if isinstance(page, Mapping) else None
+                error = error if isinstance(error, Mapping) else {}
+                gaps.append({"state": "inaccessible",
+                             "reason": str(error.get("code") or "search_failed"),
+                             "subject": "search pages",
+                             "detail": limits.cut("a page of this search could not be read; "
+                                                  "its cursor is completeness.next_cursor: "
+                                                  + str(error.get("message") or "no result"),
+                                                  GAP_DETAIL, say="the gap's detail").text})
+                failed = cursor
+                break
+            page_comp = page.get("completeness") if isinstance(page.get("completeness"), Mapping) else {}
+            page_cont = search.continuations(page_comp)
+            page_timed_out = (
+                bool(page.get("timed_out_sources"))
+                or str(page_comp.get("reason") or "") == "timeout"
+            )
+            keep(page)
+            for key in withheld:
+                withheld[key] += int(page.get(key) or 0)
+            gaps += [g for g in page.get("gaps") or () if g not in gaps]
+            if page_timed_out and not page_cont:
+                failed = cursor
+                break
+            todo.extend(page_cont)
+            widened(page_comp)
+        return {"first": first, "hits": hits, "gaps": folded(gaps), "failed": failed,
+                "widened": others, "source_notes": source_notes,
+                "pages": pages, "rest": list(todo), **{k: v for k, v in withheld.items() if v}}
+    finally:
+        search._PAGED_DEADLINE.reset(token)
 
 
 def folded(gaps: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -183,43 +322,110 @@ def folded(gaps: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                               say="the gap's detail").text}]
 
 
+def _format_subject_senders(seen: Mapping[str, tuple[str, int]],
+                            most: int = MAX_SUBJECT_SENDERS) -> str:
+    """Format distinct senders of a subject line, newest (then most frequent) first,
+    compactly capped to ``most`` addresses plus ``(+N)`` so the subject rollup stays tight
+    while preventing misattribution of ``Accepted:`` / ``RE:`` subjects."""
+    real = {k: v for k, v in seen.items() if k != NO_SENDER}
+    source = real if real else seen
+    ordered = [addr for addr, _meta in sorted(
+        source.items(),
+        key=lambda kv: (kv[1][0], kv[1][1], kv[0]),
+        reverse=True,
+    )]
+    if not ordered:
+        return NO_SENDER
+    head = [addr.replace("|", "/") for addr in ordered[:most]]
+    extra = len(ordered) - len(head)
+    text = ", ".join(head)
+    return f"{text} (+{extra})" if extra > 0 else text
+
+
+def _email_copies(hit: Mapping[str, Any]) -> int:
+    """Raw mailbox-copy count for email hits (0 for non-email hits without explicit ``copies``)
+    so per-sender ``copies`` in ``tables()`` reconciles exactly with ``counts()['mailbox_copies']``."""
+    raw = hit.get("copies")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+        return raw
+    return 1 if str(hit.get("kind") or "").lower() == "email" else 0
+
+
 def tables(hits: Sequence[Mapping[str, Any]]) -> list[str]:
     """The rollup's table lines: one per sender, then one per subject line, each with its
-    hit count and first and last date (the tables' heads are lines too)."""
+    hit count, first and last date, and (for subjects) distinct newest sender(s) so a
+    subject line never gets misattributed (the tables' heads are lines too)."""
+    has_copies = any(
+        isinstance(h.get("copies"), int) and not isinstance(h.get("copies"), bool) and h["copies"] >= 1
+        for h in hits
+    )
     senders: dict[str, list[Any]] = {}
     subjects: dict[str, list[Any]] = {}
+    subject_senders: dict[str, dict[str, tuple[str, int]]] = {}
     for hit in hits:
         day = str(hit.get("date") or "")[:10]
         sender = hit.get("sender") if isinstance(hit.get("sender"), Mapping) else {}
-        for book, key in ((senders, _text(sender.get("address")) or NO_SENDER),
-                          (subjects, _text(hit.get("title")) or NO_TITLE)):
-            row = book.setdefault(key, [0, day, day])
-            row[0] += 1
-            if day and (not row[1] or day < row[1]):
-                row[1] = day
-            if day > row[2]:
-                row[2] = day
-    out = [f"senders ({len(senders)}): hits | first | last | sender"]
-    out += [f"{n} | {a or '-'} | {b or '-'} | {key}" for key, (n, a, b) in
-            sorted(senders.items(), key=lambda kv: (-kv[1][0], kv[1][2]), reverse=False)]
-    out.append(f"subjects ({len(subjects)}): hits | first | last | subject")
-    out += [f"{n} | {a or '-'} | {b or '-'} | {key}" for key, (n, a, b) in
+        sender_addr = _text(sender.get("address")) or NO_SENDER
+        subj_key = _text(hit.get("title")) or NO_TITLE
+        copies = _email_copies(hit)
+        srow = senders.setdefault(sender_addr, [0, day, day, 0])
+        srow[0] += 1
+        srow[3] += copies
+        if day and (not srow[1] or day < srow[1]):
+            srow[1] = day
+        if day > srow[2]:
+            srow[2] = day
+        trow = subjects.setdefault(subj_key, [0, day, day])
+        trow[0] += 1
+        if day and (not trow[1] or day < trow[1]):
+            trow[1] = day
+        if day > trow[2]:
+            trow[2] = day
+        seen = subject_senders.setdefault(subj_key, {})
+        prev_day, prev_n = seen.get(sender_addr, ("", 0))
+        seen[sender_addr] = (day if day > prev_day else prev_day, prev_n + 1)
+    if has_copies:
+        out = [f"senders ({len(senders)}): hits | copies | first | last | sender"]
+        out += [f"{n} | {cp} | {a or '-'} | {b or '-'} | {key}" for key, (n, a, b, cp) in
+                sorted(senders.items(), key=lambda kv: (-kv[1][0], kv[1][2]), reverse=False)]
+    else:
+        out = [f"senders ({len(senders)}): hits | first | last | sender"]
+        out += [f"{n} | {a or '-'} | {b or '-'} | {key}" for key, (n, a, b, _cp) in
+                sorted(senders.items(), key=lambda kv: (-kv[1][0], kv[1][2]), reverse=False)]
+    out.append(f"subjects ({len(subjects)}): hits | first | last | senders | subject")
+    out += [f"{n} | {a or '-'} | {b or '-'} | "
+            f"{_format_subject_senders(subject_senders.get(key, {}))} | {key}"
+            for key, (n, a, b) in
             sorted(subjects.items(), key=lambda kv: kv[1][2], reverse=True)]
     return out
 
 
 def counts(hits: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """How many hits in all, by kind, by month and (a participant's) by direction."""
+    """How many hits in all, by kind, by month, (a participant's) by direction, explicit
+    counting basis, and mailbox copy total when ``copies`` is present on email hits."""
     kinds: collections.Counter = collections.Counter()
     months: collections.Counter = collections.Counter()
     direction: collections.Counter = collections.Counter()
+    has_copies = False
+    mailbox_copies = 0
     for hit in hits:
-        kinds[str(hit.get("kind") or "unknown")] += 1
+        kind = str(hit.get("kind") or "unknown")
+        kinds[kind] += 1
         months[str(hit.get("date") or "")[:7] or "undated"] += 1
         if hit.get("direction"):
             direction[str(hit["direction"])] += 1
-    out: dict[str, Any] = {"matched": len(hits), "kinds": dict(kinds),
-                           "months": dict(sorted(months.items(), reverse=True))}
+        raw_c = hit.get("copies")
+        if isinstance(raw_c, int) and not isinstance(raw_c, bool) and raw_c >= 1:
+            has_copies = True
+        mailbox_copies += _email_copies(hit)
+    out: dict[str, Any] = {
+        "matched": len(hits),
+        "basis": ROLLUP_BASIS,
+        "kinds": dict(kinds),
+        "months": dict(sorted(months.items(), reverse=True)),
+    }
+    if has_copies:
+        out["mailbox_copies"] = mailbox_copies
     if direction:
         out["direction"] = dict(direction)
     loose = sum(1 for hit in hits if hit.get("match"))
@@ -354,6 +560,17 @@ def page(entry: Mapping[str, Any], ident: str, *, hits_at: int, lines_at: Option
                                  "cursor": _cursor(ident, "h", hits_at + len(docs))}
         roll["read"] = READ_ALL if not failed else READ_FAILED
         roll["pages_read"] = entry.get("pages", 1)
+        if entry.get("source_notes"):
+            roll["source_notes"] = [dict(n) for n in entry["source_notes"]]
+        if entry.get("collapsed_automated"):
+            roll["collapsed_automated"] = [
+                {
+                    "pattern": dict(c["pattern"]),
+                    "count": c["count"],
+                    "shown": c["shown"],
+                }
+                for c in entry["collapsed_automated"]
+            ]
         if entry.get("widened"):
             roll["widened_more"] = [dict(w) for w in entry["widened"]]
         more = roll.get("next") or failed
@@ -377,7 +594,9 @@ def page(entry: Mapping[str, Any], ident: str, *, hits_at: int, lines_at: Option
                 out[key] = entry[key]
         return out
 
-    want_hits = max(0, min(limit, search.MAX_HITS, len(hits) - hits_at))
+    primary_count = entry.get("primary_count", len(hits))
+    hit_ceiling = primary_count if hits_at == 0 else len(hits)
+    want_hits = max(0, min(limit, search.MAX_HITS, hit_ceiling - hits_at))
     n_lines = 0
     if lines_at is not None:
         left = len(lines) - lines_at
@@ -397,7 +616,8 @@ def answer(run: Callable[[dict[str, Any]], Any], arguments: Mapping[str, Any],
     if "error" in got:
         return got
     first = got["first"]
-    hits = got["hits"]
+    raw_hits = got["hits"]
+    ordered_hits, primary_count, collapsed_automated = _collapse_automated_hits(raw_hits)
     partial = None
     if not got["failed"] and not (first.get("completeness") or {}).get("complete", True) \
             and not got["rest"]:
@@ -406,7 +626,10 @@ def answer(run: Callable[[dict[str, Any]], Any], arguments: Mapping[str, Any],
         reason = str((first.get("completeness") or {}).get("reason") or "")
         partial = reason if reason not in ("page_cap", "meaning_continue",
                                            "attachments_continue", "") else None
-    entry = {"first": first, "hits": hits, "lines": tables(hits), "counts": counts(hits),
+    entry = {"first": first, "hits": ordered_hits, "primary_count": primary_count,
+             "collapsed_automated": collapsed_automated,
+             "source_notes": list(got.get("source_notes") or ()),
+             "lines": tables(raw_hits), "counts": counts(raw_hits),
              "gaps": got["gaps"], "failed": got["failed"], "rest": got["rest"],
              "widened": got["widened"],
              "partial": partial, "pages": got["pages"],

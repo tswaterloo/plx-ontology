@@ -536,4 +536,65 @@ describe("Assist from use (walk 12-02): honest list states, one row per conversa
     expect(menu.className).toContain("shadow-lg");
     expect(menu.className).not.toContain("tri-menu");
   });
+
+  it("humanizes short ISO timestamps without seconds/timezone (e.g. 2026-11-26T14:55) in Assist rows and surfaces undo-reopen failures (Wave 26C)", async () => {
+    const { humanizeIsoTimestamps } = await import("@/lib/format");
+    const { rowOf } = await import("./triage");
+    const shortIso = "Follow up from 2026-11-26T14:55 about PO10005702";
+    const humanized = humanizeIsoTimestamps(shortIso);
+    expect(humanized).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
+    expect(humanized).toContain("Nov");
+    for (const variant of [
+      "Checked 2026-11-26T14:55+0000",
+      "Checked 2026-11-26T14:55:00-0500",
+      "Checked 2026-11-26T14:55 UTC",
+      "Checked 2026-11-26T14:55:12 UTC",
+    ]) {
+      const out = humanizeIsoTimestamps(variant);
+      expect(out).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
+      expect(out).toContain("Nov");
+    }
+
+    const row = rowOf(
+      {
+        item: {
+          ...makeTodo(),
+          item_id: "ap_iso_1",
+          kind: "reply",
+          ask: "",
+          summary: "Shipment update captured at 2026-11-26T14:55 for PO10005702",
+          message: "Confirmed dock slot 2026-11-26T14:55 on carrier portal",
+          subject: "Slot 2026-11-26T14:55",
+        },
+      },
+      "reply",
+    );
+    expect(row.title).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
+    expect(row.sub).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
+
+    // Undo reopen failure surfaces an inline error toast via tell() instead of silently succeeding
+    mocks.getAssistJobs.mockResolvedValue({ status: "ok", reason: "", jobs: [] });
+    mocks.getAutopilotDrafts.mockResolvedValue({
+      status: "ok",
+      items: [{ ...makeTodo(), item_id: "ap_undo_fail", ask: "Confirm pallet count" }],
+    });
+    mocks.decideAutopilotItem.mockResolvedValue({ ok: true });
+    mocks.reopenAutopilotItem.mockRejectedValueOnce(new Error("server unavailable"));
+
+    render(<WAssist />);
+    await screen.findByTestId("assist-split-pane");
+    const tomorrowBtn = screen.getByRole("button", { name: /^Tomorrow$/i });
+    fireEvent.click(tomorrowBtn);
+    await waitFor(() => {
+      expect(mocks.decideAutopilotItem).toHaveBeenCalled();
+      expect(mocks.tell).toHaveBeenCalled();
+    });
+    const lastToast = mocks.tell.mock.calls.at(-1)?.[0] as { text: string; undo?: () => Promise<void> };
+    expect(typeof lastToast?.undo).toBe("function");
+    mocks.tell.mockClear();
+    await lastToast.undo!();
+    expect(mocks.tell).toHaveBeenCalledWith(
+      expect.objectContaining({ text: expect.stringMatching(/Could not undo that change/i) }),
+    );
+  });
 });

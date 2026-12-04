@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { ExternalLink } from "@/lib/icons";
 import { documentFiles } from "@/lib/api";
 import { plainError } from "@/lib/errors";
-import { formatDateTime, formatPersonName } from "@/lib/format";
+import { formatDateTime, formatPersonName, safeHref } from "@/lib/format";
 import type { FileHit, FileList } from "@/lib/types";
 import { fileDay, fileListNote, fileOpenHref, isInlineSignatureImage } from "@/components/files";
 
@@ -94,7 +94,8 @@ export function SentDocuments({ handle, onPremSystem }: { handle: string; onPrem
           {listNote && <p className="text-[12.5px] text-muted">{listNote}</p>}
           <ul className="divide-y divide-border/60" data-testid="sent-documents-list">
             {docs.map((f) => {
-              const fileHref = f.viewable && f.original !== "text_only" ? f.file_url : null;
+              const fileHref = f.viewable && f.original !== "text_only" ? safeHref(f.file_url) : null;
+              const outlookHref = safeHref(f.external_url);
               return (
                 <li key={f.handle} className="space-y-1 py-2">
                   <Link href={fileOpenHref(f)} className="block truncate text-[13px] font-medium text-fg hover:underline">
@@ -108,8 +109,8 @@ export function SentDocuments({ handle, onPremSystem }: { handle: string; onPrem
                         <ExternalLink className="size-3" strokeWidth={2} aria-hidden />
                       </a>
                     )}
-                    {f.external_url && (
-                      <a href={f.external_url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 font-medium text-accent hover:underline" data-testid="sent-document-outlook">
+                    {outlookHref && (
+                      <a href={outlookHref} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 font-medium text-accent hover:underline" data-testid="sent-document-outlook">
                         {f.external_label || "Open in Outlook"}
                         <ExternalLink className="size-3" strokeWidth={2} aria-hidden />
                       </a>

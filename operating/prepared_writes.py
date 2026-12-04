@@ -1151,14 +1151,21 @@ DOC_TOOL_SPEC = {
         "change stays exactly as it was, formatting included. citation: the document's "
         "sharepoint:// handle as read, or the attached file's file: citation. Word, "
         "PowerPoint or text: find (the exact text, quoted enough to occur once) and "
-        "replace. Excel: sheet, cell (like B7) and value (an ISO date into a date cell "
-        "stays a date; an empty cell may be written). changes: a list of such edits made "
-        "together on one copy (up to 50: when a number changes, change the totals and "
-        "other text that follow from it in the same call). fields: fill a Word form's "
-        "blanks by label, {label: value} (a table cell beside its label, a 'Label: ____' "
-        "line, or in a grid 'row / column' like 'pH / Result'); fields {} answers the "
-        "form's blanks. Fill only what the records hold; leave the rest blank and say so "
-        "(never write '(unverified)' into a file). "
+        "replace. Excel (.xlsx): sheet, cell (like B7) and value (an ISO date into a date "
+        "cell stays a date; an empty cell may be written); OR structured workbook operations "
+        "that preserve all existing tabs, charts, styles, and formulas byte-for-byte: "
+        "add_sheet ({name, headers, rows, title?, formulas?, number_formats?, if_exists?}) "
+        "to append a styled worksheet tab with safe summary formulas; "
+        "append_rows ({sheet, rows, match_headers?, create_if_missing?}) to append rows to "
+        "an existing sheet while extending auto-filters and Excel tables; "
+        "named_cells ({name_or_ref: value}, with optional sheet) to update workbook defined "
+        "names or Sheet!A1 cells without overwriting formulas. "
+        "changes: a list of such edits made together on one copy (up to 50: when a number "
+        "changes, change the totals and other text that follow from it in the same call). "
+        "fields: fill a Word form's blanks by label, {label: value} (a table cell beside its "
+        "label, a 'Label: ____' line, or in a grid 'row / column' like 'pH / Result'); "
+        "fields {} answers the form's blanks. Fill only what the records hold; leave the "
+        "rest blank and say so (never write '(unverified)' into a file). "
         "compare_with: the citation of a newer version of the same Word document: a "
         "redline copy (Word tracked changes) of what changed from citation to it, and "
         "the list of changes; report only those. reason: one line why. It answers the "
@@ -1166,18 +1173,64 @@ DOC_TOOL_SPEC = {
     "inputSchema": {
         "type": "object", "additionalProperties": False,
         "required": ["citation", "reason"],
-        "properties": {"citation": {"type": "string"}, "find": {"type": "string"},
-                       "replace": {"type": "string"}, "sheet": {"type": "string"},
-                       "cell": {"type": "string"}, "value": {"type": ["string", "number"]},
-                       "changes": {"type": "array", "maxItems": 50, "items": {
-                           "type": "object", "properties": {
-                               "find": {"type": "string"}, "replace": {"type": "string"},
-                               "sheet": {"type": "string"}, "cell": {"type": "string"},
-                               "value": {"type": ["string", "number"]}}}},
-                       "fields": {"type": "object",
-                                  "additionalProperties": {"type": ["string", "number"]}},
-                       "compare_with": {"type": "string"},
-                       "reason": {"type": "string"}}},
+        "properties": {
+            "citation": {"type": "string"},
+            "find": {"type": "string"},
+            "replace": {"type": "string"},
+            "sheet": {"type": "string"},
+            "cell": {"type": "string"},
+            "value": {"type": ["string", "number"]},
+            "add_sheet": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["name"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "title": {"type": "string"},
+                    "headers": {"type": "array", "maxItems": 100, "items": {"type": "string"}},
+                    "rows": {"type": "array", "maxItems": 5000},
+                    "formulas": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "number_formats": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "if_exists": {"type": "string", "enum": ["error", "rename", "replace"]},
+                },
+            },
+            "append_rows": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["sheet", "rows"],
+                "properties": {
+                    "sheet": {"type": "string"},
+                    "rows": {"type": "array", "maxItems": 5000},
+                    "match_headers": {"type": "boolean"},
+                    "create_if_missing": {"type": "boolean"},
+                    "headers": {"type": "array", "maxItems": 100, "items": {"type": "string"}},
+                    "number_formats": {"type": "object", "additionalProperties": {"type": "string"}},
+                },
+            },
+            "named_cells": {
+                "type": "object",
+                "additionalProperties": {"type": ["string", "number", "boolean", "null"]},
+            },
+            "changes": {
+                "type": "array", "maxItems": 50,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "find": {"type": "string"}, "replace": {"type": "string"},
+                        "sheet": {"type": "string"}, "cell": {"type": "string"},
+                        "value": {"type": ["string", "number"]},
+                        "add_sheet": {"type": "object"},
+                        "append_rows": {"type": "object"},
+                        "named_cells": {"type": "object"},
+                    },
+                },
+            },
+            "fields": {"type": "object",
+                       "additionalProperties": {"type": ["string", "number"]}},
+            "compare_with": {"type": "string"},
+            "reason": {"type": "string"},
+        },
+    },
     "annotations": {"readOnlyHint": True, "destructiveHint": False},
 }
 

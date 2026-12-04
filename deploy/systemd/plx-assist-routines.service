@@ -16,10 +16,12 @@ UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SEC
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PGAPPNAME=%N
 ExecStart=/data/venv/bin/python3 -m operating.assist_routines mine --days 180
+Slice=plx-bg.slice
 Nice=15
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
 CPUWeight=20
+CPUQuota=200%
 IOWeight=20
 MemoryHigh=1500M
 MemoryMax=2G

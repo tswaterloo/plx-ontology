@@ -291,7 +291,7 @@ class SystemReader:
             raise Unreadable("the calendar's owner is not known")
         event = self.calendar()(grammar.url(
             "graph.user_event", {"$select": "subject,body,start,end,location,organizer,"
-                                            "attendees"},
+                                            "attendees,isReminderOn,reminderMinutesBeforeStart"},
             user=oids[0], event=str(target.get("event_id") or "")),
             {"Prefer": 'outlook.body-content-type="text", outlook.timezone="UTC"'})
         if not isinstance(event, Mapping):
@@ -301,6 +301,8 @@ class SystemReader:
                   if isinstance(event.get("body"), Mapping) else None,
                   "location": (event.get("location") or {}).get("displayName")
                   if isinstance(event.get("location"), Mapping) else None,
+                  "isReminderOn": event.get("isReminderOn"),
+                  "reminderMinutesBeforeStart": event.get("reminderMinutesBeforeStart"),
                   **{k: {"dateTime": (event.get(k) or {}).get("dateTime"),
                          "timeZone": (event.get(k) or {}).get("timeZone")}
                      for k in ("start", "end") if isinstance(event.get(k), Mapping)}}

@@ -879,6 +879,20 @@ export function useLiquidGlide<T extends HTMLElement = HTMLElement>(
     if (!stateRef.current.gliding) {
       syncActiveRef.current?.(false);
     }
+    if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") return;
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        dropCacheRef.current?.();
+        if (!stateRef.current.gliding) {
+          syncActiveRef.current?.(false);
+        }
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
   }, [activeKey]);
 
   return pillRef;

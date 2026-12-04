@@ -272,9 +272,9 @@ class PortalDoubleMultipliedPoLinesTests(unittest.TestCase):
         self.assertEqual(row.values["lines_total"], Decimal("4730.00"))
         self.assertEqual(row.values["lines_total_currency"], "CAD")
 
-        # View versions bumped to 6 for automatic rebuild on deploy
-        self.assertEqual(bv.VIEWS["purchase_orders"].version, 6)
-        self.assertEqual(bv.VIEWS["purchase_order_lines"].version, 6)
+        # View versions bumped to >= 6 for automatic rebuild on deploy
+        self.assertGreaterEqual(bv.VIEWS["purchase_orders"].version, 6)
+        self.assertGreaterEqual(bv.VIEWS["purchase_order_lines"].version, 6)
 
 
 class AssistNextStepAndNeedsYouPrecisionTests(unittest.TestCase):

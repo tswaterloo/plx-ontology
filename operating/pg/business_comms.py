@@ -293,22 +293,26 @@ def _sender_key(e: str, key: str) -> str:
 
 
 TEAMS = Spec(
-    "teams_messages", ("TeamsChatMessage",),
-    ("created_at", "from", "chat_id", "subject", "message_type", "reply_to_id", "deleted_at"),
+    "teams_messages", ("TeamsChatMessage", "TeamsChannelMessage"),
+    ("created_at", "from", "chat_id", "channel_id", "subject", "message_type",
+     "reply_to_id", "deleted_at"),
     "created_at",
-    f"{_ts_floor('p.created_at')}, {_day('p.created_at')}, p.\"from\", p.chat_id, "
+    f"{_ts_floor('p.created_at')}, {_day('p.created_at')}, p.\"from\", "
+    "coalesce(nullif(btrim(p.chat_id), ''), nullif(btrim(p.channel_id), '')), "
     f"p.subject, p.message_type, p.reply_to_id, {_sender_key('p.\"from\"', 'display_name')}, "
     f"{_sender_key('p.\"from\"', 'kind')}, NULL::text, "
-    "NULL::text, NULL::text, '{}'::text[], '{}'::text[], '{}'::text[], '{}'::text[]",
+    "NULL::text, CASE WHEN nullif(btrim(p.chat_id), '') IS NULL AND "
+    "nullif(btrim(p.channel_id), '') IS NOT NULL THEN 'channel'::text END, "
+    "'{}'::text[], '{}'::text[], '{}'::text[], '{}'::text[]",
     (), keep="coalesce(btrim(p.deleted_at), '') = ''", scope="teams", text_in_fields=True,
     header="subject, sender, chat_topic, array_to_string(members, ' '), "
            "array_to_string(addresses, ' ')",
-    version=2)
+    version=3)
 TEAMS_COLS = (
     ("created_at", "timestamp", "when it was posted"),
     ("created_date", "date", "the day it was posted (business time zone)"),
     ("sender", "text", "who posted it, as captured"),
-    ("chat", "text", "the chat's id: messages of one chat share it"),
+    ("chat", "text", "the chat or channel id: messages of one chat or channel share it"),
     ("subject", "text", "the subject, when one was set (untrusted text)"),
     ("message_type", "text", "the kind of message (message, unknownFutureValue)"),
     ("reply_to", "text", "the id of the message it replies to, if any"),
@@ -321,17 +325,18 @@ TEAMS_COLS = (
                      "carries a marking you may not read here. Search ranks messages by it; "
                      "open the handle for the thread around it"),
     ("chat_topic", "text", "the chat's title or channel name, when set (untrusted text)"),
-    ("chat_type", "text", "the conversation kind (oneOnOne, group, meeting, or channel type)"),
+    ("chat_type", "text", "the conversation kind (oneOnOne, group, meeting, or channel)"),
     ("members", "list", "names of everyone in this chat or channel (who saw what)"),
     ("addresses", "list", "lower-case email addresses of everyone in this chat or channel"),
     ("domains", "list", "domains of those member email addresses"),
     ("member_ids", "list", "lower-case Teams/directory user ids of everyone in this chat or "
                            "channel"),
 )
-_register(TEAMS, "Every captured Teams chat message you may read (deleted ones left out): "
-          "when, who posted it (author), who is in the chat (members, addresses, member_ids, "
-          "chat_topic, chat_type), what it says (said, the whole text), the chat, and "
-          "the customers, suppliers and business records it names (their handles).", TEAMS_COLS)
+_register(TEAMS, "Every captured Teams chat or channel message you may read (deleted ones left "
+          "out): when, who posted it (author), who is in the chat or channel (members, "
+          "addresses, member_ids, chat_topic, chat_type), what it says (said, the whole text), "
+          "the chat/channel id, and the customers, suppliers and business records it names "
+          "(their handles).", TEAMS_COLS)
 
 
 def _json_field(e: str, key: str) -> str:
@@ -1969,13 +1974,17 @@ def teams_windows(runtime: Any, actor: Any) -> dict[str, str]:
     2026-11-18). Empty (no Teams message) when the reader resolves to no employee, the
     host has no Teams capture, the people exclusion cannot be read or the store cannot be
     read: fail closed."""
-    from integrations.capture_teams import (CHAT_KIND, DB_FILE, STORE_DIR, WHOLE_HISTORY,
-                                            _history_acl, _history_start)
+    from integrations.capture_teams import (CHANNEL_KIND, CHAT_KIND, DB_FILE, STORE_DIR,
+                                            WHOLE_HISTORY, _history_acl, _history_start)
     gate = getattr(runtime, "employee_gate", None)
     if gate is None or getattr(runtime, "live", None) is None:
         return {}
     path = runtime.state_dir / STORE_DIR / DB_FILE
-    if not path.is_file() or runtime._capture_refusal("teams-chat"):
+    if not path.is_file():
+        return {}
+    chat_ok = not runtime._capture_refusal("teams-chat")
+    chan_ok = not runtime._capture_refusal("teams-channel")
+    if not chat_ok and not chan_ok:
         return {}
     entitlement = gate.entitlement(actor)
     if entitlement is None:
@@ -1983,14 +1992,18 @@ def teams_windows(runtime: Any, actor: Any) -> dict[str, str]:
         # capture store's own read does (``CaseRuntime._capture_audience``)
         audience = runtime.live.audience
 
-        def visible(unit: str, acl: Any) -> bool:
+        def visible(source: str, unit: str, acl: Any) -> bool:
+            del source
             return bool(audience.item_visible(actor, unit, acl))
     elif getattr(entitlement, "actor", None) is None:
         return {}   # an employee refused: nothing
     else:
         from operating.case_runtime import _ITEM_ACL_STATUSES
         from operating.employee_permissions import FullReadAccess
-        statuses = _ITEM_ACL_STATUSES["teams-chat"]
+        statuses_by_source = {
+            "teams-chat": _ITEM_ACL_STATUSES["teams-chat"],
+            "teams-channel": _ITEM_ACL_STATUSES["teams-channel"],
+        }
         full_access = getattr(entitlement, "full_read", None)
         snap_full = (
             FullReadAccess(
@@ -2002,25 +2015,33 @@ def teams_windows(runtime: Any, actor: Any) -> dict[str, str]:
             else (full_access if entitlement.actor is not None else None)
         )
 
-        def visible(unit: str, acl: Any) -> bool:
-            return bool(entitlement.item_acl_allows(acl, statuses=statuses)
-                        or (snap_full is not None and snap_full.allows_item("teams-chat", acl)))
+        def visible(source: str, unit: str, acl: Any) -> bool:
+            return bool(entitlement.item_acl_allows(acl, statuses=statuses_by_source[source])
+                        or (snap_full is not None and snap_full.allows_item(source, acl)))
     kept = None
     with runtime._capture_lock:
         try:
             db = runtime._capture_read(path)._db
             if entitlement is not None:
-                kept = _windows_key(entitlement, db, path)
+                kept = _windows_key(entitlement, db, path, flags=(chat_ok, chan_ok))
                 hit = _kept_windows(kept)
                 if hit is not None:
                     return hit
-            rows = db.execute(
-                "SELECT unit, acl FROM unit_acl WHERE kind = ?", (CHAT_KIND.name,)).fetchall()
+            chat_rows = (
+                db.execute("SELECT unit, acl FROM unit_acl WHERE kind = ?",
+                           (CHAT_KIND.name,)).fetchall()
+                if chat_ok else ()
+            )
+            chan_rows = (
+                db.execute("SELECT unit, acl FROM unit_acl WHERE kind = ?",
+                           (CHANNEL_KIND.name,)).fetchall()
+                if chan_ok else ()
+            )
         except Exception:  # noqa: BLE001 - unreadable: nothing is served
             runtime._drop_capture_read(path)
             return {}
     out: dict[str, str] = {}
-    for unit, raw in rows:
+    for unit, raw in chat_rows:
         try:
             acl = json.loads(raw)
         except (TypeError, ValueError):
@@ -2028,16 +2049,25 @@ def teams_windows(runtime: Any, actor: Any) -> dict[str, str]:
         starts = acl.get("history_start") if isinstance(acl, Mapping) else None
         if not isinstance(unit, str) or not isinstance(starts, Mapping):
             continue
-        if visible(unit, _history_acl(acl, {"created_at": None})):
+        if visible("teams-chat", unit, _history_acl(acl, {"created_at": None})):
             out[unit] = "-infinity"
             continue
         moments = sorted({m for m in (_history_start(v) for v in starts.values()
                                       if isinstance(v, str)) if m and m != WHOLE_HISTORY})
         for m in moments:
             at = m.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-            if visible(unit, _history_acl(acl, {"created_at": at})):
+            if visible("teams-chat", unit, _history_acl(acl, {"created_at": at})):
                 out[unit] = at
                 break
+    for unit, raw in chan_rows:
+        try:
+            acl = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(unit, str) or not isinstance(acl, Mapping):
+            continue
+        if visible("teams-channel", unit, acl):
+            out[unit] = "-infinity"
     if kept is not None:
         _keep_windows(kept, out)
     return out
@@ -2056,26 +2086,28 @@ _WINDOWS_ORDER: list[tuple] = []
 _WINDOWS_LOCK = threading.Lock()
 
 
-def _windows_key(entitlement: Any, db: Any, path: Any) -> tuple:
+def _windows_key(entitlement: Any, db: Any, path: Any,
+                 flags: tuple[bool, bool] = (True, True)) -> tuple:
     grant = getattr(entitlement, "full_read", None)
     guard = grant.guard() if grant is not None else None
     version = db.execute("PRAGMA data_version").fetchone()[0]
-    return (str(path), repr(entitlement)), (db, version, guard)
+    return (str(path), repr(entitlement)), (db, version, guard, flags)
 
 
 def _kept_windows(kept: tuple) -> dict[str, str] | None:
-    key, (db, version, guard) = kept
+    key, (db, version, guard, flags) = kept
     with _WINDOWS_LOCK:
         got = _WINDOWS.get(key)
-    if got is None or got[0] is not db or got[1] != version or got[2] is not guard:
+    if (got is None or got[0] is not db or got[1] != version
+            or got[2] is not guard or got[3] != flags):
         return None
-    return dict(got[3])
+    return dict(got[4])
 
 
 def _keep_windows(kept: tuple, out: Mapping[str, str]) -> None:
-    key, (db, version, guard) = kept
+    key, (db, version, guard, flags) = kept
     with _WINDOWS_LOCK:
-        _WINDOWS[key] = (db, version, guard, dict(out))
+        _WINDOWS[key] = (db, version, guard, flags, dict(out))
         if key in _WINDOWS_ORDER:
             _WINDOWS_ORDER.remove(key)
         _WINDOWS_ORDER.append(key)

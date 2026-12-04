@@ -58,6 +58,9 @@ function InsightsPageInner() {
   const [error, setError] = useState<unknown>(null);
   const [round, setRound] = useState(0);
   const [editing, setEditing] = useState(false);
+  useEffect(() => {
+    if (vaKey || (data && !data.saving)) setEditing(false);
+  }, [vaKey, data]);
   const retry = useCallback(() => setRound((n) => n + 1), []);
   // what the stream has read so far, so an arrangement is kept with the tiles already drawn
   const latest = useRef<{ list: InsightList | null; tiles: Record<string, InsightResult> }>({ list: null, tiles: {} });
@@ -151,7 +154,7 @@ function InsightsPageInner() {
         pin={false}
         actions={
           <>
-            {data ? (
+            {data && !vaKey && data.saving ? (
               <button
                 title={editing ? "Keep this arrangement" : "Move, resize, add or take off charts on My charts"}
                 ref={(el) => {
@@ -222,8 +225,8 @@ function InsightsPageInner() {
               onChanged={retry}
               feed={feed}
               streaming={streaming}
-              onArrange={data.saving ? arrange : undefined}
-              editing={editing}
+              onArrange={!vaKey && data.saving ? arrange : undefined}
+              editing={!vaKey && editing}
               onEditingChange={setEditing}
               initialFocusId={initialFocusId}
               portRequest={params.get("port") === "1"}

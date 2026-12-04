@@ -82,10 +82,34 @@ def _us(found: re.Match) -> str:
     return " ".join(p for p in (weekday, days, word, year) if p)
 
 
-def dated(text: str) -> str:
-    """``text`` with every date in the app's style (module doc)."""
-    if not text or not re.search(r"\d", text):
-        return text
+_CODE_SPAN = re.compile(
+    r"(?m)^[ \t]*(?P<fence>`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^[ \t]*(?P=fence)[ \t]*$|\Z)"
+    r"|(?P<inline>`{3,}|~{3,})[\s\S]*?(?:(?P=inline)|\Z)"
+    r"|``(?:(?!``)[^\n])+``"
+    r"|`[^`\n]+`"
+)
+
+
+def _format_prose(text: str) -> str:
     out = _ISO.sub(_iso, text)
     out = _ISO_MONTH.sub(lambda m: f"{_SHORT[int(m.group(2)) - 1]} {m.group(1)}", out)
     return _US.sub(_us, out)
+
+
+def dated(text: str) -> str:
+    """``text`` with every date in the app's style (module doc); fenced code blocks
+    (backtick or tilde, matching fence length) and inline code spans are left untouched."""
+    if not text or not re.search(r"\d", text):
+        return text
+    if "`" not in text and "~~~" not in text:
+        return _format_prose(text)
+    parts: list[str] = []
+    last = 0
+    for m in _CODE_SPAN.finditer(text):
+        if m.start() > last:
+            parts.append(_format_prose(text[last:m.start()]))
+        parts.append(m.group(0))
+        last = m.end()
+    if last < len(text):
+        parts.append(_format_prose(text[last:]))
+    return "".join(parts)

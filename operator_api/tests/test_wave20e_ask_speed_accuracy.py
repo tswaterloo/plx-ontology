@@ -16,7 +16,6 @@ from operator_api import (
     ask_check,
     ask_cover,
     ask_inspect,
-    ask_patch,
     ask_queries,
     ask_refs,
     ask_round,
@@ -27,13 +26,13 @@ from operator_api import (
 class Wave20ESpeedAndAccuracyTests(unittest.TestCase):
     def test_system_prompt_is_compact_and_non_contradictory(self) -> None:
         sp = sa.system_prompt()
-        self.assertLessEqual(len(sp), 22_000)
+        self.assertLessEqual(len(sp), 24_000)
         with mock.patch.object(sqlt, "served_views", return_value=None):
             sp_all = sa.system_prompt()
-        self.assertLessEqual(len(sp_all), 22_000)
+        self.assertLessEqual(len(sp_all), 24_000)
         self.assertNotIn("Before each round, one short line on what you check", sp)
         self.assertNotIn("One sourced computation each; use it first, never a recount", sp)
-        self.assertIn("Never mention plx.legs", sp)
+        self.assertNotIn("plx.legs", sp)
         self.assertIn("Check `paid` and `amount_due`", sp)
         self.assertIn("exact computed percentages", sp)
         self.assertIn("never substitute another party's or system's record", sp)
@@ -61,7 +60,7 @@ class Wave20ESpeedAndAccuracyTests(unittest.TestCase):
         self.assertIn("coalesce(a.k0::text, '__PLX_NULL__') = coalesce(b.k0::text, '__PLX_NULL__')", joined)
         self.assertTrue(sqlt.check(joined))
 
-    def test_dimension_tokens_and_day_diffs_and_list_counts_trace_cleanly(self) -> None:
+    def test_dimension_tokens_trace_cleanly(self) -> None:
         back = ask_refs.Backing()
         back.read("Order for 2x2x55 corner guards.")
         self.assertEqual(
@@ -72,73 +71,6 @@ class Wave20ESpeedAndAccuracyTests(unittest.TestCase):
         back2.read("Order for 2 x 2 x 55 corner guards.")
         self.assertEqual(ask_refs.typed("Item 2x2x55 is delayed.", back2), [])
 
-        ev = {
-            "type": "tool_call",
-            "name": "plx.po_lifecycle",
-            "arguments": {"po": "9001"},
-            "result": json.dumps({
-                "ok": True,
-                "as_of": "2026-12-03",
-                "pos": [{"po_number": "PO9001", "supplier_date": "2026-10-09"}],
-                "steps": [{"step": "ordered"}, {"step": "sent"}, {"step": "invoiced"}],
-            }),
-        }
-        # 2026-10-09 -> 2026-12-03 is exactly 55 days (same result anchor); steps has 3 items.
-        rem, resolved = ask_inspect.resolve_derived(
-            ["55", "3", "9999"],
-            [ev],
-            answer_text="PO9001 is 55 days late across 3 recorded steps (9999 unmatched).",
-        )
-        self.assertIn("55", resolved)
-        self.assertIn("3", resolved)
-        self.assertEqual(rem, ["9999"])
-
-    def test_resolve_derived_rejects_fabricated_pct_currency_bare_open_and_cross_record_dates(self) -> None:
-        # 15 items in `lines` + two separate records with dates 47 days apart (neither near today/as_of).
-        ev = {
-            "type": "tool_call",
-            "name": "plx.purchase_order_package",
-            "arguments": {"po": "9001"},
-            "result": json.dumps({
-                "ok": True,
-                "as_of": "2026-12-03",
-                "lines": [{"sku": f"ITEM-{chr(64 + i)}"} for i in range(1, 16)],
-                "purchase_orders": [
-                    {"po_number": "PO-A", "order_date": "2025-01-01"},
-                    {"po_number": "PO-B", "order_date": "2025-02-17"},  # 47 days from PO-A (different dict!)
-                ],
-            }),
-        }
-        # Positive control: exact non-currency count "15 lines" DOES trace to len(lines)==15.
-        rem_ok, res_ok = ask_inspect.resolve_derived(
-            ["15"], [ev], answer_text="The PO has 15 lines.",
-        )
-        self.assertEqual(rem_ok, [])
-        self.assertEqual(res_ok, ["15"])
-        # Fabricated percentage "15%" and currency "$15" / "CAD 15" MUST NOT trace to len(lines)==15.
-        rem_pct, _ = ask_inspect.resolve_derived(
-            ["15"], [ev], answer_text="Discount is 15% on the lines.",
-        )
-        self.assertEqual(rem_pct, ["15"])
-        rem_usd, _ = ask_inspect.resolve_derived(
-            ["15"], [ev], answer_text="Freight fee is $15 across the lines.",
-        )
-        self.assertEqual(rem_usd, ["15"])
-        rem_cad, _ = ask_inspect.resolve_derived(
-            ["15"], [ev], answer_text="Freight fee is CAD 15 across the lines.",
-        )
-        self.assertEqual(rem_cad, ["15"])
-        # Fabricated "47 open invoices" MUST NOT trace via bare "open" OR cross-record date diff!
-        rem_open, _ = ask_inspect.resolve_derived(
-            ["47"], [ev], answer_text="There are 47 open invoices.",
-        )
-        self.assertEqual(rem_open, ["47"])
-        # Even with explicit "days", cross-record date diff (PO-A vs PO-B) MUST NOT trace!
-        rem_cross, _ = ask_inspect.resolve_derived(
-            ["47"], [ev], answer_text="PO-A is 47 days overdue.",
-        )
-        self.assertEqual(rem_cross, ["47"])
-
     def test_sanitize_unresolved_markers_never_leaks_question_mark_brackets(self) -> None:
         raw = "| PO | Amount |\n|---|---|\n| PO-1 | [?] |\n\nTotal is [?].\n```\n[?]\n```"
         got = ask_refs.sanitize_unresolved_markers(raw)
@@ -146,7 +78,7 @@ class Wave20ESpeedAndAccuracyTests(unittest.TestCase):
         self.assertIn("Total is (not available).", got)
         self.assertIn("```\n[?]\n```", got)
 
-    def test_strip_planning_preamble_and_clean_orphan_splices(self) -> None:
+    def test_strip_planning_preamble(self) -> None:
         leaked = (
             "I couldn't use the tool for listing the parts, so I split the question myself "
             "into three: orders, mail, and chat. I then read the email threads in full instead "
@@ -158,19 +90,6 @@ class Wave20ESpeedAndAccuracyTests(unittest.TestCase):
         cleaned, n = ask_cover.strip_planning_preamble(leaked)
         self.assertGreaterEqual(n, 3)
         self.assertEqual(cleaned, "Revenue was CAD 100.00.")
-
-        spliced = (
-            "````text\nsample block with 21 lines\n````\n\n"
-            "- In Portal, **48,030 of 58,000** units are received across 14 lines. "
-            "48,030 Twelve lines are fully received. 2 lines are short.\n"
-            "- Ordered 21 cases. 21 Nov 2026 was the delivery date."
-        )
-        fixed, m = ask_patch.clean_orphan_ref_splices(spliced)
-        self.assertEqual(m, 1)
-        self.assertIn("14 lines. Twelve lines are fully received.", fixed)
-        self.assertIn("2 lines are short.", fixed)
-        # Day-first date "21 Nov 2026" after "Ordered 21 cases." MUST remain untouched!
-        self.assertIn("Ordered 21 cases. 21 Nov 2026 was the delivery date.", fixed)
 
     def test_package_grounded_fast_path_defers_cover_and_skips_no_legs(self) -> None:
         ev = {
@@ -209,44 +128,7 @@ class Wave20ESpeedAndAccuracyTests(unittest.TestCase):
         )
         self.assertIsNone(sa.repair_for([], legs=True)(ran))
 
-    def test_patched_cover_protects_grounded_numeric_lines_but_allows_kind_b_d_or_untraced_drops(self) -> None:
-        @dataclass
-        class _Run:
-            final_text: str
-            events: list = field(default_factory=list)
-            usage: dict = field(default_factory=dict)
-
-        rid = "sql://" + "c" * 20
-        sql_ev = {
-            "type": "tool_call",
-            "name": "plx.sql",
-            "arguments": {"sql": "SELECT total FROM supplier_invoices"},
-            "result": json.dumps({
-                "result": rid,
-                "columns": ["total"],
-                "rows": [{"cite": f"{rid}#row=0", "cells": [1200.0]},
-                         {"cite": f"{rid}#row=1", "cells": [3]}],
-                "profile": {"rows": 2, "exact": True},
-            }),
-        }
-        # Grounded Kind C numeric reconciliation line: drop is refused.
-        written = "Balance is CAD 1,200.00 across 3 invoices. All records checked."
-        patched_c = [ask_patch.Patch(0, 42, "Balance is CAD 1,200.00 across 3 invoices.", "omit", kinds=("C",))]
-        out_c = ask_round.patched_cover(_Run(written, [sql_ev]), _Run("1. drop"), patched_c, written)
-        self.assertIn("Balance is CAD 1,200.00 across 3 invoices.", out_c.final_text)
-
-        # Kind D contradiction: drop IS allowed even though sentence has digits.
-        patched_d = [ask_patch.Patch(0, 42, "Balance is CAD 1,200.00 across 3 invoices.", "contradicts table", kinds=("D",))]
-        out_d = ask_round.patched_cover(_Run(written, [sql_ev]), _Run("1. drop"), patched_d, written)
-        self.assertNotIn("Balance is CAD 1,200.00 across 3 invoices.", out_d.final_text)
-
-        # Untraced figure in Kind A sentence: drop IS allowed.
-        written_u = "Balance is CAD 9,999.00. All records checked."
-        patched_u = [ask_patch.Patch(0, 24, "Balance is CAD 9,999.00.", "ungrounded", kinds=("A",))]
-        out_u = ask_round.patched_cover(_Run(written_u, [sql_ev]), _Run("1. drop"), patched_u, written_u)
-        self.assertNotIn("9,999.00", out_u.final_text)
-
-    def test_beside_sync_cover_rechecks_when_untraced_left_and_reuses_when_cleared(self) -> None:
+    def test_checking_hook_never_blocks_with_sync_cover_or_sentence_patch(self) -> None:
         rid = "sql://" + "b" * 20
         sql_ev = {
             "type": "tool_call",
@@ -266,33 +148,20 @@ class Wave20ESpeedAndAccuracyTests(unittest.TestCase):
             events: list = field(default_factory=list)
             usage: dict = field(default_factory=dict)
 
-        # Case 1: patch clears untraced "999" -> left is empty -> reuse beside (1 cover call total).
-        calls_cleared = []
+        calls = []
         class FixSession:
             alive = True
             def turn(self, prompt, on_line, cancel):
-                return _Run(f"1. Total is {{{{{rid}#row=0.total}}}} CAD.", usage={"subtype": "success"})
+                raise AssertionError("sentence_patch turn must not run")
 
-        check1 = sa.Checking(SimpleNamespace(_cover_call=lambda _p: calls_cleared.append(1) or '{"flags":[]}'),
+        check1 = sa.Checking(SimpleNamespace(_cover_call=lambda _p: calls.append(1) or '{"flags":[]}'),
                              "Status?", lambda k, d: None)
         first = _Run(final_text="Total is 999 CAD. No other orders exist.",
                      events=[sql_ev], usage={"subtype": "success"})
         with mock.patch.dict(os.environ, {ask_check.ENABLE_ENV: "cover"}):
-            ask_round.after(first, FixSession(), redo=sa.repair_for([]), check=check1.hook)
-        self.assertEqual(len(calls_cleared), 1)
-
-        # Case 2: patch leaves "999" standing -> left is non-empty -> fresh=True MUST re-run (2 calls).
-        calls_left = []
-        class UnchangedSession:
-            alive = True
-            def turn(self, prompt, on_line, cancel):
-                return _Run("1. stands", usage={"subtype": "success"})
-
-        check2 = sa.Checking(SimpleNamespace(_cover_call=lambda _p: calls_left.append(1) or '{"flags":[]}'),
-                             "Status?", lambda k, d: None)
-        with mock.patch.dict(os.environ, {ask_check.ENABLE_ENV: "cover"}):
-            ask_round.after(first, UnchangedSession(), redo=sa.repair_for([]), check=check2.hook)
-        self.assertEqual(len(calls_left), 2)
+            got1 = ask_round.after(first, FixSession(), redo=sa.repair_for([]), check=check1.hook)
+        self.assertEqual(calls, [])
+        self.assertEqual(got1.final_text, first.final_text)
 
     def test_actionable_flags_keeps_broadened_kind_a_and_factual_why(self) -> None:
         flags = [

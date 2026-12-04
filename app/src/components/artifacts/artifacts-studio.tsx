@@ -46,7 +46,33 @@ import { plainError } from "@/lib/errors";
 import { formatDate } from "@/lib/format";
 import { hoverPrefetchProps } from "@/lib/prefetch";
 import type { AskChat, InsightInfo, InsightList } from "@/lib/types";
+import { BrandSettingsTab, TemplatesSkillsStudio } from "@/components/templates/templates-skills-studio";
+import type { TemplateCategoryFilter } from "@/components/templates/studio-types";
 import { DeliverableArtwork } from "./deliverable-artwork";
+
+export type ArtifactsPageTab = "deliverables" | "templates" | "brand";
+
+function readTabFromLocation(): { tab: ArtifactsPageTab; templateCategory: TemplateCategoryFilter } {
+  if (typeof window === "undefined") return { tab: "deliverables", templateCategory: "all" };
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const rawTab = (params.get("tab") ?? "").trim().toLowerCase();
+    const rawHash = window.location.hash.replace(/^#/, "").trim().toLowerCase();
+    const token = rawTab || rawHash;
+    if (token === "brand" || token === "logo" || token === "brand-kit") {
+      return { tab: "brand", templateCategory: "all" };
+    }
+    if (token === "skills") {
+      return { tab: "templates", templateCategory: "skills" };
+    }
+    if (token === "templates" || token === "templates-skills") {
+      return { tab: "templates", templateCategory: "all" };
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return { tab: "deliverables", templateCategory: "all" };
+}
 
 const loadSharePointUploadPopover = () => import("./sharepoint-upload-popover");
 const SharePointUploadPopover = dynamic(() =>
@@ -550,6 +576,28 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
     [selectedFormatId],
   );
 
+  const [activeTab, setActiveTab] = useState<ArtifactsPageTab>("deliverables");
+  const [templateInitialCategory, setTemplateInitialCategory] =
+    useState<TemplateCategoryFilter>("all");
+  const syncedTabRef = useRef<ArtifactsPageTab | null>(null);
+  const fetchedRoundRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const syncFromUrl = () => {
+      const next = readTabFromLocation();
+      syncedTabRef.current = next.tab;
+      setActiveTab(next.tab);
+      setTemplateInitialCategory(next.templateCategory);
+    };
+    syncFromUrl();
+    window.addEventListener("popstate", syncFromUrl);
+    window.addEventListener("hashchange", syncFromUrl);
+    return () => {
+      window.removeEventListener("popstate", syncFromUrl);
+      window.removeEventListener("hashchange", syncFromUrl);
+    };
+  }, []);
+
   useEffect(() => {
     setPinnedIds(readPinnedIds());
   }, []);
@@ -559,6 +607,9 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
   }, [formatFilter, query, includeAskThreads]);
 
   useEffect(() => {
+    const effectiveTab = syncedTabRef.current ?? readTabFromLocation().tab;
+    if (effectiveTab !== "deliverables") return;
+    if (fetchedRoundRef.current === reloadRound) return;
     const ctl = new AbortController();
     if (!hasCachedInitial.current || reloadRound > 0) setLoading(true);
     setLoadError(null);
@@ -578,6 +629,7 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
     ])
       .then(([chatsRes, insightsRes, jobsRes]) => {
         if (ctl.signal.aborted) return;
+        fetchedRoundRef.current = reloadRound;
         const allFailed =
           chatsRes.status === "rejected" &&
           insightsRes.status === "rejected" &&
@@ -600,7 +652,7 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
         if (!ctl.signal.aborted) setLoading(false);
       });
     return () => ctl.abort();
-  }, [reloadRound]);
+  }, [activeTab, reloadRound]);
 
   const togglePin = useCallback((id: string) => {
     setPinnedIds((prev) => {
@@ -777,6 +829,28 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
 
   const [studioMode, setStudioMode] = useState<"create" | "form">("create");
 
+  const switchPageTab = useCallback((next: ArtifactsPageTab) => {
+    syncedTabRef.current = next;
+    setActiveTab(next);
+    if (next === "templates") {
+      setTemplateInitialCategory("all");
+    }
+    if (typeof window !== "undefined") {
+      try {
+        const url = new URL(window.location.href);
+        if (next === "deliverables") {
+          url.searchParams.delete("tab");
+        } else {
+          url.searchParams.set("tab", next);
+        }
+        url.hash = "";
+        window.history.replaceState(null, "", `${url.pathname}${url.search}`);
+      } catch {
+        // ignore restricted history environments
+      }
+    }
+  }, []);
+
   const paged = useMemo(() => filtered.slice(0, visibleLimit), [filtered, visibleLimit]);
   const remaining = Math.max(0, filtered.length - paged.length);
 
@@ -789,12 +863,60 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
     { id: "Workflow", label: "Workflows" },
   ];
 
+  const pageTabs: readonly { id: ArtifactsPageTab; label: string }[] = [
+    { id: "deliverables", label: "Deliverables" },
+    { id: "templates", label: "Templates" },
+    { id: "brand", label: "Brand & Logo" },
+  ];
+
   return (
     <div className="wn flex min-h-0 flex-1 flex-col" data-testid="artifacts-studio">
       <Toolbar heading title="Deliverables" />
       {intro}
 
+      {/* Minimal Enterprise Underline Tab Switcher */}
+      <div className="border-b border-border">
+        <div
+          className="mx-auto flex w-full max-w-[1160px] items-center gap-6 px-4 sm:px-6 lg:px-8"
+          role="tablist"
+          aria-label="Deliverables workspace sections"
+          data-testid="artifacts-page-tabs"
+        >
+          {pageTabs.map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                data-testid={`artifacts-tab-${tab.id}`}
+                onClick={() => switchPageTab(tab.id)}
+                className={cn(
+                  "relative -mb-px cursor-pointer py-3 text-[13.5px] transition-colors",
+                  active
+                    ? "font-medium text-fg after:absolute after:inset-x-0 after:bottom-0 after:h-[2px] after:bg-fg"
+                    : "text-muted hover:text-fg",
+                )}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       <div className="mx-auto w-full max-w-[1160px] flex-1 space-y-7 px-4 py-6 sm:px-6 lg:px-8">
+        {activeTab === "templates" ? (
+          <SafeBoundary label="Templates & Skills">
+            <TemplatesSkillsStudio initialCategory={templateInitialCategory} />
+          </SafeBoundary>
+        ) : activeTab === "brand" ? (
+          <SafeBoundary label="Brand & Logo">
+            <BrandSettingsTab />
+          </SafeBoundary>
+        ) : (
+          <>
         {/* Editorial Visual Showcase + Prompt-First "Create a deliverable" Studio */}
         <section
           aria-labelledby="create-deliverable-heading"
@@ -1449,6 +1571,8 @@ export function ArtifactsStudio({ intro }: { intro?: React.ReactNode } = {}) {
             </div>
           )}
         </section>
+          </>
+        )}
       </div>
 
       {uploadTarget && (

@@ -6,6 +6,7 @@
 // on it, and handing it to Assist. Every row is reachable ("Show all"); nothing is dropped.
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { plainError } from "@/lib/errors";
+import { safeHref } from "@/lib/format";
 import { getProjectDetail, leaseProjectToAgent, type ProjectDetail, type ProjectItem, type ProjectRoadmapResponse, type ProjectStage } from "@/lib/projects-api";
 import { useViewingAs } from "@/components/view-as";
 import { dayWords, sentence } from "./model";
@@ -92,16 +93,19 @@ function Opened({ p, onLeased }: { p: ProjectItem; onLeased: (p: ProjectItem) =>
         {d && steps.length === 0 && <p className="text-[var(--w-ink-2)]">No open task.</p>}
         {shown.length > 0 && (
           <ul className="divide-y divide-[var(--w-line)]">
-            {shown.map((t) => (
-              <li key={t.id} className="flex items-start gap-4 py-1.5">
-                <span className="min-w-0 flex-1 text-[var(--w-ink)]">
-                  {t.open_url ? <a href={t.open_url} target="_blank" rel="noopener noreferrer" className="hover:underline">{t.title}</a> : t.title}
-                </span>
-                <span className="shrink-0 text-right text-[13px] text-[var(--w-ink-2)]">
-                  {[t.assignee, t.gates_pending ? "waits on an approval" : t.overdue ? `late${t.due ? ` since ${dayWords(t.due)}` : ""}` : t.state === "progress" ? "in progress" : t.due ? `due ${dayWords(t.due)}` : ""].filter(Boolean).join(", ")}
-                </span>
-              </li>
-            ))}
+            {shown.map((t) => {
+              const taskHref = safeHref(t.open_url);
+              return (
+                <li key={t.id} className="flex items-start gap-4 py-1.5">
+                  <span className="min-w-0 flex-1 text-[var(--w-ink)]">
+                    {taskHref ? <a href={taskHref} target="_blank" rel="noopener noreferrer" className="hover:underline">{t.title}</a> : t.title}
+                  </span>
+                  <span className="shrink-0 text-right text-[13px] text-[var(--w-ink-2)]">
+                    {[t.assignee, t.gates_pending ? "waits on an approval" : t.overdue ? `late${t.due ? ` since ${dayWords(t.due)}` : ""}` : t.state === "progress" ? "in progress" : t.due ? `due ${dayWords(t.due)}` : ""].filter(Boolean).join(", ")}
+                  </span>
+                </li>
+              );
+            })}
           </ul>
         )}
         {steps.length > 5 && (
@@ -135,7 +139,7 @@ function Opened({ p, onLeased }: { p: ProjectItem; onLeased: (p: ProjectItem) =>
             <button type="button" className="btn" disabled={Boolean(viewing)} title={viewing ? "Read only while you view as someone else" : undefined} onClick={() => setAsking(true)}>Hand to Assist</button>
           )}
         </div>
-        {p.open_url && <a href={p.open_url} target="_blank" rel="noopener noreferrer" className="inline-block text-[13px] font-medium text-[var(--w-accent)] hover:underline">{p.open_label || "Open it"}</a>}
+        {safeHref(p.open_url) && <a href={safeHref(p.open_url)!} target="_blank" rel="noopener noreferrer" className="inline-block text-[13px] font-medium text-[var(--w-accent)] hover:underline">{p.open_label || "Open it"}</a>}
       </div>
     </div>
   );

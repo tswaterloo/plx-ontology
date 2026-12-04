@@ -1480,9 +1480,9 @@ class EmailsThroughTheDoor(unittest.TestCase):
         held = got(tmp.OWNER, "zzrenovation zzideas")   # every word as typed
         self.assertIn(mine, held)
         self.assertIsNone(held[mine])
-        # the stem pass runs beside the word pass (its own pooled connection), not after
-        # it: it starts while the (slowed) word pass is still reading, and its rows still
-        # come only through the reader's own view
+        # Wave 22B: the stem pass runs LAZILY only when the word pass finds fewer than
+        # WIDEN_BELOW rows (never eagerly before comms.words finishes, avoiding wasted
+        # pooled connections and standby CPU on >90% of queries).
         import threading
         import time as _time
         real = ts.SqlTool._comms_scoped
@@ -1491,7 +1491,7 @@ class EmailsThroughTheDoor(unittest.TestCase):
         def timed(tool, conn, settings, work, actor):
             began = _time.monotonic()
             if getattr(work, "__name__", "") == "work":
-                _time.sleep(0.4)   # the word pass
+                _time.sleep(0.1)   # the word pass
             try:
                 return real(tool, conn, settings, work, actor)
             finally:
@@ -1503,7 +1503,7 @@ class EmailsThroughTheDoor(unittest.TestCase):
         self.assertEqual(hits.get(both), "every word, by its stem")
         words_span = next(s for s in spans if s[0] == "work")
         stem_span = next(s for s in spans if s[0] == "stemmed")
-        self.assertLess(stem_span[1], words_span[2], spans)
+        self.assertGreaterEqual(stem_span[1], words_span[2], spans)
 
     def test_a_full_readers_search_finds_mail_by_its_attachments_own_text(self):
         """Mail whose attachment's text (not its own) holds every query word: on a full
@@ -1623,11 +1623,27 @@ class EmailsThroughTheDoor(unittest.TestCase):
             self.assertIn(plain, got)
             self.assertIn(freight, got)
             self.assertFalse({marked, late, gone} & got)
-        # not a full reader: no attachment's text read, and no attachment depth claimed
+        # Wave 22B: non-full staff readers ALSO search attachments of emails inside their own
+        # guarded mailbox scope, while strictly isolated from other employees' attachments!
+        narrow_own = sorted(h for h in narrow
+                            if h not in self.found(tmp.NARROW, person=True, query="Freightcom"))
+        self.assertTrue(narrow_own)
+        narrow_mail = narrow_own[0]
+        with psycopg.connect(self.dsn, autocommit=True) as pg:
+            narrow_att_oid = self._attachment(pg, narrow_mail, "the zzwidget quarterly narrow")
+            ids.append(narrow_att_oid)
         with mock.patch.object(people_excluded, "full_reader", lambda base, a: ""):
-            out = self.search(tmp.OWNER, query=q)
-            self.assertNotIn(plain, {h["citation"] for h in out["documents"]})
-            self.assertNotIn("attachments' text", out["searched"].get("depth") or "")
+            owner_out = self.search(tmp.OWNER, query=q)
+            self.assertIn(plain, {h["citation"] for h in owner_out["documents"]})
+            self.assertFalse({marked, late, gone} & {h["citation"] for h in owner_out["documents"]})
+            # Scoped 1-mailbox employee sees ONLY the attachment from their OWN mailbox,
+            # NEVER other employees' attachments (plain), NEVER marked or excluded ones!
+            narrow_out = self.search(tmp.NARROW, query=q)
+            narrow_cites = {h["citation"] for h in narrow_out["documents"]}
+            self.assertIn(narrow_mail, narrow_cites)
+            self.assertNotIn(plain, narrow_cites)
+            self.assertNotIn(marked, narrow_cites)
+            self.assertNotIn(gone, narrow_cites)
 
     def test_every_readers_search_and_open_run_with_no_time_limit_same_rows(self):
         # every reader's mail/Teams statements run with no time limit (owner 11-23: a read

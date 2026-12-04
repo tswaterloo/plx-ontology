@@ -476,7 +476,8 @@ class PreparedRoutes(unittest.TestCase):
                                                 "after": d["after"]} for d in got["diff"]]}])
         plain = edit("notes.txt", b"Ship to Unit 4\n", "Unit 4", "Dock 9")
         self.assertTrue(plain["prepared_id"])
-        self.assertNotIn("edited_copy", plain)
+        self.assertEqual(plain["edited_copy"]["name"], "notes (edited).txt")
+        self.assertEqual(plain["edited_copy"]["kind"], "txt")
 
     def test_an_attached_file_is_kept_as_the_persons_own_and_edited_into_a_copy(self):
         """An attached Word/PowerPoint file is kept for the person who attached it (the
@@ -812,7 +813,7 @@ class PreparedRoutes(unittest.TestCase):
                         email=OWNER[0])
         tools = {t.spec["name"]: t for t in simple_ask.write_tools(b, reader)}
         self.assertEqual(sorted(tools),
-                         ["plx.edit_document", "plx.hand_off", "plx.legs", "plx.make_document",
+                         ["plx.edit_document", "plx.hand_off", "plx.make_document",
                           "plx.my_open_work", "plx.prepare_write", "plx.quote",
                           "plx.read_document", "plx.read_web_link", "plx.remember",
                           "plx.template"])

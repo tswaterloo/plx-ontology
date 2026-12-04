@@ -176,14 +176,24 @@ class Matters(unittest.TestCase):
         self.assertEqual(self.log("opened"), 1)
         self.assertEqual(self.log("basis_moved"), 0)
 
-    def test_a_matter_stays_open_however_old_until_a_source_fact_closes_it(self):
+    def test_stale_matters_age_out_after_30_days_and_ancient_readings_not_reopened(self):
+        # Ancient >30d reading is skipped on initial ingestion (never endlessly re-opened).
         old = NOW - dt.timedelta(days=400)
         self.read(self.mail("t-old", OUT, ["ann@ours.example"], at=old), thread="t-old",
                   actor=ANN, at=old)
         self.cycle()
-        self.assertEqual([r[3] for r in self.matters()], ["open"])
+        self.assertEqual(self.matters("conversation"), [])
+        # A recent conversation opens normally, then auto-retires as 'aged_out' once >30d inactive.
+        recent = NOW - dt.timedelta(days=5)
+        self.read(self.mail("t-age", OUT, ["ann@ours.example"], at=recent), thread="t-age",
+                  actor=ANN, at=recent)
         self.cycle()
-        self.assertEqual([r[3] for r in self.matters()], ["open"])       # no age closes it
+        self.assertEqual([(r[2], r[3]) for r in self.matters("conversation")], [("t-age", "open")])
+        # Advance cycle clock 35 days with no thread movement -> auto-closes as aged_out.
+        out = am.cycle(self.pg, now=NOW + dt.timedelta(days=35), environ={})
+        self.assertEqual(out["aged_out"]["retired"], 1)
+        self.assertEqual([(r[2], r[3], r[4]) for r in self.matters("conversation")],
+                         [("t-age", "done", "aged_out")])
 
     def test_an_open_ask_closes_only_when_two_readings_agree_it_asks_nothing(self):
         """12-02: the rubric changed (cold pitches, invitations, personal mail) and the open
@@ -542,7 +552,7 @@ class Matters(unittest.TestCase):
     # ---------------------------------------------------------------- lists and doors
 
     def test_the_list_shows_14_days_counts_the_rest_and_shows_only_the_opted_in(self):
-        for n, days in enumerate((1, 3, 20, 40)):
+        for n, days in enumerate((1, 3, 20, 25)):
             at = NOW - dt.timedelta(days=days)
             h = self.mail(f"t{n}", OUT, ["ann@ours.example"], at=at)
             self.read(h, thread=f"t{n}", actor=ANN, at=at)

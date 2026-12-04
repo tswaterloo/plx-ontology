@@ -44,8 +44,8 @@ class Statements(unittest.TestCase):
         self.assertEqual(texts, [
             "status = 'open'", "days_late > 0",
             "order_type IS DISTINCT FROM 'quote'", "of_record IS NOT NULL",
-            "NOT (coalesce(to_jsonb(sales_orders) ->> 'open_state', 'live') <> 'live')",
-            "NOT (coalesce(source_systems, '') = 'filemaker')"])
+            "(coalesce(to_jsonb(sales_orders) ->> 'open_state', 'live') <> 'live') IS NOT TRUE",
+            "(coalesce(source_systems, '') = 'filemaker') IS NOT TRUE"])
         self.assertEqual(ins.work_of(sql).views, ["sales_orders"])
 
     def test_and_inside_between_case_and_a_subquery_stays_in_its_filter(self):

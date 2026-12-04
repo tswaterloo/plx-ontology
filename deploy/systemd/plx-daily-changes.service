@@ -28,10 +28,12 @@ Environment=PGAPPNAME=%N
 Environment=PLX_ONTOLOGY_PG=only
 ExecCondition=/bin/sh -c '/data/venv/bin/python3 -c "import ontology.window_lock" 2>/dev/null || exit 0; exec /data/venv/bin/python3 -m ontology.window_lock check delta'
 ExecStart=/data/venv/bin/python3 -m operating.pg.daily_changes run
+Slice=plx-bg.slice
 Nice=15
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
 CPUWeight=20
+CPUQuota=200%
 IOWeight=20
 MemoryHigh=2G
 MemoryMax=3G

@@ -204,7 +204,7 @@ class InsightsGovernedTruthTests(unittest.TestCase):
             sql = by_id[tid]["sql"]
             self.assertIn("{where:revenue}", sql, tid)
             filled = measures_mod.fill(sql)
-            self.assertIn("NOT (pilot)", filled, tid)
+            self.assertIn("(pilot) IS NOT TRUE", filled, tid)
         svo = by_id["stock_vs_open_orders"]["sql"]
         self.assertIn("open_state", svo)
         self.assertIn("quote", svo)

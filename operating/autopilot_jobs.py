@@ -388,8 +388,9 @@ def check(tool: str, arguments: Any) -> list[str]:
         if not str(arguments.get("citation") or "").startswith("sharepoint://"):
             return ["Give the document's sharepoint:// citation as read."]
         if not (("find" in arguments and "replace" in arguments)
-                or ("cell" in arguments and "value" in arguments)):
-            return ["Say find and replace (text) or sheet, cell and value (a sheet)."]
+                or ("cell" in arguments and "value" in arguments)
+                or any(k in arguments for k in ("add_sheet", "append_rows", "named_cells"))):
+            return ["Say find and replace (text) or sheet, cell and value (or add_sheet, append_rows, named_cells for a workbook)."]
         return []
     unknown = set(arguments) - pw.TOOL_FIELDS
     if unknown:

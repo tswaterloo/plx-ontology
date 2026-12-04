@@ -53,12 +53,12 @@ class SecondPath(unittest.TestCase):
         self.assertIn("sum(subtotal)", second)
         # the same window and the same stated exclusion as the measure's own statement
         for part in ("invoice_date >= '2026-11-01 00:00 America/New_York'",
-                     "invoice_date < '2026-12-01 00:00 America/New_York'", "NOT (pilot)"):
+                     "invoice_date < '2026-12-01 00:00 America/New_York'", "(pilot) IS NOT TRUE"):
             self.assertIn(part, first)
             self.assertIn(part, second)
         self.assertTrue(entry["period"].startswith("2026-11"))
         on = measures.reconcile_statement({**NOV, "parameters": {"bc_pilot": True}})[0]
-        self.assertNotIn("NOT (pilot)", on)
+        self.assertNotIn("(pilot) IS NOT TRUE", on)
 
     def test_what_the_second_path_cannot_say_is_refused_by_name(self):
         for args in ({**NOV, "compare": True}, {**NOV, "by": "item_code"},

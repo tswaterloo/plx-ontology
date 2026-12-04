@@ -13,6 +13,7 @@ import { useAuth } from "@/components/auth";
 import { AssistWorkflowsView } from "@/components/autopilot/assist-workflows";
 import { createAssistWorkflow, deleteAssistWorkflow, getAssistWorkflows, parseAssistWorkflow, pauseAssistWorkflow, peekFresh, peekSessionFresh, resumeAssistWorkflow, runAssistWorkflow, stopAssistWorkflow, updateAssistWorkflow, type AssistWorkflow, type AssistWorkflowActiveWindow, type AssistWorkflowAutonomyMode, type AssistWorkflowTriggerKind, type AssistWorkflows } from "@/lib/api";
 import { plainError } from "@/lib/errors";
+import { humanizeIsoTimestamps } from "@/lib/format";
 import { isInternalMcTemplate, isWorkflowAdmin, prepareWorkflowTemplates } from "@/lib/workflow-templates";
 import { ago, at, useLoad } from "../../(main)/live";
 import { GlassSelect, SlideSeg } from "../glass";
@@ -487,13 +488,13 @@ export function WorkflowStudio() {
 
               <section className="card p-5" aria-label="Runs">
                 <div className="flex items-baseline justify-between"><h3 className="t-sec">Runs</h3>{current?.last_fired_at && <span className="t-meta">Last {ago(current.last_fired_at)}</span>}</div>
-                {current?.last_error && <p className="mt-2 rounded-[10px] bg-[var(--w-amber-tint)] px-3 py-2 text-[14px] text-[var(--w-amber)]">Last error: {current.last_error}</p>}
+                {current?.last_error && <p className="mt-2 rounded-[10px] bg-[var(--w-amber-tint)] px-3 py-2 text-[14px] text-[var(--w-amber)]">Last error: {humanizeIsoTimestamps(current.last_error)}</p>}
                 {!current?.runs?.length ? <p className="mt-3 text-[15px] text-[var(--w-ink-2)]">{draft.id ? "No runs yet. Test it on live records to see what it prepares." : "Create the workflow to run it."}</p> : (
                   <ul className="mt-3 divide-y divide-[var(--w-line)]">
                     {current.runs.slice(0, 12).map((r) => (
                       <li key={r.job_id} className="flex items-center gap-3 py-2.5">
                         <span className={`studio-dot ${r.job?.status === "failed" ? "s-stopped" : r.job && (r.job.status === "running" || r.job.status === "queued") ? "s-paused" : "s-active"}`} aria-hidden />
-                        <span className="min-w-0 flex-1"><span className="block truncate text-[15px] font-medium">{r.kind === "run_now" ? "Run by hand" : r.trigger_note || "Fired on its trigger"}</span><span className="block text-[13px] text-[var(--w-ink-3)]">{at(r.triggered_at)}{r.job ? `, ${r.job.status === "finished" ? "finished" : r.job.status === "failed" ? "did not finish" : "working"}` : ""}</span></span>
+                        <span className="min-w-0 flex-1"><span className="block truncate text-[15px] font-medium">{r.kind === "run_now" ? "Run by hand" : humanizeIsoTimestamps(r.trigger_note || "Fired on its trigger")}</span><span className="block text-[13px] text-[var(--w-ink-3)]">{at(r.triggered_at)}{r.job ? `, ${r.job.status === "finished" ? "finished" : r.job.status === "failed" ? "did not finish" : "working"}` : ""}</span></span>
                         <Link href={`/assist?job=${r.job_id}`} className="text-[14px] font-semibold text-[var(--w-accent)] hover:underline">Open</Link>
                       </li>
                     ))}

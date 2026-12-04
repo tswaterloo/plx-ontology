@@ -309,7 +309,53 @@ class Units(unittest.TestCase):
         self.assertEqual(sent, ["READY=1", "WATCHDOG=1", "WATCHDOG=1", "STOPPING=1"])
         self.assertEqual(beats, ["build stock", "build stock"])
         self.assertFalse(vs.notify("READY=1", {}))
-        with mock.patch("subprocess.run", side_effect=OSError("gone")):
+        self.assertFalse(vs.notify("WATCHDOG=1", {"NOTIFY_SOCKET": "/nonexistent/plx-notify.sock"}))
+
+    def test_notify_sends_direct_via_libsystemd_without_subprocess(self):
+        import errno
+        import os
+        import socket
+        import subprocess
+        import tempfile
+
+        # 1. Missing NOTIFY_SOCKET -> False without invoking libsystemd
+        self.assertFalse(vs.notify("READY=1", {}))
+
+        # 2. Real filesystem & abstract AF_UNIX SOCK_DGRAM via libsystemd.so.0 (zero fork)
+        if vs._load_sd_notify() is not None:
+            with tempfile.TemporaryDirectory() as tmp:
+                sock_path = os.path.join(tmp, "notify.sock")
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as srv:
+                    srv.bind(sock_path)
+                    srv.settimeout(2.0)
+                    with mock.patch.object(subprocess, "run", side_effect=AssertionError("must not fork")):
+                        self.assertTrue(vs.notify("READY=1", {"NOTIFY_SOCKET": sock_path}))
+                        self.assertEqual(srv.recv(1024), b"READY=1")
+                        self.assertTrue(vs.notify("WATCHDOG=1", {"NOTIFY_SOCKET": sock_path}))
+                        self.assertEqual(srv.recv(1024), b"WATCHDOG=1")
+
+            abstract_name = f"plx-test-notify-{os.getpid()}"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as srv:
+                srv.bind("\0" + abstract_name)
+                srv.settimeout(2.0)
+                with mock.patch.object(subprocess, "run", side_effect=AssertionError("must not fork")):
+                    self.assertTrue(vs.notify("STOPPING=1", {"NOTIFY_SOCKET": f"@{abstract_name}"}))
+                    self.assertEqual(srv.recv(1024), b"STOPPING=1")
+
+        # 3. Mocked libsystemd return codes: rc > 0 -> True, rc == 0 -> False, rc < 0 -> False
+        seen = []
+        with mock.patch.object(vs, "_load_sd_notify", return_value=lambda u, m: seen.append((u, m)) or 1):
+            self.assertTrue(vs.notify("WATCHDOG=1", {"NOTIFY_SOCKET": "/run/x"}))
+        self.assertEqual(seen, [(0, b"WATCHDOG=1")])
+
+        with mock.patch.object(vs, "_load_sd_notify", return_value=lambda u, m: 0):
+            self.assertFalse(vs.notify("WATCHDOG=1", {"NOTIFY_SOCKET": "/run/x"}))
+
+        with mock.patch.object(vs, "_load_sd_notify", return_value=lambda u, m: -errno.ECONNREFUSED):
+            self.assertFalse(vs.notify("WATCHDOG=1", {"NOTIFY_SOCKET": "/run/x"}))
+
+        # 4. Missing libsystemd.so.0 falls back cleanly to False (never raises)
+        with mock.patch.object(vs, "_load_sd_notify", return_value=None):
             self.assertFalse(vs.notify("WATCHDOG=1", {"NOTIFY_SOCKET": "/run/x"}))
 
 

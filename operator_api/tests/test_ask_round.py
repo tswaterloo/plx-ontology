@@ -66,161 +66,87 @@ class RoundTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def test_the_check_runs_beside_the_hosts_turn_and_its_sentence_follows(self):
-        """The check's call is under way while the host's turn runs (it waits here until
-        that turn has started: run one after the other, this test would hang, not pass);
-        its sentence then goes back as its own turn, on the patched answer."""
-        host_turn = threading.Event()
-        checked_while_patching = []
-
-        def cover_call(_prompt):
-            checked_while_patching.append(host_turn.wait(5))
-            return json.dumps(FLAG)
-
-        class Patching(Session):
-            def turn(self, prompt, on_line, cancel):
-                if not self.prompts:
-                    host_turn.set()
-                return super().turn(prompt, on_line, cancel)
-
-        session = Patching([f"1. Revenue for 2026 comes to {TOTAL} CAD.",
-                            f"1. Revenue covers {{{{count({RID})}}}} months of 2026."])
-        check = sa.Checking(SimpleNamespace(_cover_call=cover_call), "How much revenue in 2026?",
-                            lambda kind, data: None)
+    def test_the_check_runs_read_only_without_mutating_prose(self):
+        """Wave 28A: ``ask_round.after`` never dispatches ``sentence_patch`` or
+        ``cover_patch`` turns and never blocks on synchronous ``ask_cover.check``."""
+        called = []
+        asker = SimpleNamespace(_cover_call=lambda _prompt: called.append(1) or json.dumps(FLAG))
+        check = sa.Checking(asker, "How much revenue in 2026?", lambda kind, data: None)
+        session = Session([])
         ran = ask_round.after(first(), session, redo=sa.repair_for([]), check=check.hook)
-        self.assertEqual(checked_while_patching, [True])
-        self.assertEqual(len(session.prompts), 2)
-        self.assertIn("350 is typed and no result you got holds it exactly", session.prompts[0])
-        self.assertNotIn("only Jan and Feb", session.prompts[0])
-        self.assertIn('"All {{count(', session.prompts[1])
-        self.assertIn("only Jan and Feb are in the read", session.prompts[1])
-        self.assertIn(f"comes to {TOTAL} CAD.", ran.final_text)
-        self.assertIn(f"Revenue covers {{{{count({RID})}}}} months", ran.final_text)
-        self.assertNotIn("350", ran.final_text)
-        self.assertEqual(ran.usage["sentence_patch"]["replaced"], 1)
-        self.assertEqual(ran.usage["cover_repair"], "patched")
-        self.assertIn("patch_seconds", ran.usage)
-        self.assertIn("cover_repair_seconds", ran.usage)
+        self.assertEqual(session.prompts, [])
+        self.assertEqual(called, [])
+        self.assertEqual(ran.final_text, ANSWER)
+        self.assertIsNone(check.verdict)
+        self.assertNotIn("sentence_patch", ran.usage)
+        self.assertNotIn("cover_repair", ran.usage)
 
-    def test_a_stop_during_the_hosts_turn_joins_the_check_and_sends_nothing_more(self):
+    def test_a_stop_skips_the_check_and_sends_nothing(self):
         stop = threading.Event()
-
-        class Stopped(Session):
-            def turn(self, prompt, on_line, cancel):
-                stop.set()   # the person pressed Stop while the host's turn ran
-                return super().turn(prompt, on_line, cancel)
-
-        session = Stopped([f"1. Revenue for 2026 comes to {TOTAL} CAD."])
+        stop.set()
+        session = Session([])
         ran = ask_round.after(first(), session, redo=sa.repair_for([]), check=checking().hook,
                               cancel=stop)
-        self.assertEqual(len(session.prompts), 1)   # the check's turn is not sent
-        self.assertFalse([t for t in threading.enumerate() if t.name == "ask-check-beside"])
-        self.assertIn(TOTAL, ran.final_text)
+        self.assertEqual(session.prompts, [])
+        self.assertEqual(ran.final_text, ANSWER)
 
-    def _left_standing(self, session):
-        """A calm answer whose only risk is the typed 350: the beside check, told the patch
-        fixes it, does not hold the answer. The patch below leaves 350 standing, so the
-        patched answer must be checked before it is shown, with 350 named to the check."""
+    def test_untraced_figure_never_blocks_or_patches(self):
+        """Wave 28A: untraced figures never block Ask on synchronous ``ask_cover.check``
+        and never send a sentence_patch turn."""
         calm = f"Revenue for 2026 comes to 350 CAD over {{{{count({RID})}}}} months."
         prompts = []
         asker = SimpleNamespace(
             _cover_call=lambda p: prompts.append(p) or json.dumps({"flags": []}))
         check = sa.Checking(asker, "How much revenue in 2026?", lambda kind, data: None)
-        with self.assertLogs("operator_api.ask", "INFO") as logged:
-            ran = ask_round.after(Run(calm, events=[dict(SQL_EVENT)],
-                                      usage={"subtype": "success"}),
-                                  session, redo=sa.repair_for([]), check=check.hook)
-        if check.shadow is not None:
-            check.shadow.join(5)
-        self.assertIn("350", ran.final_text)
-        self.assertEqual(check.verdict.status, "checked")   # before it was shown, not after
-        self.assertTrue(any("UNTRACED FIGURES" in p and "350" in p for p in prompts))
-        self.assertTrue(any("checked_again" in line for line in logged.output))
-        return ran
-
-    def test_a_figure_the_patch_left_unanswered_is_checked_before_the_answer_shows(self):
-        self._left_standing(Session(["Nothing to change."]))
-
-    def test_a_patch_turn_that_fails_is_checked_before_the_answer_shows(self):
-        class Failing(Session):
-            def turn(self, prompt, on_line, cancel):
-                self.prompts.append(prompt)
-                raise RuntimeError("session lost")
-        ran = self._left_standing(Failing([]))
-        self.assertEqual(ran.usage["figure_repair_error"], "RuntimeError")
-
-    def test_a_patch_turn_that_times_out_is_checked_before_the_answer_shows(self):
-        class TimedOut(Session):
-            def turn(self, prompt, on_line, cancel):
-                self.prompts.append(prompt)
-                return Run("", usage={"subtype": "timeout"})
-        self._left_standing(TimedOut([]))
-
-    def test_a_flagged_sentence_the_host_rewrote_is_found_where_it_now_stands(self):
-        """The check quoted the first answer; the host's patch changed that sentence's
-        figure, so the check's sentence is the patched one (from the patch's own record)."""
-        flags = {"flags": [{"kind": "C", "sentence": "Revenue for 2026 comes to 350 CAD.",
-                            "why": "the total leaves out March", "would_settle": ""}]}
-        session = Session([f"1. Revenue for 2026 comes to {TOTAL} CAD.",
-                           f"1. Revenue for Jan and Feb 2026 comes to {TOTAL} CAD."])
-        ran = ask_round.after(first(), session, redo=sa.repair_for([]),
-                              check=checking(flags).hook)
-        self.assertEqual(len(session.prompts), 2)
-        self.assertIn('"Revenue for 2026 comes to {{', session.prompts[1])
-        self.assertIn("the total leaves out March", session.prompts[1])
-        self.assertIn(f"Jan and Feb 2026 comes to {TOTAL}", ran.final_text)
-        self.assertEqual(ran.usage["cover_repair"], "patched")
-
-    def test_a_check_sentence_whose_reference_does_not_resolve_stays_as_written(self):
-        session = Session([f"1. Revenue for 2026 comes to {TOTAL} CAD.",
-                           "1. Revenue covers {{count(sql://deadbeefdeadbeefdead)}} months."])
-        ran = ask_round.after(first(), session, redo=sa.repair_for([]), check=checking().hook)
-        self.assertIn(f"All {{{{count({RID})}}}} months of 2026 are complete.", ran.final_text)
-        self.assertNotIn("deadbeef", ran.final_text)
-        self.assertEqual(ran.usage["cover_repair"], "rejected_bad_refs")
-
-    def test_the_check_does_not_wait_on_figures_the_host_sends_back(self):
-        """Only untraced figures made the check run before the answer was shown; with the
-        host's patch carrying them, the check runs after it is shown, as it did on the
-        patched text."""
-        calm = f"Revenue for 2026 comes to 350 CAD over {{{{count({RID})}}}} months."
-        calls = []
-        asker = SimpleNamespace(_cover_call=lambda p: calls.append(p) or json.dumps({"flags": []}))
-        check = sa.Checking(asker, "How much revenue in 2026?", lambda kind, data: None)
-        session = Session([f"1. Revenue for 2026 comes to {TOTAL} CAD "
-                           f"over {{{{count({RID})}}}} months."])
-        ran = ask_round.after(Run(calm, events=[dict(SQL_EVENT)], usage={"subtype": "success"}),
+        session = Session([])
+        ran = ask_round.after(Run(calm, events=[dict(SQL_EVENT)],
+                                  usage={"subtype": "success"}),
                               session, redo=sa.repair_for([]), check=check.hook)
-        self.assertEqual(len(session.prompts), 1)
-        self.assertEqual(check.verdict.status, "not_checked")   # said: checked after it is shown
-        self.assertIn(TOTAL, ran.final_text)
-        check.shadow.join(5)
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(session.prompts, [])
+        self.assertEqual(prompts, [])
+        self.assertEqual(ran.final_text, calm)
+        self.assertIsNone(check.verdict)
 
-    def test_a_whole_rewrite_goes_first_and_the_check_reads_what_it_wrote(self):
+    def test_whole_answer_prose_rewrite_is_bypassed_while_chart_redo_still_appends(self):
+        """Wave 28A: non-``redone`` rewrites are bypassed, while non-mutating chart-block
+        appends (``redone``) still run cleanly."""
         seen = []
 
         def check(ran, host):
             seen.append(ran.final_text)
             return None
-        session = Session(["The rewritten answer."])
-        ran = ask_round.after(first(), session,
-                              redo=lambda r: sa.Rewrite("read every part", sa.replaced, ["parts"]),
-                              check=check)
-        self.assertEqual(session.prompts, ["read every part"])
-        self.assertEqual(seen, ["The rewritten answer."])
-        self.assertEqual(ran.final_text, "The rewritten answer.")
-        self.assertEqual(ran.usage["figure_repair_why"], ["parts"])
-        self.assertIn("rewrite_seconds", ran.usage)
 
-    def test_the_host_says_why_a_whole_answer_goes_back(self):
-        """A session that read without declaring the question's parts sends the whole
-        answer back, and the round says why (``figure_repair_why``) for the log line."""
-        got = sa.repair_for([], legs=True)(Run(
+        session = Session(["Should never be sent."])
+        ran = ask_round.after(first(), session,
+                              redo=lambda r: sa.Rewrite("read every part", lambda a, b: b, ["parts"]),
+                              check=check)
+        self.assertEqual(session.prompts, [])
+        self.assertEqual(seen, [ANSWER])
+        self.assertEqual(ran.final_text, ANSWER)
+
+        # Chart-only redo (``redone``) still appends chart blocks without altering prose.
+        chart_reply = (
+            '```chart\n{"type": "bar", "title": "Rev", "result": "' + RID + '", '
+            '"x": "month", "y": ["total"]}\n```'
+        )
+        chart_session = Session([chart_reply])
+        ran_chart = ask_round.after(
+            first(), chart_session,
+            redo=lambda r: sa.Rewrite("redo chart", sa.redone, ["charts"]),
+            check=check,
+        )
+        self.assertEqual(chart_session.prompts, ["redo chart"])
+        self.assertTrue(ran_chart.final_text.startswith(ANSWER))
+        self.assertIn("```chart", ran_chart.final_text)
+        self.assertEqual(ran_chart.usage["chart_redo"], 1)
+
+    def test_repair_for_never_returns_prose_mutation_for_untraced_or_missing_legs(self):
+        """Wave 26A: ``repair_for`` never returns prose-mutating ``Patching`` or whole
+        ``Rewrite(..., replaced)`` even when untraced figures or missing legs exist."""
+        self.assertIsNone(sa.repair_for([], legs=True)(Run(
             f"Revenue for 2026 covers {{{{count({RID})}}}} months.", events=[dict(SQL_EVENT)],
-            usage={"subtype": "success"}))
-        self.assertIsInstance(got, ask_round.Rewrite)
-        self.assertEqual(got.why, ["parts"])
+            usage={"subtype": "success"})))
+        self.assertIsNone(sa.repair_for([])(first()))
 
     def test_a_check_that_fails_keeps_the_answer_and_says_so(self):
         def check(ran, host):

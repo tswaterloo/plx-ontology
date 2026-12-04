@@ -26,8 +26,10 @@ Environment=PGAPPNAME=%N
 UnsetEnvironment=PLX_WORKBENCH_API_KEY AZURE_CLIENT_SECRET
 ExecStart=@PLX_CURRENT@/deploy/spark/work_graph.sh /data/plx-state/work-graph/roles-derived.json /data/scratch/plx-work-graph \
   --store /data/plx-state/projection/ontology.sqlite --source postgres --role all --days 91
-Nice=10
+Slice=plx-bg.slice
+Nice=15
 CPUWeight=20
+CPUQuota=200%
 IOWeight=20
 IOSchedulingClass=idle
 MemoryHigh=6G

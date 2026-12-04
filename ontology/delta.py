@@ -934,9 +934,10 @@ def _restamped(conn: sqlite3.Connection, plan: "Plan", key: tuple[str, str],
         paths |= plan.read_paths(bid)
     if not paths:
         return False
-    now = [json.loads(r[0]) for r in conn.execute(
-        "SELECT row_json FROM row_current WHERE relation = ? AND key_json = ? "
-        "ORDER BY run_index", key)]
+    now_rows = conn.execute(
+        "SELECT row_json, capture_id FROM row_current WHERE relation = ? AND key_json = ? "
+        "ORDER BY run_index", key).fetchall()
+    now = [json.loads(r[0]) for r in now_rows]
     held = conn.execute("SELECT MAX(capture_id) FROM row_version WHERE relation = ? AND "
                         "key_json = ? AND capture_id <= ?", (*key, mark)).fetchone()[0]
     if held is None or not now:
@@ -944,6 +945,21 @@ def _restamped(conn: sqlite3.Connection, plan: "Plan", key: tuple[str, str],
     if conn.execute("SELECT 1 FROM row_removal WHERE relation = ? AND key_json = ? LIMIT 1",
                     key).fetchone() is not None:
         return False
+    # A lineage reclassification changes mirror lineage metadata without modifying row_json:
+    # never suppress it as a Portal ETL restamp.
+    cap_cols = {r[1] for r in conn.execute("PRAGMA table_info(capture)")}
+    if "reason" in cap_cols:
+        newer_captures = {r[1] for r in now_rows if r[1] > held}
+        newer_captures.update(
+            r[0] for r in conn.execute(
+                "SELECT DISTINCT capture_id FROM row_version WHERE relation = ? AND key_json = ? "
+                "AND capture_id > ?", (*key, held))
+        )
+        if newer_captures and conn.execute(
+                "SELECT 1 FROM capture WHERE reason = 'lineage_reclassification' AND "
+                f"capture_id IN ({','.join('?' for _ in newer_captures)}) LIMIT 1",
+                tuple(newer_captures)).fetchone() is not None:
+            return False
     def version(capture: int) -> list[Any]:
         return [json.loads(r[0]) for r in conn.execute(
             "SELECT row_json FROM row_version WHERE relation = ? AND key_json = ? AND "
@@ -1575,6 +1591,52 @@ def _relation_of(source: str, key: Any) -> str | None:
     return None   # its bindings' link values are not read from the capture here
 
 
+def _key_target_ids(ttid: str, target: str, theirs: str, value: Any,
+                    kind: str | None) -> set[str]:
+    """Candidate object ids for a key-matched link hop ``mine -> theirs``.
+
+    * For ``prefixed_int`` identifiers (e.g. ``fm_bulk_product_id``, ``fm_finished_product_id``,
+      ``fm_supplier_id``) where Portal stores ``fm-bulk-<N>`` while the target table is keyed
+      on bare integer ``id`` = ``<N>``, parse with ``identifiers`` and emit only the bare
+      integer/string key forms; values of another prefix/family parse as ``None`` and emit no
+      impossible awaited target.
+    * For identifiers declaring ``source_prefixes`` (e.g. ``sage_ord_uniq`` with ``MAKE:``)
+      whose value carries a synthetic source prefix (``MAKE:8032769``), skip emitting an
+      impossible prefixed target id (real holders are still resolved via ``wanted`` /
+      ``identifiers.normalize``).
+    """
+    from ontology import identifiers
+    from ontology.project import object_id_of
+
+    if kind:
+        try:
+            spec = identifiers.kind_spec(kind)
+        except KeyError:
+            spec = None
+        if spec is not None:
+            if spec.get("normalizer") == "prefixed_int":
+                parsed = identifiers.parse(kind, value)
+                if parsed is None:
+                    return set()
+                raw_val = parsed.part("value") or ""
+                prefix = str(spec.get("id_prefix") or "")
+                if prefix and raw_val.lower().startswith(prefix.lower()):
+                    raw_val = raw_val[len(prefix):]
+                if not raw_val.isdigit():
+                    return set()
+                return {object_id_of(ttid, target, {theirs: f}) for f in (int(raw_val), raw_val)}
+            if isinstance(value, str) and spec.get("source_prefixes"):
+                stripped = value.strip()
+                for prefix in spec["source_prefixes"]:
+                    if prefix and stripped[:len(prefix)].upper() == str(prefix).upper():
+                        return set()
+
+    forms: set[Any] = {value, str(value)}
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        forms.add(int(value))
+    return {object_id_of(ttid, target, {theirs: f}) for f in forms}
+
+
 # --------------------------------------------------------------------------- closure
 
 def closure(plan: Plan, base: Base, captures: Captures, changed: Mapping[str, list[Any]],
@@ -1656,16 +1718,12 @@ def closure(plan: Plan, base: Base, captures: Captures, changed: Mapping[str, li
                                 if not present or value in (None, "") or isinstance(
                                         value, (dict, list)):
                                     continue
-                                if list(tb.get("key") or ()) == [theirs]:
-                                    forms = {value, str(value)}
-                                    if isinstance(value, str) and value.strip().lstrip(
-                                            "-").isdigit():
-                                        forms.add(int(value))
-                                    ids = {object_id_of(ttid, target, {theirs: f})
-                                           for f in forms}
-                                    named.update(ids)
-                                    hops.append(ids)
                                 kind = pair.get("identifier_kind")
+                                if list(tb.get("key") or ()) == [theirs]:
+                                    ids = _key_target_ids(ttid, target, theirs, value, kind)
+                                    if ids:
+                                        named.update(ids)
+                                        hops.append(ids)
                                 if kind:
                                     try:
                                         normalized = identifiers.normalize(kind, value)

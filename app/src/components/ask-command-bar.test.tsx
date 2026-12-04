@@ -128,8 +128,9 @@ describe("AskCommandBar", () => {
     expect(screen.queryByTestId("active-format-badge")).toBeNull();
     expect(screen.queryByTestId("ask-tools-active-dot")).toBeNull();
 
-    // Open Tools -> Attach works
+    // Open Tools -> quiet Templates & Brand Kit link points directly to /artifacts?tab=templates, and Attach works
     await userEvent.click(screen.getByTestId("ask-tools-trigger"));
+    expect(screen.getByTestId("tools-templates-link")).toHaveAttribute("href", "/artifacts?tab=templates");
     await userEvent.click(screen.getByTestId("tools-attach-btn"));
     expect(onAttach).toHaveBeenCalledTimes(1);
 

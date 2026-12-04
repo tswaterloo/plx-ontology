@@ -284,10 +284,18 @@ def candidates_sql(s: str, view: str, *, count: bool = False, stored: bool = Tru
             f"%(since)s AND t.created_at < %(until)s AND {_due_to_read('t.handle', view, stored)}")
     if count:
         return f"SELECT count(*), count(*) FILTER (WHERE NOT door) FROM ({inner}) c"
-    return (f"SELECT k, handles, said, subject, thread, sender, too, cc, mailboxes, from_us, "
-            "customer, bulk, handle, oid, (SELECT min(v.recorded_at) FROM "
-            "ontology.object_versions v WHERE v.object_id = p.oid) AS received FROM (SELECT * "
-            f"FROM ({inner}) c WHERE door ORDER BY said DESC LIMIT %(page)s) p ORDER BY said DESC")
+    return (
+        f"WITH p AS MATERIALIZED ("
+        f"SELECT * FROM ({inner}) c WHERE door ORDER BY said DESC LIMIT %(page)s"
+        f") "
+        f"SELECT p.k, p.handles, p.said, p.subject, p.thread, p.sender, p.too, p.cc, p.mailboxes, "
+        f"p.from_us, p.customer, p.bulk, p.handle, p.oid, v.recorded_at AS received "
+        f"FROM p LEFT JOIN LATERAL ("
+        f"SELECT ov.recorded_at FROM ontology.object_versions ov "
+        f"WHERE p.oid IS NOT NULL AND ov.object_id = p.oid "
+        f"ORDER BY ov.recorded_at ASC LIMIT 1"
+        f") v ON true ORDER BY p.said DESC"
+    )
 
 
 TEXT_SQL = (

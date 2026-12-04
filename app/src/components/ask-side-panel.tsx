@@ -2,6 +2,7 @@
 
 import dynamic from "next/dynamic";
 import Link from "next/link";
+import { createPortal } from "react-dom";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { cellText, colLabel, formatCellValue, isHiddenColumn, isIdColumn, isMonthStartColumn, RecordCell } from "@/components/answer-format";
 import { AnswerCharts } from "@/components/answer-chart";
@@ -12,8 +13,8 @@ import { SpreadsheetPreview } from "@/components/spreadsheet-preview";
 import { getSharePointFolders, saveInsight, type SharePointFolderInfo } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
-import { formatDate, plural } from "@/lib/format";
-import { BarChart3, Check, Code2, Copy, Download, FileText, FolderUp, Pin, Table2, X } from "@/lib/icons";
+import { formatDate, plural, safeHref } from "@/lib/format";
+import { BarChart3, Check, Code2, Copy, Download, Ellipsis, FileSpreadsheet, FileText, FolderUp, Maximize2, Pin, Table2, X } from "@/lib/icons";
 
 const ExcelExportButton = dynamic(() => import("@/components/excel-export-button").then((m) => m.ExcelExportButton));
 const SharePointUploadPopover = dynamic(() =>
@@ -50,7 +51,10 @@ function docUploadFormat(name: string, kind?: string): string {
 }
 
 const PANEL_BTN =
-  "inline-flex h-7 items-center gap-1.5 rounded-lg border border-border bg-bg px-2.5 text-[12px] font-medium text-fg transition-all duration-150 hover:border-border-strong hover:bg-surface-2 active:scale-[0.98] disabled:opacity-50 cursor-pointer";
+  "inline-flex h-7 items-center gap-1.5 rounded-lg border border-border bg-bg px-2 text-[12px] font-medium text-fg transition-all duration-150 hover:border-border-strong hover:bg-surface-2 active:scale-[0.98] disabled:opacity-50 cursor-pointer";
+
+const ICON_BTN =
+  "inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-surface-2 hover:text-fg cursor-pointer";
 
 const KIND_META = {
   chart: { label: "Chart", icon: BarChart3 },
@@ -58,14 +62,29 @@ const KIND_META = {
   document: { label: "Document", icon: FileText },
 } as const;
 
-export function AskSidePanelContent({ artifact, onClose }: { artifact: CanvasArtifact; onClose?: () => void }) {
+export function AskSidePanelContent({
+  artifact,
+  onClose,
+  inLightbox = false,
+}: {
+  artifact: CanvasArtifact;
+  onClose?: () => void;
+  inLightbox?: boolean;
+}) {
   const [showSql, setShowSql] = useState(false);
-  const [copiedSql, setCopiedSql] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [sheetCount, setSheetCount] = useState<number | null>(null);
+  const [sqlCopyState, setSqlCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [pinState, setPinState] = useState<"idle" | "saving" | "pinned" | "failed">("idle");
   const [pinError, setPinError] = useState("");
   const [spUpload, setSpUpload] = useState<{ artifact: GalleryArtifact; defaultFormat: string } | null>(null);
   const [spFolders, setSpFolders] = useState<SharePointFolderInfo[]>([]);
   const spFoldersAbortRef = useRef<AbortController | null>(null);
+  const moreRef = useRef<HTMLDivElement>(null);
+  const expandBtnRef = useRef<HTMLButtonElement>(null);
+  const lightboxRef = useRef<HTMLDivElement>(null);
+  const wasExpandedRef = useRef(false);
   const tableScrollRef = useRef<HTMLDivElement>(null);
   const [canScrollRight, setCanScrollRight] = useState(false);
 
@@ -74,6 +93,59 @@ export function AskSidePanelContent({ artifact, onClose }: { artifact: CanvasArt
       spFoldersAbortRef.current?.abort();
     };
   }, []);
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (moreRef.current && !moreRef.current.contains(e.target as Node)) setMoreOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setMoreOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [moreOpen]);
+
+  useEffect(() => {
+    if (!expanded) {
+      if (wasExpandedRef.current) {
+        wasExpandedRef.current = false;
+        expandBtnRef.current?.focus();
+      }
+      return;
+    }
+    wasExpandedRef.current = true;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const focusTarget =
+      lightboxRef.current?.querySelector<HTMLElement>('[data-testid="close-side-panel"]') ??
+      lightboxRef.current;
+    focusTarget?.focus();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (
+        lightboxRef.current?.querySelector('[role="menu"]') ||
+        document.querySelector('[data-testid="sharepoint-upload-popover"]')
+      ) {
+        return;
+      }
+      e.preventDefault();
+      setExpanded(false);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [expanded]);
 
   const openSharePointUpload = useCallback(
     (doc: { name: string; kind?: string; download_url: string; size?: number }) => {
@@ -117,7 +189,10 @@ export function AskSidePanelContent({ artifact, onClose }: { artifact: CanvasArt
 
   useEffect(() => {
     setShowSql(false);
-    setCopiedSql(false);
+    setMoreOpen(false);
+    setExpanded(false);
+    setSheetCount(null);
+    setSqlCopyState("idle");
     setPinState("idle");
     setPinError("");
     setSpUpload(null);
@@ -136,8 +211,14 @@ export function AskSidePanelContent({ artifact, onClose }: { artifact: CanvasArt
     return () => ro.disconnect();
   }, [artifact.id, artifact.kind, syncTableScroll]);
 
+  const docs = artifact.kind === "document" ? (artifact.documents ?? []) : [];
+  const primaryDoc = docs.length === 1 ? docs[0] : null;
+  const primaryDocFileId = primaryDoc ? extractFileId(primaryDoc.download_url) : null;
+  const primaryIsSpreadsheet = Boolean(primaryDoc && primaryDocFileId && isSpreadsheetDoc(primaryDoc.name, primaryDoc.kind));
+  const primaryDownloadHref = primaryDoc ? safeHref(primaryDoc.download_url) : null;
+
   const meta = KIND_META[artifact.kind];
-  const Icon = meta.icon;
+  const Icon = primaryIsSpreadsheet ? FileSpreadsheet : meta.icon;
   const pinnableChart = (artifact.charts ?? []).find((c) => !!c.sql);
   const sqlItems: { label: string; sql: string }[] = [];
   const seenSql = new Set<string>();
@@ -202,273 +283,418 @@ export function AskSidePanelContent({ artifact, onClose }: { artifact: CanvasArt
     }
   };
 
-  return (
-    <div className="flex min-h-0 flex-1 flex-col bg-bg-subtle">
-      <div className="flex shrink-0 items-start justify-between gap-3 border-b border-border px-4 py-3">
-        <div className="flex min-w-0 items-start gap-2.5">
-          <span className="artifact-glyph mt-0.5" aria-hidden>
-            <Icon className="size-[18px]" strokeWidth={2.2} />
-          </span>
-          <div className="min-w-0">
-            <div className="flex items-start gap-2">
-              <h2 className="line-clamp-2 text-[15px] leading-5 font-semibold text-fg">
-                {artifact.title ? artifact.title[0].toUpperCase() + artifact.title.slice(1) : artifact.title}
-              </h2>
-              <span className="mt-0.5 shrink-0 rounded-md bg-surface-2 px-1.5 py-0.5 text-[11.5px] font-medium text-muted">
-                {meta.label}
-              </span>
-            </div>
-            <p className="truncate text-[12px] leading-4 text-muted">{artifact.subtitle}</p>
-          </div>
-        </div>
-        {onClose && (
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close side panel"
-            title="Close side panel"
-            data-testid="close-side-panel"
-            className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-surface-2 hover:text-fg cursor-pointer"
-          >
-            <X className="size-4" strokeWidth={2} aria-hidden />
-          </button>
-        )}
-      </div>
+  const isGeneratedDocument = artifact.kind === "document" && docs.length > 0;
+  const showExportExcel =
+    !isGeneratedDocument && (exportTables.length > 0 || (artifact.charts ?? []).length > 0);
+  const hasMoreMenu = sqlItems.length > 0 || showExportExcel || Boolean(pinnableChart);
 
-      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border/80 bg-surface/50 px-4 py-2" data-testid="side-panel-actions">
-        {sqlItems.length > 0 && (
-          <button
-            type="button"
-            onClick={() => setShowSql((v) => !v)}
-            aria-expanded={showSql}
-            data-testid="side-panel-sql-btn"
-            className={cn(PANEL_BTN, showSql && "border-accent/40 bg-accent-soft text-accent")}
-          >
-            <Code2 className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
-            <span>{showSql ? "Hide SQL" : "Show SQL"}</span>
-          </button>
-        )}
-        {(exportTables.length > 0 || (artifact.charts ?? []).length > 0) && (
-          <ExcelExportButton
-            title={artifact.title || artifact.question}
-            label="Export Excel"
-            className={PANEL_BTN}
-            req={() => ({
-              title: artifact.title || artifact.question,
-              summary: artifact.summary ?? "",
-              tables: exportTables,
-              charts: artifact.charts ?? [],
-            })}
-          />
-        )}
-        {pinnableChart && (
-          pinState === "pinned" ? (
-            <Link
-              href="/insights"
-              data-testid="side-panel-pin-done"
-              className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-ok-line bg-ok-soft px-2.5 text-[12px] font-medium text-ok hover:opacity-85"
-            >
-              <Check className="size-3.5 shrink-0" strokeWidth={2.2} aria-hidden />
-              <span>Pinned to Dashboard</span>
-            </Link>
-          ) : (
-            <button
-              type="button"
-              onClick={() => void handlePin()}
-              disabled={pinState === "saving"}
-              data-testid="side-panel-pin-btn"
-              className={PANEL_BTN}
-            >
-              <Pin className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
-              <span>{pinState === "saving" ? "Pinning" : "Pin to Dashboard"}</span>
-            </button>
-          )
-        )}
-        {pinState === "failed" && pinError && (
-          <span className="text-[12px] text-late" role="alert">
-            {pinError}
-          </span>
-        )}
-      </div>
+  const headerTitle = primaryDoc
+    ? primaryDoc.name
+    : artifact.title
+      ? artifact.title[0].toUpperCase() + artifact.title.slice(1)
+      : artifact.title;
+  const primarySizeLabel =
+    primaryDoc && primaryDoc.size > 0 ? `${Math.max(1, Math.round(primaryDoc.size / 1024))} KB` : "";
+  const headerMeta = primaryIsSpreadsheet
+    ? [sheetCount ? plural(sheetCount, "sheet") : null, primarySizeLabel || null].filter(Boolean).join(" · ") ||
+      artifact.subtitle
+    : primaryDoc
+      ? primarySizeLabel || artifact.subtitle
+      : artifact.subtitle;
 
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
-        {showSql && sqlItems.length > 0 && (
-          <div className="space-y-2 rounded-xl border border-border bg-bg p-3 plx-panel-animate" data-testid="side-panel-sql">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-semibold uppercase tracking-[0.04em] text-faint">SQL query</span>
+  const fullHeightSpreadsheet = primaryIsSpreadsheet && primaryDoc && primaryDocFileId && !(primaryDoc.changes?.length);
+
+  const moreMenuNode = hasMoreMenu ? (
+    <div ref={moreRef} className={cn("relative", primaryDoc && "ml-auto")}>
+      <button
+        type="button"
+        onClick={() => setMoreOpen((v) => !v)}
+        aria-haspopup="menu"
+        aria-expanded={moreOpen}
+        aria-label="More options"
+        title="More options"
+        data-testid="side-panel-more-btn"
+        className={cn(ICON_BTN, moreOpen && "bg-surface-2 text-fg")}
+      >
+        <Ellipsis className="size-4" strokeWidth={2} aria-hidden />
+      </button>
+      {moreOpen && (
+        <div
+          role="menu"
+          data-testid="side-panel-more-menu"
+          className="absolute right-0 z-40 mt-1 flex w-48 flex-col gap-0.5 rounded-xl border border-border bg-raised p-1 shadow-pop"
+        >
+          {showExportExcel && (
+            <ExcelExportButton
+              title={artifact.title || artifact.question}
+              label="Export Excel"
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12.5px] font-medium text-fg transition-colors hover:bg-hover cursor-pointer"
+              req={() => ({
+                title: artifact.title || artifact.question,
+                summary: artifact.summary ?? "",
+                tables: exportTables,
+                charts: artifact.charts ?? [],
+              })}
+            />
+          )}
+          {pinnableChart && (
+            pinState === "pinned" ? (
+              <Link
+                href="/insights"
+                data-testid="side-panel-pin-done"
+                onClick={() => setMoreOpen(false)}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12.5px] font-medium text-ok hover:bg-hover"
+              >
+                <Check className="size-3.5 shrink-0" strokeWidth={2.2} aria-hidden />
+                <span>Pinned to Dashboard</span>
+              </Link>
+            ) : (
               <button
                 type="button"
+                role="menuitem"
                 onClick={() => {
-                  const full = sqlItems.map((s) => s.sql).join("\n\n");
-                  if (typeof navigator !== "undefined" && navigator.clipboard) {
-                    void navigator.clipboard.writeText(full).then(() => {
-                      setCopiedSql(true);
-                      setTimeout(() => setCopiedSql(false), 1800);
-                    });
-                  }
+                  setMoreOpen(false);
+                  void handlePin();
                 }}
-                className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium text-muted hover:bg-hover hover:text-fg cursor-pointer"
+                disabled={pinState === "saving"}
+                data-testid="side-panel-pin-btn"
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12.5px] font-medium text-fg transition-colors hover:bg-hover disabled:opacity-50 cursor-pointer"
               >
-                {copiedSql ? <Check className="size-3 text-ok" strokeWidth={2.2} aria-hidden /> : <Copy className="size-3" strokeWidth={2} aria-hidden />}
-                <span>{copiedSql ? "Copied" : "Copy"}</span>
+                <Pin className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                <span>{pinState === "saving" ? "Pinning" : "Pin to Dashboard"}</span>
               </button>
+            )
+          )}
+          {sqlItems.length > 0 && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setShowSql((v) => !v);
+                setMoreOpen(false);
+              }}
+              aria-expanded={showSql}
+              data-testid="side-panel-sql-btn"
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12.5px] font-medium text-fg transition-colors hover:bg-hover cursor-pointer"
+            >
+              <Code2 className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+              <span>{showSql ? "Hide SQL" : "Show SQL"}</span>
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  ) : null;
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col bg-bg">
+      {/* Header: Row 1 gives long filenames full width beside Expand/Close; Row 2 holds primary document actions */}
+      <div className="shrink-0 border-b border-border/80 bg-bg px-4 py-2.5">
+        <div
+          className="flex items-start justify-between gap-2.5"
+          data-testid="side-panel-header-row-1"
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+            <Icon
+              className={cn("size-4 shrink-0", primaryIsSpreadsheet ? "text-ok" : "text-muted")}
+              strokeWidth={2}
+              aria-hidden
+            />
+            <div className="min-w-0 flex-1">
+              <h2 className="truncate text-[14px] leading-5 font-semibold text-fg" title={headerTitle}>
+                {headerTitle}
+              </h2>
+              {headerMeta && (
+                <p className="truncate text-[11.5px] leading-4 text-muted tabular-nums" data-testid="side-panel-meta">
+                  {headerMeta}
+                </p>
+              )}
             </div>
-            {sqlItems.map((item, idx) => (
-              <div key={idx} className="space-y-1">
-                {sqlItems.length > 1 && <p className="text-[11.5px] font-medium text-muted">{item.label}</p>}
-                <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg border border-border bg-surface/60 p-2.5 font-mono text-[11.5px] leading-5 text-fg">
-                  {item.sql}
-                </pre>
-              </div>
-            ))}
           </div>
-        )}
-
-        {artifact.kind === "chart" && artifact.charts && artifact.charts.length > 0 && (
-          <div className="rounded-xl border border-border bg-bg p-4">
-            <AnswerCharts charts={artifact.charts} question={artifact.question} caption={false} hideFooter />
-          </div>
-        )}
-
-        {artifact.kind === "table" && artifact.table && (() => {
-          const keepCols = artifact.table.head
-            .map((h, idx) => (isHiddenColumn(h, artifact.table!.rows, idx) ? -1 : idx))
-            .filter((idx) => idx >= 0);
-          const visibleIndices = keepCols.length > 0 ? keepCols : artifact.table.head.map((_, idx) => idx);
-          const visibleHead = visibleIndices.map((idx) => artifact.table!.head[idx]);
-          const visibleRows = artifact.table.rows.map((r) => visibleIndices.map((idx) => r[idx] ?? null));
-          const monthCols = visibleHead.map((h, j) => isMonthStartColumn(h, visibleRows, j));
-          return (
-            <div className="space-y-2.5 rounded-xl border border-border bg-bg p-3.5">
-              <div className="flex items-center justify-between gap-2 text-[12px] text-muted">
-                <span className="tabular-nums">
-                  {plural(visibleRows.length, "row")}
-                  {artifact.table.asOf ? ` · as of ${formatDate(artifact.table.asOf)}` : ""}
-                  {canScrollRight ? " · Scroll for more columns" : ""}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => saveCsv(visibleHead, visibleRows, artifact.title)}
-                  className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px] font-medium text-muted hover:bg-hover hover:text-fg cursor-pointer"
-                >
-                  <Download className="size-3.5" strokeWidth={2} aria-hidden />
-                  <span>CSV</span>
-                </button>
-              </div>
-              <div
-                ref={tableScrollRef}
-                onScroll={syncTableScroll}
-                data-testid="side-panel-table-scroll"
-                className={cn(
-                  "max-h-[60vh] overflow-auto overscroll-x-contain rounded-lg border border-border",
-                  canScrollRight && "cat-tabs",
-                )}
+          <div
+            className="flex shrink-0 items-center gap-1"
+            data-testid={primaryDoc ? "side-panel-window-controls" : "side-panel-actions"}
+          >
+            {!inLightbox && (
+              <button
+                ref={expandBtnRef}
+                type="button"
+                onClick={() => setExpanded(true)}
+                aria-label="Expand preview"
+                title="Expand preview"
+                data-testid="side-panel-expand"
+                className={ICON_BTN}
               >
-                <table className="w-full border-collapse text-left text-[13px] [overflow-wrap:normal]">
-                  <thead className="sticky top-0 bg-surface">
-                    <tr className="border-b border-border-strong">
-                      {visibleHead.map((h, i) => (
-                        <th key={i} className="whitespace-nowrap px-3 py-2 text-[12px] font-medium text-muted">
-                          {colLabel(h)}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {visibleRows.map((r, i) => (
-                      <tr key={i} className="border-b border-border/60 last:border-0 hover:bg-hover/40">
-                        {visibleHead.map((h, j) => {
-                          const raw = (r[j] ?? "").replace(/\*\*/g, "");
-                          const isId = isIdColumn(h);
-                          const v = isId
-                            ? cellText(raw)
-                            : formatCellValue(raw, h, { monthOnly: monthCols[j] });
-                          return (
-                            <td
-                              key={j}
-                              title={v.length > 32 ? v : undefined}
-                              className="max-w-[240px] truncate whitespace-nowrap px-3 py-2 align-middle text-fg tabular-nums"
-                            >
-                              {isId && v ? <RecordCell value={v} kind={colLabel(h)} /> : (v || "-")}
-                            </td>
-                          );
-                        })}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          );
-        })()}
-
-        {artifact.kind === "document" && artifact.documents && artifact.documents.length > 0 && (
-          <div className="space-y-3">
-            {artifact.documents.map((d) => {
-              const fid = extractFileId(d.download_url);
-              const showSpreadsheet = Boolean(fid && isSpreadsheetDoc(d.name, d.kind));
-              return (
-                <div key={d.download_url} className="space-y-3">
-                  {showSpreadsheet && fid ? (
-                    <SpreadsheetPreview
-                      fileId={fid}
-                      name={d.name}
-                      downloadUrl={d.download_url}
-                      size={d.size}
-                      onSaveToSharePoint={() => openSharePointUpload(d)}
-                    />
-                  ) : (
-                    <div className="space-y-3 rounded-xl border border-border bg-bg p-4">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-[14px] font-semibold text-fg">{d.name}</p>
-                          <p className="text-[12px] text-muted">{Math.max(1, Math.round(d.size / 1024))} KB</p>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => openSharePointUpload(d)}
-                            data-testid="doc-save-sharepoint"
-                            className={PANEL_BTN}
-                          >
-                            <FolderUp className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
-                            <span>Save to SharePoint</span>
-                          </button>
-                          <a
-                            href={d.download_url}
-                            download={d.name}
-                            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-fg px-2.5 text-[12px] font-medium text-bg hover:opacity-90"
-                          >
-                            <Download className="size-3.5" strokeWidth={2} aria-hidden />
-                            <span>Download</span>
-                          </a>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                  {(d.changes ?? []).length > 0 && (
-                    <div className="space-y-1.5 rounded-xl border border-border bg-bg p-3.5 text-[12.5px]">
-                      <p className="text-[11px] font-semibold uppercase tracking-[0.04em] text-faint">
-                        {(d.changes ?? []).length === 1 ? "1 revision" : `${(d.changes ?? []).length} revisions`}
-                      </p>
-                      <ol className="space-y-1">
-                        {(d.changes ?? []).map((c, idx) => (
-                          <li key={idx}>
-                            <span className="text-muted">{c.field}: </span>
-                            {c.before && <del className="text-late">{c.before}</del>}
-                            {c.before && c.after && " "}
-                            {c.after && <ins className="text-ok no-underline">{c.after}</ins>}
-                          </li>
-                        ))}
-                      </ol>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+                <Maximize2 className="size-3.5" strokeWidth={2} aria-hidden />
+              </button>
+            )}
+            {!primaryDoc && moreMenuNode}
+            {onClose && (
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label={inLightbox ? "Close expanded preview" : "Close side panel"}
+                title={inLightbox ? "Close expanded preview" : "Close side panel"}
+                data-testid="close-side-panel"
+                className={ICON_BTN}
+              >
+                <X className="size-4" strokeWidth={2} aria-hidden />
+              </button>
+            )}
+          </div>
+        </div>
+        {primaryDoc && (
+          <div
+            className="mt-2 flex flex-wrap items-center gap-1.5"
+            data-testid="side-panel-actions"
+          >
+            <button
+              type="button"
+              onClick={() => openSharePointUpload(primaryDoc)}
+              data-testid={primaryIsSpreadsheet ? "spreadsheet-save-sharepoint" : "doc-save-sharepoint"}
+              title="Save to SharePoint"
+              className={PANEL_BTN}
+            >
+              <FolderUp className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+              <span>Save to SharePoint</span>
+            </button>
+            {primaryDownloadHref && (
+              <a
+                href={primaryDownloadHref}
+                download={primaryDoc.name}
+                data-testid="spreadsheet-download"
+                className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90"
+              >
+                <Download className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                <span>Download</span>
+              </a>
+            )}
+            {moreMenuNode}
           </div>
         )}
       </div>
+
+      {pinState === "failed" && pinError && (
+        <div className="shrink-0 border-b border-border/60 bg-surface/50 px-4 py-1.5 text-[12px] text-late" role="alert">
+          {pinError}
+        </div>
+      )}
+
+      {showSql && sqlItems.length > 0 && (
+        <div className="shrink-0 space-y-2 border-b border-border bg-surface/40 px-4 py-3 plx-panel-animate" data-testid="side-panel-sql">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-[0.04em] text-faint">SQL query</span>
+            <button
+              type="button"
+              onClick={() => {
+                const full = sqlItems.map((s) => s.sql).join("\n\n");
+                if (typeof navigator !== "undefined" && navigator.clipboard) {
+                  void navigator.clipboard
+                    .writeText(full)
+                    .then(() => {
+                      setSqlCopyState("copied");
+                      setTimeout(() => setSqlCopyState("idle"), 1800);
+                    })
+                    .catch(() => {
+                      setSqlCopyState("failed");
+                      setTimeout(() => setSqlCopyState("idle"), 2200);
+                    });
+                } else {
+                  setSqlCopyState("failed");
+                  setTimeout(() => setSqlCopyState("idle"), 2200);
+                }
+              }}
+              className={cn(
+                "inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium hover:bg-hover cursor-pointer",
+                sqlCopyState === "failed" ? "text-late" : "text-muted hover:text-fg",
+              )}
+            >
+              {sqlCopyState === "copied" ? <Check className="size-3 text-ok" strokeWidth={2.2} aria-hidden /> : <Copy className="size-3" strokeWidth={2} aria-hidden />}
+              <span>{sqlCopyState === "copied" ? "Copied" : sqlCopyState === "failed" ? "Copy failed" : "Copy"}</span>
+            </button>
+          </div>
+          {sqlItems.map((item, idx) => (
+            <div key={idx} className="space-y-1">
+              {sqlItems.length > 1 && <p className="text-[11.5px] font-medium text-muted">{item.label}</p>}
+              <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-border bg-bg p-2.5 font-mono text-[11.5px] leading-5 text-fg">
+                {item.sql}
+              </pre>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Body fills 100% of remaining vertical height — zero dead whitespace below the grid */}
+      {fullHeightSpreadsheet ? (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <SpreadsheetPreview
+            fileId={primaryDocFileId}
+            name={primaryDoc.name}
+            downloadUrl={primaryDoc.download_url}
+            size={primaryDoc.size}
+            embedded
+            onSheetsLoaded={setSheetCount}
+            onSaveToSharePoint={() => openSharePointUpload(primaryDoc)}
+          />
+        </div>
+      ) : (
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-4">
+          {artifact.kind === "chart" && artifact.charts && artifact.charts.length > 0 && (
+            <div className="rounded-xl border border-border/80 bg-bg p-4">
+              <AnswerCharts charts={artifact.charts} question={artifact.question} caption={false} hideFooter />
+            </div>
+          )}
+
+          {artifact.kind === "table" && artifact.table && (() => {
+            const keepCols = artifact.table.head
+              .map((h, idx) => (isHiddenColumn(h, artifact.table!.rows, idx) ? -1 : idx))
+              .filter((idx) => idx >= 0);
+            const visibleIndices = keepCols.length > 0 ? keepCols : artifact.table.head.map((_, idx) => idx);
+            const visibleHead = visibleIndices.map((idx) => artifact.table!.head[idx]);
+            const visibleRows = artifact.table.rows.map((r) => visibleIndices.map((idx) => r[idx] ?? null));
+            const monthCols = visibleHead.map((h, j) => isMonthStartColumn(h, visibleRows, j));
+            return (
+              <div className="flex min-h-0 flex-1 flex-col space-y-2.5">
+                <div className="flex shrink-0 items-center justify-between gap-2 text-[12px] text-muted">
+                  <span className="tabular-nums">
+                    {plural(visibleRows.length, "row")}
+                    {artifact.table.asOf ? ` · as of ${formatDate(artifact.table.asOf)}` : ""}
+                    {canScrollRight ? " · Scroll for more columns" : ""}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => saveCsv(visibleHead, visibleRows, artifact.title)}
+                    className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px] font-medium text-muted hover:bg-hover hover:text-fg cursor-pointer"
+                  >
+                    <Download className="size-3.5" strokeWidth={2} aria-hidden />
+                    <span>CSV</span>
+                  </button>
+                </div>
+                <div
+                  ref={tableScrollRef}
+                  onScroll={syncTableScroll}
+                  data-testid="side-panel-table-scroll"
+                  className={cn(
+                    "min-h-0 flex-1 overflow-auto overscroll-x-contain rounded-lg border border-border/80 bg-bg",
+                    canScrollRight && "cat-tabs",
+                  )}
+                >
+                  <table className="w-full border-collapse text-left text-[13px] [overflow-wrap:normal]">
+                    <thead className="sticky top-0 bg-surface">
+                      <tr className="border-b border-border-strong">
+                        {visibleHead.map((h, i) => (
+                          <th key={i} className="whitespace-nowrap px-3 py-2 text-[12px] font-medium text-muted">
+                            {colLabel(h)}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {visibleRows.map((r, i) => (
+                        <tr key={i} className="border-b border-border/60 last:border-0 hover:bg-hover/40">
+                          {visibleHead.map((h, j) => {
+                            const raw = (r[j] ?? "").replace(/\*\*/g, "");
+                            const isId = isIdColumn(h);
+                            const v = isId
+                              ? cellText(raw)
+                              : formatCellValue(raw, h, { monthOnly: monthCols[j] });
+                            return (
+                              <td
+                                key={j}
+                                title={v.length > 32 ? v : undefined}
+                                className="max-w-[240px] truncate whitespace-nowrap px-3 py-2 align-middle text-fg tabular-nums"
+                              >
+                                {isId && v ? <RecordCell value={v} kind={colLabel(h)} /> : (v || "-")}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })()}
+
+          {artifact.kind === "document" && docs.length > 0 && (
+            <div className="flex min-h-0 flex-1 flex-col space-y-3">
+              {docs.map((d) => {
+                const fid = extractFileId(d.download_url);
+                const showSpreadsheet = Boolean(fid && isSpreadsheetDoc(d.name, d.kind));
+                const safeDocUrl = safeHref(d.download_url);
+                const isSingle = docs.length === 1;
+                return (
+                  <div key={d.download_url} className={cn("space-y-3", showSpreadsheet && isSingle && "flex min-h-0 flex-1 flex-col")}>
+                    {showSpreadsheet && fid ? (
+                      <SpreadsheetPreview
+                        fileId={fid}
+                        name={d.name}
+                        downloadUrl={d.download_url}
+                        size={d.size}
+                        embedded={isSingle}
+                        onSheetsLoaded={isSingle ? setSheetCount : undefined}
+                        onSaveToSharePoint={() => openSharePointUpload(d)}
+                      />
+                    ) : !isSingle ? (
+                      <div className="space-y-3 rounded-xl border border-border bg-bg p-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-[14px] font-semibold text-fg">{d.name}</p>
+                            <p className="text-[12px] text-muted">{Math.max(1, Math.round(d.size / 1024))} KB</p>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openSharePointUpload(d)}
+                              data-testid="doc-save-sharepoint"
+                              className={PANEL_BTN}
+                            >
+                              <FolderUp className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                              <span>Save to SharePoint</span>
+                            </button>
+                            {safeDocUrl && (
+                              <a
+                                href={safeDocUrl}
+                                download={d.name}
+                                className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-fg px-2.5 text-[12px] font-medium text-bg hover:opacity-90"
+                              >
+                                <Download className="size-3.5" strokeWidth={2} aria-hidden />
+                                <span>Download</span>
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="rounded-xl border border-border/70 bg-surface/40 p-4 text-[13px] text-muted">
+                        <p className="text-fg">Ready to download or save to SharePoint.</p>
+                      </div>
+                    )}
+                    {(d.changes ?? []).length > 0 && (
+                      <div className="space-y-1.5 rounded-xl border border-border bg-bg p-3.5 text-[12.5px]">
+                        <p className="text-[11px] font-semibold uppercase tracking-[0.04em] text-faint">
+                          {(d.changes ?? []).length === 1 ? "1 revision" : `${(d.changes ?? []).length} revisions`}
+                        </p>
+                        <ol className="space-y-1">
+                          {(d.changes ?? []).map((c, idx) => (
+                            <li key={idx}>
+                              <span className="text-muted">{c.field}: </span>
+                              {c.before && <del className="text-late">{c.before}</del>}
+                              {c.before && c.after && " "}
+                              {c.after && <ins className="text-ok no-underline">{c.after}</ins>}
+                            </li>
+                          ))}
+                        </ol>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {spUpload && (
         <SharePointUploadPopover
@@ -478,6 +704,27 @@ export function AskSidePanelContent({ artifact, onClose }: { artifact: CanvasArt
           onClose={() => setSpUpload(null)}
         />
       )}
+
+      {!inLightbox && expanded && typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={lightboxRef}
+            tabIndex={-1}
+            role="dialog"
+            aria-modal="true"
+            aria-label={headerTitle || "Expanded preview"}
+            data-testid="side-panel-lightbox"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setExpanded(false);
+            }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-fg/40 p-4 backdrop-blur-xs outline-none"
+          >
+            <div className="flex h-[90vh] w-[90vw] max-w-[1440px] flex-col overflow-hidden rounded-2xl border border-border-strong bg-bg shadow-2xl">
+              <AskSidePanelContent artifact={artifact} onClose={() => setExpanded(false)} inLightbox />
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

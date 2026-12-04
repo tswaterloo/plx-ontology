@@ -198,4 +198,106 @@ describe("SpreadsheetPreview & AskSidePanelContent", () => {
     const csvBtn = screen.getByRole("button", { name: ".csv" });
     expect(csvBtn.className).toContain("liquid-glass-active");
   });
+
+  it("renders horizontally scrollable 4+ bottom sheet tabs without clipping and hides redundant Export Excel for generated xlsx documents while keeping it for tables", async () => {
+    const fourTabPreview: SpreadsheetPreviewData = {
+      name: "Reconciliation.xlsx",
+      sheets: [
+        { name: "Summary", title: "Summary", subtitle: "", headers: ["Item", "Val"], rows: [["Total", "100"]], total_rows: 1, truncated: false },
+        { name: "Vendor invoices", title: "Vendor invoices", subtitle: "", headers: ["Inv", "USD"], rows: [["5099056", "2775.00"]], total_rows: 1, truncated: false },
+        { name: "Carrier freight", title: "Carrier freight", subtitle: "", headers: ["Bill", "CAD"], rows: [["1752", "650.00"]], total_rows: 1, truncated: false },
+        { name: "Open points", title: "Open points", subtitle: "", headers: ["Point", "Owner"], rows: [["Confirm fee", "Ops"]], total_rows: 1, truncated: false },
+      ],
+    };
+    api.getSpreadsheetPreview.mockResolvedValueOnce(fourTabPreview);
+
+    const { unmount } = render(
+      <AskSidePanelContent
+        artifact={{
+          id: "doc-xlsx-with-sql",
+          kind: "document",
+          title: "Vendor Reconciliation",
+          subtitle: "Excel workbook",
+          question: "Reconcile invoices",
+          cited: [
+            {
+              about: "Vendor invoices",
+              as_of: "2026-12-03",
+              query: "SELECT inv, usd FROM ap",
+              records: 1,
+              columns: ["inv", "usd"],
+              rows: [["5099056", "2775.00"]],
+            },
+          ],
+          documents: [
+            {
+              name: "Reconciliation.xlsx",
+              kind: "xlsx",
+              size: 9216,
+              download_url: "/api/instruct/files/f_0123456789abcdef01234567",
+            },
+          ],
+        }}
+      />,
+    );
+
+    expect(await screen.findByTestId("spreadsheet-preview")).toBeInTheDocument();
+    const tablist = screen.getByTestId("spreadsheet-sheet-tabs");
+    expect(tablist.className).toContain("overflow-x-auto");
+    expect(tablist.className).toContain("flex-nowrap");
+    for (let i = 0; i < 4; i++) {
+      const tab = screen.getByTestId(`spreadsheet-tab-${i}`);
+      expect(tab.className).toContain("shrink-0");
+      expect(tab.className).toContain("whitespace-nowrap");
+    }
+    expect(screen.getByTestId("spreadsheet-tab-3")).toHaveTextContent("Open points");
+
+    // Embedded SpreadsheetPreview suppresses its duplicate inner filename/size header
+    expect(screen.queryByTestId("spreadsheet-preview-header")).toBeNull();
+    expect(screen.getByTestId("spreadsheet-preview")).toHaveAttribute("data-embedded", "true");
+
+    // Generated .xlsx artifact keeps Save to SharePoint + Download + Expand in header, hides redundant Export Excel,
+    // and tucks Show SQL cleanly inside the ··· More menu (never staring at business users!)
+    expect(screen.queryByTestId("side-panel-sql-btn")).toBeNull();
+    expect(screen.getByTestId("spreadsheet-save-sharepoint")).toBeInTheDocument();
+    expect(screen.getByTestId("spreadsheet-download")).toBeInTheDocument();
+    expect(screen.getByTestId("side-panel-expand")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Export Excel/i })).toBeNull();
+
+    // Show SQL is 1 click away inside ··· More
+    await userEvent.click(screen.getByTestId("side-panel-more-btn"));
+    expect(screen.getByTestId("side-panel-sql-btn")).toBeInTheDocument();
+    await userEvent.click(screen.getByTestId("side-panel-sql-btn"));
+    expect(screen.getByTestId("side-panel-sql")).toHaveTextContent("SELECT inv, usd FROM ap");
+
+    // Expand opens the 90vw full-screen lightbox modal and closes cleanly on Escape
+    await userEvent.click(screen.getByTestId("side-panel-expand"));
+    expect(screen.getByTestId("side-panel-lightbox")).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByTestId("side-panel-lightbox")).toBeNull();
+    unmount();
+
+    // Non-document SQL/Markdown table artifact STILL exposes Export Excel inside the ··· More menu
+    render(
+      <AskSidePanelContent
+        artifact={{
+          id: "tbl-1",
+          kind: "table",
+          title: "Open POs",
+          subtitle: "2 rows",
+          question: "Show open POs",
+          table: {
+            head: ["PO number", "Amount"],
+            rows: [
+              ["PO1001", "500.00"],
+              ["PO1002", "750.00"],
+            ],
+            sql: "SELECT po_number, amount FROM pos",
+          },
+        }}
+      />,
+    );
+    await userEvent.click(await screen.findByTestId("side-panel-more-btn"));
+    expect(await screen.findByRole("button", { name: /Export Excel/i })).toBeInTheDocument();
+  });
 });

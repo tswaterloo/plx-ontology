@@ -1,8 +1,9 @@
 """plx.sql's check of a statement before it is sent (split from ``ontology_tools_sql``,
 whose docstring states the rules; fail closed): one SELECT or WITH, no statement
-keyword, comment, dollar or escape string, parameter or locking clause, only the views'
-schema, and every function called one of ``FUNCTIONS``. ``ontology_tools_sql``
-re-exports every name, so callers and tests keep reading them there."""
+keyword, dollar or escape string, parameter or locking clause (SQL comments are stripped
+outside literals before checking), only the views' schema, and every function called one
+of ``FUNCTIONS``. ``ontology_tools_sql`` re-exports every name, so callers and tests keep
+reading them there."""
 from __future__ import annotations
 
 import re
@@ -17,19 +18,35 @@ from operating.pg import business_views as bv
 # bare name is an error); the row it makes is the GUARDED view's own, so a masked cell is NULL
 FUNCTIONS = frozenset("""
 count sum avg min max stddev stddev_samp stddev_pop variance var_samp var_pop
-percentile_cont percentile_disc mode string_agg array_agg bool_and bool_or every
-round trunc ceil ceiling floor abs sign mod power sqrt exp ln log div width_bucket
-greatest least coalesce nullif date_trunc date_part extract age make_date make_interval
+percentile_cont percentile_disc mode string_agg array_agg bool_and bool_or every any_value
+bit_and bit_or bit_xor range_agg
+round trunc ceil ceiling floor abs sign mod power sqrt cbrt exp ln log div width_bucket
+degrees radians pi scale min_scale trim_scale gcd lcm
+greatest least coalesce nullif date_trunc date_part date_bin extract age
+make_date make_time make_timestamp make_timestamptz make_interval timezone
 justify_days justify_interval isfinite to_char to_date to_number to_timestamp now
-lower upper initcap length char_length trim btrim ltrim rtrim substring substr left right
-position strpos replace split_part concat concat_ws reverse format translate
-regexp_replace regexp_match regexp_matches regexp_count regexp_substr starts_with
-cardinality array_length array_position array_remove array_to_string string_to_array
+lower upper initcap length char_length octet_length bit_length
+trim btrim ltrim rtrim lpad rpad substring substr left right overlay
+position strpos replace split_part concat concat_ws reverse format translate md5
+ascii chr quote_ident quote_literal normalize
+regexp_replace regexp_match regexp_matches regexp_count regexp_substr
+regexp_split_to_array regexp_split_to_table starts_with
+cardinality array_length array_position array_positions array_remove array_replace
+array_to_string string_to_array array_cat array_append array_prepend
+array_dims array_lower array_upper array_ndims trim_array
+num_nulls num_nonnulls
 unnest generate_series row_number rank dense_rank percent_rank cume_dist ntile lag lead
 first_value last_value nth_value to_tsvector to_tsquery plainto_tsquery phraseto_tsquery
-websearch_to_tsquery ts_rank ts_rank_cd ts_headline to_jsonb mentions
-jsonb_each_text jsonb_object_keys jsonb_array_elements_text jsonb_typeof jsonb_array_length
-jsonb_extract_path_text
+websearch_to_tsquery ts_rank ts_rank_cd ts_headline to_jsonb to_json row_to_json array_to_json
+mentions
+jsonb_each jsonb_each_text jsonb_object_keys jsonb_array_elements jsonb_array_elements_text
+jsonb_typeof jsonb_array_length jsonb_extract_path jsonb_extract_path_text
+jsonb_agg jsonb_build_object jsonb_build_array jsonb_object_agg jsonb_strip_nulls jsonb_pretty
+jsonb_path_exists jsonb_path_match jsonb_path_query jsonb_path_query_array jsonb_path_query_first
+json_agg json_each json_each_text json_object_keys json_array_elements json_array_elements_text
+json_typeof json_array_length json_extract_path json_extract_path_text
+json_build_object json_build_array json_object_agg json_strip_nulls
+int4range daterange numrange lower_inc upper_inc isempty
 corr covar_pop covar_samp regr_slope regr_intercept regr_r2 regr_count regr_avgx regr_avgy
 grouping
 """.split())
@@ -41,11 +58,19 @@ distinct group with union intersect except having limit offset order partition r
 range groups nulls asc desc end inner left right full outer cross natural escape to at
 zone recursive materialized only fetch first next ties cast interval
 """.split())
+# DML/DDL/transaction/writable-CTE keywords forbidden anywhere as unquoted words.
+# Statement-initial-only utility words that also appear routinely as safe column/CTE
+# aliases (start, show, copy, load, release, set, call, transaction, security, import,
+# prepare, lock, refresh) are rejected at statement start by the SELECT/WITH check (and
+# blocked from execution as calls by FUNCTIONS and at the DB layer by READ ONLY +
+# plx_sql_reader), while permitted as identifiers/aliases inside a SELECT/WITH query.
 STATEMENT_WORDS = frozenset("""
-insert update delete merge create alter drop truncate grant revoke copy call do execute
-prepare deallocate listen notify unlisten lock vacuum analyze analyse cluster reindex
-refresh set reset show begin commit rollback savepoint release discard load import into
-returning checkpoint security reassign abort start transaction
+insert update delete merge create alter drop truncate grant revoke do execute
+deallocate listen notify unlisten vacuum analyze analyse cluster reindex
+reset begin commit rollback savepoint discard into returning checkpoint reassign abort
+""".split())
+COMMAND_ONLY_WORDS = frozenset("""
+start show copy load release set call transaction security import prepare lock refresh
 """.split())
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _LOCKING = re.compile(r"\bfor\s+(update|share|no\s+key|key\s+share)\b")
@@ -61,15 +86,74 @@ def _bad(message: str, hint: str | None = None) -> ToolError:
     return ToolError("invalid_sql", message, hint)
 
 
+def _strip_comments(sql: str) -> str:
+    """Strip SQL ``--`` line comments and PostgreSQL nested ``/* ... */`` block comments
+    outside single-quoted strings and double-quoted identifiers (replacing each comment with
+    a single space so adjacent tokens never merge). Rejects unclosed ``/*`` block comments."""
+    out: list[str] = []
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            j = i + 1
+            while True:
+                j = sql.find("'", j)
+                if j < 0:
+                    raise _bad("unterminated string")
+                if sql.startswith("''", j):
+                    j += 2
+                    continue
+                break
+            out.append(sql[i:j + 1])
+            i = j + 1
+        elif ch == '"':
+            j = sql.find('"', i + 1)
+            if j < 0:
+                raise _bad("unterminated quoted name")
+            out.append(sql[i:j + 1])
+            i = j + 1
+        elif sql.startswith("--", i):
+            nl = sql.find("\n", i + 2)
+            cr = sql.find("\r", i + 2)
+            if nl >= 0 and cr >= 0:
+                end = min(nl, cr)
+            else:
+                end = nl if nl >= 0 else cr
+            if end >= 0:
+                out.append(sql[end])
+                i = end + 1
+            else:
+                out.append(" ")
+                i = n
+        elif sql.startswith("/*", i):
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if sql.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif sql.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            if depth != 0:
+                raise _bad("unterminated block comment")
+            out.append(" ")
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
 def _tokens(sql: str) -> list[tuple[str, str]]:
     """(kind, text) tokens: word, qident (quoted identifier, its text), string, punct."""
+    sql = _strip_comments(sql)
     out, i, n = [], 0, len(sql)
     while i < n:
         ch = sql[i]
         if ch.isspace():
             i += 1
-        elif sql.startswith("--", i) or sql.startswith("/*", i):
-            raise _bad("comments are not allowed", "send the query alone")
         elif ch == "$":
             raise _bad("$ (parameters, dollar-quoted strings) is not allowed")
         elif ch == "\\":
@@ -209,7 +293,9 @@ def check_where(clause: Any, view: str = "t") -> str:
         raise _bad("WHERE condition must be non-empty SQL text")
     if "\x00" in clause:
         raise _bad("the condition holds a NUL character")
-    text = clause.strip()
+    text = _strip_comments(clause).strip()
+    if not text:
+        raise _bad("WHERE condition must be non-empty SQL text")
     tokens = _tokens(text)
     depth = 0
     forbidden_top = frozenset({
@@ -241,7 +327,7 @@ def check(sql: Any, *, schemas: frozenset[str] = frozenset(), allowed_schema: st
         raise _bad("sql is one SELECT statement as text")
     if "\x00" in sql:
         raise _bad("the statement holds a NUL character")
-    text = sql.strip()
+    text = _strip_comments(sql).strip()
     if text.endswith(";"):
         text = text[:-1].rstrip()
     tokens = _tokens(text)
@@ -260,9 +346,31 @@ def check(sql: Any, *, schemas: frozenset[str] = frozenset(), allowed_schema: st
     if bare_views and _has_qualified_table(tokens):
         raise _bad("schema-qualified names are not allowed: read the views by their bare names",
                    "plx.sql {\"describe\": true} lists them")
+    # Per-paren-depth GROUP BY state: 0 = outside GROUP BY, 1 = inside GROUP BY clause,
+    # 2 = inside GROUPING SETS (...) of an active GROUP BY. ROLLUP/CUBE syntax is ONLY
+    # permitted in states 1 or 2 (never in SELECT, WHERE, ORDER BY, or function args).
+    gb_stack: list[int] = [0]
+    gb_ends = frozenset({
+        "having", "window", "order", "limit", "offset", "fetch",
+        "union", "intersect", "except", "for", "select", "from", "where",
+    })
     for idx, (kind, tok) in enumerate(tokens):
         if kind == "punct" and tok == ";":
             raise _bad("one statement per call: ';' is not allowed")
+        if kind == "punct" and tok == "(":
+            prev = tokens[idx - 1] if idx else ("", "")
+            prev2 = tokens[idx - 2] if idx >= 2 else ("", "")
+            in_gsets = (
+                gb_stack[-1] in (1, 2)
+                and prev[0] == "word" and prev[1].lower() == "sets"
+                and prev2[0] == "word" and prev2[1].lower() == "grouping"
+            )
+            gb_stack.append(2 if in_gsets else 0)
+            continue
+        if kind == "punct" and tok == ")":
+            if len(gb_stack) > 1:
+                gb_stack.pop()
+            continue
         if kind not in ("word", "qident"):
             continue
         low = tok.lower()
@@ -275,6 +383,11 @@ def check(sql: Any, *, schemas: frozenset[str] = frozenset(), allowed_schema: st
             raise _bad(f"system catalog names ('{tok}') are not allowed")
         nxt = tokens[idx + 1] if idx + 1 < len(tokens) else ("", "")
         prev = tokens[idx - 1] if idx else ("", "")
+        if kind == "word":
+            if low == "by" and prev[0] == "word" and prev[1].lower() == "group":
+                gb_stack[-1] = 1
+            elif low in gb_ends and gb_stack[-1] == 1:
+                gb_stack[-1] = 0
         if nxt == ("punct", ".") and low in schemas and low != allowed_schema:
             raise _bad(f"schema '{tok}' is not readable: read the views by their bare names",
                        "plx.sql {\"describe\": true} lists them")
@@ -286,6 +399,11 @@ def check(sql: Any, *, schemas: frozenset[str] = frozenset(), allowed_schema: st
             if kind == "word" and low == "sets" and prev[0] == "word" \
                     and prev[1].lower() == "grouping":
                 continue   # GROUP BY GROUPING SETS (...), never a call named sets
+            if kind == "word" and low in ("rollup", "cube") and gb_stack[-1] in (1, 2) and (
+                prev in (("punct", ","), ("punct", "("))
+                or (prev[0] == "word" and prev[1].lower() in ("by", "distinct", "all"))
+            ):
+                continue   # GROUP BY ROLLUP (...) / GROUP BY CUBE (...) / GROUPING SETS (ROLLUP (...))
             if low not in FUNCTIONS:
                 raise _bad(f"function '{tok}' is not allowed",
                            "allowed: plain aggregate, arithmetic, text, date, window and "

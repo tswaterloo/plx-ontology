@@ -6811,7 +6811,7 @@ class AskDocument(_Model):
     """A file the Ask made for you: its name, kind, size and download link; for an edited
     copy or a redline, every change in it (before and after) to review before using it."""
     name: str
-    kind: Literal["docx", "xlsx", "pdf", "pptx", "csv"]
+    kind: Literal["docx", "xlsx", "pdf", "pptx", "csv", "txt", "md"]
     size: int
     download_url: str
     changes: list[AskDocumentChange] = Field(

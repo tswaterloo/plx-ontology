@@ -1341,6 +1341,48 @@ class StorageTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_blob_dirs_and_files_are_group_readable_and_setgid_aware(self):
+        # Pass J P0: mail-capture/blobs, blobs/sha256, shard dirs, and blob files must use
+        # 0o750/0o2750 dirs and 0o640 files so read-only API users in the shared group
+        # (plx-workbench / plx-api) can read blobs, while capture.db stays private (other=0).
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "wb-state"
+            store = MailCaptureStore(state)
+            try:
+                raw = b"hello mail attachment"
+                digest = store.put_blob(raw, sha256(raw).hexdigest(), kind="attachment")
+                shard = store.blobs / digest[:2]
+                blob = shard / digest
+                self.assertEqual(stat.S_IMODE(store.path.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE((store.root / "blobs").stat().st_mode), 0o750)
+                self.assertEqual(stat.S_IMODE(store.blobs.stat().st_mode), 0o750)
+                self.assertEqual(stat.S_IMODE(shard.stat().st_mode), 0o750)
+                self.assertEqual(stat.S_IMODE(blob.stat().st_mode), 0o640)
+                for p in (store.root / "blobs", store.blobs, shard, blob, store.path):
+                    self.assertEqual(stat.S_IMODE(p.stat().st_mode) & 0o007, 0, p)
+            finally:
+                store.close()
+
+            # Under a setgid shared state directory, blob directories inherit 0o2750 and
+            # blob files stay 0o640 (still other=0).
+            shared_state = Path(tmp) / "shared-state"
+            shared_root = shared_state / "mail-capture"
+            shared_root.mkdir(parents=True, mode=0o770)
+            os.chmod(shared_root, 0o2770)
+            if stat.S_IMODE(shared_root.stat().st_mode) & stat.S_ISGID:
+                store2 = MailCaptureStore(shared_state)
+                try:
+                    raw2 = b"shared attachment bytes"
+                    digest2 = store2.put_blob(raw2, sha256(raw2).hexdigest(), kind="attachment")
+                    shard2 = store2.blobs / digest2[:2]
+                    blob2 = shard2 / digest2
+                    self.assertEqual(stat.S_IMODE((store2.root / "blobs").stat().st_mode), 0o2750)
+                    self.assertEqual(stat.S_IMODE(store2.blobs.stat().st_mode), 0o2750)
+                    self.assertEqual(stat.S_IMODE(shard2.stat().st_mode), 0o2750)
+                    self.assertEqual(stat.S_IMODE(blob2.stat().st_mode), 0o640)
+                finally:
+                    store2.close()
+
 
 class ScopeAndCliTests(unittest.TestCase):
     def test_the_host_runs_every_stand_alone_command_as_main_without_a_kind_conflict(self):

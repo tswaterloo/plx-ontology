@@ -368,7 +368,7 @@ export const NAV_SECTIONS: NavSection[] = [
   },
   { key: "ask", href: "/ask", label: "Ask", place: "/ask", icon: MessageCircle, holds: [], group: "main", children: [] },
   { key: "insights", href: "/insights", label: "Insights", place: "/insights", icon: ChartColumn, holds: [], group: "main", children: [] },
-  { key: "artifacts", href: "/artifacts", label: "Artifacts", place: "/artifacts", icon: Layers, holds: [], group: "main", children: [] },
+  { key: "artifacts", href: "/artifacts", label: "Artifacts", place: "/artifacts", icon: Layers, holds: ["/quotes"], group: "main", children: [] },
   {
     key: "records", href: "/records", label: "Data", place: "/records", icon: Database,
     holds: ["/orders", "/customers", "/suppliers", "/products", "/more", "/po", "/ao", "/order", "/customer", "/account", "/supplier", "/object", "/source", "/quality", "/files", "/projects"],
@@ -1445,7 +1445,7 @@ function MobileTitleBar() {
 }
 
 /** Pages that draw their own Toolbar; the shell adds no phone title bar over them.*/
-export const TOOLBAR_PAGES: string[] = ["/meetings", "/team", "/ask", "/po", "/ao", "/customer", "/supplier", "/object", "/source", "/feedback", "/assist", "/ops", "/templates", "/help", "/account", "/order", "/insights", "/artifacts", "/data-health", "/quality", "/preview"];
+export const TOOLBAR_PAGES: string[] = ["/meetings", "/team", "/ask", "/po", "/ao", "/customer", "/supplier", "/object", "/source", "/feedback", "/assist", "/ops", "/templates", "/help", "/account", "/order", "/insights", "/artifacts", "/quotes", "/data-health", "/quality", "/preview"];
 
 /** What the content area holds until the sign-in is read: drawn in the server's HTML too, so a
  * slow first load never shows an empty page (it fades in after 600 ms, so a fast one never flickers). */

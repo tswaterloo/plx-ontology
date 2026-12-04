@@ -7,6 +7,7 @@
 import Link from "next/link";
 import { useState } from "react";
 import type { AssistJob, PreparedItem } from "@/lib/api";
+import { safeHref } from "@/lib/format";
 import type { ProjectItem, ProjectRoadmapResponse } from "@/lib/projects-api";
 import type { InsightList } from "@/lib/types";
 import { dayWords, sentence } from "./model";
@@ -57,7 +58,7 @@ export function driveLines(args: {
   if (args.projects) parts.push(mine.length ? `${mine.length} open ${mine.length === 1 ? "project" : "projects"} with ${args.who.you}: ${closed} tasks closed in the last 7 days, ${blocked.length} blocked` : `no open project names ${args.who.you}`);
   const progress = sentence(parts.join("; "));
 
-  const blockers = blocked.map((p: ProjectItem) => ({ key: p.id, text: sentence(`${p.title}: ${p.blockers.map((b) => b.label).join("; ")}`), href: p.open_url }));
+  const blockers = blocked.map((p: ProjectItem) => ({ key: p.id, text: sentence(`${p.title}: ${p.blockers.map((b) => b.label).join("; ")}`), href: safeHref(p.open_url) }));
   const catalog = new Map((args.insights?.items ?? []).map((i) => [i.id, i]));
   const measures = (fit?.measures ?? []).map((id) => ({ id, name: catalog.get(id)?.measure?.name ?? catalog.get(id)?.title ?? "" })).filter((m) => m.name);
   return { work, progress, blockers, measures };
@@ -76,12 +77,15 @@ export function DriveStrip({ lines, who = "you" }: { lines: DriveLines; who?: st
           <div>
             <p className="font-medium text-[var(--w-ink)]">Blocked</p>
             <ul className="space-y-0.5">
-              {shown.map((b) => (
-                <li key={b.key}>
-                  {b.text}{" "}
-                  {b.href && <a href={b.href} target="_blank" rel="noopener noreferrer" className="text-[var(--w-accent)] hover:underline">Open it</a>}
-                </li>
-              ))}
+              {shown.map((b) => {
+                const href = safeHref(b.href);
+                return (
+                  <li key={b.key}>
+                    {b.text}{" "}
+                    {href && <a href={href} {...(href.startsWith("/") ? {} : { target: "_blank", rel: "noopener noreferrer" })} className="text-[var(--w-accent)] hover:underline">Open it</a>}
+                  </li>
+                );
+              })}
             </ul>
             {lines.blockers.length > 3 && (
               <button type="button" className="text-[13px] font-medium text-[var(--w-accent)] hover:underline" onClick={() => setAll((a) => !a)}>

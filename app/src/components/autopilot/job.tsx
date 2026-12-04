@@ -16,7 +16,7 @@ import { ItemActions, type OptimisticCallbacks } from "@/components/autopilot/it
 import { StatusIndicator } from "@/components/autopilot/jobs";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
-import { countedWords, formatDateTime } from "@/lib/format";
+import { countedWords, formatDateTime, safeHref } from "@/lib/format";
 import { operationLabel } from "@/lib/autopilot";
 
 const SYSTEMS: Record<string, string> = {
@@ -142,6 +142,10 @@ export function JobCard({
   const cleanSubj = cleanHeadline(subjectLine);
   const headline = cleanSummary || cleanSubj || cleanHeadline(firstTodo) || cleanHeadline(happenedSubject);
   const subHeader = cleanSummary && cleanSubj && cleanSummary !== cleanSubj ? cleanSubj : "";
+  const safeLinks = (item.links ?? []).flatMap((l) => {
+    const href = safeHref(l.href);
+    return href ? [{ ...l, href }] : [];
+  });
 
   if (detail) {
     const senderInfo = formatSender(item.sender);
@@ -193,7 +197,7 @@ export function JobCard({
               </div>
             </header>
 
-            {(message || (item.facts ?? []).length > 0 || noteText || (item.links ?? []).length > 0) && (
+            {(message || (item.facts ?? []).length > 0 || noteText || safeLinks.length > 0) && (
               <section className="space-y-3">
                 <h3 className="text-[12px] font-medium uppercase tracking-[0.04em] text-faint">What happened</h3>
                 {message && (
@@ -213,9 +217,9 @@ export function JobCard({
                     {noteText}
                   </p>
                 )}
-                {(item.links ?? []).length > 0 && (
+                {safeLinks.length > 0 && (
                   <div className="flex flex-wrap gap-4 pt-1 text-[13.5px]">
-                    {(item.links ?? []).map((l) => (
+                    {safeLinks.map((l) => (
                       <a
                         key={l.href}
                         href={l.href}
@@ -292,9 +296,9 @@ export function JobCard({
         </ul>
       )}
       {noteText && <p className="text-[12.5px] text-muted" data-testid="prepared-note">{noteText}</p>}
-      {(item.links ?? []).length > 0 && (
+      {safeLinks.length > 0 && (
         <div className="flex flex-wrap gap-3 text-[13px]">
-          {(item.links ?? []).map((l) => (
+          {safeLinks.map((l) => (
             <a key={l.href} href={l.href} {...(l.href.startsWith("/") ? {} : { target: "_blank", rel: "noopener noreferrer" })} className="text-accent underline-offset-2 hover:underline">
               {l.label}
             </a>

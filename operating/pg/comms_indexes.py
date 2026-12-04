@@ -29,6 +29,9 @@ INDEXES = (
     # a sender's domain or a mailbox's mail newest first, in a window
     ("emails", "btree", "sender_domain, received_at"),
     ("emails", "btree", "mailbox, received_at"),
+    # assist.readings & case-insensitive sender / message-key joins (migration 0107)
+    ("emails", "btree", "lower(sender)"),
+    ("emails", "btree", "(coalesce(message_id, handle))"),
     # attachment extension (2.26M rows: WHERE extension = 'ics' / '.xlsx' was a 2.9s seq scan)
     ("attachments", "btree", "extension"),
     # SharePoint MIME type filters

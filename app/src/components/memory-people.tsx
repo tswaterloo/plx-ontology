@@ -123,7 +123,7 @@ export function YourTurn() {
   if (viewing || yours === 0) return null;
   return (
     <div className="border-b border-border px-5 py-2 text-[13px]" data-testid="your-turn">
-      <Link href="/memory#memory-threads" className="hover:underline">
+      <Link href="/assist?tab=memory#memory-threads" className="hover:underline">
         Your turn in {yours} {yours === 1 ? "conversation" : "conversations"}
       </Link>
     </div>

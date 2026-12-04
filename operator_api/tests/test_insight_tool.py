@@ -46,12 +46,12 @@ class InsightToolTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop(it.FLAG, None)
             names = [t.spec["name"] for t in simple_ask.write_tools(Backend(False), None)]
-            self.assertEqual(names, [ask_legs.NAME, it.NAME])
+            self.assertEqual(names, [it.NAME])
         for off_val in ("0", "off", "false"):
             with mock.patch.dict(os.environ, {it.FLAG: off_val}):
                 self.assertEqual(it.tools(Backend(False), None), [])
                 self.assertEqual([t.spec["name"] for t in simple_ask.write_tools(Backend(False), None)],
-                                 [ask_legs.NAME])
+                                 [])
 
     def test_a_row_the_tile_hides_from_the_asker_never_comes_back(self):
         out = self.call(Backend(False), "colleagues_waiting")

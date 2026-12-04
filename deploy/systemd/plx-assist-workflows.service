@@ -15,10 +15,12 @@ UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SEC
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PGAPPNAME=%N
 ExecStart=/data/venv/bin/python3 -m operator_api.autopilot_context assist-workflows tick --state-dir /data/plx-state
-Nice=5
+Slice=plx-bg.slice
+Nice=15
 IOSchedulingClass=best-effort
 IOSchedulingPriority=6
 CPUWeight=50
+CPUQuota=200%
 IOWeight=50
 MemoryHigh=1G
 MemoryMax=2G

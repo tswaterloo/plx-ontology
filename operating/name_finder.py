@@ -26,7 +26,14 @@ ENTITIES = (
     ("supplier", "suppliers", ("name", "supplier_code", "codes"), ("status",), ("blocked",), ()),
     ("product", "products", ("name", "item_code"), (), ("blocked",), ("active",)),
     ("sales order", "sales_orders", ("order_number", "customer_po", "customer"), ("status",), (), ()),
-    ("purchase order", "purchase_orders", ("po_number", "supplier_po_number", "supplier"), ("status",), (), ()),
+    ("purchase order", "purchase_orders", ("po_number", "portal_po_number", "supplier_po_number", "supplier"), ("status",), (), ()),
+)
+
+# Pre-Wave-27C fallback when purchase_orders has not yet been rebuilt with portal_po_number.
+ENTITIES_LEGACY = tuple(
+    (k, v, tuple(c for c in labels if c != "portal_po_number"), st, bl, ac)
+    if v == "purchase_orders" else (k, v, labels, st, bl, ac)
+    for k, v, labels, st, bl, ac in ENTITIES
 )
 
 
@@ -95,12 +102,12 @@ def statement(query: Any, entities: Sequence[tuple] = ENTITIES,
     return "\nUNION ALL\n".join(parts) + "\nORDER BY 1, 2, 3, 4"
 
 
-def scope(query: Any, generic: Any = None) -> str:
+def scope(query: Any, generic: Any = None, entities: Sequence[tuple] = ENTITIES) -> str:
     """The scope line of a names result: the generic one reads the five kinds' conditions as
     one filter, so this says what the statement is: per kind, every word in one of its label
     columns, one row per status and state; the rows-shown tail of the generic line stays."""
     tail = str(generic).rsplit("; ", 1)[-1] if generic else ""
-    kinds = "; ".join(f"{k} ({v}: {', '.join(l)})" for k, v, l, *_ in ENTITIES)
+    kinds = "; ".join(f"{k} ({v}: {', '.join(l)})" for k, v, l, *_ in entities)
     return (f"names: every word of {' '.join(words(query))!r} held by one of a kind's label "
             f"columns, counted per kind by status and state as the view writes them (kind_total on "
             f"every row is the kind's whole count: sum n over a kind's rows or read kind_total); kinds "

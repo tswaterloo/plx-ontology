@@ -27,6 +27,36 @@ _CURSOR = re.compile(r"^r1:([0-9]{1,5})$")
 MAX_OFFSET = 10000
 COLS = ("handle", "type", "system", "record_id", "label", "record_date")
 
+# Non-ERP full-text chunk kinds already maintained in ``search.chunks`` with GIN ``tsv``
+# (Mission Control tasks, SharePoint list items/receipts/invoices, calendar meetings,
+# Planner tasks & record text, Portal text, Business Central text, and map-stage docs).
+# Every candidate object_id/handle from ``search.chunks`` is ALWAYS re-gated back through
+# the reader's guarded view (``records``, ``meetings``, ``attachments``, or
+# ``sharepoint_files``) inside Door/comms settings before any row or snippet is returned.
+CHUNK_KINDS = (
+    "mc_task",
+    "list_item",
+    "meeting",
+    "record_text",
+    "portal_text",
+    "bc_text",
+    "map_stage",
+)
+SHAREPOINT_LIST_KINDS = ("list_item",)
+SHAREPOINT_LIST_TYPES = ("SharePointListItem", "ExpenseReceipt", "VendorInvoiceEntry")
+CHUNK_CAP = 80
+CHUNK_EXTRA = 5
+CHUNK_SNIPPET_CHARS = 500
+CHUNK_MATCH_LABEL: dict[str, str] = {
+    "mc_task": "every word, in Mission Control task",
+    "list_item": "every word, in SharePoint list item",
+    "meeting": "every word, in meeting",
+    "record_text": "every word, in record text",
+    "portal_text": "every word, in Portal record text",
+    "bc_text": "every word, in Business Central record text",
+    "map_stage": "every word, in document",
+}
+
 
 class SearchInputError(ValueError):
     pass
@@ -290,6 +320,82 @@ def among_sql(*, since: bool, until: bool) -> str:
             + " ORDER BY array_position(%(hs)s::text[], handle), handle LIMIT %(k)s")
 
 
+def among_ids_sql(*, since: bool, until: bool, with_withheld: bool = True) -> str:
+    """The reader's guarded ``records`` rows among ``record_id`` candidates ``ids``, in
+    their candidate order, at most ``%(k)s``. Equality on ``record_id`` is leakproof so
+    PG pushes it into ``records_new_record_id_idx`` inside the security-barrier Door view."""
+    cols = (*COLS, "withheld") if with_withheld else COLS
+    where = ["record_id = ANY(%(ids)s::text[])"]
+    if since:
+        where.append("record_date >= %(since)s")
+    if until:
+        where.append("record_date <= %(until)s")
+    return (f"SELECT {', '.join(cols)} FROM records WHERE " + " AND ".join(where)
+            + " ORDER BY array_position(%(ids)s::text[], record_id), handle LIMIT %(k)s")
+
+
+def chunk_candidates_sql(*, since: bool = False, until: bool = False) -> str:
+    """Bounded lexical retrieval over ``search.chunks`` using the existing ``chunks_tsv_gin``
+    and ``chunks_kind`` indexes (BitmapAnd + top-N heapsort; measured 71-475 ms on standby PG).
+    Deterministic order (newest ``occurred_at`` first, then ``object_id``). Candidates are
+    NEVER returned directly: every ``object_id`` / ``source_handle`` is re-gated through the
+    reader's guarded view (``records``, ``meetings``, ``attachments``, or ``sharepoint_files``)."""
+    where = [
+        "c.kind = ANY(%(kinds)s::text[])",
+        "c.markings = '{}'::text[]",
+        "c.tsv @@ plainto_tsquery('english'::regconfig, %(q)s)",
+    ]
+    if since:
+        where.append("(c.occurred_at IS NULL OR c.occurred_at >= %(since)s::timestamptz)")
+    if until:
+        where.append("(c.occurred_at IS NULL OR c.occurred_at < (%(until)s::date + 1)::timestamptz)")
+    return (
+        "SELECT c.object_id, c.kind, c.source_handle, c.title, c.occurred_at, "
+        "left(c.body, 1200) "
+        "FROM search.chunks c "
+        "WHERE " + " AND ".join(where) + " "
+        "ORDER BY c.occurred_at DESC NULLS LAST, c.object_id "
+        "LIMIT %(cap)s"
+    )
+
+
+def meetings_by_handles_sql(guarded: str, *, since: bool, until: bool) -> str:
+    """The reader's guarded ``meetings`` rows among candidate ``calendar-event://`` handles
+    ``hs``, in candidate order, at most ``%(k)s``. Enforces the full ``meetings`` comms Door."""
+    if not re.fullmatch(r"[a-z_][a-z0-9_]*", guarded):
+        raise SearchInputError("not a schema name")
+    where = ["handle = ANY(%(hs)s::text[])"]
+    if since:
+        where.append("start_date >= %(since)s::date")
+    if until:
+        where.append("start_date <= %(until)s::date")
+    return (
+        f"SELECT handle, subject, organizer, start_at, start_date "
+        f"FROM {guarded}.meetings WHERE " + " AND ".join(where)
+        + " ORDER BY array_position(%(hs)s::text[], handle), handle LIMIT %(k)s"
+    )
+
+
+def typed_label_candidates_sql(positions: Sequence[int], *, biz: str, since: bool,
+                               until: bool) -> str:
+    """Label-indexed candidate handles restricted to ``r.type = ANY(%(types)s::text[])``
+    (e.g., SharePoint List types for ``sources=['sharepoint']``)."""
+    if not positions:
+        raise SearchInputError("no word the label index finds")
+    if not re.fullmatch(r"[a-z_][a-z0-9_]*", biz):
+        raise SearchInputError("not a schema name")
+    where = ["r.type = ANY(%(types)s::text[])"] + [
+        f"r.label ILIKE %(w{i})s ESCAPE '\\'" for i in positions
+    ]
+    if since:
+        where.append(f"{DAY} >= %(since)s")
+    if until:
+        where.append(f"{DAY} <= %(until)s")
+    return (f"SELECT r.handle FROM {dated_from(biz)} WHERE " + " AND ".join(where)
+            + " AND r.handle IS NOT NULL ORDER BY " + order_sql("r.label", DAY, "r.handle")
+            + " LIMIT %(cap)s")
+
+
 def params(words: Sequence[str], query: str, *, since: str | None, until: str | None,
            k: int, off: int) -> dict[str, Any]:
     out: dict[str, Any] = {f"w{i}": _like(w) for i, w in enumerate(words)}
@@ -301,6 +407,26 @@ def _text(value: Any, citation: str, cut: int = 500) -> dict[str, Any]:
     text = str(value)
     out: dict[str, Any] = {"untrusted_text": text[:cut], "origin": {"citation": citation}}
     if len(text) > cut:
+        out["truncated"] = True
+    return out
+
+
+def chunk_snippet(body: Any, words: Sequence[str], fallback: str, *, citation: str
+                  ) -> dict[str, Any]:
+    """Window of ``body`` around the first matched query word (whitespace folded); falls back
+    to ``fallback`` when ``body`` is absent or empty."""
+    if not isinstance(body, str) or not body.strip():
+        return _text(fallback, citation)
+    clean = " ".join(body.split())
+    if not clean:
+        return _text(fallback, citation)
+    low = clean.lower()
+    at = min((i for i in (low.find(w.lower()) for w in words if w) if i >= 0), default=0)
+    start = max(0, at - CHUNK_SNIPPET_CHARS // 3)
+    end = start + CHUNK_SNIPPET_CHARS
+    window = clean[start:end]
+    out: dict[str, Any] = {"untrusted_text": window, "origin": {"citation": citation}}
+    if start > 0 or end < len(clean):
         out["truncated"] = True
     return out
 
@@ -318,9 +444,64 @@ def hits(rows: Sequence[Sequence[Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def searched(args: Mapping[str, Any], words: Sequence[str], *, capped: bool = False
-             ) -> dict[str, Any]:
-    out: dict[str, Any] = {"sources": [SOURCE], "queries": [" ".join(words)[:200]]}
+def chunk_hits(rows: Sequence[Sequence[Any]], chunk_meta: Mapping[str, Mapping[str, Any]],
+               words: Sequence[str]) -> list[dict[str, Any]]:
+    """Guarded ``records`` rows found via ``search.chunks``, formatted as ``plx.search`` hits.
+    Never quotes chunk body or title when the guarded row reports any ``withheld`` column,
+    and fails closed (treats ``withheld`` as unknown/present) when a 6-column row omits it."""
+    out = []
+    for row in rows:
+        handle, rtype, system, record_id, label, record_date = row[:6]
+        withheld = row[6] if len(row) > 6 else ("unknown",)
+        meta = chunk_meta.get(record_id) or {}
+        kind = str(meta.get("kind") or "record_text")
+        date = record_date if isinstance(record_date, str) and re.match(
+            r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$", record_date) else None
+        fallback = f"{rtype} in {system}, id {record_id}"
+        safe_body = None if withheld else meta.get("body")
+        title_val = label or (None if withheld else meta.get("title")) or fallback
+        out.append({
+            "citation": handle,
+            "kind": KIND,
+            "title": _text(title_val, handle) if title_val else None,
+            "date": date,
+            "snippet": chunk_snippet(safe_body, words, fallback, citation=handle),
+            "match": CHUNK_MATCH_LABEL.get(kind, "every word, in record text"),
+        })
+    return out
+
+
+def meeting_hits(rows: Sequence[Sequence[Any]], chunk_meta: Mapping[str, Mapping[str, Any]],
+                 words: Sequence[str]) -> list[dict[str, Any]]:
+    """Guarded ``meetings`` rows found via ``search.chunks`` (kind='meeting'), formatted as
+    ``plx.search`` hits."""
+    out = []
+    for handle, subject, organizer, start_at, start_date in rows:
+        meta = chunk_meta.get(handle) or {}
+        date: str | None = None
+        if hasattr(start_at, "isoformat"):
+            import datetime as _dt
+            at = start_at if start_at.tzinfo else start_at.replace(tzinfo=_dt.timezone.utc)
+            date = at.astimezone(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        elif start_date is not None:
+            ds = start_date.isoformat() if hasattr(start_date, "isoformat") else str(start_date)
+            if re.match(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$", ds):
+                date = ds
+        fallback = f"Meeting organized by {organizer}" if organizer else "Calendar meeting"
+        out.append({
+            "citation": handle,
+            "kind": KIND,
+            "title": _text(subject, handle) if subject else None,
+            "date": date,
+            "snippet": chunk_snippet(meta.get("body"), words, fallback, citation=handle),
+            "match": CHUNK_MATCH_LABEL["meeting"],
+        })
+    return out
+
+
+def searched(args: Mapping[str, Any], words: Sequence[str], *, capped: bool = False,
+             source: str = SOURCE) -> dict[str, Any]:
+    out: dict[str, Any] = {"sources": [source], "queries": [" ".join(words)[:200]]}
     for key in ("since", "until"):
         if args.get(key):
             out[key] = args[key]
@@ -345,5 +526,11 @@ def depth_said(query: Any, *, capped: bool) -> str | None:
     return "; ".join(parts)[:600] or None
 
 
-__all__ = ["CLOSE_CAP", "by_number", "CLOSE_SIMILARITY", "KIND", "SOURCE", "SearchInputError", "among_sql",
-           "candidates", "candidates_sql", "depth_said", "close_candidates_sql", "day", "hits", "indexed", "numbers", "whole", "params", "read_cursor", "search_sql", "searched", "stem_candidates_sql", "lexemes", "named_types", "stems", "terms"]
+__all__ = ["CHUNK_CAP", "CHUNK_EXTRA", "CHUNK_KINDS", "CHUNK_MATCH_LABEL", "CLOSE_CAP",
+           "SHAREPOINT_LIST_KINDS", "SHAREPOINT_LIST_TYPES",
+           "by_number", "CLOSE_SIMILARITY", "KIND", "SOURCE", "SearchInputError", "among_ids_sql",
+           "among_sql", "candidates", "candidates_sql", "chunk_candidates_sql", "chunk_hits",
+           "chunk_snippet", "depth_said", "close_candidates_sql", "day", "hits", "indexed",
+           "meeting_hits", "meetings_by_handles_sql", "numbers", "whole", "params",
+           "read_cursor", "search_sql", "searched", "stem_candidates_sql",
+           "typed_label_candidates_sql", "lexemes", "named_types", "stems", "terms"]

@@ -72,11 +72,13 @@ class _SharePointBackend(MockBackend):
     """MockBackend with injectable Postgres pool and live SharePoint write executor."""
 
     def __init__(self, *, pool: Any = None, state_dir: Path | None = None,
-                 executor: Any = None) -> None:
+                 executor: Any = None, folder_acls: Any = None, can_open: bool = True) -> None:
         super().__init__()
         self.pool = pool
         self.state_dir = state_dir
         self._test_executor = executor
+        self.folder_acls = folder_acls
+        self._can_open = can_open
 
     def _apa_state(self) -> Path | None:
         return self.state_dir if self._test_executor is not None else None
@@ -89,6 +91,11 @@ class _SharePointBackend(MockBackend):
 
     def _instruct_guard(self) -> Any:
         return None
+
+    def source(self, reader: Any, handle: str, max_chars: int = 0) -> Any:
+        if not self._can_open:
+            raise PermissionError("cannot open")
+        return {"handle": handle}
 
 
 def _signed_in_client(backend: Any) -> TestClient:
@@ -171,35 +178,53 @@ class SharePointUploadRoutesTest(unittest.TestCase):
             self.assertEqual(dl.content[:2], b"PK")
 
     def test_upload_executes_live_graph_folder_creation_and_put_when_enabled(self) -> None:
-        calls: list[dict[str, Any]] = []
+        from dataclasses import replace
+        from datetime import datetime, timezone
+        from integrations import live_source_guard as guard
+        from integrations import write_transports as wt
+        from tests.test_write_transports import OPEN, Sender, token
 
-        def fake_transport(req: Any, key: str) -> tuple[int, dict[str, Any]]:
-            calls.append({"method": req["method"], "url": req["url"], "body": req.get("body"), "key": key})
-            if req["method"] == "POST":
-                # First folder already exists (409 idempotent), nested folder created (201)
-                if req["body"]["name"] == "Shared Documents":
-                    return 409, {"error": {"code": "nameAlreadyExists"}}
-                return 201, {"id": "folder-new-1", "name": req["body"]["name"]}
-            return 201, {
+        # Use the REAL GraphWriteTransport + live_source_guard so guard compliance is verified!
+        send = Sender((
+            201,
+            {
                 "id": "item-uploaded-7",
                 "eTag": '"etag-7"',
-                "webUrl": "https://tenant.sharepoint.com/Shared%20Documents/Finance/Q4/Margin%20Deck.pptx",
-            }
-
-        adapter = wa.SharePointAdapter(transport=fake_transport)
+                "webUrl": "https://tenant.sharepoint.com/Shared%20Documents/Finance/Margin%20Deck.pptx",
+            },
+        ))
+        transport = wt.GraphWriteTransport(
+            "sharepoint", OPEN, bearer=lambda: token("Sites.ReadWrite.All"), send=send,
+        )
+        adapter = wa.SharePointAdapter(transport=transport, environ=OPEN)
         executor = _FakeExecutor(live=True, adapter=adapter)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        base_session = fixture_identity("plx", ["staff:demo"])()
+        session = replace(base_session, identities=frozenset({"demo@plx.example"}))
         with TemporaryDirectory() as tmp:
             pool = _FakePool(
                 folder_rows=[("Shared Documents/Finance", 9, "sharepoint://b!drive-fin-999/item-1")],
             )
-            backend = _SharePointBackend(pool=pool, state_dir=Path(tmp), executor=executor)
-            client = _signed_in_client(backend)
+            # Grant the signed-in reader explicit write ACL on the folder
+            acls = lambda _d, _i: {
+                "status": "read",
+                "read_at": now_iso,
+                "grants": [{"roles": ["write"], "identities": ["demo@plx.example"], "inherited": False}],
+            }
+            backend = _SharePointBackend(pool=pool, state_dir=Path(tmp), executor=executor, folder_acls=acls)
+            auth = DevAuth(lambda: session, mode="mock")
+            client = TestClient(create_app(backend, auth, secure_cookie=False), base_url="http://testserver")
+            self.assertEqual(client.post("/api/auth/dev-login", json={}).status_code, 200)
+
+            # 1. With a resolved parent folder item ID, live upload succeeds cleanly under the
+            #    strict fail-only write guard (single-step PUT with ?conflictBehavior=fail).
             resp = client.post(
                 "/api/artifacts/sharepoint-upload",
                 json={
                     "title": "Margin Deck",
                     "format": "pptx",
-                    "folder_path": "Shared Documents/Finance/Q4",
+                    "folder_path": "Shared Documents/Finance",
+                    "parent_id": "01FOLDERFIN99",
                     "create_folder_if_missing": True,
                     "content_markdown": "# Q4 Margin Review\n\n- Margin expanded +240 bps",
                 },
@@ -210,15 +235,29 @@ class SharePointUploadRoutesTest(unittest.TestCase):
             self.assertEqual(body["filename"], "Margin Deck.pptx")
             self.assertEqual(
                 body["web_url"],
-                "https://tenant.sharepoint.com/Shared%20Documents/Finance/Q4/Margin%20Deck.pptx",
+                "https://tenant.sharepoint.com/Shared%20Documents/Finance/Margin%20Deck.pptx",
             )
-            self.assertIn("Shared Documents/Finance/Q4", body["folders_created"])
+            self.assertEqual(len(send.calls), 1)
+            self.assertEqual(send.calls[0][0], "PUT")
+            self.assertIn("/drives/b!drive-fin-999/items/01FOLDERFIN99:/Margin%20Deck.pptx:/content", send.calls[0][1])
+            self.assertTrue(send.calls[0][1].endswith(f"?{guard.UPLOAD_QUERY}"), send.calls[0][1])
 
-            # Verify Graph folder creation POSTs + final PUT upload
-            methods = [c["method"] for c in calls]
-            self.assertEqual(methods, ["POST", "POST", "POST", "PUT"])
-            self.assertIn("/drives/b!drive-fin-999/root/children", calls[0]["url"])
-            self.assertIn("Margin%20Deck.pptx:/content", calls[-1]["url"])
+            # 2. Without a resolved parent_id (e.g. a brand-new folder), never fire a doomed
+            #    POST /root/children + conflictBehavior=rename (502 guard_refused): cleanly
+            #    queue an Assist approval draft instead.
+            resp_new = client.post(
+                "/api/artifacts/sharepoint-upload",
+                json={
+                    "title": "Margin Deck",
+                    "format": "pptx",
+                    "folder_path": "Shared Documents/Finance/Q4",
+                    "create_folder_if_missing": True,
+                    "content_markdown": "# Q4 Margin Review",
+                },
+            )
+            self.assertEqual(resp_new.status_code, 200, resp_new.text)
+            self.assertEqual(resp_new.json()["status"], "approval_queued")
+            self.assertEqual(len(send.calls), 1)
 
     def test_upload_rejects_path_traversal(self) -> None:
         backend = _SharePointBackend()

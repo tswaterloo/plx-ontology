@@ -101,7 +101,7 @@ class Catalogue(unittest.TestCase):
             m = measures.measures().get(name)
             if m in piloted:
                 # a stated parameter (S2, R1), applied at its default (off)
-                self.assertRegex(measures.statement(name, **opts)[0], r"\bNOT \(pilot\)",
+                self.assertRegex(measures.statement(name, **opts)[0], r"\(pilot\) IS NOT TRUE",
                                  (name, opts))
                 self.assertIn("bc_pilot", [p["id"] for p in measures.parameters_of(m)])
             if m in of_record:
@@ -114,7 +114,7 @@ class Catalogue(unittest.TestCase):
                      "orders_booked"):
             m = measures.measures()[name]
             self.assertIn("order_entry_forms", [p["id"] for p in measures.parameters_of(m)])
-            self.assertIn("NOT (coalesce(source_systems, '') = 'filemaker')",
+            self.assertIn("(coalesce(source_systems, '') = 'filemaker') IS NOT TRUE",
                           measures.statement(name)[0], name)
 
     def test_a_named_period_reads_its_edges_in_the_company_time_zone(self):
@@ -949,14 +949,14 @@ class StatedExclusions(unittest.TestCase):
     def test_off_on_and_excluded(self):
         from operating import measures
         off, entry = measures.statement("late_purchase_orders")
-        self.assertIn("NOT (coalesce(source_systems, '') = 'bc')", off)
+        self.assertIn("(coalesce(source_systems, '') = 'bc') IS NOT TRUE", off)
         on, _ = measures.statement("late_purchase_orders", parameters={"bc_only": True})
         self.assertNotIn("source_systems", on)
         only, _ = measures.statement("late_purchase_orders", excluded="bc_only")
         self.assertIn("(coalesce(source_systems, '') = 'bc')", only)
-        self.assertNotIn("NOT (coalesce", only)
+        self.assertNotIn("IS NOT TRUE", only)
         self.assertEqual(measures.where_sql("late_purchase_orders"),
-                         "((verdict = 'late') AND NOT (coalesce(source_systems, '') = 'bc'))")
+                         "((verdict = 'late') AND (coalesce(source_systems, '') = 'bc') IS NOT TRUE)")
         # the version is the entry's, whatever a read switches on
         self.assertEqual(entry["version"], measures.version(self.late))
         for bad in ({"nope": True}, {"bc_only": "yes"}, ["bc_only"]):

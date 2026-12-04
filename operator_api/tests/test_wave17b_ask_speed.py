@@ -18,7 +18,6 @@ from operating import ontology_tools_sql as ots
 from operating import ontology_tools_sql_narrow as sn
 from operating.pg import comms_search as cs
 from operator_api import (
-    ask_check_parallel as acp,
     ask_evidence as ae,
     ask_legs,
     ask_round,
@@ -151,65 +150,6 @@ class AskLegsAndSpeculativeTests(unittest.TestCase):
         ship_book = ask_legs.ledger(only_ship)
         self.assertIn("freight_bills", ship_book.seen)
         self.assertNotIn("graph_mail", ship_book.seen)
-
-    def test_ask_round_preserves_beside_check_speculative_timing_across_sentence_patch(self) -> None:
-        @dataclass
-        class _FakeRun:
-            final_text: str
-            events: list = field(default_factory=list)
-            usage: dict = field(default_factory=dict)
-
-        first = _FakeRun(final_text="First sentence. Second sentence.", events=[], usage={"num_turns": 2})
-
-        class _FakeSession:
-            alive = True
-
-            def turn(self, message, on_line, cancel):
-                # Finish faster than beside check so _patched copies first.usage first
-                return _FakeRun(final_text="1. First sentence fixed.", events=[], usage={"num_turns": 1})
-
-        def _redo(ran):
-            if "fixed" in ran.final_text:
-                return None
-            return ask_round.Patching(
-                "patch 1",
-                lambda f, a: _FakeRun(
-                    final_text="First sentence fixed. Second sentence.",
-                    events=[*f.events, *a.events],
-                    usage={**f.usage, "sentence_patch": {"sent": 1, "replaced": 1}},
-                ),
-                [],
-                first.final_text,
-                "figure",
-                figures=["999"],
-            )
-
-        def _check(ran, host, known=(), fresh=False):
-            time.sleep(0.05)
-            ran.usage["check_speculative"] = True
-            ran.usage["check_wait_ms"] = 123
-            ran.usage["check_overlap_ms"] = 456
-            ran.usage["check_prewarm_ms"] = 789
-            return None
-
-        out = ask_round.after(first, _FakeSession(), redo=_redo, check=_check)
-        self.assertTrue(out.usage.get("check_speculative"))
-        self.assertEqual(out.usage.get("check_wait_ms"), 123)
-        self.assertEqual(out.usage.get("check_overlap_ms"), 456)
-        self.assertEqual(out.usage.get("check_prewarm_ms"), 789)
-
-    def test_take_speculative_tolerates_whitespace_and_untraced_order(self) -> None:
-        prep = acp.CheckPreparation(SimpleNamespace(), "Question?")
-        fut = mock.MagicMock()
-        prep._spec = acp._SpeculativeCover(
-            written="Answer text.\n",
-            evidence_count=0,
-            untraced=("10", "20"),
-            started_at=time.monotonic(),
-            future=fut,
-        )
-        got = prep.take_speculative("Answer text.", [], ("20", "10"))
-        self.assertIsNotNone(got)
 
 
 class LinkTruthAndLatencyTests(unittest.TestCase):

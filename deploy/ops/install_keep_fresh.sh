@@ -58,7 +58,8 @@ dry=0; [ "${1:-}" = "--dry-run" ] && dry=1
 render=$here/../render.py
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 MOVED_USER_UNITS="plx-sheet-readings plx-system-activity plx-team-activity plx-work-graph"
-SYS_UNITS="plx-sheet-readings plx-system-activity plx-team-activity plx-work-graph plx-proactive-whole plx-backup plx-restore-test plx-ops-health plx-ops-memory plx-expiry plx-autopilot-follow plx-reply-drafts plx-labour plx-doc-style plx-learning plx-write-readiness plx-spark-health plx-ask-canary plx-exclusion-leak plx-bare-mentions plx-own-issued plx-people-excluded plx-answer-bank plx-business-views plx-alerts plx-comm-text plx-assist-readings plx-assist-worker plx-assist-job plx-assist-workflows plx-assist-routines plx-assist-precedents plx-assist-plan plx-assist-prepared plx-assist-score plx-source-coverage plx-numbers-check plx-qbank-refresh plx-quality-watch plx-link-marks plx-pg-upkeep plx-storage-hygiene"
+SYS_UNITS="plx-sheet-readings plx-system-activity plx-team-activity plx-work-graph plx-proactive-whole plx-backup plx-restore-test plx-ops-health plx-ops-memory plx-expiry plx-autopilot-follow plx-reply-drafts plx-labour plx-doc-style plx-learning plx-write-readiness plx-spark-health plx-ask-canary plx-exclusion-leak plx-bare-mentions plx-business-comms-recheck plx-mail-exclusion-purge plx-own-issued plx-people-excluded plx-answer-bank plx-business-views plx-alerts plx-comm-text plx-assist-readings plx-assist-worker plx-assist-job plx-assist-workflows plx-assist-routines plx-assist-precedents plx-assist-plan plx-assist-prepared plx-assist-score plx-source-coverage plx-numbers-check plx-qbank-refresh plx-quality-watch plx-link-marks plx-pg-upkeep plx-storage-hygiene"
+SYS_SLICES="plx-bg"
 SYS_PATHS="plx-autopilot-follow plx-assist-readings-fresh"                 # also started by a .path unit
 RETIRED_SYS_UNITS="plx-autopilot-fast plx-comms-findings"               # no longer shipped: stopped and removed
 SYS_DAEMONS="plx-autopilot-fast-serve"                 # a service that runs continuously
@@ -78,6 +79,7 @@ verify_unit() {  # verify_unit [--user] service timer
     exit 1
   fi
 }
+for u in $SYS_SLICES; do verify_unit "$tmp/sys/$u.slice"; done
 for u in $SYS_UNITS; do verify_unit "$tmp/sys/$u.service" "$tmp/sys/$u.timer"; done
 for u in $SYS_PATHS; do verify_unit "$tmp/sys/$u.service" "$tmp/sys/$u.path"; done
 for u in $SYS_DAEMONS $SYS_AFTER; do verify_unit "$tmp/sys/$u.service"; done
@@ -116,6 +118,10 @@ for u in $RETIRED_SYS_UNITS; do
   fi
 done
 
+for u in $SYS_SLICES; do
+  dst=/etc/systemd/system/$u.slice
+  cmp -s "$tmp/sys/$u.slice" "$dst" || { sudo -n install -m 644 "$tmp/sys/$u.slice" "$dst"; schanged=1; }
+done
 for u in $SYS_UNITS; do for ext in service timer; do
   dst=/etc/systemd/system/$u.$ext
   cmp -s "$tmp/sys/$u.$ext" "$dst" || { sudo -n install -m 644 "$tmp/sys/$u.$ext" "$dst"; schanged=1; }

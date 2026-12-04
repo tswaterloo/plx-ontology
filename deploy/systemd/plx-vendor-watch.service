@@ -26,8 +26,10 @@ ExecStart=/data/venv/bin/python3 -m operating.vendor_watch --state-dir /data/plx
   --config @PLX_HOME@/.config/plx/workbench-host-vince/host.json \
   --refresh never --budget-seconds 900 --bound 400
 # serving keeps its share of the host: lower CPU and I/O weight than plx-api
+Slice=plx-bg.slice
 Nice=10
 CPUWeight=20
+IOWeight=15
 IOSchedulingClass=best-effort
 IOSchedulingPriority=6
 MemoryHigh=4G

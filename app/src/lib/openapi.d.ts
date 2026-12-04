@@ -1501,6 +1501,50 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/brand-kit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Brand Kit Get
+         * @description Read the workspace Company Brand & Logo Kit.
+         */
+        get: operations["brand_kit_get_api_brand_kit_get"];
+        /**
+         * Brand Kit Save
+         * @description Update the workspace Company Brand & Logo Kit (owner/admin only).
+         */
+        put: operations["brand_kit_save_api_brand_kit_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/brand-kit/logo": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Brand Kit Delete Logo
+         * @description Remove the uploaded company logo while keeping company text and accent color.
+         */
+        delete: operations["brand_kit_delete_logo_api_brand_kit_logo_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/brief/meetings": {
         parameters: {
             query?: never;
@@ -4106,6 +4150,26 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/templates/extract-file": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Templates Extract File
+         * @description Extract structured text and proposed placeholders from an uploaded template file.
+         */
+        post: operations["templates_extract_file_api_templates_extract_file_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/templates/learned": {
         parameters: {
             query?: never;
@@ -4142,6 +4206,26 @@ export type paths = {
          *     placeholder. Nothing is saved.
          */
         post: operations["templates_propose_api_templates_propose_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/templates/repo": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Templates Repo
+         * @description Versioned structured blueprints pinned in the repository.
+         */
+        get: operations["templates_repo_api_templates_repo_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -5892,7 +5976,7 @@ export type components = {
              * Kind
              * @enum {string}
              */
-            kind: "docx" | "xlsx" | "pdf" | "pptx" | "csv";
+            kind: "docx" | "xlsx" | "pdf" | "pptx" | "csv" | "txt" | "md";
             /** Name */
             name: string;
             /** Size */
@@ -8855,6 +8939,76 @@ export type components = {
             /** Total */
             total?: number | null;
         };
+        /** BrandKitPayload */
+        BrandKitPayload: {
+            /**
+             * Accent Color
+             * @default #0f172a
+             */
+            accent_color: string;
+            /**
+             * Company Name
+             * @default
+             */
+            company_name: string;
+            /**
+             * Footer Text
+             * @default
+             */
+            footer_text: string;
+            /**
+             * Header Text
+             * @default
+             */
+            header_text: string;
+            /** Logo Data Url */
+            logo_data_url?: string | null;
+            /** Logo Filename */
+            logo_filename?: string | null;
+        };
+        /** BrandKitResponse */
+        BrandKitResponse: {
+            /**
+             * Accent Color
+             * @default #0f172a
+             */
+            accent_color: string;
+            /**
+             * Can Edit
+             * @default false
+             */
+            can_edit: boolean;
+            /**
+             * Company Name
+             * @default
+             */
+            company_name: string;
+            /**
+             * Footer Text
+             * @default
+             */
+            footer_text: string;
+            /**
+             * Header Text
+             * @default
+             */
+            header_text: string;
+            /** Logo Data Url */
+            logo_data_url?: string | null;
+            /** Logo Filename */
+            logo_filename?: string | null;
+            /** Logo Mime */
+            logo_mime?: string | null;
+            /**
+             * Logo Size Bytes
+             * @default 0
+             */
+            logo_size_bytes: number;
+            /** Updated At */
+            updated_at?: string | null;
+            /** Updated By */
+            updated_by?: string | null;
+        };
         /**
          * Brief
          * @description A meeting prep brief or a weekly review, generated from
@@ -11031,6 +11185,39 @@ export type components = {
              * @default Export
              */
             title: string;
+        };
+        /** ExtractTemplateFileRequest */
+        ExtractTemplateFileRequest: {
+            /** Data */
+            data: string;
+            /** Name */
+            name: string;
+            /** Record */
+            record?: string | null;
+        };
+        /** ExtractTemplateFileResponse */
+        ExtractTemplateFileResponse: {
+            /** Body */
+            body: string;
+            /** Detected Format */
+            detected_format: string;
+            record?: components["schemas"]["ObjectRef"] | null;
+            /** Replaced */
+            replaced?: components["schemas"]["TemplateReplaced"][];
+            /** Sections */
+            sections?: string[];
+            /**
+             * Suggested Doc Type
+             * @enum {string}
+             */
+            suggested_doc_type: "quote" | "order_confirmation" | "supplier_email" | "customer_email" | "po_note" | "form" | "phrasing" | "price_list" | "proposal" | "spec_sheet" | "coa" | "letter" | "other";
+            /** Suggested Name */
+            suggested_name: string;
+            /**
+             * Truncated
+             * @default false
+             */
+            truncated: boolean;
         };
         /** Fact */
         Fact: {
@@ -17475,6 +17662,79 @@ export type components = {
              * @constant
              */
             writes: 0;
+        };
+        /** RepoTemplateEntry */
+        RepoTemplateEntry: {
+            /**
+             * Ask Prompt
+             * @default
+             */
+            ask_prompt: string;
+            /**
+             * Body Preview
+             * @default
+             */
+            body_preview: string;
+            /** Currency Policy */
+            currency_policy?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Description
+             * @default
+             */
+            description: string;
+            /**
+             * Doc Type
+             * @default other
+             */
+            doc_type: string;
+            /**
+             * Output Format
+             * @default xlsx
+             */
+            output_format: string;
+            /** Placeholders */
+            placeholders?: string[];
+            /** Repo Id */
+            repo_id: string;
+            /** Required Fields */
+            required_fields?: string[];
+            /**
+             * Source
+             * @default repo
+             */
+            source: string;
+            /** Standard Terms */
+            standard_terms?: string[];
+            /** Tabs */
+            tabs?: components["schemas"]["RepoTemplateTab"][];
+            /** Tags */
+            tags?: string[];
+            /** Template Id */
+            template_id: string;
+            /** Title */
+            title: string;
+            /**
+             * Version
+             * @default 1.0.0
+             */
+            version: string;
+        };
+        /** RepoTemplateListResponse */
+        RepoTemplateListResponse: {
+            /** Templates */
+            templates?: components["schemas"]["RepoTemplateEntry"][];
+        };
+        /** RepoTemplateTab */
+        RepoTemplateTab: {
+            /** Name */
+            name: string;
+            /**
+             * Purpose
+             * @default
+             */
+            purpose: string;
         };
         /**
          * RoutineHealthSummary
@@ -24841,6 +25101,151 @@ export interface operations {
             };
         };
     };
+    brand_kit_get_api_brand_kit_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrandKitResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    brand_kit_save_api_brand_kit_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BrandKitPayload"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrandKitResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    brand_kit_delete_logo_api_brand_kit_logo_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrandKitResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     upcoming_meetings_api_brief_meetings_get: {
         parameters: {
             query?: never;
@@ -31579,6 +31984,66 @@ export interface operations {
             };
         };
     };
+    templates_extract_file_api_templates_extract_file_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExtractTemplateFileRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtractTemplateFileResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     templates_learned_api_templates_learned_get: {
         parameters: {
             query?: never;
@@ -31677,6 +32142,35 @@ export interface operations {
             };
             /** @description Service Unavailable */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    templates_repo_api_templates_repo_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepoTemplateListResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };

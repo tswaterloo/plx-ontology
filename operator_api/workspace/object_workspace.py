@@ -336,7 +336,14 @@ L1_SCHEMES = ("api://", "bc://", "graph-mail://", "sharepoint://", "original://"
 # the host's ``plx.read``, whose per-item gates (the chat's membership or a full-read grant,
 # the people exclusion, the participant rule) refuse it like a missing one.
 CAPTURED_SOURCE_SCHEMES = ("mc://", "teams-channel://", "teams-chat://", "sharepoint-list://")
-SOURCE_SCHEMES = L1_SCHEMES + CAPTURED_SOURCE_SCHEMES
+EXTRA_SOURCE_SCHEMES = (
+    "planner-task://",
+    "calendar-event://",
+    "meeting-transcript://",
+    "portal://",
+    "mission-control://",
+)
+SOURCE_SCHEMES = L1_SCHEMES + CAPTURED_SOURCE_SCHEMES + EXTRA_SOURCE_SCHEMES
 # Without a case host (a bare tool table): only Portal rows open; the other families are
 # withheld for want of a host grant.
 GRANTED_SCHEMES = ("api://",)
@@ -360,7 +367,10 @@ CITER_PRIORITY = (("value ", "display of this object", "identity "),
                   ("display of linked", "event "))
 # The source system of a capture, from its handle's scheme (never from a citation).
 SOURCE_SYSTEMS = {"api": "Portal API", "bc": "Business Central", "graph-mail": "mail",
-                  "sharepoint": "SharePoint", "original": "attached original"}
+                  "sharepoint": "SharePoint", "sharepoint-list": "SharePoint",
+                  "original": "attached original", "planner-task": "Planner",
+                  "calendar-event": "Calendar", "meeting-transcript": "Calendar",
+                  "portal": "Portal", "mission-control": "Mission Control"}
 # The label of each capture source family (``ontology.project.CAPTURE_SOURCES``).
 SOURCE_LABELS = {"portal_api": "Portal", "bc": "Business Central", "graph_mail": "mail",
                  "sharepoint": "SharePoint", "teams": "Teams",

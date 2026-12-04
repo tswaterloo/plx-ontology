@@ -217,12 +217,15 @@ class LinkMarks(unittest.TestCase):
                  "value = excluded.value, updated_at = ontology.load_state.updated_at")
         self.assertFalse(self.kept_now())
         self.assertTrue(self.refresh()["readers_use_it"])
-        # counts not kept: no counter, never vouched
-        # (track_counts is a superuser setting: plx_test cannot set it on the gate's cluster)
+        # migration 0108 uses a deterministic statement-trigger counter (not pgstat), so
+        # track_counts = off still vouches; disabling the trigger fails closed to False.
         vouched = self.as_superuser("SET track_counts = off", (
             "SELECT ontology.link_marks_vouched(%s::text[])", (sorted(tt.GATED_SCHEMES),)))
         if vouched is not None:
-            self.assertEqual(vouched[0][0], False)
+            self.assertEqual(vouched[0][0], True)
+        self.sql("ALTER TABLE ontology.link_rows DISABLE TRIGGER link_marks_bump")
+        self.assertFalse(self.kept_now())
+        self.assertTrue(self.refresh()["readers_use_it"])
         # a partition swapped in (a rebuild's fill): the leaves differ
         if not self.plain:
             self.sql("CREATE TABLE ontology.lr_swap (LIKE ontology.link_rows INCLUDING DEFAULTS "

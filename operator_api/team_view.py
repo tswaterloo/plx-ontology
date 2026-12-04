@@ -37,6 +37,7 @@ from collections import Counter
 from datetime import date, timedelta
 import hashlib
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -51,6 +52,8 @@ from . import models as m
 from .auth import Reader
 from .errors import UserFacing
 from .page_core import clean_person, clean_subject, clean_text
+
+LOG = logging.getLogger(__name__)
 
 READERS_ENV = "PLX_TEAM_VIEW_READERS"
 HIDDEN_ENV = "PLX_TEAM_HIDDEN_PEOPLE"
@@ -709,6 +712,7 @@ def enrich_from_pg(
         with _subtx():
             has_actions = bool(pg.execute("SELECT to_regclass('assist.actions') IS NOT NULL").fetchone()[0])
     except Exception:  # noqa: BLE001
+        LOG.debug("team_view: assist.actions presence check failed", exc_info=True)
         has_actions = False
 
     if has_actions:
@@ -742,7 +746,7 @@ def enrich_from_pg(
                             if n > int(slot.get(chan, 0)):
                                 slot[chan] = n
         except Exception:  # noqa: BLE001 - plx_api lacks SELECT on assist.actions; savepoint prevents tx poison
-            pass
+            LOG.debug("team_view: assist.actions enrichment skipped", exc_info=True)
 
     matters_read = False
     for matter_rel, closed_expr in (
@@ -790,6 +794,7 @@ def enrich_from_pg(
                         slot["alerts_closed"] = closed_by_rep[rep]
                 matters_read = True
         except Exception:  # noqa: BLE001 - fall back from assist.matters to API-granted assist.matter_items
+            LOG.debug("team_view: %s read failed; trying fallback", matter_rel, exc_info=True)
             continue
 
     has_meetings = False
@@ -797,6 +802,7 @@ def enrich_from_pg(
         with _subtx():
             has_meetings = bool(pg.execute("SELECT to_regclass('biz.meetings') IS NOT NULL").fetchone()[0])
     except Exception:  # noqa: BLE001
+        LOG.debug("team_view: biz.meetings presence check failed", exc_info=True)
         has_meetings = False
 
     if has_meetings:
@@ -846,7 +852,7 @@ def enrich_from_pg(
                             if n > int(slot.get("meetings", 0)):
                                 slot["meetings"] = n
         except Exception:  # noqa: BLE001
-            pass
+            LOG.warning("team_view: biz.meetings enrichment failed", exc_info=True)
 
     # Enrich missing department/title/roles from biz.staff so staff without snapshot role
     # tags fall into their real org-chart department or title rather than "No role".
@@ -882,7 +888,7 @@ def enrich_from_pg(
                             if inferred:
                                 slot_row["roles"] = inferred
     except Exception:  # noqa: BLE001 - best-effort org-chart enrichment
-        pass
+        LOG.warning("team_view: biz.staff org-chart enrichment failed", exc_info=True)
 
     # Strip any literal zero-valued channel entries so users without calendar capture
     # never appear with a synthetic "meetings": 0 entry.
@@ -918,7 +924,7 @@ def _pg_alias_domains(pg: Any, existing_domains: Iterable[str]) -> tuple[str, ..
                     if d:
                         doms.add(d)
     except Exception:  # noqa: BLE001
-        pass
+        LOG.debug("team_view: biz.staff alias domains read failed", exc_info=True)
     try:
         with _subtx():
             if pg.execute("SELECT to_regclass('biz.mailbox_owners') IS NOT NULL").fetchone()[0]:
@@ -928,7 +934,7 @@ def _pg_alias_domains(pg: Any, existing_domains: Iterable[str]) -> tuple[str, ..
                         if d:
                             doms.add(d)
     except Exception:  # noqa: BLE001
-        pass
+        LOG.debug("team_view: biz.mailbox_owners alias domains read failed", exc_info=True)
     return tuple(sorted(doms))
 
 
@@ -961,6 +967,7 @@ class TeamViewMixin:
             mine = self._my_oids(reader)   # type: ignore[attr-defined]
             roles = {str(r) for oid in mine for r in ((people.get(oid) or {}).get("roles") or ())}
         except Exception:  # noqa: BLE001 - a default, never a page failure
+            LOG.warning("team_view: my_roles snapshot read failed", exc_info=True)
             roles = set()
         kept = sorted(r for r in roles if r in ta.ROLE_LABELS)
         if kept:
@@ -969,6 +976,7 @@ class TeamViewMixin:
             from .home_needs import reader_primary_role
             primary = reader_primary_role(self, reader)
         except Exception:  # noqa: BLE001 - best-effort org-chart role fallback
+            LOG.debug("team_view: my_roles org-chart fallback failed", exc_info=True)
             primary = None
         fallback_map = {
             "executive": ["finance"],
@@ -1049,6 +1057,7 @@ class TeamViewMixin:
             with pg_provider().connection() as conn:
                 merged = _pg_alias_domains(conn, domains)
         except Exception:  # noqa: BLE001
+            LOG.warning("team_view: PG alias domains lookup failed", exc_info=True)
             return domains
         with _PARTS_LOCK:
             _PG_DOMAINS_CACHE[key] = (time.monotonic(), merged)
@@ -1094,7 +1103,7 @@ class TeamViewMixin:
                 if new_until > base_until:
                     snap = {**snap, "window": {**snap["window"], "to": new_until.isoformat()}}
             except Exception:  # noqa: BLE001 - fall back to snapshot only if PG unavailable
-                pass
+                LOG.warning("team_view: PG enrichment failed; using snapshot only", exc_info=True)
         return everyone, me, gone, snap, counts, teams, people, shown, known, members
 
     def _team_parts(self, reader: Reader):
@@ -1136,7 +1145,7 @@ class TeamViewMixin:
                                 with _PARTS_LOCK:
                                     _PARTS_CACHE[cache_key] = (time.monotonic(), fresh)
                             except Exception:  # noqa: BLE001
-                                pass
+                                LOG.warning("team_view: background cache refresh failed", exc_info=True)
                             finally:
                                 with _PARTS_LOCK:
                                     _PARTS_REFRESHING.discard(cache_key)
@@ -1282,7 +1291,7 @@ class TeamViewMixin:
                         "record_type": None,
                     })
             except Exception:  # noqa: BLE001
-                pass
+                LOG.warning("team_view: PG person alerts query failed", exc_info=True)
             try:
                 with (tx_fn() if callable(tx_fn) else nullcontext()):
                     trows = conn.execute(
@@ -1324,7 +1333,7 @@ class TeamViewMixin:
                         "record_type": str(rtype),
                     })
             except Exception:  # noqa: BLE001
-                pass
+                LOG.warning("team_view: PG person tasks/approvals query failed", exc_info=True)
             return found
 
         def _after_ids(conn: Any, rows_in: list[dict[str, Any]]) -> dict[str, tuple[str, str]]:
@@ -1348,6 +1357,7 @@ class TeamViewMixin:
                     person=True, as_role=True, lock_ms=200, after=_after_ids,
                 )
         except Exception:  # noqa: BLE001
+            LOG.warning("team_view: scoped PG person items read failed", exc_info=True)
             return None
         for r in rows_out:
             hit = id_map.get(r.get("record_id") or "")
@@ -1388,14 +1398,13 @@ class TeamViewMixin:
                                   n=int(n))
                     for o, n in (row.get("with") or {}).items()
                     if known and o in people and not gone(o)]   # owner unknown: name no one
-        people_guard = br.env_people()
+        from . import feedback
+        guard_fn = getattr(self, "people_guard", None)
+        people_guard = guard_fn() if callable(guard_fn) else br.env_people()
         excluded = it.excluded_by(people_guard)
 
         def address_excluded(address: str) -> bool:
-            try:
-                return bool(people_guard.is_excluded(address))
-            except Exception:  # noqa: BLE001 - an undecidable counterpart is never shown
-                return True
+            return feedback._excluded_address(people_guard, address)
 
         mine = members.get(oid) or frozenset({oid})   # every row this one person is
         today_d = date.today()

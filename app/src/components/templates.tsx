@@ -6,9 +6,9 @@
 // own unless they share one; nothing here sends anything.
 
 import { useEffect, useState } from "react";
-import { ApiError } from "@/lib/errors";
+import { ApiError, plainError } from "@/lib/errors";
 import { fillTemplate, getTemplates, proposeTemplate, saveTemplate, suggestTemplates } from "@/lib/api";
-import { plainError } from "@/lib/errors";
+import { safeHref } from "@/lib/format";
 import type { Template, TemplateDocType, TemplateFilled, TemplateList, TemplateSuggestion } from "@/lib/types";
 import { Button } from "./ui/button";
 
@@ -65,6 +65,7 @@ export function TemplateFilledView({ filled }: { filled: TemplateFilled }) {
     if (!write) return setCopied("failed");
     write.then(() => setCopied("yes"), () => setCopied("failed"));
   };
+  const safeRecordHref = safeHref(filled.record?.open_url);
   return (
     <section className="space-y-2 border-l-2 border-border-strong pl-3" data-testid="template-filled">
       <p className="text-[13px] leading-5">
@@ -72,9 +73,13 @@ export function TemplateFilledView({ filled }: { filled: TemplateFilled }) {
         {filled.record && (
           <>
             {" "}for{" "}
-            <a className="font-medium text-fg underline decoration-border-strong underline-offset-2 hover:decoration-fg" href={filled.record.open_url ?? undefined}>
-              {filled.record.label}
-            </a>
+            {safeRecordHref ? (
+              <a className="font-medium text-fg underline decoration-border-strong underline-offset-2 hover:decoration-fg" href={safeRecordHref}>
+                {filled.record.label}
+              </a>
+            ) : (
+              <span className="font-medium text-fg">{filled.record.label}</span>
+            )}
           </>
         )}
         <span className="text-muted">
@@ -97,21 +102,30 @@ export function TemplateFilledView({ filled }: { filled: TemplateFilled }) {
             </tr>
           </thead>
           <tbody>
-            {fields.map((f) => (
-              <tr key={f.name} data-status={f.status} className="align-top">
-                <td className="pr-4">{f.label}</td>
-                <td className={f.status === "filled" ? "pr-4 font-medium whitespace-pre-wrap" : "pr-4 text-muted"}>{f.status === "filled" ? f.value : "Check"}</td>
-                <td className="text-[12px]">
-                  {f.status === "filled" && f.citation ? (
-                    <a className="text-fg underline decoration-border-strong underline-offset-2 hover:decoration-fg" href={f.citation.open_url ?? undefined}>
-                      {f.citation.record} · {f.citation.field}
-                    </a>
-                  ) : (
-                    <span className="text-muted">{f.reason}</span>
-                  )}
-                </td>
-              </tr>
-            ))}
+            {fields.map((f) => {
+              const safeCiteHref = f.status === "filled" && f.citation ? safeHref(f.citation.open_url) : null;
+              return (
+                <tr key={f.name} data-status={f.status} className="align-top">
+                  <td className="pr-4">{f.label}</td>
+                  <td className={f.status === "filled" ? "pr-4 font-medium whitespace-pre-wrap" : "pr-4 text-muted"}>{f.status === "filled" ? f.value : "Check"}</td>
+                  <td className="text-[12px]">
+                    {f.status === "filled" && f.citation ? (
+                      safeCiteHref ? (
+                        <a className="text-fg underline decoration-border-strong underline-offset-2 hover:decoration-fg" href={safeCiteHref}>
+                          {f.citation.record} · {f.citation.field}
+                        </a>
+                      ) : (
+                        <span className="text-muted">
+                          {f.citation.record} · {f.citation.field}
+                        </span>
+                      )
+                    ) : (
+                      <span className="text-muted">{f.reason}</span>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>

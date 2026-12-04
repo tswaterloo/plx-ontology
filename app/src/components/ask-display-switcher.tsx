@@ -9,19 +9,13 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpRight,
-  BarChart3,
   Check,
   ChevronDown,
   ChevronUp,
-  Clock,
   Copy,
   Download,
   ExternalLink,
-  FileText,
-  LayoutGrid,
-  LineChart,
   Search,
-  ShieldCheck,
   Table2,
   X,
 } from "@/lib/icons";
@@ -33,11 +27,14 @@ import {
   cellText,
   colLabel,
   formatCellValue,
+  isExplicitMetricColumn,
   isHiddenColumn,
   isIdColumn,
   isMonthStartColumn,
+  isNonMetricColumn,
   isRecordNumber,
   openRecordByNumber,
+  stripFocusPrefix,
 } from "./answer-format";
 import { isLookupMetadataTable } from "./ask-answer-helpers";
 import { EvidenceDrawer, SourceChip } from "./source-chip";
@@ -110,31 +107,68 @@ const DATE_COL_NAME_RE =
   /(?:^|[\s_-])(?:date|due|eta|at|time|created|updated|promised|expected|month|period)(?:$|[\s_-])/i;
 const INITIAL_CARDS = 24;
 
-function PieIcon({ className }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.6}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className={className}
-      aria-hidden
-    >
-      <path d="M8 2a6 6 0 1 0 6 6H8V2Z" />
-      <path d="M10.5 2.4A5.5 5.5 0 0 1 13.6 5.5H10.5V2.4Z" />
-    </svg>
-  );
+export type SwitcherChartKind =
+  | "bar"
+  | "hbar"
+  | "area"
+  | "line"
+  | "stacked_bar"
+  | "grouped_bar"
+  | "donut"
+  | "pie"
+  | "waterfall"
+  | "scatter";
+
+const CHART_KIND_OPTIONS: readonly { id: SwitcherChartKind; label: string }[] = [
+  { id: "bar", label: "Bar" },
+  { id: "hbar", label: "Horizontal bar" },
+  { id: "line", label: "Line" },
+  { id: "area", label: "Area" },
+  { id: "grouped_bar", label: "Grouped bar" },
+  { id: "stacked_bar", label: "Stacked bar" },
+  { id: "donut", label: "Donut" },
+  { id: "pie", label: "Pie" },
+  { id: "waterfall", label: "Waterfall" },
+  { id: "scatter", label: "Scatter" },
+];
+
+const CHART_KIND_LABEL: Record<SwitcherChartKind, string> = Object.fromEntries(
+  CHART_KIND_OPTIONS.map((o) => [o.id, o.label]),
+) as Record<SwitcherChartKind, string>;
+
+const PROMPT_LIKE_RE =
+  /^(?:can\s+you|could\s+you|would\s+you|please\s+|pull\s+all\b|find\s+(?:all|me)\b|show\s+me\b|list\s+all\b|tell\s+me\b|give\s+me\b|what\s+(?:are|were|is)\b|which\s+|how\s+(?:many|much|did)\b|who\s+|why\s+|compare\s+)/i;
+
+function isPromptLikeTitle(raw: string): boolean {
+  const s = raw.trim();
+  if (!s) return true;
+  if (s.endsWith("?")) return true;
+  if (s.length > 56) return true;
+  return PROMPT_LIKE_RE.test(s);
 }
 
-function ViewIcon({ id }: { id: AskDisplayFormatId }) {
-  if (id === "table") return <Table2 className="size-3.5 shrink-0" aria-hidden />;
-  if (id === "chart") return <BarChart3 className="size-3.5 shrink-0" aria-hidden />;
-  if (id === "cards") return <LayoutGrid className="size-3.5 shrink-0" aria-hidden />;
-  if (id === "timeline") return <Clock className="size-3.5 shrink-0" aria-hidden />;
-  if (id === "evidence") return <ShieldCheck className="size-3.5 shrink-0" aria-hidden />;
-  return <FileText className="size-3.5 shrink-0" aria-hidden />;
+/** Find the nearest markdown heading or standalone bold title right above a markdown table. */
+function extractHeadingAboveTable(precedingText: string | undefined): string | null {
+  if (!precedingText) return null;
+  const lines = precedingText
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const window = lines.slice(-4).reverse();
+  for (const line of window) {
+    const hm = /^#{1,6}\s+(.+)$/.exec(line);
+    if (hm) {
+      const clean = stripMarkdownEmphasis(hm[1]).replace(/[:\-–—]+$/, "").trim();
+      if (clean && !isPromptLikeTitle(clean)) return clean;
+    }
+    const bm = /^\*\*([^*\n]{2,64})\*\*:?$/.exec(line);
+    if (bm) {
+      const clean = bm[1].replace(/[:\-–—]+$/, "").trim();
+      if (clean && !isPromptLikeTitle(clean)) return clean;
+    }
+  }
+  return null;
 }
 
 function stripHiddenColumns(
@@ -231,21 +265,23 @@ export function extractAllTables(
   const out: NormalizedTable[] = [];
 
   // 1. Written Markdown tables in direct_answer first (matches artifactsFromAnswer & 12-01 walk).
-  const mdTables = answer?.direct_answer
-    ? splitTables(answer.direct_answer).filter(
-        (b): b is Extract<ReturnType<typeof splitTables>[number], { kind: "table" }> =>
-          b.kind === "table" && b.head.length > 0 && b.rows.length > 0,
-      )
-    : [];
-  mdTables.forEach((mdTable, idx) => {
-    const clean = stripHiddenColumns(mdTable.head, mdTable.rows);
+  // Derive each table's title from the nearest markdown heading above it (or "Answer table") — never raw user prompts.
+  const segments = answer?.direct_answer ? splitTables(answer.direct_answer) : [];
+  let mdCount = 0;
+  for (let si = 0; si < segments.length; si++) {
+    const seg = segments[si];
+    if (seg.kind !== "table" || seg.head.length === 0 || seg.rows.length === 0) continue;
+    mdCount += 1;
+    const prevText = si > 0 && segments[si - 1]?.kind === "text" ? (segments[si - 1] as { kind: "text"; text: string }).text : undefined;
+    const heading = extractHeadingAboveTable(prevText);
+    const clean = stripHiddenColumns(seg.head, seg.rows);
     out.push({
-      title: idx === 0 ? (propTitle || (mdTables.length > 1 ? "Summary table 1" : "Results")) : `Summary table ${idx + 1}`,
+      title: heading || (mdCount === 1 ? "Answer table" : `Answer table ${mdCount}`),
       columns: clean.columns,
       rows: clean.rows,
       sourceKind: "markdown",
     });
-  });
+  }
 
   // 2. Every non-lookup cited query table (preserving citedIndex so Evidence "Inspect rows" selects the exact query).
   const citedList = answer?.cited ?? [];
@@ -259,11 +295,9 @@ export function extractAllTables(
     }
     const clean = stripHiddenColumns(cited.columns, cited.rows);
     const label = humanizeEvidenceTitle(cited.about || "");
+    const safeProp = propTitle && !isPromptLikeTitle(propTitle) ? propTitle : null;
     out.push({
-      title:
-        out.length === 0
-          ? (propTitle || cited.about || "Results")
-          : (label || `Table ${out.length + 1}`),
+      title: label || safeProp || `Table ${out.length + 1}`,
       columns: clean.columns,
       rows: clean.rows,
       query: cited.query,
@@ -307,8 +341,10 @@ function getChartableNumericColumns(table: NormalizedTable | null): number[] {
   if (!table || table.columns.length < 2 || table.rows.length === 0) return [];
   const numericIndices: number[] = [];
   for (let c = 0; c < table.columns.length; c++) {
+    const col = table.columns[c];
+    if (isIdColumn(col) || isNonMetricColumn(col)) continue;
     const hasNum = table.rows.some((r) => parseNumeric(r[c]) !== null);
-    if (hasNum && !isIdColumn(table.columns[c])) numericIndices.push(c);
+    if (hasNum) numericIndices.push(c);
   }
   return numericIndices;
 }
@@ -340,9 +376,105 @@ export function isRowOrdinal(table: NormalizedTable, col: number): boolean {
   return up || down || (restarts && vals[0] === 1 && Math.max(...(vals as number[])) > 1);
 }
 
-/** The figure a chart of these rows shows by default: the first numeric column that is not a row ordinal. */
+/** The figure a chart of these rows shows by default: explicit money/amount/count/qty/days metrics
+ *  strictly ahead of uncategorized numeric columns, and never a row ordinal. */
 export function defaultMetricColumn(table: NormalizedTable, numericIndices: number[]): number {
-  return numericIndices.find((c) => !isRowOrdinal(table, c)) ?? numericIndices[0];
+  const nonOrdinal = numericIndices.filter((c) => !isRowOrdinal(table, c));
+  const explicit = nonOrdinal.find((c) => isExplicitMetricColumn(table.columns[c]));
+  return explicit ?? nonOrdinal[0] ?? numericIndices[0];
+}
+
+const CHART_TITLE_MAX_LEN = 72;
+
+function capTitleAtWordBoundary(text: string, maxLen: number): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  const slice = clean.slice(0, maxLen - 1);
+  const lastSpace = slice.lastIndexOf(" ");
+  const cut = lastSpace >= Math.floor(maxLen * 0.55) ? slice.slice(0, lastSpace) : slice;
+  return `${cut.replace(/[,:;.\-–—\s]+$/, "")}\u2026`;
+}
+
+/** Derive a crisp chart heading: keeps short titles intact, replaces verbose prompt paragraphs
+ *  with "<Metric> by <Label>" when available, or caps cleanly around ~68-72 chars with ellipsis. */
+export function formatChartTitle(
+  rawTitle: string | undefined,
+  seriesName?: string,
+  labelCol?: string,
+): string {
+  const stripped = stripFocusPrefix(stripMarkdownEmphasis(rawTitle ?? "")).text.replace(/\s+/g, " ").trim();
+  const cleanSeries = seriesName ? stripMarkdownEmphasis(seriesName).trim() : "";
+  const cleanLabel = labelCol ? colLabel(stripMarkdownEmphasis(labelCol)).trim() : "";
+  const derived = cleanSeries && cleanLabel ? `${cleanSeries} by ${cleanLabel}` : "";
+  if (!stripped || /^results$/i.test(stripped)) {
+    return capTitleAtWordBoundary(derived || stripped || "Chart", CHART_TITLE_MAX_LEN);
+  }
+  if (stripped.length <= CHART_TITLE_MAX_LEN) {
+    return stripped;
+  }
+  if (derived) {
+    return capTitleAtWordBoundary(derived, CHART_TITLE_MAX_LEN);
+  }
+  return capTitleAtWordBoundary(stripped, CHART_TITLE_MAX_LEN);
+}
+
+const TABLE_PICKER_MAX_LEN = 28;
+
+/** Disambiguate duplicate multi-table picker labels, capping each cleanly at max 28 chars and stripping prompt-like text. */
+export function disambiguateTableLabels(tables: readonly NormalizedTable[]): string[] {
+  const baseLabels = tables.map((t, idx) => {
+    const raw = stripFocusPrefix(stripMarkdownEmphasis(t.title || "")).text.replace(/\s+/g, " ").trim();
+    if (!raw || /^results$/i.test(raw) || isPromptLikeTitle(raw)) {
+      return t.sourceKind === "markdown"
+        ? (idx === 0 ? "Answer table" : `Answer table ${idx + 1}`)
+        : `Table ${idx + 1}`;
+    }
+    return capTitleAtWordBoundary(raw, TABLE_PICKER_MAX_LEN);
+  });
+
+  const groups = new Map<string, number[]>();
+  baseLabels.forEach((lbl, idx) => {
+    const key = lbl.toLowerCase();
+    const list = groups.get(key) ?? [];
+    list.push(idx);
+    groups.set(key, list);
+  });
+
+  const result = [...baseLabels];
+  for (const indices of groups.values()) {
+    if (indices.length <= 1) continue;
+    const colSets = indices.map(
+      (idx) => new Set(tables[idx].columns.map((c) => colLabel(stripMarkdownEmphasis(c)).toLowerCase()).filter(Boolean)),
+    );
+    const sharedAcrossAll = new Set(
+      [...colSets[0]].filter((c) => colSets.every((set) => set.has(c))),
+    );
+    const candidates = indices.map((idx) => {
+      const distinct = tables[idx].columns
+        .map((c) => colLabel(stripMarkdownEmphasis(c)).trim())
+        .find((c) => c && !sharedAcrossAll.has(c.toLowerCase()));
+      if (!distinct) return null;
+      const suffix = ` \u00b7 ${distinct}`;
+      const baseBudget = Math.max(10, TABLE_PICKER_MAX_LEN - suffix.length);
+      return `${capTitleAtWordBoundary(baseLabels[idx], baseBudget)}${suffix}`;
+    });
+    const allDistinctAndUnique =
+      candidates.every((c): c is string => Boolean(c)) &&
+      new Set(candidates.map((c) => c!.toLowerCase())).size === indices.length;
+
+    if (allDistinctAndUnique) {
+      indices.forEach((idx, pos) => {
+        result[idx] = candidates[pos]!;
+      });
+    } else {
+      indices.forEach((idx, pos) => {
+        const suffix = ` \u00b7 #${pos + 1}`;
+        const baseBudget = Math.max(10, TABLE_PICKER_MAX_LEN - suffix.length);
+        result[idx] = `${capTitleAtWordBoundary(baseLabels[idx], baseBudget)}${suffix}`;
+      });
+    }
+  }
+  return result;
 }
 
 type RowUnitKind = "percent" | "change" | "count" | "primary";
@@ -396,30 +528,107 @@ function classifyRowUnitKinds(
   });
 }
 
-export function deriveChart(
-  table: NormalizedTable | null,
-  kind: "bar" | "line" | "pie",
-  metricColIndex?: number | null,
-): AskChart | null {
-  if (!table || table.columns.length < 2 || table.rows.length < 2) return null;
-  if (isLookupMetadataTable(table.columns, table.title)) return null;
-  const numericIndices = getChartableNumericColumns(table);
-  if (numericIndices.length === 0) return null;
+const SHARE_COL_RE = /\b(?:share|mix|split|proportion|breakdown|pct|percent|percentage)\b/i;
+const VARIANCE_COL_RE = /\b(?:change|variance|delta|diff(?:erence)?|bridge|net\s+change|movement)\b/i;
+
+export function pickLabelColumnIndex(
+  table: NormalizedTable,
+  numericIndices: number[],
+): number {
   const textCols = table.columns.map((_, i) => i).filter((i) => !numericIndices.includes(i));
   // name the bars by a column with one value per row (a customer), not one that repeats (a currency)
   const distinct = (i: number) =>
     new Set(table.rows.map((r) => stripMarkdownEmphasis(String(r[i] ?? "")).toLowerCase())).size === table.rows.length;
   // and by a name before a code (12-01: bars read "NIUB01" where the rows also held "Three Ships")
   const codeHead = (i: number) =>
-    isIdColumn(table.columns[i]) || /\b(?:code|id|no\.?|number|#)$/i.test(colLabel(table.columns[i]).trim());
-  let labelIdx = textCols.find((i) => distinct(i) && !codeHead(i)) ?? textCols.find(distinct) ?? textCols[0] ?? -1;
-  if (labelIdx === -1) labelIdx = 0;
+    isIdColumn(table.columns[i]) ||
+    isNonMetricColumn(table.columns[i]) ||
+    /\b(?:code|id|no\.?|number|#)$/i.test(colLabel(table.columns[i]).trim());
+  const labelIdx =
+    textCols.find((i) => distinct(i) && !codeHead(i)) ??
+    textCols.find(distinct) ??
+    textCols[0] ??
+    -1;
+  return labelIdx === -1 ? 0 : labelIdx;
+}
+
+export function pickDefaultChartKind(
+  table: NormalizedTable | null,
+  metricColIndex?: number | null,
+): SwitcherChartKind {
+  if (!table || table.columns.length < 2 || table.rows.length < 2) return "bar";
+  const numericIndices = getChartableNumericColumns(table);
+  if (numericIndices.length === 0) return "bar";
+  const labelIdx = pickLabelColumnIndex(table, numericIndices);
+  const chosenIdx =
+    metricColIndex != null && numericIndices.includes(metricColIndex)
+      ? metricColIndex
+      : defaultMetricColumn(table, numericIndices);
+
+  const sliced = table.rows.slice(0, 20);
+  const labels = sliced.map((r) => stripMarkdownEmphasis(String(r[labelIdx] ?? "")).trim());
+  const vals = sliced
+    .map((r) => parseNumeric(r[chosenIdx]))
+    .filter((v): v is number => v !== null && Number.isFinite(v));
+  const colName = stripMarkdownEmphasis(table.columns[chosenIdx] ?? "");
+  const labelColName = stripMarkdownEmphasis(table.columns[labelIdx] ?? "");
+
+  // Time series -> Area (non-negative with >= 4 points) or Line
+  const dateHits = labels.filter((l) => parseDateMs(l) !== null).length;
+  const isTimeSeries =
+    (DATE_COL_NAME_RE.test(labelColName) && dateHits >= Math.max(2, Math.floor(labels.length * 0.6))) ||
+    (labels.length >= 3 && dateHits >= Math.ceil(labels.length * 0.75));
+  if (isTimeSeries) {
+    const allNonNeg = vals.length > 0 && vals.every((v) => v >= 0);
+    return allNonNeg && vals.length >= 4 ? "area" : "line";
+  }
+
+  // Variance / bridge with both positive and negative values -> Waterfall
+  const hasPos = vals.some((v) => v > 0);
+  const hasNeg = vals.some((v) => v < 0);
+  if (hasPos && hasNeg && (VARIANCE_COL_RE.test(colName) || VARIANCE_COL_RE.test(table.title))) {
+    return "waterfall";
+  }
+
+  // Share / mix across small category count -> Donut
+  if (
+    labels.length >= 2 &&
+    labels.length <= 6 &&
+    vals.length === labels.length &&
+    vals.every((v) => v > 0) &&
+    SHARE_COL_RE.test(colName)
+  ) {
+    return "donut";
+  }
+
+  // Long category labels or > 6 categories -> Horizontal bar
+  const avgLen = labels.reduce((sum, l) => sum + l.length, 0) / Math.max(1, labels.length);
+  const maxLen = Math.max(0, ...labels.map((l) => l.length));
+  if (labels.length > 6 || avgLen > 14 || maxLen > 20) {
+    return "hbar";
+  }
+
+  return "bar";
+}
+
+export function deriveChart(
+  table: NormalizedTable | null,
+  kind: SwitcherChartKind | "auto" = "auto",
+  metricColIndex?: number | null,
+): AskChart | null {
+  if (!table || table.columns.length < 2 || table.rows.length < 2) return null;
+  if (isLookupMetadataTable(table.columns, table.title)) return null;
+  const numericIndices = getChartableNumericColumns(table);
+  if (numericIndices.length === 0) return null;
+  const labelIdx = pickLabelColumnIndex(table, numericIndices);
 
   // Plot one chosen numeric metric so incompatible Y-axis scales (e.g. Days late vs Total $) never share a Y-axis.
   const chosenIdx =
     metricColIndex != null && numericIndices.includes(metricColIndex)
       ? metricColIndex
       : defaultMetricColumn(table, numericIndices);
+  const resolvedKind: SwitcherChartKind =
+    kind === "auto" ? pickDefaultChartKind(table, chosenIdx) : kind;
   const sliced = table.rows.slice(0, 20);
   const rawLabels = sliced.map((r, i) => {
     const clean = r[labelIdx] == null ? "" : stripMarkdownEmphasis(String(r[labelIdx]));
@@ -434,16 +643,13 @@ export function deriveChart(
   const primaryCount = unitKinds.filter((k, i) => k === "primary" && rawValues[i] != null).length;
   const hasMetadataRows = unitKinds.some((k) => k !== "primary");
 
-  let filteredLabels = rawLabels;
-  let filteredValues: (number | null)[] = rawValues;
+  let keptRowIndices: number[] = rawLabels.map((_, i) => i);
   let filteredSummary = false;
   if (hasMetadataRows && primaryCount >= 2) {
-    filteredLabels = [];
-    filteredValues = [];
+    keptRowIndices = [];
     for (let i = 0; i < rawLabels.length; i++) {
       if (unitKinds[i] === "primary" && rawValues[i] != null) {
-        filteredLabels.push(rawLabels[i]);
-        filteredValues.push(rawValues[i]);
+        keptRowIndices.push(i);
       }
     }
     filteredSummary = true;
@@ -451,12 +657,17 @@ export function deriveChart(
     return null;
   }
 
+  const filteredLabels = keptRowIndices.map((i) => rawLabels[i]);
+  const filteredValues = keptRowIndices.map((i) => rawValues[i]);
+  const keptRows = keptRowIndices.map((i) => sliced[i]);
+
   // Normalize duplicate-case category labels (e.g. "ACTIVE" + "Active") by combining case-only duplicates.
   const exactSet = new Set(filteredLabels);
   const lowerSet = new Set(filteredLabels.map((l) => l.toLowerCase()));
   let labels = filteredLabels;
   let values: (number | null)[] = filteredValues;
-  if (lowerSet.size < exactSet.size) {
+  const canMergeMultiSeries = lowerSet.size === exactSet.size;
+  if (!canMergeMultiSeries) {
     const merged = new Map<string, { label: string; value: number | null }>();
     for (let i = 0; i < filteredLabels.length; i++) {
       const lbl = filteredLabels[i];
@@ -480,19 +691,66 @@ export function deriveChart(
   }
   if (labels.length < 2) return null;
 
-  const series = [
-    {
-      name: colLabel(stripMarkdownEmphasis(table.columns[chosenIdx])),
-      values,
-    },
-  ];
+  const seriesName = colLabel(stripMarkdownEmphasis(table.columns[chosenIdx]));
+  const xColName = table.columns[labelIdx];
+
+  // Scatter plots X vs Y using two numeric columns when available.
+  if (resolvedKind === "scatter") {
+    const otherNumeric = numericIndices.find((i) => i !== chosenIdx);
+    const xSourceIdx = otherNumeric ?? chosenIdx;
+    const xs = canMergeMultiSeries
+      ? keptRows.map((r, idx) => (otherNumeric != null ? parseNumeric(r[xSourceIdx]) : idx + 1))
+      : labels.map((_, idx) => idx + 1);
+    const xLabel = otherNumeric != null ? colLabel(stripMarkdownEmphasis(table.columns[otherNumeric])) : xColName;
+    return {
+      kind: "scatter",
+      title: formatChartTitle(table.title, seriesName, xLabel),
+      x: xLabel,
+      labels,
+      xs,
+      series: [{ name: seriesName, values }],
+      as_of: table.asOf ?? null,
+      sql: table.query ?? null,
+      rows: filteredSummary ? labels.length : table.rows.length,
+      shown: labels.length,
+    };
+  }
+
+  // Grouped / stacked bars include up to 4 numeric columns when multiple exist.
+  const useMultiSeries =
+    (resolvedKind === "grouped_bar" || resolvedKind === "stacked_bar") &&
+    numericIndices.length > 1 &&
+    canMergeMultiSeries;
+  const seriesCols = useMultiSeries
+    ? [chosenIdx, ...numericIndices.filter((i) => i !== chosenIdx)].slice(0, 4)
+    : [chosenIdx];
+  const series = useMultiSeries
+    ? seriesCols.map((ci) => ({
+        name: colLabel(stripMarkdownEmphasis(table.columns[ci])),
+        values: keptRows.map((r) => parseNumeric(r[ci])),
+      }))
+    : [{ name: seriesName, values }];
+
+  const chartKind: AskChart["kind"] =
+    resolvedKind === "hbar" || resolvedKind === "stacked_bar" || resolvedKind === "grouped_bar"
+      ? "bar"
+      : resolvedKind;
+  const spec: AskChart["spec"] =
+    resolvedKind === "hbar"
+      ? { kind: "bar" as const, x: xColName, y: series.map((s) => s.name), horizontal: true }
+      : resolvedKind === "stacked_bar"
+        ? { kind: "bar" as const, x: xColName, y: series.map((s) => s.name), stacked: true }
+        : resolvedKind === "grouped_bar"
+          ? { kind: "bar" as const, x: xColName, y: series.map((s) => s.name), stacked: false }
+          : undefined;
 
   return {
-    kind,
-    title: table.title,
-    x: table.columns[labelIdx],
+    kind: chartKind,
+    title: formatChartTitle(table.title, seriesName, xColName),
+    x: xColName,
     labels,
     series,
+    ...(spec ? { spec } : {}),
     as_of: table.asOf ?? null,
     sql: table.query ?? null,
     rows: filteredSummary ? labels.length : table.rows.length,
@@ -743,11 +1001,56 @@ function toEvidenceDrawerSource(item: EvidenceItem): Source {
   };
 }
 
-function normalizeServerChartKind(kind: AskChart["kind"]): "bar" | "line" | "pie" {
-  const k = String(kind ?? "").toLowerCase();
-  if (k === "line" || k === "area") return "line";
-  if (k === "pie" || k === "donut") return "pie";
+function normalizeServerChartKind(chart: AskChart): SwitcherChartKind {
+  const k = String(chart.kind ?? "").toLowerCase();
+  if (k === "area") return "area";
+  if (k === "line") return "line";
+  if (k === "donut") return "donut";
+  if (k === "pie") return "pie";
+  if (k === "waterfall") return "waterfall";
+  if (k === "scatter") return "scatter";
+  if (chart.spec?.horizontal) return "hbar";
+  if (chart.spec?.stacked) return "stacked_bar";
+  if ((chart.series?.length ?? 0) > 1 && k === "bar") return "grouped_bar";
   return "bar";
+}
+
+export function applyChartKindOverride(base: AskChart, kind: SwitcherChartKind): AskChart {
+  const baseSpec = base.spec ?? {
+    kind: "bar",
+    x: base.x,
+    y: base.series.map((s) => s.name),
+  };
+  if (kind === "hbar") {
+    return { ...base, kind: "bar", spec: { ...baseSpec, kind: "bar", horizontal: true, stacked: false } };
+  }
+  if (kind === "stacked_bar") {
+    return { ...base, kind: "bar", spec: { ...baseSpec, kind: "bar", horizontal: false, stacked: true } };
+  }
+  if (kind === "grouped_bar") {
+    return { ...base, kind: "bar", spec: { ...baseSpec, kind: "bar", horizontal: false, stacked: false } };
+  }
+  if (kind === "bar") {
+    return {
+      ...base,
+      kind: "bar",
+      spec: base.spec ? { ...base.spec, kind: "bar", horizontal: false, stacked: false } : undefined,
+    };
+  }
+  if (kind === "scatter") {
+    const xs = base.xs ?? base.labels.map((_, idx) => idx + 1);
+    return {
+      ...base,
+      kind: "scatter",
+      xs,
+      spec: base.spec ? { ...base.spec, kind: "scatter", horizontal: false, stacked: false } : undefined,
+    };
+  }
+  return {
+    ...base,
+    kind,
+    spec: base.spec ? { ...base.spec, kind, horizontal: false, stacked: false } : undefined,
+  };
 }
 
 async function copyText(text: string): Promise<boolean> {
@@ -788,7 +1091,6 @@ export function AskDisplaySwitcher({
   view: controlledView,
   onViewChange,
   briefContent,
-  hideBriefExportActions = false,
   className,
 }: AskDisplaySwitcherProps) {
   const { openRecord } = useW();
@@ -811,13 +1113,38 @@ export function AskDisplaySwitcher({
   const [sortCol, setSortCol] = React.useState<number | null>(null);
   const [sortDir, setSortDir] = React.useState<"asc" | "desc">("asc");
   const [activeChartIdx, setActiveChartIdx] = React.useState(0);
-  const [chartKindOverride, setChartKindOverride] = React.useState<"bar" | "line" | "pie" | null>(null);
+  const [chartKindOverride, setChartKindOverride] = React.useState<SwitcherChartKind | null>(null);
   const [chartMetricCol, setChartMetricCol] = React.useState<number | null>(null);
+  const [chartKindMenuOpen, setChartKindMenuOpen] = React.useState(false);
+  const [chartMetricMenuOpen, setChartMetricMenuOpen] = React.useState(false);
+  const chartMenuRef = React.useRef<HTMLDivElement>(null);
   const [timelineDesc, setTimelineDesc] = React.useState(false);
   const [copiedCsv, setCopiedCsv] = React.useState(false);
   const [showAllCards, setShowAllCards] = React.useState(false);
   const [expandedCards, setExpandedCards] = React.useState<Record<number, boolean>>({});
   const [inspectingEvidence, setInspectingEvidence] = React.useState<EvidenceItem | null>(null);
+
+  React.useEffect(() => {
+    if (!chartKindMenuOpen && !chartMetricMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (chartMenuRef.current && !chartMenuRef.current.contains(e.target as Node)) {
+        setChartKindMenuOpen(false);
+        setChartMetricMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setChartKindMenuOpen(false);
+        setChartMetricMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [chartKindMenuOpen, chartMetricMenuOpen]);
 
   const dataResetKey = answer ? (answer.answer_id ?? answer) : null;
   React.useEffect(() => {
@@ -825,6 +1152,8 @@ export function AskDisplaySwitcher({
     setActiveChartIdx(0);
     setChartKindOverride(null);
     setChartMetricCol(null);
+    setChartKindMenuOpen(false);
+    setChartMetricMenuOpen(false);
     setSortCol(null);
     setSortDir("asc");
     setTableFilter("");
@@ -906,16 +1235,35 @@ export function AskDisplaySwitcher({
   const serverCharts = answer?.charts ?? [];
   const safeChartIdx = serverCharts.length > 0 ? Math.min(activeChartIdx, serverCharts.length - 1) : 0;
   const baseServerChart = serverCharts[safeChartIdx] ?? null;
-  const effectiveChartKind: "bar" | "line" | "pie" =
-    chartKindOverride ?? (baseServerChart ? normalizeServerChartKind(baseServerChart.kind) : "bar");
+  const autoChartKind: SwitcherChartKind = React.useMemo(
+    () => (baseServerChart ? normalizeServerChartKind(baseServerChart) : pickDefaultChartKind(table, activeMetricCol)),
+    [activeMetricCol, baseServerChart, table],
+  );
+  const effectiveChartKind: SwitcherChartKind = chartKindOverride ?? autoChartKind;
 
   const activeChart: AskChart | null = React.useMemo(() => {
     if (baseServerChart) {
       if (chartKindOverride === null) return baseServerChart;
-      return { ...baseServerChart, kind: chartKindOverride };
+      return applyChartKindOverride(baseServerChart, chartKindOverride);
     }
     return deriveChart(table, effectiveChartKind, activeMetricCol);
   }, [activeMetricCol, baseServerChart, chartKindOverride, effectiveChartKind, table]);
+
+  const availableChartKinds = React.useMemo(() => {
+    const hasMultiSeries =
+      baseServerChart
+        ? (baseServerChart.series?.length ?? 0) > 1
+        : chartMetricCols.length > 1;
+    const hasScatter =
+      baseServerChart
+        ? Boolean(baseServerChart.xs?.length || (baseServerChart.series?.length ?? 0) > 1)
+        : chartMetricCols.length > 1;
+    return CHART_KIND_OPTIONS.filter((opt) => {
+      if ((opt.id === "grouped_bar" || opt.id === "stacked_bar") && !hasMultiSeries) return false;
+      if (opt.id === "scatter" && !hasScatter) return false;
+      return true;
+    });
+  }, [baseServerChart, chartMetricCols.length]);
 
   const toggleSort = (colIndex: number) => {
     setExpandedCards({});
@@ -1011,6 +1359,7 @@ export function AskDisplaySwitcher({
         ? table.columns.map(
             (col, ci) =>
               !isIdColumn(col) &&
+              !isNonMetricColumn(col) &&
               table.rows.some((r) => parseNumeric(r[ci]) !== null) &&
               table.rows.every((r) => r[ci] == null || String(r[ci]).trim() === "" || parseNumeric(r[ci]) !== null),
           )
@@ -1052,6 +1401,8 @@ export function AskDisplaySwitcher({
     setInspectingEvidence(item);
   };
 
+  const tablePickerLabels = React.useMemo(() => disambiguateTableLabels(tables), [tables]);
+
   const renderTablePicker = (testIdPrefix: string) => {
     if (tables.length <= 1) return null;
     return (
@@ -1059,11 +1410,11 @@ export function AskDisplaySwitcher({
         role="group"
         aria-label="Select table"
         data-testid={`${testIdPrefix}-table-picker`}
-        className="flex flex-wrap items-center gap-1"
+        className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-border/50 pb-1.5"
       >
         {tables.map((t, idx) => {
           const active = idx === safeTableIdx;
-          const label = t.title && t.title !== "Results" ? t.title : `Table ${idx + 1}`;
+          const label = tablePickerLabels[idx] || `Table ${idx + 1}`;
           return (
             <button
               key={`${t.sourceKind ?? "t"}-${t.citedIndex ?? idx}-${idx}`}
@@ -1072,14 +1423,14 @@ export function AskDisplaySwitcher({
               data-testid={`${testIdPrefix}-table-pick-${idx}`}
               onClick={() => selectTableIndex(idx)}
               className={cn(
-                "inline-flex h-6.5 max-w-[240px] items-center gap-1.5 rounded-md border px-2 text-[11.5px] transition-colors cursor-pointer",
+                "inline-flex max-w-[220px] items-baseline gap-1.5 border-b-2 pb-1 text-[12px] transition-colors cursor-pointer",
                 active
-                  ? "border-border-strong bg-bg font-medium text-fg shadow-2xs"
-                  : "border-transparent bg-surface/70 text-muted hover:text-fg",
+                  ? "border-fg font-medium text-fg"
+                  : "border-transparent font-normal text-muted hover:text-fg",
               )}
             >
               <span className="truncate">{label}</span>
-              <span className="num shrink-0 text-[10.5px] text-faint tabular-nums">{t.rows.length}</span>
+              <span className="num shrink-0 text-[11px] text-faint tabular-nums">{t.rows.length}</span>
             </button>
           );
         })}
@@ -1091,7 +1442,7 @@ export function AskDisplaySwitcher({
     const cleanVal =
       raw == null || raw === ""
         ? ""
-        : isIdColumn(col)
+        : isIdColumn(col) || isNonMetricColumn(col)
           ? stripMarkdownEmphasis(cellText(String(raw)))
           : stripMarkdownEmphasis(formatCellValue(raw, col, { monthOnly: monthStartCols[colIdx] }));
     if (!cleanVal) return "-";
@@ -1120,13 +1471,13 @@ export function AskDisplaySwitcher({
         className,
       )}
     >
-      {/* Header switcher bar */}
+      {/* Whisper-quiet hairline view switcher — hidden completely when pure prose */}
       {visibleFormats.length > 1 && (
-        <div className={cn("mb-3 flex flex-wrap items-center justify-between gap-2", !embedded && "border-b border-border pb-2.5")}>
+        <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2 border-b border-border/55">
           <div
             role="tablist"
             aria-label="Display format"
-            className="inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-border/80 bg-surface/75 p-0.5"
+            className="-mb-px flex flex-wrap items-center gap-x-4 gap-y-1"
           >
             {visibleFormats.map((fmt) => {
               const active = resolvedView === fmt.id;
@@ -1140,13 +1491,12 @@ export function AskDisplaySwitcher({
                   data-testid={`display-tab-${fmt.id}`}
                   onClick={() => setView(fmt.id)}
                   className={cn(
-                    "inline-flex h-7 items-center gap-1.5 rounded-[6px] border px-2.5 text-[12px] transition-colors motion-reduce:transition-none cursor-pointer",
+                    "inline-flex items-baseline gap-1.5 border-b-[1.5px] pb-2 text-[12.5px] transition-colors motion-reduce:transition-none cursor-pointer",
                     active
-                      ? "border-border bg-bg font-semibold text-fg shadow-xs"
-                      : "border-transparent bg-transparent font-normal text-muted hover:text-fg",
+                      ? "border-fg font-medium text-fg"
+                      : "border-transparent font-normal text-muted hover:text-fg",
                   )}
                 >
-                  <ViewIcon id={fmt.id} />
                   <span>{fmt.label}</span>
                   {typeof count === "number" && count > 0 && (
                     <span className={cn("num text-[11px] tabular-nums", active ? "text-muted" : "text-faint")}>{count}</span>
@@ -1155,29 +1505,6 @@ export function AskDisplaySwitcher({
               );
             })}
           </div>
-
-          {table && !(hideBriefExportActions && resolvedView === "brief") && (
-            <div className="flex flex-wrap items-center gap-1">
-              <button
-                type="button"
-                data-testid="copy-csv-btn"
-                onClick={handleCopyCsv}
-                className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-surface px-2 text-[11.5px] text-muted transition-colors hover:border-border-strong hover:text-fg cursor-pointer"
-              >
-                {copiedCsv ? <Check className="size-3 text-accent" aria-hidden /> : <Copy className="size-3" aria-hidden />}
-                <span>{copiedCsv ? "Copied CSV" : "Copy CSV"}</span>
-              </button>
-              <button
-                type="button"
-                data-testid="download-csv-btn"
-                onClick={handleDownloadCsv}
-                className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-surface px-2 text-[11.5px] text-muted transition-colors hover:border-border-strong hover:text-fg cursor-pointer"
-              >
-                <Download className="size-3" aria-hidden />
-                <span>CSV</span>
-              </button>
-            </div>
-          )}
         </div>
       )}
 
@@ -1216,14 +1543,14 @@ export function AskDisplaySwitcher({
         )}
 
         {resolvedView === "table" && (
-          <div className="space-y-2.5">
+          <div className="space-y-3">
             {!table ? (
               <p className="text-[12.5px] text-muted">No tabular rows in this response.</p>
             ) : (
               <>
                 {renderTablePicker("table")}
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 rounded-md border border-border bg-surface px-2 py-1">
+                  <div className="flex items-center gap-1.5 rounded-lg border border-border/70 bg-surface/60 px-2.5 py-1">
                     <Search className="size-3.5 text-muted" aria-hidden />
                     <input
                       type="text"
@@ -1232,7 +1559,7 @@ export function AskDisplaySwitcher({
                       placeholder="Filter rows"
                       value={tableFilter}
                       onChange={(e) => setTableFilter(e.target.value)}
-                      className="w-56 bg-transparent text-[12px] text-fg placeholder:text-faint outline-none"
+                      className="w-52 bg-transparent text-[12px] text-fg placeholder:text-faint outline-none"
                     />
                     {tableFilter && (
                       <button
@@ -1245,14 +1572,34 @@ export function AskDisplaySwitcher({
                       </button>
                     )}
                   </div>
-                  <span className="num text-[11.5px] text-muted tabular-nums">
-                    {filteredAndSortedRows.length} of {plural(table.rows.length, "row")}
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="num text-[11.5px] text-muted tabular-nums">
+                      {filteredAndSortedRows.length} of {plural(table.rows.length, "row")}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="copy-csv-btn"
+                      onClick={handleCopyCsv}
+                      className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11.5px] text-muted transition-colors hover:bg-surface-2 hover:text-fg cursor-pointer"
+                    >
+                      {copiedCsv ? <Check className="size-3 text-accent" aria-hidden /> : <Copy className="size-3" aria-hidden />}
+                      <span>{copiedCsv ? "Copied CSV" : "Copy CSV"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="download-csv-btn"
+                      onClick={handleDownloadCsv}
+                      className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11.5px] text-muted transition-colors hover:bg-surface-2 hover:text-fg cursor-pointer"
+                    >
+                      <Download className="size-3" aria-hidden />
+                      <span>CSV</span>
+                    </button>
+                  </div>
                 </div>
-                <div className="overflow-x-auto rounded-xl border border-border/80 bg-bg">
-                  <table className="w-full border-collapse text-left text-[12.5px]">
-                    <thead className="border-b border-border bg-surface/60 text-[11.5px] font-medium text-muted">
-                      <tr>
+                <div className="table-scroll max-w-full overflow-x-auto">
+                  <table className="w-full border-collapse text-left text-[13.5px] leading-[1.5]">
+                    <thead>
+                      <tr className="border-b border-border text-[12px] font-medium text-muted">
                         {table.columns.map((col, idx) => {
                           const sorted = sortCol === idx;
                           return (
@@ -1260,7 +1607,7 @@ export function AskDisplaySwitcher({
                               key={`${col}-${idx}`}
                               scope="col"
                               className={cn(
-                                "px-3 py-2.5 whitespace-nowrap",
+                                "px-3 py-2.5 whitespace-nowrap first:pl-0 last:pr-0",
                                 numericCols[idx] && "text-right",
                               )}
                             >
@@ -1286,12 +1633,12 @@ export function AskDisplaySwitcher({
                         })}
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-border/70">
+                    <tbody className="divide-y divide-border/55">
                       {filteredAndSortedRows.length === 0 ? (
                         <tr>
                           <td
                             colSpan={table.columns.length}
-                            className="px-3 py-4 text-center text-[12px] text-muted"
+                            className="px-3 py-5 text-center text-[12.5px] text-muted"
                           >
                             <span>No rows match the current filter.</span>
                             {tableFilter && (
@@ -1307,21 +1654,23 @@ export function AskDisplaySwitcher({
                         </tr>
                       ) : (
                         filteredAndSortedRows.map((row, ri) => (
-                          <tr key={ri} className="even:bg-surface/25 hover:bg-hover/50">
+                          <tr key={ri} className="transition-colors hover:bg-hover/40">
                             {table.columns.map((col, ci) => {
                               const raw = row[ci];
                               const display =
                                 raw === null || raw === undefined
                                   ? ""
-                                  : isIdColumn(col)
+                                  : isIdColumn(col) || isNonMetricColumn(col)
                                     ? stripMarkdownEmphasis(cellText(String(raw)))
                                     : stripMarkdownEmphasis(formatCellValue(raw, col, { monthOnly: monthStartCols[ci] }));
+                              const isLongProse = !numericCols[ci] && !isIdColumn(col) && display.length > 28;
                               return (
                                 <td
                                   key={`${col}-${ci}`}
                                   className={cn(
-                                    "px-3 py-2 whitespace-nowrap num",
-                                    numericCols[ci] && "text-right tabular-nums",
+                                    "px-3 py-2.5 align-top first:pl-0 last:pr-0 num",
+                                    numericCols[ci] && "text-right whitespace-nowrap tabular-nums",
+                                    !numericCols[ci] && (isLongProse ? "min-w-[180px] whitespace-normal" : "whitespace-nowrap"),
                                   )}
                                 >
                                   {isIdColumn(col) && display ? (
@@ -1356,7 +1705,7 @@ export function AskDisplaySwitcher({
                     role="group"
                     aria-label="Select chart"
                     data-testid="chart-picker"
-                    className="flex flex-wrap items-center gap-1"
+                    className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-border/50 pb-1.5"
                   >
                     {serverCharts.map((ch, idx) => {
                       const active = idx === safeChartIdx;
@@ -1371,10 +1720,10 @@ export function AskDisplaySwitcher({
                             setChartKindOverride(null);
                           }}
                           className={cn(
-                            "inline-flex h-6.5 max-w-[240px] items-center rounded-md border px-2 text-[11.5px] transition-colors cursor-pointer",
+                            "inline-flex max-w-[220px] items-baseline border-b-2 pb-1 text-[12px] transition-colors cursor-pointer",
                             active
-                              ? "border-border-strong bg-bg font-medium text-fg shadow-2xs"
-                              : "border-transparent bg-surface/70 text-muted hover:text-fg",
+                              ? "border-fg font-medium text-fg"
+                              : "border-transparent font-normal text-muted hover:text-fg",
                           )}
                         >
                           <span className="truncate">{ch.title || `Chart ${idx + 1}`}</span>
@@ -1384,75 +1733,129 @@ export function AskDisplaySwitcher({
                   </div>
                 )}
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[12.5px] font-medium text-fg">{activeChart.title}</span>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {serverCharts.length === 0 && table && chartMetricCols.length > 1 && (
-                      <div
-                        role="group"
-                        aria-label="Chart metric"
-                        data-testid="chart-metric-selector"
-                        className="inline-flex flex-wrap items-center gap-0.5 rounded-md border border-border bg-surface p-0.5"
+                  {(() => {
+                    const chartHeading = formatChartTitle(
+                      activeChart.title,
+                      activeChart.series?.[0]?.name,
+                      activeChart.x,
+                    );
+                    return (
+                      <span
+                        data-testid="chart-heading"
+                        title={activeChart.title && activeChart.title !== chartHeading ? activeChart.title : undefined}
+                        className="min-w-0 truncate text-[13px] font-medium text-fg"
                       >
-                        {chartMetricCols.slice(0, 4).map((ci) => {
-                          const selected = activeMetricCol === ci;
-                          return (
-                            <button
-                              key={table.columns[ci]}
-                              type="button"
-                              aria-pressed={selected}
-                              data-testid={`chart-metric-${ci}`}
-                              onClick={() => setChartMetricCol(ci)}
-                              className={cn(
-                                "inline-flex h-6 items-center rounded-sm px-2 text-[11.5px] whitespace-nowrap cursor-pointer",
-                                selected ? "bg-bg font-medium text-fg shadow-2xs" : "text-muted hover:text-fg",
-                              )}
-                            >
-                              {colLabel(stripMarkdownEmphasis(table.columns[ci]))}
-                            </button>
-                          );
-                        })}
+                        {chartHeading}
+                      </span>
+                    );
+                  })()}
+                  <div ref={chartMenuRef} className="flex flex-wrap items-center gap-1.5">
+                    {serverCharts.length === 0 && table && chartMetricCols.length > 1 && (
+                      <div className="relative" data-testid="chart-metric-selector">
+                        <button
+                          type="button"
+                          aria-haspopup="menu"
+                          aria-expanded={chartMetricMenuOpen}
+                          data-testid="chart-metric-trigger"
+                          onClick={() => {
+                            setChartMetricMenuOpen((v) => !v);
+                            setChartKindMenuOpen(false);
+                          }}
+                          className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12px] text-muted transition-colors hover:bg-surface-2 hover:text-fg cursor-pointer"
+                        >
+                          <span className="max-w-[140px] truncate">
+                            {activeMetricCol != null
+                              ? colLabel(stripMarkdownEmphasis(table.columns[activeMetricCol]))
+                              : "Metric"}
+                          </span>
+                          <ChevronDown className="size-3 shrink-0 text-faint" aria-hidden />
+                        </button>
+                        {chartMetricMenuOpen && (
+                          <div
+                            role="menu"
+                            aria-label="Chart metric"
+                            className="absolute right-0 z-30 mt-1 flex w-48 flex-col gap-0.5 rounded-xl border border-border bg-raised p-1 shadow-pop"
+                          >
+                            {chartMetricCols.slice(0, 6).map((ci) => {
+                              const selected = activeMetricCol === ci;
+                              return (
+                                <button
+                                  key={table.columns[ci]}
+                                  type="button"
+                                  role="menuitemradio"
+                                  aria-checked={selected}
+                                  data-testid={`chart-metric-${ci}`}
+                                  onClick={() => {
+                                    setChartMetricCol(ci);
+                                    setChartMetricMenuOpen(false);
+                                  }}
+                                  className={cn(
+                                    "flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-[12px] transition-colors cursor-pointer",
+                                    selected ? "bg-surface font-medium text-fg" : "text-muted hover:bg-hover hover:text-fg",
+                                  )}
+                                >
+                                  <span className="truncate">{colLabel(stripMarkdownEmphasis(table.columns[ci]))}</span>
+                                  {selected && <Check className="size-3 shrink-0 text-accent" aria-hidden />}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     )}
-                    <div
-                      role="group"
-                      aria-label="Chart type"
-                      className="inline-flex items-center gap-0.5 rounded-md border border-border bg-surface p-0.5"
-                    >
-                      {(
-                        [
-                          { id: "bar", label: "Bar" },
-                          { id: "line", label: "Line" },
-                          { id: "pie", label: "Pie" },
-                        ] as const
-                      ).map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          aria-pressed={effectiveChartKind === opt.id}
-                          data-testid={`chart-kind-${opt.id}`}
-                          onClick={() => setChartKindOverride(opt.id)}
-                          className={cn(
-                            "inline-flex h-6 items-center gap-1 rounded-sm px-2 text-[11.5px] cursor-pointer",
-                            effectiveChartKind === opt.id
-                              ? "bg-bg font-medium text-fg shadow-2xs"
-                              : "text-muted hover:text-fg",
-                          )}
+                    <div className="relative">
+                      <button
+                        type="button"
+                        aria-haspopup="menu"
+                        aria-expanded={chartKindMenuOpen}
+                        aria-label="Chart type"
+                        data-testid="chart-type-trigger"
+                        onClick={() => {
+                          setChartKindMenuOpen((v) => !v);
+                          setChartMetricMenuOpen(false);
+                        }}
+                        className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-muted transition-colors hover:bg-surface-2 hover:text-fg cursor-pointer"
+                      >
+                        <span>{CHART_KIND_LABEL[effectiveChartKind]}</span>
+                        <ChevronDown className="size-3 shrink-0 text-faint" aria-hidden />
+                      </button>
+                      {chartKindMenuOpen && (
+                        <div
+                          role="menu"
+                          aria-label="Chart type"
+                          data-testid="chart-type-menu"
+                          className="absolute right-0 z-30 mt-1 flex w-44 flex-col gap-0.5 rounded-xl border border-border bg-raised p-1 shadow-pop"
                         >
-                          {opt.id === "line" ? (
-                            <LineChart className="size-3" aria-hidden />
-                          ) : opt.id === "pie" ? (
-                            <PieIcon className="size-3" />
-                          ) : (
-                            <BarChart3 className="size-3" aria-hidden />
-                          )}
-                          <span>{opt.label}</span>
-                        </button>
-                      ))}
+                          {availableChartKinds.map((opt) => {
+                            const selected = effectiveChartKind === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                role="menuitemradio"
+                                aria-checked={selected}
+                                data-testid={`chart-kind-${opt.id}`}
+                                onClick={() => {
+                                  setChartKindOverride(opt.id);
+                                  setChartKindMenuOpen(false);
+                                }}
+                                className={cn(
+                                  "flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-[12px] transition-colors cursor-pointer",
+                                  selected ? "bg-surface font-medium text-fg" : "text-muted hover:bg-hover hover:text-fg",
+                                )}
+                              >
+                                <span>{opt.label}</span>
+                                {selected && <Check className="size-3 shrink-0 text-accent" aria-hidden />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   </div>
                 </div>
                 <ChartView chart={activeChart} />
-                {((serverCharts.length === 0 && chartMetricCols.length > 4) ||
+                {((serverCharts.length === 0 && chartMetricCols.length > 6) ||
                   (typeof activeChart.rows === "number" &&
                     typeof activeChart.shown === "number" &&
                     activeChart.rows > activeChart.shown)) && (
@@ -1463,8 +1866,8 @@ export function AskDisplaySwitcher({
                       activeChart.rows > activeChart.shown
                         ? `Showing top ${activeChart.shown} of ${activeChart.rows} rows`
                         : null,
-                      serverCharts.length === 0 && chartMetricCols.length > 4
-                        ? `+${chartMetricCols.length - 4} more numeric columns available in Table`
+                      serverCharts.length === 0 && chartMetricCols.length > 6
+                        ? `+${chartMetricCols.length - 6} more numeric columns available in Table`
                         : null,
                     ]
                       .filter(Boolean)
@@ -1567,6 +1970,8 @@ export function AskDisplaySwitcher({
                                     value={stripMarkdownEmphasis(cellText(String(row[0])))}
                                     kind={colLabel(table.columns[0])}
                                   />
+                                ) : isNonMetricColumn(table.columns[0]) && row[0] != null ? (
+                                  stripMarkdownEmphasis(cellText(String(row[0])))
                                 ) : (
                                   stripMarkdownEmphasis(
                                     formatCellValue(row[0] ?? `Record ${idx + 1}`, table.columns[0], {

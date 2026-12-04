@@ -25,7 +25,9 @@ from .errors import UserFacing
 
 _ERR = {
     401: {"model": m.ErrorResponse},
+    403: {"model": m.ErrorResponse},
     404: {"model": m.ErrorResponse},
+    409: {"model": m.ErrorResponse},
     422: {"model": m.ErrorResponse},
     502: {"model": m.ErrorResponse},
 }
@@ -63,6 +65,8 @@ class SharePointUploadRequest(BaseModel):
     content_markdown: str = Field(default="", max_length=60_000)
     artifact_id: Optional[str] = Field(default=None, max_length=160)
     source_url: Optional[str] = Field(default=None, max_length=500)
+    drive_id: Optional[str] = Field(default=None, max_length=160)
+    parent_id: Optional[str] = Field(default=None, max_length=160)
 
 
 class SharePointUploadResponse(BaseModel):
@@ -188,18 +192,28 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
         who: Reader = Depends(reader),
     ) -> SharePointUploadResponse:
         """Generate/locate an artifact file and upload to SharePoint (or queue an Assist approval draft)."""
+        if getattr(getattr(who, "session", None), "view_as", False) or getattr(who, "view_as", False):
+            raise UserFacing(
+                "view_as_read_only",
+                "SharePoint uploads are disabled while viewing as another user.",
+                403,
+            )
         fn = getattr(backend, "sharepoint_upload_artifact", None)
         if callable(fn):
-            result = fn(
-                who,
-                title=body.title,
-                fmt=body.format,
-                folder_path=body.folder_path,
-                create_folder_if_missing=body.create_folder_if_missing,
-                content_markdown=body.content_markdown,
-                artifact_id=body.artifact_id,
-                source_url=body.source_url,
-            )
+            kwargs: dict[str, Any] = {
+                "title": body.title,
+                "fmt": body.format,
+                "folder_path": body.folder_path,
+                "create_folder_if_missing": body.create_folder_if_missing,
+                "content_markdown": body.content_markdown,
+                "artifact_id": body.artifact_id,
+                "source_url": body.source_url,
+            }
+            if body.drive_id:
+                kwargs["drive_id"] = body.drive_id
+            if body.parent_id:
+                kwargs["parent_id"] = body.parent_id
+            result = fn(who, **kwargs)
         else:
             result = _fallback_upload(who, body)
         return SharePointUploadResponse(**result)

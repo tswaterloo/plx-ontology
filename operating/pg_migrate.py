@@ -104,6 +104,58 @@ def status(conn: psycopg.Connection, directory: Path, ledger: str = LEDGER) -> d
     }
 
 
+_AUTOCOMMIT_RE = re.compile(r"^--\s*pg_migrate:\s*autocommit\s*$", re.MULTILINE)
+_REQUIRE_REL_RE = re.compile(
+    r"^--\s*pg_migrate:\s*require-relation\s+([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\s*$",
+    re.MULTILINE,
+)
+_CONCURRENT_IDX_RE = re.compile(
+    r"^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"([a-z_][a-z0-9_]*)\s+ON\s+(?:ONLY\s+)?([a-z_][a-z0-9_]*)\.[a-z_][a-z0-9_]*\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _split_statements(sql_text: str) -> list[str]:
+    """Split a simple autocommit migration into executable SQL statements (stripping
+    full-line ``--`` comments so empty comment blocks are skipped)."""
+    lines = [ln for ln in sql_text.splitlines() if not ln.lstrip().startswith("--")]
+    body = "\n".join(lines)
+    return [stmt.strip() for stmt in body.split(";") if stmt.strip()]
+
+
+def _run_concurrent_stmt(cur: Any, stmt: str) -> None:
+    """Execute one autocommit statement. For ``CREATE INDEX CONCURRENTLY``, drop any prior
+    INVALID shell of the same index name first (e.g. from an interrupted build) and verify
+    ``indisvalid = true`` afterwards so a half-built index is never recorded as applied."""
+    match = _CONCURRENT_IDX_RE.match(stmt)
+    if match:
+        idx_name, schema_name = match.group(1), match.group(2)
+        invalid = cur.execute(
+            "SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = %s AND c.relname = %s AND NOT i.indisvalid",
+            (schema_name, idx_name),
+        ).fetchone()
+        if invalid is not None:
+            cur.execute(
+                sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}.{}").format(
+                    sql.Identifier(schema_name), sql.Identifier(idx_name)
+                )
+            )
+    cur.execute(stmt)
+    if match:
+        idx_name, schema_name = match.group(1), match.group(2)
+        valid = cur.execute(
+            "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = %s AND c.relname = %s",
+            (schema_name, idx_name),
+        ).fetchone()
+        if not valid or not valid[0]:
+            raise MigrationError(f"concurrent_index_invalid:{schema_name}.{idx_name}")
+
+
 def migrate(conn: psycopg.Connection, *, values: dict[str, Any], directory: Path,
             ledger: str = LEDGER, lock_key: int = LOCK_KEY,
             max_dim: int = MAX_HALFVEC_INDEX_DIM) -> list[str]:
@@ -114,19 +166,75 @@ def migrate(conn: psycopg.Connection, *, values: dict[str, Any], directory: Path
     cur = conn.cursor(row_factory=tuple_row)   # whatever row factory the connection has
     for version, name, path in migration_files(directory):
         template = path.read_text("utf-8")
+        digest = _sha(template)
+        if _AUTOCOMMIT_RE.search(template):
+            rendered = render(template, values, max_dim=max_dim)
+            required_rels = _REQUIRE_REL_RE.findall(template)
+            # Fast transactional check first (ensures ledger exists and catches drift/already applied)
+            with conn.transaction():
+                cur.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
+                cur.execute(_meta_ddl(ledger))
+                row = cur.execute(
+                    sql.SQL("SELECT sha256 FROM {}.migrations WHERE version = %s")
+                    .format(sql.Identifier(ledger)), (version,),
+                ).fetchone()
+                if row is not None:
+                    if row[0] != digest:
+                        raise MigrationError(f"migration_drift:{name}")
+                    continue
+            # Run CONCURRENTLY statements outside any transaction block under a session advisory lock
+            prev_autocommit = conn.autocommit
+            conn.autocommit = True
+            locked = False
+            try:
+                cur.execute("SELECT pg_advisory_lock(%s)", (lock_key,))
+                locked = True
+                row = cur.execute(
+                    sql.SQL("SELECT sha256 FROM {}.migrations WHERE version = %s")
+                    .format(sql.Identifier(ledger)), (version,),
+                ).fetchone()
+                if row is not None:
+                    if row[0] != digest:
+                        raise MigrationError(f"migration_drift:{name}")
+                    continue
+                rels_ready = all(
+                    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (rel,)).fetchone()[0]
+                    for rel in required_rels
+                )
+                if rels_ready:
+                    for stmt in _split_statements(rendered):
+                        _run_concurrent_stmt(cur, stmt)
+                cur.execute(
+                    sql.SQL("INSERT INTO {}.migrations (version, name, sha256, params) "
+                            "VALUES (%s, %s, %s, %s)").format(sql.Identifier(ledger)),
+                    (version, name, digest, json.dumps(values, sort_keys=True)),
+                )
+                ran.append(name)
+            finally:
+                if not conn.closed:
+                    if locked:
+                        try:
+                            cur.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
+                        except Exception:  # noqa: BLE001
+                            pass
+                    try:
+                        conn.autocommit = prev_autocommit
+                    except Exception:  # noqa: BLE001
+                        pass
+            continue
         with conn.transaction():
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
             cur.execute(_meta_ddl(ledger))
             row = cur.execute(sql.SQL("SELECT sha256 FROM {}.migrations WHERE version = %s")
                               .format(sql.Identifier(ledger)), (version,)).fetchone()
             if row is not None:
-                if row[0] != _sha(template):
+                if row[0] != digest:
                     raise MigrationError(f"migration_drift:{name}")
                 continue
             cur.execute(render(template, values, max_dim=max_dim))
             cur.execute(
                 sql.SQL("INSERT INTO {}.migrations (version, name, sha256, params) "
                         "VALUES (%s, %s, %s, %s)").format(sql.Identifier(ledger)),
-                (version, name, _sha(template), json.dumps(values, sort_keys=True)))
+                (version, name, digest, json.dumps(values, sort_keys=True)))
             ran.append(name)
     return ran

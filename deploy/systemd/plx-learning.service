@@ -24,7 +24,7 @@ Environment=PLX_PG_DSN=postgresql:///plx
 ExecStart=/data/venv/bin/python3 -m operator_api.learning_memory distil --state-dir ${PLX_INGEST_STATE}
 ProtectSystem=strict
 ReadOnlyPaths=/data/plx-state
-ReadWritePaths=/data/plx-state/learning
+ReadWritePaths=/data/plx-state/learning -/var/lib/plx-ops -/var/lib/plx-ops/load-gate
 NoNewPrivileges=true
 PrivateTmp=true
 Nice=15

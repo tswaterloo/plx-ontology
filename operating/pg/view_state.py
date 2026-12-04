@@ -359,21 +359,69 @@ def _said(text: str) -> str:
 
 # ---- the watchdog ----------------------------------------------------------------------------
 
+_SD_NOTIFY_LOCK = threading.Lock()
+_SD_NOTIFY_UNSET = object()
+_SD_NOTIFY_FN: Any = _SD_NOTIFY_UNSET
+
+
+def _load_sd_notify() -> Any:
+    """Lazily load ``libsystemd.so.0``'s ``sd_notify(int, const char *) -> int`` once."""
+    global _SD_NOTIFY_FN
+    if _SD_NOTIFY_FN is not _SD_NOTIFY_UNSET:
+        return _SD_NOTIFY_FN
+    with _SD_NOTIFY_LOCK:
+        if _SD_NOTIFY_FN is not _SD_NOTIFY_UNSET:
+            return _SD_NOTIFY_FN
+        import ctypes
+        try:
+            lib = ctypes.CDLL("libsystemd.so.0")
+            fn = lib.sd_notify
+            fn.argtypes = [ctypes.c_int, ctypes.c_char_p]
+            fn.restype = ctypes.c_int
+            _SD_NOTIFY_FN = fn
+        except (OSError, AttributeError):
+            _SD_NOTIFY_FN = None
+        return _SD_NOTIFY_FN
+
+
 def notify(message: str, environ: Mapping[str, str] = os.environ) -> bool:
-    """One sd_notify message through ``systemd-notify`` (the unit has ``NotifyAccess=all``;
-    the tree's egress gate allows no socket); False when not under a notify unit or when the
-    message could not be sent (said on stderr: a run that cannot ping is stopped by systemd)."""
-    if not environ.get("NOTIFY_SOCKET"):
+    """One sd_notify datagram directly via ``libsystemd.so.0`` ``sd_notify`` (zero-fork,
+    no ``socket`` import, handles both filesystem and Linux ``@`` abstract ``NOTIFY_SOCKET``);
+    False when not under a notify unit or when the message could not be sent (said on stderr:
+    a run that cannot ping is stopped by systemd)."""
+    addr = environ.get("NOTIFY_SOCKET")
+    if not addr:
         return False
-    import subprocess
+    fn = _load_sd_notify()
+    if fn is None:
+        print(json.dumps({"sd_notify_failed": f"{message}: libsystemd_unavailable"}),
+              file=sys.stderr, flush=True)
+        return False
+    payload = message.encode("utf-8")
     try:
-        subprocess.run(["systemd-notify", f"--pid={os.getpid()}", message], check=True,
-                       timeout=10, env=dict(environ), capture_output=True)
-    except (OSError, subprocess.SubprocessError) as exc:
+        if environ is os.environ:
+            rc = int(fn(0, payload))
+        else:
+            with _SD_NOTIFY_LOCK:
+                prev = os.environ.get("NOTIFY_SOCKET")
+                os.environ["NOTIFY_SOCKET"] = addr
+                try:
+                    rc = int(fn(0, payload))
+                finally:
+                    if prev is None:
+                        os.environ.pop("NOTIFY_SOCKET", None)
+                    else:
+                        os.environ["NOTIFY_SOCKET"] = prev
+    except Exception as exc:  # noqa: BLE001
         print(json.dumps({"sd_notify_failed": f"{message}: {type(exc).__name__}"}),
               file=sys.stderr, flush=True)
         return False
-    return True
+    if rc > 0:
+        return True
+    if rc < 0:
+        print(json.dumps({"sd_notify_failed": f"{message}: errno={-rc}"}),
+              file=sys.stderr, flush=True)
+    return False
 
 
 PROGRESS_SQL = ("SELECT coalesce(max(greatest(state_change, query_start)), 'epoch') "
@@ -398,8 +446,13 @@ class Heartbeat:
         self._thread: threading.Thread | None = None
         self.beats = 0
 
+    def ready(self) -> bool:
+        """Send ``READY=1`` to systemd without starting the background watchdog thread
+        (used on early-skip exits so ``Type=notify`` units exit ``0/SUCCESS``)."""
+        return notify("READY=1", self._env)
+
     def start(self) -> "Heartbeat":
-        notify("READY=1", self._env)
+        self.ready()
         self._thread = threading.Thread(target=self._run, name="heartbeat", daemon=True)
         self._thread.start()
         return self

@@ -76,7 +76,7 @@ def product_clusters(rd: Reader, recs: Mapping[str, Rec]) -> list[Thing]:
             out.append(things[idx[0]])
             continue
         members = sorted((r for i in idx for r in things[i].members),
-                         key=lambda r: (binding_rank(r.binding), r.object_id))
+                         key=_bv._member_sort_key)
         out.append(Thing(members, set().union(*(things[i].link_marks for i in idx)) | marks[root],
                          set().union(*(things[i].merged_by for i in idx))
                          | {"same_code_and_name"}))
@@ -102,21 +102,22 @@ def _product_row(thing: Thing) -> Row:
     return row
 
 
-def _on_hand(row: Row, thing: Thing) -> bool:
-    """``on_hand`` and its unit from the first copy stating a readable quantity."""
+def _on_hand(row: Row, thing: Thing) -> Rec | None:
+    """``on_hand`` and its unit from the first copy stating a readable quantity; returns the
+    source record stating it (or None when unstated)."""
     cell, rec = pick(thing, "quantity_on_hand")
     amount = to_decimal(cell.num if cell is not None and cell.num is not None else
                         cell.value if cell is not None else None)
     if amount is None:
         row.values["on_hand"] = row.values["on_hand_unit"] = None
-        return False
+        return None
     row.read(cell, "on_hand", amount, rec=rec)
     unit = _text(cell.unit)
     if unit is not None:
         row.read(cell, "on_hand_unit", unit.upper(), rec=rec)
     else:
         row.values["on_hand_unit"] = None
-    return True
+    return rec
 
 
 @view("products", "Every item once (Portal, FileMaker, Sage and BC copies of one item joined "
@@ -129,7 +130,7 @@ def _on_hand(row: Row, thing: Thing) -> bool:
        ("unit_cost", "money", "unit cost (BC)"), ("unit_price", "money", "unit price (BC)"),
        ("on_hand", "numeric", "quantity on hand, all locations (BC)"),
        ("on_hand_unit", "text", "unit of on_hand")],
-      reads=("Product",), memos=("products",))
+      reads=("Product",), memos=("products",), version=2)
 def _products(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     _recs, things = product_things(rd)
     for thing in unique_things(things):
@@ -280,19 +281,28 @@ def _batches(rd: Reader, as_of: dt.date) -> Iterator[Row]:
 
 @view("stock", "Stock on hand: every item whose record states a quantity on hand (BC states "
       "it per item over all its locations; no served source states stock per location), in "
-      "its own unit. A quantity of 0 is stated stock of 0.",
-      [("name", "text", "item name"), ("item_code", "text", "item code"),
+      "its own unit. A quantity of 0 is stated stock of 0. Join sales_order_lines or products "
+      "on product_handle (equals handle) or canonical item_code; use products for catalog items "
+      "that have no BC stock.",
+      [("name", "text", "item name"), ("item_code", "text", "canonical item code"),
        ("item_type", "text", "item type"), ("category", "text", "item category"),
        ("on_hand", "numeric", "quantity on hand, all locations"),
        ("on_hand_unit", "text", "unit of on_hand (sums only within one unit)"),
+       ("stock_source", "text", "source system stating on_hand (e.g. 'bc')"),
+       ("product_handle", "text", "canonical product handle (equals handle and products.handle; "
+        "join sales_order_lines.product_handle)"),
        ("as_of", "date", "the day the view was built")],
-      reads=("Product",), memos=("products",))
+      reads=("Product",), memos=("products",), version=3)
 def _stock(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     _recs, things = product_things(rd)
     for thing in unique_things(things):
         row = _product_row(thing)
-        if not _on_hand(row, thing):
+        src_rec = _on_hand(row, thing)
+        if src_rec is None:
             continue
+        row.values["stock_source"] = _bv.system_of(src_rec.binding) or "unknown"
+        row.derive("stock_source", row, "on_hand")
+        row.values["product_handle"] = row.handle
         row.values["as_of"] = as_of
         yield row
 
@@ -397,7 +407,7 @@ SUPPLIER_PROPS = ("name", "code", "currency", "status", "bc_blocked", "incoterms
        ("email", "text", "rep email, else the BC email"),
        ("phone", "text", "BC phone number"), ("website", "text", "stated website"),
        ("party_handles", "list", party_keys.HANDLES_DOC.format(kind="supplier"))],
-      reads=("Supplier",), memos=("suppliers",))
+      reads=("Supplier",), memos=("suppliers",), version=2)
 def _suppliers(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     rows = list(_supplier_rows(rd))
     party_keys.fill(rows)
@@ -654,8 +664,10 @@ def _purchase_model(rd: Reader, as_of: dt.date) -> dict[str, Any]:
     PO, and a PO and each other system's record compared with it (``date_twins``) one
     order. The order is late when any of its reads is (the latest days late)."""
     from operating import po_status
-    src = po_status.StoreSource(EngineView(rd))
     recs = rd.records(po_status.PO_TYPE, PO_PROPS)
+    if not recs:
+        return {"orders": {}}
+    src = po_status.StoreSource(EngineView(rd))
     etas, delivered, leaving = mail_etas(rd, recs)
     dated = _WithMailDates(src, etas)
     reads = [po_status.read(dated, top, as_of) for top in sorted(src.clusters)]
@@ -913,12 +925,14 @@ def receipt_note(found: Sequence[Any]) -> tuple[str | None, "Sources"]:
       "is that order's copy, never its status) is never late; an order its mail says was "
       "delivered is never late (verdict unknown, delivered_no_receipt); an order nothing "
       "dates is listed apart (verdict unknown, no_requested_date), never counted late.",
-      [("po_number", "text", "PO number of the order of record's copy (the Portal's, else "
-        "Sage's or FileMaker's; BC's only for a BC pilot order), NOT unique: the Portal's and "
-        "BC's number series overlap, so one number can be 2 suppliers' different orders (a "
-        "BC pilot order and a Portal/FileMaker order of another supplier). One order is its "
-        "number with its supplier: a lookup by number reads supplier too, and a copy or row "
-        "under another supplier is another order, never this one's copy"),
+      [("po_number", "text", "canonical PO number of the order of record: for FileMaker-migrated "
+        "Portal POs (lineage gold_etl_from_fm with fm_po_number), the FileMaker fm_po_number "
+        "(e.g. PO5148) so Portal's synthetic PO100xxx never collides with BC's PO100xxx series; "
+        "otherwise the Portal's, else Sage's or FileMaker's, or BC's for a BC pilot order. Still "
+        "pair with supplier when looking up by number"),
+       ("portal_po_number", "text", "Portal's own PO number (e.g. synthetic migrated PO100083) "
+        "when canonical po_number carries the FileMaker fm_po_number or differs from Portal's "
+        "number; NULL when identical or no Portal copy exists"),
        ("supplier_po_number", "text", "the number on the PO the supplier received and quotes "
         "back: FileMaker's PO number (PO5597, which supplier mail writes PO#5597 or 5597) "
         "when the order has one, else Sage's; po_number is another copy's (a Portal or BC "
@@ -970,11 +984,13 @@ def receipt_note(found: Sequence[Any]) -> tuple[str | None, "Sources"]:
         "do when the requested-by date is the supplier's promise (no record states one)"),
        ("days_late", "integer", "as_of - requested_date in days, late POs only (a joined "
         "order: its latest late copy); requested_date's column marks"),
-       ("total", "money", "PO total as its source states it (a zeroed copy is skipped); "
-        "when no copy states a total above 0, the sum of its lines (lines_total, "
-        "total_basis 'lines')"),
-       ("total_basis", "text", "header (a copy's stated total) or lines (no copy states "
-        "one above 0: the sum of the lines, before tax and charges); none without a total"),
+       ("total", "money", "PO total resolved from the carrier copy first (the carrier's "
+        "non-zero header total_cost, else the carrier's own priced lines_total > 0 with "
+        "total_basis 'lines'); only when the carrier has neither a non-zero header nor "
+        "priced lines does a non-carrier copy's header total_cost apply"),
+       ("total_basis", "text", "header (a copy's stated total) or lines (carrier header "
+        "zero/absent and carrier lines priced > 0: the sum of the lines, before tax and "
+        "charges); none without a total"),
        ("lines_total", "money", "the sum of the PO's lines' line_total (the lines "
         "purchase_order_lines shows), when every line states one in one currency; it may "
         "differ from a header total (tax, freight). COLUMN CLASS: read from the lines"),
@@ -987,9 +1003,9 @@ def receipt_note(found: Sequence[Any]) -> tuple[str | None, "Sources"]:
         "test is what its records say, never this flag. Left out of late lists, alerts and "
         "purchase measures unless asked for (filter on pilot)"),
        handle_col("supplier", "the PO's PurchaseOrder.ordered_from link")],
-      reads=("PurchaseOrder", "PurchaseOrderLine", "SupplierConfirmation", "SupplierInvoice",
-             "Supplier", "RelSilverPurchaseOrders", "Receipt"),
-      memos=("suppliers", "purchase_orders", "purchase_orders_shared"), version=6)
+       reads=("PurchaseOrder", "PurchaseOrderLine", "SupplierConfirmation", "SupplierInvoice",
+              "Supplier", "RelSilverPurchaseOrders", "Receipt"),
+       memos=("suppliers", "purchase_orders", "purchase_orders_shared"), version=8)
 def _purchase_orders(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     model = purchase_model(rd, as_of)
     suppliers, things = supplier_things(rd)
@@ -1195,6 +1211,21 @@ def _lines_total(
             row.read_record(carrier.object_id, column=col)
 
 
+_FM_MIGRATED_LINEAGE = "gold_etl_from_fm"
+
+
+def _is_fm_migrated_portal_po(rec: Rec) -> bool:
+    """True when ``rec`` is a FileMaker-migrated Portal PO (``portal.app_purchase_order``
+    with lineage ``gold_etl_from_fm``) whose synthetic Portal ``po_number`` (e.g. PO100083)
+    collides with Business Central's own PO100xxx sequence."""
+    if not (rec.binding or "").startswith("portal.app_"):
+        return False
+    if _FM_MIGRATED_LINEAGE in rec.lineages:
+        return True
+    pcell = rec.cell("po_number")
+    return pcell is not None and pcell.lineage == _FM_MIGRATED_LINEAGE
+
+
 def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str, list],
             as_of: dt.date, lines: Mapping[str, Rec], held: Counter,
             num_fallbacks: tuple[dict[str, Rec], dict[str, list[tuple[Rec, str]]]] | None = None
@@ -1206,11 +1237,30 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
     # posting of a Portal/FileMaker order carries BC's own series (BC PO100439 is the
     # Portal's PO100553 / FileMaker PO5630 at MMP), which the Portal's series reuses for
     # another supplier's order (the Portal's PO100439 is FileMaker PO5508 at Actera), so
-    # read first, the posting's number showed one order under another's number
+    # read first, the posting's number showed one order under another's number.
+    # For FileMaker-migrated Portal POs (lineage = 'gold_etl_from_fm') carrying a non-empty
+    # fm_po_number (e.g. PO5148), expose fm_po_number as canonical po_number and preserve
+    # Portal's synthetic PO100xxx in portal_po_number so it never collides with BC's PO100xxx.
     numbered = Thing(record_first(thing, po.pilot))
-    for prop in ("po_number", "sage_po_number", "fm_po_number"):
-        if fill(row, numbered, "po_number", prop) is not None:
-            break
+    portal_recs = [r for r in numbered.members if (r.binding or "").startswith("portal.app_")]
+    portal_thing = Thing(portal_recs, numbered.link_marks, numbered.merged_by) if portal_recs else None
+    fm_migrated = (not po.pilot) and any(_is_fm_migrated_portal_po(r) for r in portal_recs)
+    fm_cell, _fm_rec = pick(numbered, "fm_po_number") if fm_migrated else (None, None)
+    if fm_cell is not None:
+        fill(row, numbered, "po_number", "fm_po_number")
+    else:
+        for prop in ("po_number", "sage_po_number", "fm_po_number"):
+            if fill(row, numbered, "po_number", prop) is not None:
+                break
+    if portal_thing is not None:
+        pcell, prec = pick(portal_thing, "po_number")
+        pval = _text(pcell.value) if pcell is not None else None
+        if pval is not None and pval != row.values.get("po_number"):
+            row.read(pcell, "portal_po_number", pval, rec=prec)
+        else:
+            row.values["portal_po_number"] = None
+    else:
+        row.values["portal_po_number"] = None
     for prop in ("fm_po_number", "sage_po_number"):
         if fill(row, numbered, "supplier_po_number", prop) is not None:
             break
@@ -1272,12 +1322,15 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
         if isinstance(cited, Mapping) and cited.get("l1_handle"):
             row.cites["promised_date"] = [cited["l1_handle"], cited.get("field_path")
                                          or cited.get("property") or ""]
-    # the first copy stating a non-zero total (a Portal header is zeroed on some copies);
-    # fall back to another member's currency or lines_total when the header omits currency or
-    # states 0 while every line is priced.
+    # Resolve total from the carrier copy first so a non-carrier copy's draft/stale header
+    # (e.g. a BC Draft posting of a Portal PO) never overwrites the carrier's own priced
+    # lines_total. Only fall back to a non-carrier copy's header when the carrier has
+    # neither a non-zero header total_cost nor priced lines (> 0).
     ordered = Thing(record_first(thing, po.pilot))
+    carrier = _carrier(po, lines)
     fallback_cur = pick(ordered, "currency")
-    for rec in ordered.members:
+
+    def _try_header_total(rec: Rec) -> bool:
         cell = rec.cell("total_cost")
         amount = to_decimal(cell.num if cell and cell.num is not None else
                             cell.value if cell else None)
@@ -1285,24 +1338,35 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
             cur_pair = (rec.cell("currency"), rec) if rec.cell("currency") is not None else fallback_cur
             money(row, "total", cell, rec, cur_pair)
             if row.values.get("total") is not None:
-                break
-    else:
-        money_of(row, ordered, "total", "total_cost")
+                return True
+        return False
+
+    carrier_has_header = _try_header_total(carrier)
     _lines_total(
         row, po, lines, held,
-        header_total=row.values.get("total"),
-        header_currency=row.values.get("total_currency"),
+        header_total=row.values.get("total") if carrier_has_header else None,
+        header_currency=row.values.get("total_currency") if carrier_has_header else None,
     )
-    if (row.values.get("total") is None or row.values.get("total") == 0) and row.values.get("lines_total"):
-        # no copy states a priced non-zero total (the Portal leaves a header at 0 until it is
-        # costed, or omits currency on the header copy): the order is worth its lines, said as such
-        row.values["total"] = row.values["lines_total"]
-        row.values["total_currency"] = row.values["lines_total_currency"]
-        for col in ("total", "total_currency"):
-            row.cites[col] = row.cites["lines_total"]
-            row.col_marks.pop(col, None)
-            row.derive(col, row, "lines_total")
-        row.values["total_basis"] = "lines"
+    if not carrier_has_header:
+        lt = row.values.get("lines_total")
+        if lt is not None and lt > 0:
+            # Carrier header is zero/absent while the carrier's own lines are priced > 0:
+            # the order is worth its carrier's lines, never overwritten by a non-carrier header.
+            row.values["total"] = lt
+            row.values["total_currency"] = row.values["lines_total_currency"]
+            for col in ("total", "total_currency"):
+                row.cites[col] = row.cites["lines_total"]
+                row.col_marks.pop(col, None)
+                row.derive(col, row, "lines_total")
+            row.values["total_basis"] = "lines"
+        else:
+            for rec in ordered.members:
+                if rec is carrier:
+                    continue
+                if _try_header_total(rec):
+                    break
+            else:
+                money_of(row, ordered, "total", "total_cost")
     row.values.setdefault("total_basis", "header" if row.values.get("total") is not None
                           else None)
     if fill(row, thing, "purchaser", "purchaser_code") is None:
@@ -1314,8 +1378,14 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
 
 @view("purchase_order_lines", "The lines of every purchase order once (the lines of the one "
       "copy that holds them), with the PO's number, supplier, status and verdict.",
-      [("po_number", "text", "PO number, not unique across suppliers (purchase_orders."
-        "po_number): one PO's lines are its po_handle's"), ("supplier", "text", "supplier name"),
+      [("po_number", "text", "canonical PO number, pair with supplier (purchase_orders."
+        "po_number): one PO's lines are its po_handle's"),
+       ("portal_po_number", "text", "the PO's portal_po_number (purchase_orders."
+        "portal_po_number: Portal's synthetic migrated PO100xxx number when po_number uses "
+        "fm_po_number)"),
+       ("supplier_po_number", "text", "the PO's supplier_po_number (purchase_orders."
+        "supplier_po_number: FileMaker/Sage PO number the supplier sees)"),
+       ("supplier", "text", "supplier name"),
        ("po_status", "text", "the PO's status (purchase_orders.status)"),
        ("verdict", "text", "the PO's verdict (purchase_orders.verdict)"),
        ("item_code", "text", "item code"), ("description", "text", "line description"),
@@ -1332,7 +1402,7 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
                   "supplier_handle)")],
       reads=("PurchaseOrderLine", "PurchaseOrder", "SupplierConfirmation", "SupplierInvoice",
              "Supplier", "Product", "RelSilverPurchaseOrders", "Receipt"),
-      memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products"), version=6)
+      memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products"), version=8)
 def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     model = purchase_model(rd, as_of)
     suppliers, things = supplier_things(rd)
@@ -1360,7 +1430,10 @@ def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             lthing = Thing([rec])
             row = Row(lthing)
             row.add_thing(po.thing)
-            row.inherit(head, (("po_number", "po_number"), ("supplier", "supplier"),
+            row.inherit(head, (("po_number", "po_number"),
+                               ("portal_po_number", "portal_po_number"),
+                               ("supplier_po_number", "supplier_po_number"),
+                               ("supplier", "supplier"),
                                ("po_status", "status"), ("verdict", "verdict"),
                                ("pilot", "pilot"), ("supplier_handle", "supplier_handle")))
             row.marks.add(link_marks or "[]")

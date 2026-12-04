@@ -814,8 +814,9 @@ def stale_captures(st: Any, as_of: date, *, gap: Callable, cites: Callable,
         counts["stale"] += 1
         whole = int(age)
         words = SOURCE_WORDS.get(source, source.replace("_", " "))
+        captured_iso = captured.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         made = gap(STALE, STALE_RULE, row[0], row[0].split(":", 1)[0], source,
-                   summary=f"{words} was last captured {captured.isoformat()[:16]} UTC, "
+                   summary=f"{words} was last captured {captured_iso}, "
                            f"{_plural(whole, 'hour')} ago: newer changes are not in it",
                    missing=f"Is the {words} capture running? Check its last run.",
                    why=f"The newest capture of this source is {hours} hours or more old.",

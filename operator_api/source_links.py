@@ -42,6 +42,15 @@ _BC_ENTITY_TO_TYPE: dict[str, str] = {
     "purchaseorderlines": "PurchaseOrder",
     "purchase_orders": "PurchaseOrder",
     "purchase_order_lines": "PurchaseOrder",
+    "purchaseinvoices": "PurchaseInvoice",
+    "purchase_invoices": "PurchaseInvoice",
+    "postedpurchaseinvoices": "PurchaseInvoice",
+    "purchasereceipts": "Receipt",
+    "purchase_receipts": "Receipt",
+    "receipts": "Receipt",
+    "salesshipments": "Shipment",
+    "sales_shipments": "Shipment",
+    "shipments": "Shipment",
     "salesorders": "SalesOrder",
     "salesorderlines": "SalesOrder",
     "sales_orders": "SalesOrder",
@@ -58,6 +67,233 @@ _BC_ENTITY_TO_TYPE: dict[str, str] = {
     "vendors": "Supplier",
     "suppliers": "Supplier",
     "customers": "Customer",
+}
+
+_BC_ENTITY_TO_RAW_TYPE: dict[str, str] = {
+    **_BC_ENTITY_TO_TYPE,
+    "purchaseorderlines": "PurchaseOrderLine",
+    "purchase_order_lines": "PurchaseOrderLine",
+    "salesorderlines": "SalesOrderLine",
+    "sales_order_lines": "SalesOrderLine",
+    "salesinvoicelines": "SalesInvoiceLine",
+    "sales_invoice_lines": "SalesInvoiceLine",
+}
+
+_BC_LINE_RECORD_TYPES = frozenset({
+    "PurchaseOrderLine",
+    "SalesOrderLine",
+    "SalesInvoiceLine",
+})
+
+_BC_DOC_RECORD_TYPES = frozenset({
+    "PurchaseOrder",
+    "SalesOrder",
+    "SalesInvoice",
+    "Quote",
+    "SalesQuote",
+    "PurchaseInvoice",
+    "Receipt",
+    "Shipment",
+}) | _BC_LINE_RECORD_TYPES
+
+_ITEM_CODE_KEYS = (
+    "item_code",
+    "item_no",
+    "sku",
+    "row.item_code",
+    "row.item_no",
+    "row.sku",
+)
+
+_RECORD_TYPE_NUMBER_KEYS: dict[str, tuple[str, ...]] = {
+    "Customer": (
+        "erp_code",
+        "customer_no",
+        "customer_code",
+        "number",
+        "no",
+        "code",
+        "row.erp_code",
+        "row.customer_no",
+        "row.customer_code",
+        "row.number",
+        "row.no",
+        "row.code",
+    ),
+    "Supplier": (
+        "erp_code",
+        "vendor_no",
+        "vendor_code",
+        "supplier_code",
+        "number",
+        "no",
+        "code",
+        "row.erp_code",
+        "row.vendor_no",
+        "row.vendor_code",
+        "row.supplier_code",
+        "row.number",
+        "row.no",
+        "row.code",
+    ),
+    "Vendor": (
+        "erp_code",
+        "vendor_no",
+        "vendor_code",
+        "supplier_code",
+        "number",
+        "no",
+        "code",
+        "row.erp_code",
+        "row.vendor_no",
+        "row.vendor_code",
+        "row.supplier_code",
+        "row.number",
+        "row.no",
+        "row.code",
+    ),
+    "Product": (
+        "item_no",
+        "item_code",
+        "sku",
+        "number",
+        "no",
+        "code",
+        "row.item_no",
+        "row.item_code",
+        "row.sku",
+        "row.number",
+        "row.no",
+        "row.code",
+    ),
+    "Item": (
+        "item_no",
+        "item_code",
+        "sku",
+        "number",
+        "no",
+        "code",
+        "row.item_no",
+        "row.item_code",
+        "row.sku",
+        "row.number",
+        "row.no",
+        "row.code",
+    ),
+    "PurchaseOrder": (
+        "po_number",
+        "document_number",
+        "number",
+        "no",
+        "row.po_number",
+        "row.document_number",
+        "row.number",
+        "row.no",
+    ),
+    "PurchaseOrderLine": (
+        "po_number",
+        "document_number",
+        "document_no",
+        "row.po_number",
+        "row.document_number",
+        "row.document_no",
+    ),
+    "SalesOrder": (
+        "so_number",
+        "order_number",
+        "document_number",
+        "number",
+        "no",
+        "row.so_number",
+        "row.order_number",
+        "row.document_number",
+        "row.number",
+        "row.no",
+    ),
+    "SalesOrderLine": (
+        "so_number",
+        "order_number",
+        "document_number",
+        "document_no",
+        "row.so_number",
+        "row.order_number",
+        "row.document_number",
+        "row.document_no",
+    ),
+    "SalesInvoice": (
+        "invoice_number",
+        "document_number",
+        "number",
+        "no",
+        "row.invoice_number",
+        "row.document_number",
+        "row.number",
+        "row.no",
+    ),
+    "SalesInvoiceLine": (
+        "invoice_number",
+        "document_number",
+        "document_no",
+        "row.invoice_number",
+        "row.document_number",
+        "row.document_no",
+    ),
+    "Quote": (
+        "quote_number",
+        "document_number",
+        "number",
+        "no",
+        "row.quote_number",
+        "row.document_number",
+        "row.number",
+        "row.no",
+    ),
+    "SalesQuote": (
+        "quote_number",
+        "document_number",
+        "number",
+        "no",
+        "row.quote_number",
+        "row.document_number",
+        "row.number",
+        "row.no",
+    ),
+    "PurchaseInvoice": (
+        "bc_number",
+        "invoice_number",
+        "document_number",
+        "number",
+        "no",
+        "row.bc_number",
+        "row.invoice_number",
+        "row.document_number",
+        "row.number",
+        "row.no",
+    ),
+    "Receipt": (
+        "bc_number",
+        "receipt_number",
+        "document_number",
+        "number",
+        "no",
+        "row.bc_number",
+        "row.receipt_number",
+        "row.document_number",
+        "row.number",
+        "row.no",
+    ),
+    "Shipment": (
+        "bc_number",
+        "shipment_number",
+        "document_number",
+        "number",
+        "no",
+        "row.bc_number",
+        "row.shipment_number",
+        "row.document_number",
+        "row.number",
+        "row.no",
+    ),
 }
 
 _BC_TYPE_ALIASES: dict[str, str] = {
@@ -89,12 +325,14 @@ _FIELD_URL_KEYS = (
 _NUMBER_FIELD_KEYS = (
     "number",
     "no",
+    "bc_number",
     "po_number",
     "so_number",
     "order_number",
     "invoice_number",
     "quote_number",
     "document_number",
+    "erp_code",
     "code",
     "vendor_code",
     "vendor_no",
@@ -108,12 +346,14 @@ _NUMBER_FIELD_KEYS = (
     "sku",
     "row.number",
     "row.no",
+    "row.bc_number",
     "row.po_number",
     "row.so_number",
     "row.order_number",
     "row.invoice_number",
     "row.quote_number",
     "row.document_number",
+    "row.erp_code",
     "row.code",
 )
 
@@ -160,7 +400,7 @@ def label_for_external_url(url: str, handle: str = "") -> str:
         or host.endswith("teams.cloud.microsoft")
     ):
         return "Open in Teams"
-    if handle.startswith("sharepoint://") or host.endswith(".sharepoint.com"):
+    if handle.startswith(("sharepoint://", "sharepoint-list://")) or host.endswith(".sharepoint.com"):
         if "-my.sharepoint.com" in host:
             return "Open in OneDrive"
         return "Open in SharePoint"
@@ -185,14 +425,74 @@ def _url_from_fields(fields: Optional[Mapping[str, Any]], handle: str) -> tuple[
     return None, None
 
 
-def _number_from_fields(fields: Optional[Mapping[str, Any]]) -> Optional[str]:
+def _bc_raw_type_from_handle(handle: Optional[str]) -> Optional[str]:
+    if not isinstance(handle, str) or not handle.startswith("bc://"):
+        return None
+    parts = handle[len("bc://"):].split("/")
+    if len(parts) >= 3:
+        entity = unquote(parts[2]).split("@", 1)[0].strip().lower()
+        return _BC_ENTITY_TO_RAW_TYPE.get(entity)
+    return None
+
+
+def _number_from_fields(
+    fields: Optional[Mapping[str, Any]],
+    *,
+    record_type: Optional[str] = None,
+    handle: Optional[str] = None,
+) -> Optional[str]:
     if not isinstance(fields, Mapping):
         return None
-    for key in _NUMBER_FIELD_KEYS:
+    handle_type = _bc_raw_type_from_handle(handle)
+    raw_type = handle_type if handle_type in _BC_LINE_RECORD_TYPES else (record_type or handle_type)
+    keys = _RECORD_TYPE_NUMBER_KEYS.get(raw_type or "", _NUMBER_FIELD_KEYS)
+    for key in keys:
         val = fields.get(key)
+        if isinstance(val, bool) or val is None:
+            continue
         if isinstance(val, (str, int)) and str(val).strip():
             return str(val).strip()
     return None
+
+
+def _bc_number_for_item(
+    handle: str,
+    record_type: Optional[str],
+    explicit_number: Any,
+    fields: Optional[Mapping[str, Any]],
+) -> Optional[str]:
+    """Resolve the Business Central card filter number for ``handle`` using per-record-type
+    keys. Line handles (``PurchaseOrderLine``, ``SalesOrderLine``, ``SalesInvoiceLine``)
+    and document headers NEVER use ``item_code`` / ``item_no`` / ``sku``."""
+    handle_type = _bc_raw_type_from_handle(handle)
+    raw_type = handle_type if handle_type in _BC_LINE_RECORD_TYPES else (record_type or handle_type)
+    item_vals: set[str] = set()
+    if isinstance(fields, Mapping):
+        item_vals = {
+            str(fields.get(k)).strip()
+            for k in _ITEM_CODE_KEYS
+            if not isinstance(fields.get(k), bool) and fields.get(k) not in (None, "")
+        }
+    exp = "" if isinstance(explicit_number, bool) or explicit_number is None else str(explicit_number).strip()
+    from_fields = _number_from_fields(fields, record_type=raw_type, handle=handle)
+    if raw_type in _BC_DOC_RECORD_TYPES and from_fields in item_vals:
+        from_fields = None
+
+    if raw_type in _BC_LINE_RECORD_TYPES:
+        # Lines only link when their parent header number is actually present.
+        if from_fields:
+            return from_fields
+        if isinstance(fields, Mapping):
+            return None
+        return exp or None
+
+    if from_fields and not exp:
+        return from_fields
+    if exp:
+        if raw_type in _BC_DOC_RECORD_TYPES and exp in item_vals:
+            return from_fields
+        return exp
+    return from_fields
 
 
 def _open_ro(path: Path) -> Optional[sqlite3.Connection]:
@@ -447,6 +747,67 @@ def _calendar_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
     if row and row[0]:
         return _safe_https(row[0])
     return None
+
+
+def _sharepoint_list_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
+    """Captured ``webUrl`` of a ``sharepoint-list://<site>/<list>/<item>@...`` item from
+    ``sharepoint-list-capture/capture.db`` (read-only, fail closed on missing)."""
+    _, raw_path = _split_version(handle, "sharepoint-list://")
+    if not raw_path or "/" not in raw_path:
+        return None
+    candidates: list[str] = [raw_path]
+    segs = raw_path.split("/")
+    if len(segs) == 3:
+        decoded = [unquote(s) for s in segs]
+        canon = "/".join(
+            quote(p.lower() if i < 2 else p, safe="") for i, p in enumerate(decoded)
+        )
+        unq = "/".join(p.lower() if i < 2 else p for i, p in enumerate(decoded))
+        exact_enc = "/".join(quote(p, safe="") for p in decoded)
+        for cand in (canon, exact_enc, unq):
+            if cand and cand not in candidates:
+                candidates.append(cand)
+    placeholders = ",".join("?" for _ in candidates)
+    url_expr = (
+        "COALESCE("
+        "json_extract(payload, '$.row.webUrl'), "
+        "json_extract(payload, '$.row.web_url'), "
+        "json_extract(payload, '$.row.original_url'))"
+    )
+    row = conn.execute(
+        f"SELECT {url_expr} FROM versions "
+        f"WHERE kind = 'sharepoint_list' AND path IN ({placeholders}) "
+        "ORDER BY (superseded_at IS NOT NULL) ASC, capture_id DESC LIMIT 1",
+        candidates,
+    ).fetchone()
+    if row and row[0]:
+        return _safe_https(row[0])
+    return None
+
+
+def _planner_url(handle: str) -> Optional[str]:
+    """Direct Microsoft Planner task URL for ``planner-task://<plan_id>/<task_id>@...``."""
+    if not handle.startswith("planner-task://"):
+        return None
+    _, path_no_ver = _split_version(handle, "planner-task://")
+    if "/" not in path_no_ver:
+        return None
+    plan_raw, task_raw = path_no_ver.split("/", 1)
+    plan_id = unquote(plan_raw).strip()
+    task_id = unquote(task_raw).strip()
+    if (
+        not plan_id
+        or not task_id
+        or "/" in plan_id
+        or "/" in task_id
+        or plan_id in (".", "..")
+        or task_id in (".", "..")
+    ):
+        return None
+    return _safe_https(
+        f"https://planner.cloud.microsoft/webui/plan/{quote(plan_id, safe='')}"
+        f"/view/board/task/{quote(task_id, safe='')}"
+    )
 
 
 def _bc_url(
@@ -733,6 +1094,10 @@ def no_link_reason(handle: str, system: str = "", *, reader: Optional[LinkReader
         if reader is not None and h in reader.teams_unlinked:
             return reader.teams_unlinked[h]
         return "Teams gave no link for this message; it opens here."
+    if h.startswith("sharepoint-list://"):
+        return "SharePoint gave no web address for this list item; it opens here."
+    if h.startswith("planner-task://"):
+        return "Planner has no direct link for this task; it opens here."
     if h.startswith("sharepoint://"):
         return "SharePoint gave no web address for this file; it opens here."
     return "No link into the original system is known for this item; it opens here."
@@ -776,6 +1141,7 @@ def resolve_external_links_batch(
     resolved: dict[str, tuple[str, str]] = {}
     mail_handles: list[str] = []
     sp_handles: list[str] = []
+    sp_list_handles: list[str] = []
     teams_handles: list[str] = []
     cal_handles: list[str] = []
     bc_items: list[tuple[str, Optional[str], Optional[str]]] = []
@@ -803,17 +1169,25 @@ def resolve_external_links_batch(
             if url:
                 resolved[handle] = (url, label_for_external_url(url, handle))
             continue
+        if handle.startswith("planner-task://"):
+            url = _planner_url(handle)
+            if url:
+                resolved[handle] = (url, "Open in Planner")
+            continue
         if handle.startswith("graph-mail://"):
             mail_handles.append(handle)
         elif handle.startswith("sharepoint://"):
             sp_handles.append(handle)
+        elif handle.startswith("sharepoint-list://"):
+            sp_list_handles.append(handle)
         elif handle.startswith(("teams-chat://", "teams-channel://")):
             teams_handles.append(handle)
         elif handle.startswith("calendar-event://"):
             cal_handles.append(handle)
         elif handle.startswith("bc://"):
-            num = item.get("number") or _number_from_fields(item.get("fields"))
-            bc_items.append((handle, item.get("record_type"), str(num).strip() if num else None))
+            rtype = item.get("record_type")
+            num = _bc_number_for_item(handle, rtype, item.get("number"), item.get("fields"))
+            bc_items.append((handle, rtype, num))
         elif handle.startswith("portal://") or _is_portal_api_handle(handle):
             portal_items.append((handle, item.get("fields")))
         elif handle.startswith(("mc://", "mission-control://")):
@@ -863,6 +1237,18 @@ def resolve_external_links_batch(
                 try:
                     for h in sp_handles:
                         url = _sharepoint_url(conn, h)
+                        if url:
+                            resolved[h] = (url, label_for_external_url(url, h))
+                except sqlite3.Error:
+                    pass
+                finally:
+                    conn.close()
+        if sp_list_handles:
+            conn = _open_capture_store(base, "sharepoint-list-capture")
+            if conn is not None:
+                try:
+                    for h in sp_list_handles:
+                        url = _sharepoint_list_url(conn, h)
                         if url:
                             resolved[h] = (url, label_for_external_url(url, h))
                 except sqlite3.Error:

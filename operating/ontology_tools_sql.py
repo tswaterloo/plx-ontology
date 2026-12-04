@@ -43,12 +43,13 @@ import datetime as dt
 import hashlib
 import json
 import logging
+import os
 import re
 import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import AbstractSet, Any, Mapping, Optional, Sequence
 
 from operating.ontology_tools_identity import ToolError
 from operating import insight_statements as ins
@@ -56,7 +57,7 @@ from operating import read_ceiling
 from operating import result_profile, ontology_tools_sql_governed as sql_governed
 from operating.ontology_tools_sql_rows import (  # noqa: F401  (re-exported)
     MAX_BYTES, SHOWN_ROWS, CELL_PAGE, cell_text, _piece, RESULTS_KEPT, RESULTS_BYTES, CELL_PATTERN,
-    _CODE, _cell, _Results, RESULTS, _actor_key, _shown, _narrowed, _profiled)
+    _CODE, _cell, _Results, RESULTS, _actor_key, _shown, _narrowed, _profiled, fit_sql_rows)
 from operating.pg import business_views as bv
 from operating.pg import rls
 from operating.pg import sql_views
@@ -79,6 +80,90 @@ from operating.result_rows import HELD_ROWS, DiskRefused, RowStore  # noqa: E402
 # fills its page with rows holding some of the words and rows close in meaning
 # (``_comms_widened``)
 WIDEN_BELOW = 3
+
+_WIDENED_BOT_SENDERS = frozenset({
+    "no-reply@outlook.mail.microsoft",
+    "no-reply@teams.mail.microsoft",
+    "no-reply@microsoft.com",
+    "no-reply@sharepointonline.com",
+    "noreply@notify.microsoft.com",
+    "viva-noreply@microsoft.com",
+    "m365-noreply@microsoft.com",
+    "notifications@github.com",
+    "noreply@github.com",
+    "calendar-notification@google.com",
+    "messages-noreply@linkedin.com",
+    "jobalerts-noreply@linkedin.com",
+    "notifications-noreply@linkedin.com",
+})
+_WIDENED_BOT_SENDER_RE = re.compile(
+    r"^(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|notifications?|alerts?|digest|"
+    r"newsletter|mailer[-_.]daemon|postmaster|bounce[s]?|auto[-_.]?confirm)@"
+    r"(?:.*\.)?(?:mail\.microsoft|microsoft\.com|sharepointonline\.com|"
+    r"github\.com|linkedin\.com|google\.com|slack\.com|atlassian\.net|"
+    r"zendesk\.com|hubspot\.com|mailchimp\.com|sendgrid\.net|constantcontact\.com)$",
+    re.I,
+)
+
+
+def _is_widened_bot_noise(
+    row: Sequence[Any],
+    *,
+    words: Sequence[str] = (),
+    who: Any = None,
+) -> bool:
+    """True when an email row returned by a widened fallback pass is automated digest/bot
+    noise (e.g. ``no-reply@outlook.mail.microsoft``, ``notifications@github.com``) that was
+    not explicitly requested by participant or query word."""
+    if not row or row[0] != "emails":
+        return False
+    sender = str(row[3] or "").strip().lower()
+    if not sender:
+        return False
+    # Never drop when caller explicitly filtered by this sender/domain or named it in query
+    if who is not None:
+        if getattr(who, "kind", None) == "address" and str(who.value or "").lower() == sender:
+            return False
+        if getattr(who, "kind", None) == "domain":
+            dom = str(who.value or "").lower()
+            sdom = str(row[5] or "").strip().lower() if len(row) > 5 else ""
+            if dom and (sdom == dom or sender.endswith("@" + dom)):
+                return False
+    if any(len(w) >= 3 and w.lower() in sender for w in words):
+        return False
+    if sender in _WIDENED_BOT_SENDERS or _WIDENED_BOT_SENDER_RE.match(sender):
+        return True
+    return False
+
+
+def _bulk_email_handles(pg: Any, guarded: str, rows: Sequence[Any]) -> set[str]:
+    """Return the subset of email handles in ``rows`` whose guarded ``emails`` row has
+    ``is_bulk IS TRUE``. Fails open to empty set on minimal/stub views without ``is_bulk``."""
+    if pg is None:
+        return set()
+    handles = sorted({
+        r[1] for r in rows
+        if r and r[0] == "emails" and isinstance(r[1], str) and r[1]
+    })
+    if not handles:
+        return set()
+    try:
+        if hasattr(pg, "transaction"):
+            with pg.transaction():
+                got = pg.execute(
+                    f"SELECT handle FROM {guarded}.emails "
+                    "WHERE handle = ANY(%s::text[]) AND is_bulk IS TRUE",
+                    (handles,),
+                ).fetchall()
+        else:
+            got = pg.execute(
+                f"SELECT handle FROM {guarded}.emails "
+                "WHERE handle = ANY(%s::text[]) AND is_bulk IS TRUE",
+                (handles,),
+            ).fetchall()
+        return {str(r[0]) for r in got if r and r[0]}
+    except Exception:  # noqa: BLE001 - minimal test schemas may omit is_bulk
+        return set()
 # any other first page with query words also shows up to this many rows close in meaning
 # that the word match did not list ("mouth rinse": 30 label files hold both words, the
 # "Oral Rinse" mail is close in meaning)
@@ -91,7 +176,6 @@ ATTACH_EXTRA = 5
 # comms.words). When exact lexical hits already exist (not few), optional meaning/attachment
 # passes wait only briefly so a slow embedder/reranker or large attachment scan never adds
 # 5-10 s on top of sub-second keyword hits; explicit m1:/a1: pagination keeps full wait.
-STEM_WAIT_SECONDS = 2.0
 ATTACH_WAIT_FULL_SECONDS = 1.5
 ATTACH_WAIT_FEW_SECONDS = 3.0
 MEANING_WAIT_FULL_SECONDS = 0.5
@@ -122,6 +206,54 @@ SAMPLE_VALUES = 6
 # BUSY_POLL_SECONDS for up to this long in one call, as a psql session waits on a lock
 BUSY_WAIT_SECONDS = 20.0
 BUSY_POLL_SECONDS = 2.0
+MEETINGS_COVERAGE_VIEWS = frozenset({"meetings", "meeting_transcripts"})
+MEETINGS_COVERAGE_NOTE = (
+    "meetings and meeting_transcripts cover configured mailboxes only; uncaptured "
+    "mailboxes and unrecorded/untranscribed meetings may exist — absence of rows does "
+    "not prove no meetings or promises occurred. Note: meetings can contain multiple "
+    "rows per meeting (one per captured attendee mailbox); deduplicate by "
+    "(ical_uid, start_at) when counting distinct meetings."
+)
+# Hard interactive statement timeout for ``SqlTool._read`` (Wave 23B): prevents unindexed
+# ``attachments`` / ``emails`` ILIKE scans from hanging 12+ minutes while giving normal
+# interactive SQL reads plenty of headroom (default 25 s, overridable via
+# ``PLX_SQL_READ_TIMEOUT_MS``; explicit ``0`` disables).
+SQL_READ_TIMEOUT_ENV = "PLX_SQL_READ_TIMEOUT_MS"
+SQL_READ_TIMEOUT_MS_DEFAULT = 25000
+COMMS_MAIL_TIMEOUT_MS_DEFAULT = 16000
+COMMS_SOURCE_TIMEOUT_MS_DEFAULT = 8000
+
+
+def _parse_timeout_ms(raw: Any, default: int, *, min_ms: int = 100, max_ms: int = 300_000) -> int:
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    if val == 0:
+        return 0
+    if val < 0:
+        return default
+    return max(min_ms, min(max_ms, val))
+
+
+def _sql_read_timeout_ms(environ: Mapping[str, str] = os.environ) -> int:
+    """Interactive ``SqlTool._read()`` statement timeout in milliseconds (default 25000 ms)."""
+    return _parse_timeout_ms(environ.get(SQL_READ_TIMEOUT_ENV), SQL_READ_TIMEOUT_MS_DEFAULT)
+
+
+def _comms_pg_timeout_ms(has_mail: bool, environ: Mapping[str, str] = os.environ) -> int:
+    """Per-source PG ``statement_timeout`` for ``_comms_search``: 16000 ms for ``graph_mail``
+    legs (inside ``plx.search``'s 20 s mail deadline) and 8000 ms for SharePoint/Teams-only
+    legs (inside the 10 s non-mail deadline)."""
+    if has_mail:
+        return _parse_timeout_ms(
+            environ.get("PLX_SEARCH_MAIL_PG_TIMEOUT_MS"), COMMS_MAIL_TIMEOUT_MS_DEFAULT
+        )
+    return _parse_timeout_ms(
+        environ.get("PLX_SEARCH_PG_TIMEOUT_MS"), COMMS_SOURCE_TIMEOUT_MS_DEFAULT
+    )
 
 _CONTRACT = json.loads((Path(__file__).with_name("ontology_tool_contracts.json"))
                        .read_text(encoding="utf-8"))["tools"][TOOL_NAME]
@@ -151,7 +283,17 @@ class Busy(ToolError):
 # the session's parallel calls never share one, and a call stopped at its time limit
 # holds only its own until the statement timeout ends it (on the host's shared
 # connection the next statement failed "another command is already in progress").
-POOL_SIZE = 4
+# Configurable via PLX_SQL_POOL_SIZE (default 12, clamped to [4, 32]; standby PG
+# max_connections=200) so parallel search/attachment/meaning legs never starve.
+def _parse_pool_size(raw: Any, default: int = 12) -> int:
+    try:
+        val = int(raw) if raw not in (None, "") else default
+    except (TypeError, ValueError):
+        val = default
+    return max(4, min(32, val))
+
+
+POOL_SIZE = _parse_pool_size(os.environ.get("PLX_SQL_POOL_SIZE"))
 _POOLS: dict[str, Any] = {}
 _POOLS_LOCK = threading.Lock()
 
@@ -286,22 +428,35 @@ class SqlTool:
                 # then read through the door among them: the same rows without a scan of
                 # every row behind the door (12-02: 17-18 s, 0.2 s by the tables)
                 name_finder.words(args["names"])   # refused before anything is read
-                among: Optional[dict[str, list[str]]] = {}
                 conn = self._reader(actor)[0]
-                with phase("names.candidates"):
-                    for entity in name_finder.ENTITIES:
-                        got = self._store_handles(conn, name_finder.candidates_sql(
-                            args["names"], entity[1], bv.SCHEMA), {})
-                        if got is None:
-                            among = None
-                            break
-                        among[entity[1]] = got
-                found = self._call({"sql": name_finder.statement(args["names"], among=among)},
-                                   actor)
+
+                def _run_names(entities: Sequence[tuple]) -> dict[str, Any]:
+                    among: Optional[dict[str, list[str]]] = {}
+                    with phase("names.candidates"):
+                        for entity in entities:
+                            got = self._store_handles(conn, name_finder.candidates_sql(
+                                args["names"], entity[1], bv.SCHEMA, entities=entities), {})
+                            if got is None:
+                                among = None
+                                break
+                            among[entity[1]] = got
+                    return self._call(
+                        {"sql": name_finder.statement(args["names"], entities=entities, among=among)},
+                        actor,
+                    )
+
+                entities_used = name_finder.ENTITIES
+                try:
+                    found = _run_names(entities_used)
+                except Exception as exc:
+                    if not _is_missing_portal_po_error(exc):
+                        raise
+                    entities_used = name_finder.ENTITIES_LEGACY
+                    found = _run_names(entities_used)
             except name_finder.NamesInputError as exc:
                 raise ToolError("invalid_request", str(exc)) from None
             if "scope" in found:   # one statement per kind joined: the generic line would read as one filter
-                found["scope"] = name_finder.scope(args["names"], found.get("scope"))
+                found["scope"] = name_finder.scope(args["names"], found.get("scope"), entities=entities_used)
             # Also surface matching SharePoint lists (100% ACL-filtered through the reader's
             # own guarded `records` view) so SharePoint trackers/logs/schedules are first-class
             # discoverable by keyword alongside customers, suppliers, products, and orders.
@@ -401,6 +556,12 @@ class SqlTool:
                       + (f" (from row {offset})" if offset else "")) if scope_head else \
             result_profile.scope_line(kept.get("sql") or "", kept.get("views") or [],
                                       profile, len(shown))
+        is_truncated = nxt < len(rows) or not kept.get("complete", True)
+        total_rows = (
+            profile.get("rows")
+            if not kept.get("complete", True) and profile.get("rows") is not None
+            else len(rows)
+        )
         out: dict[str, Any] = {"result": result,
                                "scope": scope_text,
                                **({"continue": {"shown": len(shown), "from": offset,
@@ -409,11 +570,14 @@ class SqlTool:
                                   if nxt < len(rows) else {}),
                                "columns": kept["columns"], "rows": shown,
                                "row_count": len(shown), "profile": profile,
-                               "truncated": nxt < len(rows) or not kept.get("complete", True),
+                               "truncated": is_truncated,
+                               **({"total_rows": total_rows, "shown_rows": len(shown)}
+                                  if is_truncated else {}),
                                "views": kept.get("views", [])}
         if cut_cells:
             out["cells_cut"] = cut_cells
-        return out
+        fitted = fit_sql_rows(out, _fits_response)
+        return fitted if fitted is not None else out
 
     def _cell_page(self, result: str, kept: Mapping[str, Any], row: int, column: Any,
                    start: Any) -> dict[str, Any]:
@@ -495,8 +659,13 @@ class SqlTool:
             if "forecast" in entry:
                 return self._forecasted(out, entry)
             out["measure"] = entry
+            if entry.get("default_filters"):
+                out["default_filters"] = entry["default_filters"]
             from operating.measure_exclusions import excluded
             out["excluded"] = excluded(self, args, actor, conn, scope, guarded, moment)
+            fitted = fit_sql_rows(out, _fits_response)
+            if fitted is not None:
+                out = fitted
         return out
 
     def _forecasted(self, out: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
@@ -579,7 +748,7 @@ class SqlTool:
 
     def _scoped(self, conn: Any, door: "Door | None", work: Any, *, role: bool = True,
                 extra: Mapping[str, str] | None = None, after: Any = None,
-                full: "bool | int" = False) -> Any:
+                full: "bool | int" = False, seconds: Optional[float] = None) -> Any:
         """``scoped_read`` on ONE connection of plx.sql's own pool for the whole call (the
         door decided, the query, its lineage). ``role`` False: this module's own fixed
         statements (``comms_search``), which read the text index beside the guarded views
@@ -588,10 +757,10 @@ class SqlTool:
         ``_comms_reader``)."""
         waited_until = time.monotonic() + BUSY_WAIT_SECONDS
         while True:
-            seconds = self._seconds(full)
+            limit_s = self._seconds(full) if seconds is None else float(seconds)
             try:
                 with _lent(conn) as pg:
-                    return scoped_read(pg, door, work, seconds, as_role=role, extra=extra,
+                    return scoped_read(pg, door, work, limit_s, as_role=role, extra=extra,
                                        after=after)
             except Busy:
                 # a view swap or a door re-decide ends within seconds: ask again, as a lock
@@ -736,10 +905,12 @@ class SqlTool:
         read_at: dict[str, Any] = {}
 
         def work(pg: Any, *_: Any) -> Any:
-            # Hard PG statement timeout for comms search (Wave 20F): prevents a broad
-            # SharePoint/comms fallback scan from stalling for 6-11 minutes; sits safely
-            # below plx.search's 10 s per-source deadline.
-            pg.execute("SET LOCAL statement_timeout = '8000ms'")
+            # Per-source PG statement timeout for comms search (Wave 20F + Wave 23B):
+            # 16000ms for graph_mail (below 20s mail deadline so 11-15s mail queries succeed),
+            # 8000ms for SharePoint/Teams-only (below 10s deadline so SharePoint hangs stay dead).
+            pg_timeout_ms = _comms_pg_timeout_ms("graph_mail" in wanted)
+            if pg_timeout_ms > 0:
+                pg.execute(f"SET LOCAL statement_timeout = '{pg_timeout_ms}ms'")
             got = search_rows(pg, q, cur)
             # where this very read ran and as of when: asked on the same connection, in the
             # same snapshot and route as the rows (never by a statement of its own after)
@@ -758,53 +929,36 @@ class SqlTool:
             if ranking is not None and not args.get("participant") else None)
         attach_depth: dict[str, Any] = {}
         # and a first page's attachment pass (``_comms_attached``): its own statements on
-        # its own pooled connection with the same settings; its rows are kept only after
-        # the word rows are known (none of theirs again)
+        # its own pooled connection with the same settings (strictly gated through
+        # ``guarded.emails``, ``fd.markings = '[]'``, and ``attachment_blocked_sql`` so every
+        # staff reader searches ONLY attachments of emails inside their own Door scope);
+        # its rows are kept only after the word rows are known (none of theirs again)
         attaching = (_ATTACH_POOL.submit(
             contextvars.copy_context().run, self._comms_attached, conn, settings, guarded,
             actor, q, None, since, until, ATTACH_EXTRA,
             set(), limit + MEANING_EXTRA + 1, attach_depth)
             if words and cur is None and "graph_mail" in wanted and not args.get("participant")
-            and self._files_reader(actor) else None)
+            else None)
         from operating.call_phases import phase
         meaning_rest: dict[str, Any] = {}
         meaning_next = None   # the cursor of the rows close in meaning past this page's
 
-        from operating.pg.speculative import Speculative
-        stem_pass = Speculative()   # dropped once the word pass shows it is not needed
-
         def stemmed(pg: Any, *_: Any) -> Any:
             # the rows holding every word by its stem ("renovating" for "Renovation"),
-            # through the same views (``search_rows``); none when the stems are the words
-            with stem_pass.running(pg):
-                pg.execute("SET LOCAL statement_timeout = '5000ms'")
-                (stems,) = pg.execute("SELECT plainto_tsquery('english'::regconfig, %s)"
-                                      "::text", (args["query"],)).fetchone()
-                sq = cs.stem_tsquery(stems)
-                return (None, None, []) if not sq or sq == q else search_rows(pg, sq, None)
-        # a first page's stem pass runs beside the word pass on its own pooled connection
-        # with the same settings (``_comms_scoped``, as the meaning and attachment passes):
-        # its rows are used only when the word pass finds few, and pass the item gate
-        # then; they ran one after the other (words, then stems: 1.8 s p50 of a search's
-        # time on 6 of 11 HARD20 calls, 11-21). A participant's search binds the party in
-        # the word pass: its stems are read after, as before.
-        stemming = (_ATTACH_POOL.submit(
-            contextvars.copy_context().run, self._comms_scoped, conn, settings, stemmed,
-            actor) if words and cur is None and not args.get("participant") else None)
+            # through the same views (``search_rows``); none when the stems are the words.
+            # Launched lazily ONLY when comms.words returns < WIDEN_BELOW rows so >90% of
+            # queries never burn a pooled connection or standby CPU on prefix-stem GIN scans.
+            pg.execute("SET LOCAL statement_timeout = '2000ms'")
+            (stems,) = pg.execute("SELECT plainto_tsquery('english'::regconfig, %s)"
+                                  "::text", (args["query"],)).fetchone()
+            sq = cs.stem_tsquery(stems)
+            return (None, None, []) if not sq or sq == q else search_rows(pg, sq, None)
         try:
             with phase("comms.words"):
                 views, who, rows = self._comms_scoped(conn, settings, work, actor)
         except cs.SearchInputError as exc:
-            if stemming is not None:
-                stemming.cancel()
             raise ToolError("invalid_input", str(exc)) from None
-        except BaseException:
-            if stemming is not None:
-                stemming.cancel()
-            raise
         if not views:
-            if stemming is not None:
-                stemming.cancel()
             raise ToolError("not_served", "mail and Teams are not served as tables here")
         rows, nxt = self._gated_files(rows, actor, limit, k, cur)
         more = nxt is not None
@@ -812,26 +966,14 @@ class SqlTool:
         searched = cs.searched(views, args, words)
         searched["data_as_of"] = read_at["data_as_of"]   # the word pass's own read
         few = not more and len(rows) < min(limit, WIDEN_BELOW)
-        if stemming is not None and not (few and words and cur is None):
-            # not needed: not started, or its running statement cancelled (``speculative``)
-            stemming.cancel()
-            with phase("comms.stems_" + stem_pass.drop()):
-                pass
         if few and words and cur is None:
-            # few rows hold every word as typed: the rows holding every word by its stem,
-            # through the same views and item gate (bounded so prefix-stem GIN scans never
-            # stall a search for 4-10 s)
+            # few rows hold every word as typed: run the stem pass lazily through the same
+            # views and item gate (bounded so prefix-stem GIN scans never stall a search)
             try:
                 with phase("comms.stems"):
-                    if stemming is not None:
-                        _, _, srows = stemming.result(timeout=STEM_WAIT_SECONDS)
-                    else:
-                        _, _, srows = self._comms_scoped(conn, settings, stemmed, actor)
+                    _, _, srows = self._comms_scoped(conn, settings, stemmed, actor)
                 srows, _ = self._gated_files(srows, actor, limit - len(rows), k, None)
-            except (ToolError, cs.SearchInputError, cf.TimeoutError):
-                if stemming is not None:
-                    stemming.cancel()
-                    stem_pass.drop()
+            except (ToolError, cs.SearchInputError):
                 srows = []
             held = {r[1] for r in rows}
             srows = [r for r in srows if r[1] not in held][:limit - len(rows)]
@@ -884,7 +1026,7 @@ class SqlTool:
         # runs after the word search (as before the parallel pass), bound to that party
         attach_next = None   # the cursor of the attachment-only mail past this page's
         after = (attaching is None and who is not None and words and cur is None
-                 and "graph_mail" in wanted and self._files_reader(actor))
+                 and "graph_mail" in wanted)
         if (attaching is not None or after) and "emails" in views:
             if attaching is None:
                 with phase("comms.attachments"):
@@ -919,8 +1061,7 @@ class SqlTool:
                        "completeness.continue (sources graph_mail)" if attach_next else ""))))
         depth = cs.depth_said(args.get("query") if words else None, attach_depth,
                               later=cur is not None,
-                              attachments="graph_mail" in wanted and "emails" in views
-                              and bool(self._files_reader(actor)),
+                              attachments="graph_mail" in wanted and "emails" in views,
                               more=more,
                               exact_complete=bool(not more and (attach_next or meaning_next)),
                               exact_returned=len(rows))
@@ -964,7 +1105,7 @@ class SqlTool:
         stream the first page opened with its newest few (every one is reached); the
         reader, the dates and the party are the first page's, sent again."""
         from operating.pg import comms_search as cs
-        if not (words and "graph_mail" in wanted and self._files_reader(actor)):
+        if not (words and "graph_mail" in wanted):
             raise ToolError("invalid_input", "not a cursor of this search")
         who = None
         if args.get("participant"):
@@ -1041,6 +1182,24 @@ class SqlTool:
                                  if more else None,
                                  **({"reason": "meaning_continue"} if more else {})}}
 
+    def _attachments_blocked_by_marks(self, actor: Any, scope: Any = None) -> bool:
+        """True when ``document_marks.params`` marks ``Attachment`` in ``dm_types``
+        (e.g., search store unreadable so attachment markings cannot be decided: fail
+        closed on every attachment search/resolution)."""
+        from operating.search import document_marks
+        try:
+            if scope is None:
+                scope_fn = getattr(self.base, "_scope", None)
+                clock_fn = getattr(self.base, "clock", None)
+                if not callable(scope_fn):
+                    return True
+                scope = scope_fn(actor, clock_fn() if callable(clock_fn) else None)
+            dm = document_marks.params(getattr(scope, "held", ()) or ())
+            dm_types = json.loads(dm.get("dm_types") or "[]")
+            return "Attachment" in dm_types
+        except Exception:  # noqa: BLE001 - undecidable document marks: fail closed
+            return True
+
     def _comms_attached(self, conn: Any, settings: Any, guarded: str, actor: Any, q: str,
                         who: Any, since: Any, until: Any, room: int, seen: set,
                         spare: int = 0, depth: Optional[dict] = None,
@@ -1049,7 +1208,8 @@ class SqlTool:
         same guarded view as the word search) whose attachment's text holds every word of
         ``q``, newest first (older than ``after``, a (date, handle), when given): none in
         ``seen`` or that a word page lists (``listed_sql``), none whose attachment the
-        reader is kept from (``attachment_blocked_sql``). ``depth["more"]`` is set when
+        reader is kept from (``attachment_blocked_sql``, ``guarded.attachments``, or
+        ``document_marks`` ``dm_types`` fail-closed). ``depth["more"]`` is set when
         more such mail follows the rows returned (the caller hands out a cursor,
         ``comms_search.attach_cursor``). The read failing or late: none (the word search
         answers alone). ``depth`` (when given) is told how deep the pass looked
@@ -1057,6 +1217,9 @@ class SqlTool:
         from operating.pg import comms_search as cs
         depth = {} if depth is None else depth
         if room <= 0:
+            return []
+        if self._attachments_blocked_by_marks(actor):
+            depth["unread"] = True
             return []
 
         def work(pg: Any) -> list[Any]:
@@ -1076,6 +1239,15 @@ class SqlTool:
                 depth["mails"] = len(mails)
                 if not mails:
                     return []
+            has_att_table = pg.execute(
+                "SELECT to_regclass(%s)", (f"{bv.SCHEMA}.attachments",)
+            ).fetchone()[0] is not None
+            has_att_view = (
+                has_att_table
+                and pg.execute(
+                    "SELECT to_regclass(%s)", (f"{guarded}.attachments",)
+                ).fetchone()[0] is not None
+            )
             cursor = after
             shown: list[Any] = []
 
@@ -1117,10 +1289,35 @@ class SqlTool:
                 raw = fetch(cursor)
                 rows = [r for r in raw if r[1] not in seen]
                 if rows:
+                    att_ids = [r[-1] for r in rows]
                     listed = {r[0] for r in pg.execute(cs.listed_sql(bv.SCHEMA), {
                         "handles": [r[1] for r in rows], "q": q})}
                     blocked = {r[0] for r in pg.execute(cs.attachment_blocked_sql(), {
-                        "ids": [r[-1] for r in rows]})}
+                        "ids": att_ids})}
+                    # Enforce guarded.attachments parity (ver <= covered_ver, rec_marks,
+                    # ai_ok, excluded, unit) for every attachment present in biz.attachments
+                    # (fail closed if biz.attachments exists without guarded.attachments).
+                    if has_att_table:
+                        if not has_att_view:
+                            blocked |= {
+                                r[0] for r in pg.execute(
+                                    f"SELECT ba.object_ids[1] FROM {bv.SCHEMA}.attachments ba "
+                                    f"WHERE ba.object_ids[1] = ANY(%(ids)s::text[])",
+                                    {"ids": att_ids},
+                                )
+                            }
+                        else:
+                            blocked |= {
+                                r[0] for r in pg.execute(
+                                    f"SELECT ba.object_ids[1] FROM {bv.SCHEMA}.attachments ba "
+                                    f"WHERE ba.object_ids[1] = ANY(%(ids)s::text[]) "
+                                    f"AND NOT EXISTS ("
+                                    f"  SELECT 1 FROM {guarded}.attachments ga "
+                                    f"  WHERE ga.handle = ba.handle"
+                                    f")",
+                                    {"ids": att_ids},
+                                )
+                            }
                     shown += [r for r in rows if r[1] not in listed and r[-1] not in blocked]
                 if len(raw) < want:
                     break
@@ -1136,14 +1333,61 @@ class SqlTool:
         depth["read"] = True
         return rows
 
+    @staticmethod
+    def _resolve_attachment_meaning_ids(pg: Any, guarded: str, biz: str,
+                                        ids: Sequence[str]) -> dict[str, str]:
+        """Map semantic-search Attachment object_ids to their parent Email object_ids
+        strictly through the reader's guarded ``attachments`` view (so every attachment
+        audience, marking, people-exclusion, hidden-doc, and parent-email Door rule is
+        enforced inside Postgres). Never leaks an unreadable attachment's parent email."""
+        att_ids = [i for i in ids if isinstance(i, str) and i.startswith("Attachment:")]
+        if not att_ids:
+            return {}
+        if pg.execute("SELECT to_regclass(%s)", (f"{guarded}.attachments",)).fetchone()[0] is None:
+            return {}
+        rows = pg.execute(
+            f"SELECT ba.object_ids[1], be.object_ids[1] "
+            f"FROM {biz}.attachments ba "
+            f"JOIN {guarded}.attachments ga ON ga.handle = ba.handle "
+            f"JOIN {biz}.emails be ON be.handle = split_part(ga.handle, '#attachment=', 1) "
+            f"WHERE ba.object_ids[1] = ANY(%(ids)s::text[])",
+            {"ids": att_ids},
+        ).fetchall()
+        return {str(a): str(e) for a, e in rows if a and e}
+
+    @staticmethod
+    def _normalize_meaning_for_gate(raw: Any) -> Any:
+        """Normalize attachment chunk handles (``graph-mail://...#attachment=...&page=N``)
+        to their parent email handle for ``plug._gated``'s item check; the guarded
+        ``attachments`` and ``emails`` views enforce the full attachment + email Door."""
+        hits = getattr(raw, "hits", None)
+        if not hits:
+            return raw
+        changed = False
+        norm_hits = []
+        for h in hits:
+            if isinstance(h, Mapping):
+                handle = h.get("handle")
+                if isinstance(handle, str) and handle.startswith("graph-mail://") and "#" in handle:
+                    h = {**h, "handle": handle.split("#", 1)[0]}
+                    changed = True
+            norm_hits.append(h)
+        if not changed:
+            return raw
+        from operating.search import plug
+        return plug.Ranked(norm_hits, getattr(raw, "mode", "hybrid"),
+                           problem=getattr(raw, "problem", None),
+                           failed=tuple(getattr(raw, "failed", ()) or ()))
+
     def _meaning_started(self, query: str, actor: Any, wanted: set) -> Any:
-        """The hybrid ranking (``operating/search``) of ``query`` over the mail, Teams
-        and files chunks ``wanted`` names, started on a search thread (the database and
-        the models, never this reader's store or gate); None when search is off."""
+        """The hybrid ranking (``operating/search``) of ``query`` over the mail (including
+        email attachments), Teams and files chunks ``wanted`` names, started on a search
+        thread (the database and the models, never this reader's store or gate); None when
+        search is off."""
         from operating.search import plug
         if not plug.enabled():
             return None
-        kinds = [k for src, ks in (("graph_mail", ("mail",)), ("teams", ("teams",)),
+        kinds = [k for src, ks in (("graph_mail", ("mail", "attachment")), ("teams", ("teams",)),
                                    ("sharepoint", ("sharepoint", "sheet_row")))
                  if src in wanted for k in ks]
         # not ``plug.ranked``: that records the call's ranking mode, which binds a
@@ -1152,35 +1396,41 @@ class SqlTool:
 
     def _meaning_rows(self, conn: Any, settings: Any, guarded: str, actor: Any,
                       wanted: set, files: bool, query: str, since: Any, until: Any,
-                      ranking: Any) -> tuple[Any, list[Any]]:
-        """(the meaning ranking, its objects' rows): the ranking waited for at most
-        the model service's own answer (no wait is cut), then every object it names read through the same guarded views
-        as the word search (``meaning_sql``, in the reader's own scope) on a connection of
-        its own, so this runs beside the word passes; the caller gates the ranking
-        (``plug._gated``) and keeps only the rows of the objects that passed. No objects:
-        no statement."""
+                      ranking: Any) -> tuple[Any, list[Any], dict[str, str]]:
+        """(the meaning ranking, its objects' rows, attachment->email map): the ranking waited
+        for at most the model service's own answer (no wait is cut), then every object it names
+        (resolving Attachment object_ids to their parent Email strictly through the guarded
+        ``attachments`` view) read through the same guarded views as the word search
+        (``meaning_sql``, in the reader's own scope) on a connection of its own, so this runs
+        beside the word passes; the caller gates the ranking (``plug._gated``) and keeps only
+        the rows of the objects that passed. No objects: no statement."""
         from operating.pg import comms_search as cs
         raw = ranking.result()
         everyone = [h["object_id"] for h in getattr(raw, "hits", None) or ()
                     if isinstance(h, Mapping) and isinstance(h.get("object_id"), str)]
         everyone = list(dict.fromkeys(everyone))   # every object the ranking names
         if not everyone:
-            return raw, []
+            return raw, [], {}
 
-        def work(pg: Any) -> list[Any]:
+        def work(pg: Any) -> tuple[list[Any], dict[str, str]]:
             pg.execute("SET LOCAL statement_timeout = '5000ms'")
             served, _, tm = cs.served(pg, guarded, words=False)
             views = [v for v in served if cs.VIEWS[v][2] in wanted
                      and (files or v not in cs.SEARCH_ONLY)]
+            att_map = (self._resolve_attachment_meaning_ids(pg, guarded, bv.SCHEMA, everyone)
+                       if "emails" in views and not self._attachments_blocked_by_marks(actor) else {})
+            resolved = list(dict.fromkeys(att_map.get(oid, oid) for oid in everyone))
             tm = "teams_messages" in views and tm
             sql = cs.meaning_sql(views, guarded=guarded, biz=bv.SCHEMA, party_kind=None,
                                  since=since is not None, until=until is not None,
                                  teams_members=tm)
-            return pg.execute(sql, {
-                "ids": everyone, "q": cs.tsquery_any(query) or cs.tsquery(query),
+            rows = pg.execute(sql, {
+                "ids": resolved, "q": cs.tsquery_any(query) or cs.tsquery(query),
                 "q_all": cs.tsquery(query), "party": None, "since": since,
                 "until": until}).fetchall() if sql else []
-        return raw, self._comms_scoped(conn, settings, work, actor)
+            return rows, att_map
+        rows, att_map = self._comms_scoped(conn, settings, work, actor)
+        return raw, rows, att_map
 
     def _comms_widened(self, conn: Any, settings: Any, guarded: str, actor: Any,
                        views: Sequence[str],
@@ -1210,27 +1460,36 @@ class SqlTool:
         from operating.call_phases import phase
         ids: list[str] = []
         read_ahead = None   # the ranking's rows read beside the word passes
+        att_map: dict[str, str] = {}
         meaning_timeout = (None if skip > 0 else
                            (MEANING_WAIT_FEW_SECONDS if few else MEANING_WAIT_FULL_SECONDS))
         if meaning is not None:
             try:
                 with phase("comms.meaning_wait"):
-                    raw, read_ahead = meaning.result(timeout=meaning_timeout)
-                ranked = plug._gated(raw, self.base.policy, actor, self.base._item_allowed)
+                    got_meaning = meaning.result(timeout=meaning_timeout)
+                if len(got_meaning) == 3:
+                    raw, read_ahead, att_map = got_meaning
+                else:
+                    raw, read_ahead = got_meaning
+                ranked = plug._gated(self._normalize_meaning_for_gate(raw),
+                                     self.base.policy, actor, self.base._item_allowed)
                 ids = [h["object_id"] for h in ranked.hits]
             except Exception:  # noqa: BLE001 - late or failed: the words answer alone
                 meaning.cancel()
                 ranking.cancel()
-                ids, read_ahead = [], None
+                ids, read_ahead, att_map = [], None, {}
         elif ranking is not None:
             try:
                 with phase("comms.meaning_wait"):
                     raw = ranking.result(timeout=meaning_timeout)
-                ranked = plug._gated(raw, self.base.policy, actor, self.base._item_allowed)
+                ranked = plug._gated(self._normalize_meaning_for_gate(raw),
+                                     self.base.policy, actor, self.base._item_allowed)
                 ids = [h["object_id"] for h in ranked.hits]
             except Exception:  # noqa: BLE001 - late or failed: the words answer alone
                 ranking.cancel()
                 ids = []
+        if att_map and ids:
+            ids = list(dict.fromkeys(att_map.get(oid, oid) for oid in ids))
         any_q = cs.tsquery_any(query) if few and not ids else None
         if any_q is None and not ids:
             return [], None
@@ -1273,16 +1532,27 @@ class SqlTool:
                 held = set(ids)
                 near = [r for r in read_ahead if r[-1] in held]
             elif ids:
+                resolved_ids = ids
+                if "emails" in views and any(
+                        isinstance(i, str) and i.startswith("Attachment:") for i in ids) \
+                        and not self._attachments_blocked_by_marks(actor):
+                    resolved_map = self._resolve_attachment_meaning_ids(
+                        pg, guarded, bv.SCHEMA, ids)
+                    att_map.update(resolved_map)
+                    resolved_ids = list(dict.fromkeys(att_map.get(oid, oid) for oid in ids))
                 tm = "teams_messages" in views and cs.teams_members_ready(pg, guarded)
                 sql = cs.meaning_sql(views, guarded=guarded, biz=bv.SCHEMA, party_kind=who.kind if who else None,
                                      since=since is not None, until=until is not None,
                                      teams_members=tm)
                 near = pg.execute(sql, {
-                    "ids": ids, "q": cs.tsquery_any(query) or cs.tsquery(query),
+                    "ids": resolved_ids, "q": cs.tsquery_any(query) or cs.tsquery(query),
                     "q_all": cs.tsquery(query),
                     "party": who.value if who else None, "since": since,
                     "until": until}).fetchall() if sql else []
-            return some, near, listed
+            bulk: set[str] = set()
+            if pg is not None and "emails" in views and some:
+                bulk = _bulk_email_handles(pg, guarded, some)
+            return some, near, listed, bulk
         rank = {i: n for n, i in enumerate(ids, start=1)}
 
         def takable(row: Any) -> bool:
@@ -1301,11 +1571,14 @@ class SqlTool:
         k = skip + 3 * room + len(seen) + 1
         while True:
             if any_q is None and read_ahead is not None:
-                some, near, listed = work(None, k)   # nothing left to read
+                some, near, listed, bulk = work(None, k)   # nothing left to read
             else:
                 with phase("comms.widen_sql"):
-                    some, near, listed = self._comms_scoped(
+                    some, near, listed, bulk = self._comms_scoped(
                         conn, settings, lambda pg, k=k: work(pg, k), actor)
+                if att_map:
+                    mapped_ids = list(dict.fromkeys(att_map.get(oid, oid) for oid in ids))
+                    rank = {i: pos for pos, i in enumerate(mapped_ids, start=1)}
             # the file rows' item decisions read ahead in one batch (as a page's are,
             # ``_gated_files``), not one resolve per row in ``takable``
             ahead = getattr(getattr(self.base, "item_gate", None), "prefetch", None)
@@ -1318,13 +1591,17 @@ class SqlTool:
                     pass
             found: dict[str, dict[str, Any]] = {}
             for at, row in enumerate(some):
-                if row[1] not in listed:   # one list on every page: a place means one row
+                if row[1] not in listed and not (row[0] == "emails" and row[1] in bulk) \
+                        and not _is_widened_bot_noise(row, words=words, who=who):
                     found.setdefault(row[1], {"row": row, "order": at,
                                               "held": max(1, cs.words_held(row, words))})
             for row in near:
                 # a row the word search matches is on this page or a later one: never here
-                # too (a full page's extra came back on the next page)
-                if row[-1] not in rank or row[-2]:
+                # too (a full page's extra came back on the next page). Automated bot digests
+                # are dropped unless explicitly asked for, while semantic-ranked human/vendor
+                # emails stay intact across m1: continuation pages (A16).
+                if row[-1] not in rank or row[-2] \
+                        or _is_widened_bot_noise(row, words=words, who=who):
                     continue
                 got = found.setdefault(row[1], {"row": row, "order": len(some),
                                                 "held": cs.words_held(row, words)})
@@ -1628,15 +1905,97 @@ class SqlTool:
 
     # ------------------------------------------------------------------ records search
 
+    @staticmethod
+    def _classify_subleg_error(exc: BaseException, leg: str,
+                               timeouts: list[str] | None,
+                               failures: list[str] | None = None) -> None:
+        """Record a records_search sub-leg timeout or DB error instead of silently returning []."""
+        sqlstate = getattr(exc, "sqlstate", None)
+        # Missing optional table/extension/column on minimal test fixtures is not a timeout/failure.
+        if sqlstate in ("42P01", "42883", "42703"):
+            return
+        msg = (str(exc).splitlines() or [""])[0]
+        low = msg.lower()
+        name = type(exc).__name__.lower()
+        is_timeout = (
+            sqlstate == "57014"
+            or "querycanceled" in name
+            or "timeout" in name
+            or "statement timeout" in low
+            or "canceling statement" in low
+            or "timed out" in low
+            or (isinstance(exc, ToolError) and exc.code in ("timeout", "query_timeout"))
+        )
+        logging.getLogger("operating.ontology_tools_sql").warning(
+            "records_search sub-leg %s %s: %s",
+            leg, "timed out" if is_timeout else "failed", msg[:200],
+        )
+        if is_timeout:
+            if timeouts is not None and leg not in timeouts:
+                timeouts.append(leg)
+        else:
+            if failures is not None and leg not in failures:
+                failures.append(leg)
+
+    @staticmethod
+    def _apply_subleg_gaps(out: dict[str, Any], subject: str,
+                           timeouts: Sequence[str], failures: Sequence[str]) -> dict[str, Any]:
+        gaps = list(out.get("gaps") or [])
+        if timeouts:
+            legs = list(dict.fromkeys(timeouts))
+            gaps.append({
+                "state": "unknown",
+                "reason": "query_timeout",
+                "subject": subject,
+                "detail": (
+                    f"{subject} search sub-leg(s) timed out ({', '.join(legs)}); "
+                    "results may be incomplete"
+                ),
+            })
+            out["timed_out_sources"] = list(dict.fromkeys([*(out.get("timed_out_sources") or ()), subject]))
+            comp = dict(out.get("completeness") or {})
+            comp["complete"] = False
+            comp.setdefault("reason", "query_timeout")
+            out["completeness"] = comp
+        if failures:
+            legs = list(dict.fromkeys(failures))
+            gaps.append({
+                "state": "unknown",
+                "reason": "query_failed",
+                "subject": subject,
+                "detail": (
+                    f"{subject} search sub-leg(s) failed ({', '.join(legs)}); "
+                    "results may be incomplete"
+                ),
+            })
+            comp = dict(out.get("completeness") or {})
+            comp["complete"] = False
+            comp.setdefault("reason", "query_failed")
+            out["completeness"] = comp
+        out["gaps"] = gaps
+        return out
+
     def records_search(self, args: dict[str, Any], actor: Any) -> dict[str, Any]:
         """``plx.search``'s records leg (``operating.pg.records_search``): label words over
         the reader's guarded ``records`` view through the same door as ``plx.sql``
-        (decided in the statement's own snapshot, the generic cost guard applied). Not
-        built here: ``not_served``; being rebuilt: ``not_ready`` (the leg is skipped)."""
+        (decided in the statement's own snapshot, the generic cost guard applied), combined
+        with fast lexical retrieval over non-ERP ``search.chunks`` (``mc_task``,
+        ``list_item``, ``meeting``, ``record_text``, ``portal_text``, ``bc_text``,
+        ``map_stage``), every candidate strictly re-gated through the reader's guarded view.
+        Not built here: ``not_served``; being rebuilt: ``not_ready`` (the leg is skipped)."""
         from operating.pg import generic_views
         from operating.pg import records_search as rs
         conn, scope = self._reader(actor)
         limit = int(args.get("limit") or 20)
+        raw_kinds = args.get("chunk_kinds")
+        if raw_kinds is not None:
+            if not isinstance(raw_kinds, (list, tuple)) or not raw_kinds or any(
+                    k not in rs.CHUNK_KINDS for k in raw_kinds):
+                raise ToolError("invalid_input", "unknown chunk_kinds")
+            chunk_kinds = tuple(dict.fromkeys(str(k) for k in raw_kinds))
+        else:
+            chunk_kinds = rs.CHUNK_KINDS
+        sp_lists_only = raw_kinds is not None and chunk_kinds == rs.SHAREPOINT_LIST_KINDS
         try:
             words = rs.terms(args.get("query"))
             moment = _ceiling()
@@ -1667,6 +2026,35 @@ class SqlTool:
                 return pg.execute(sql, bound).fetchall()
             return self._scoped(conn, door, work,
                                 full=True)
+
+        timed_out_legs: list[str] = []
+        failed_legs: list[str] = []
+        if sp_lists_only:
+            # SharePoint-lists leg for ``sources=['sharepoint']``: surface SharePoint List
+            # items (label-matched + ``search.chunks`` kind='list_item'), strictly gated
+            # through the reader's guarded ``records`` view inside Door.
+            rows: list[Any] = []
+            hs = self._typed_label_candidates(
+                conn, words, bound, rs.SHAREPOINT_LIST_TYPES, rs.candidates(0, limit + 1), dated,
+                timeouts=timed_out_legs, failures=failed_legs)
+            if hs:
+                rows = read(rs.search_sql(len(words), among=True, **dated),
+                            {**bound, "hs": hs})[:limit]
+            documents = rs.hits(rows)
+            seen_sp = {h["citation"] for h in documents}
+            if moment is None:
+                room_sp = max(0, min(max(limit - len(documents), rs.CHUNK_EXTRA),
+                                     HITS_MAX - len(documents)))
+                documents += self._records_chunks(
+                    conn, scope, actor, bound, words, dated, seen_sp, room_sp, read,
+                    kinds=chunk_kinds, timeouts=timed_out_legs, failures=failed_legs)
+            searched = rs.searched(args, words, capped=False, source="sharepoint")
+            return self._apply_subleg_gaps(
+                {"documents": documents, "searched": searched, "gaps": [],
+                 "completeness": {"complete": True, "truncated": False,
+                                  "returned": len(documents), "next_cursor": None}},
+                "sharepoint", timed_out_legs, failed_legs)
+
         # the labels holding the words, by the label index, as handles in the hits' order
         # (``rs.candidates_sql``); the hits are read through the reader's door among them.
         # Every match was a candidate, or the page filled from the first ones (any later
@@ -1686,13 +2074,15 @@ class SqlTool:
         capped = more and off + limit > rs.MAX_OFFSET
         rows = rows[:limit]
         documents, searched = rs.hits(rows), rs.searched(args, words, capped=capped)
+        widened_notes: list[str] = []
         if not off and not more and len(rows) < min(limit, WIDEN_BELOW):
             # few labels hold every word: the labels holding every word by its stem
             # ("calibrating" for "calibration"), then those spelled close to the query
             # ("Coop" for "Co-operatives"), read through the same door
             room = min(MEANING_EXTRA, limit - len(rows))
             stemmed = self._records_stemmed(conn, bound, dated, {r[0] for r in rows},
-                                            room, read)
+                                            room, read, timeouts=timed_out_legs,
+                                            failures=failed_legs)
             for hit in rs.hits(stemmed):
                 hit["match"] = "every word, by its stem"
                 documents.append(hit)
@@ -1719,26 +2109,42 @@ class SqlTool:
             # words naming a record type ("assembly orders for tubes"): that type's
             # records whose label holds the other words by their stem, same door
             typed = self._records_typed(conn, bound, dated, words, seen,
-                                        room - len(stemmed) - len(numbered), read)
+                                        room - len(stemmed) - len(numbered), read,
+                                        timeouts=timed_out_legs, failures=failed_legs)
             for hit in rs.hits(typed):
                 hit["match"] = "every other word, in a record of the type the query names"
                 documents.append(hit)
             seen |= {r[0] for r in typed}
             near = self._records_close(conn, bound, dated, seen,
                                        room - len(stemmed) - len(numbered) - len(typed),
-                                       read)
+                                       read, timeouts=timed_out_legs, failures=failed_legs)
             for hit in rs.hits(near):
                 hit["match"] = "close in spelling"
                 documents.append(hit)
-            widened = (["also records whose name holds every word by its stem"]
-                       if stemmed else []) + (
+            widened_notes += (["also records whose name holds every word by its stem"]
+                              if stemmed else []) + (
                 ["also records whose name holds every number in the query"]
                 if numbered else []) + (
                 ["also records of the type the query names whose name holds its other "
                  "words"] if typed else []) + (
                 ["also records whose name is spelled close to the query"] if near else [])
-            if widened:
-                searched["widened"] = "; ".join(widened)
+        if not off and moment is None:
+            # Also surface non-ERP full-text chunks (MC tasks, Planner/record text, SharePoint
+            # list items, meetings, Portal/BC text, map_stage docs) from ``search.chunks``,
+            # strictly re-gated through the reader's guarded Door/comms views.
+            seen_all = {h["citation"] for h in documents}
+            chunk_room = max(0, min(max(limit - len(documents), rs.CHUNK_EXTRA),
+                                    HITS_MAX - len(documents)))
+            chunk_docs = self._records_chunks(
+                conn, scope, actor, bound, words, dated, seen_all, chunk_room, read,
+                kinds=chunk_kinds, timeouts=timed_out_legs, failures=failed_legs)
+            if chunk_docs:
+                documents.extend(chunk_docs)
+                widened_notes.append(
+                    "also records and meetings matching in full text (descriptions, "
+                    "comments, SharePoint lists, tasks, and notes)")
+        if widened_notes:
+            searched["widened"] = "; ".join(widened_notes)
         out = {"documents": documents, "searched": searched, "gaps": [],
                "completeness": {"complete": not more, "truncated": more,
                                 "returned": len(rows),
@@ -1746,11 +2152,280 @@ class SqlTool:
                                 not capped else None}}
         if more:
             out["completeness"]["reason"] = "depth_cap" if capped else "page_cap"
+        return self._apply_subleg_gaps(out, "records", timed_out_legs, failed_legs)
+
+    def _typed_label_candidates(self, conn: Any, words: Sequence[str], bound: Mapping[str, Any],
+                                types: Sequence[str], cap: int, dated: Mapping[str, bool],
+                                *, timeouts: list[str] | None = None,
+                                failures: list[str] | None = None) -> list[str]:
+        """Label-indexed candidate handles restricted to ``types`` (e.g., SharePoint Lists)."""
+        import psycopg
+        from operating.pg import records_search as rs
+        positions = rs.indexed(words)
+        if not positions or not types:
+            return []
+        sql = rs.typed_label_candidates_sql(positions, biz=bv.SCHEMA, **dated)
+        ms = 4000
+        try:
+            with _lent(conn) as pg:
+                kept = (pg.isolation_level, pg.read_only)
+                try:
+                    pg.read_only = True
+                    with pg.transaction():
+                        pg.execute("SELECT set_config('statement_timeout', %s, true), "
+                                   "set_config('search_path', 'pg_catalog', true)", (str(ms),))
+                        return [r[0] for r in pg.execute(
+                            sql, {**bound, "types": list(types), "cap": cap})]
+                finally:
+                    if not pg.closed and pg.info.transaction_status == 0:
+                        pg.isolation_level, pg.read_only = kept
+        except rs.SearchInputError:
+            return []
+        except (psycopg.Error, ToolError) as exc:
+            self._classify_subleg_error(exc, "typed_label", timeouts, failures)
+            return []
+
+    def _records_chunks(self, conn: Any, scope: Any, actor: Any, bound: Mapping[str, Any],
+                        words: Sequence[str], dated: Mapping[str, bool], seen: set[str],
+                        room: int, read: Any, *, kinds: Sequence[str],
+                        timeouts: list[str] | None = None,
+                        failures: list[str] | None = None) -> list[dict[str, Any]]:
+        """Retrieve lexical candidates from ``search.chunks`` for ``kinds`` (bounded with
+        4000 ms statement_timeout and LIMIT ``rs.CHUNK_CAP``), then strictly re-gate EVERY
+        candidate back through the reader's guarded view (``records`` via Door, ``meetings``
+        / ``attachments`` / ``sharepoint_files`` via guarded comms views + item gate).
+        Never returns raw ``search.chunks`` rows without passing the reader's Door."""
+        import psycopg
+        from operating.pg import records_search as rs
+        query = str(bound.get("q") or "").strip()
+        if room <= 0 or not query or not kinds:
+            return []
+        ms = 4000
+        try:
+            with _lent(conn) as pg:
+                kept = (pg.isolation_level, pg.read_only)
+                try:
+                    pg.read_only = True
+                    with pg.transaction():
+                        pg.execute("SELECT set_config('statement_timeout', %s, true), "
+                                   "set_config('search_path', 'pg_catalog', true)", (str(ms),))
+                        if pg.execute("SELECT to_regclass('search.chunks')").fetchone()[0] is None:
+                            return []
+                        raw = pg.execute(
+                            rs.chunk_candidates_sql(**dated),
+                            {"kinds": list(kinds), "q": query, "cap": rs.CHUNK_CAP,
+                             "since": bound.get("since"), "until": bound.get("until")},
+                        ).fetchall()
+                finally:
+                    if not pg.closed and pg.info.transaction_status == 0:
+                        pg.isolation_level, pg.read_only = kept
+        except (psycopg.Error, ToolError) as exc:
+            self._classify_subleg_error(exc, "chunks", timeouts, failures)
+            return []
+        if not raw:
+            return []
+
+        rec_ids: list[str] = []
+        rec_meta: dict[str, dict[str, Any]] = {}
+        meeting_handles: list[str] = []
+        meeting_meta: dict[str, dict[str, Any]] = {}
+        att_oids: list[str] = []
+        att_meta: dict[str, dict[str, Any]] = {}
+        sp_oids: list[str] = []
+        sp_meta: dict[str, dict[str, Any]] = {}
+
+        for oid, kind, src_handle, title, occurred_at, body in raw:
+            if not isinstance(oid, str) or not oid:
+                continue
+            meta = {"kind": kind, "title": title, "body": body, "occurred_at": occurred_at}
+            if kind == "meeting" and isinstance(src_handle, str) and src_handle.startswith(
+                    "calendar-event://"):
+                if src_handle not in meeting_meta:
+                    meeting_meta[src_handle] = meta
+                    meeting_handles.append(src_handle)
+            elif kind == "map_stage" and oid.startswith("Attachment:"):
+                if oid not in att_meta:
+                    att_meta[oid] = meta
+                    att_oids.append(oid)
+            elif kind == "map_stage" and oid.startswith("SharePointFile:"):
+                if oid not in sp_meta:
+                    sp_meta[oid] = meta
+                    sp_oids.append(oid)
+            else:
+                if oid not in rec_meta:
+                    rec_meta[oid] = meta
+                    rec_ids.append(oid)
+
+        out: list[dict[str, Any]] = []
+        taken = set(seen)
+
+        # 1. Generic records (mc_task, list_item, record_text, portal_text, bc_text, etc.)
+        #    gated strictly through biz_sql.records via the reader's Door.
+        if rec_ids and len(out) < room:
+            try:
+                rec_rows = read(rs.among_ids_sql(**dated, with_withheld=True),
+                                {**bound, "ids": rec_ids, "k": room + len(taken)})
+            except ToolError as exc:
+                if exc.code == "sql_error":
+                    try:
+                        rec_rows = read(rs.among_ids_sql(**dated, with_withheld=False),
+                                        {**bound, "ids": rec_ids, "k": room + len(taken)})
+                    except ToolError as fallback_exc:
+                        if fallback_exc.code not in ("not_ready", "not_served"):
+                            self._classify_subleg_error(
+                                fallback_exc, "chunks:records", timeouts, failures)
+                        rec_rows = []
+                else:
+                    if exc.code not in ("not_ready", "not_served"):
+                        self._classify_subleg_error(exc, "chunks:records", timeouts, failures)
+                    rec_rows = []
+            for hit in rs.chunk_hits(rec_rows, rec_meta, words):
+                if hit["citation"] not in taken:
+                    taken.add(hit["citation"])
+                    out.append(hit)
+                    if len(out) >= room:
+                        return out
+
+        guarded = sql_views.guarded_schema()
+        comms_settings: dict[str, str] | None = None
+
+        def get_comms_settings() -> dict[str, str]:
+            nonlocal comms_settings
+            if comms_settings is None:
+                comms_settings = self._comms_settings(scope, actor)
+            return comms_settings
+
+        # 2. Calendar meetings gated strictly through guarded.meetings (comms Door: enforces
+        #    calendar audience, people exclusion, hidden docs, and ai_ok for ALL staff).
+        if meeting_handles and len(out) < room:
+            def read_meetings(pg: Any) -> list[Any]:
+                pg.execute("SET LOCAL statement_timeout = '4000ms'")
+                if pg.execute("SELECT to_regclass(%s)", (f"{guarded}.meetings",)).fetchone()[0] is None:
+                    return []
+                return pg.execute(
+                    rs.meetings_by_handles_sql(guarded, **dated),
+                    {**bound, "hs": meeting_handles, "k": room - len(out) + len(taken)},
+                ).fetchall()
+            try:
+                m_rows = self._comms_scoped(conn, get_comms_settings(), read_meetings, actor)
+            except ToolError as exc:
+                if exc.code not in ("not_ready", "not_served"):
+                    self._classify_subleg_error(exc, "chunks:meetings", timeouts, failures)
+                m_rows = []
+            for hit in rs.meeting_hits(m_rows, meeting_meta, words):
+                if hit["citation"] not in taken:
+                    taken.add(hit["citation"])
+                    out.append(hit)
+                    if len(out) >= room:
+                        return out
+
+        # 3. map_stage Attachments gated strictly through guarded.attachments + parent
+        #    guarded.emails (biz.attachments.seen_at is NULL, so parent email's received_at
+        #    and received_date drive both date filtering and hit dates) and dm_types parity.
+        if att_oids and len(out) < room and not self._attachments_blocked_by_marks(actor, scope):
+            def read_atts(pg: Any) -> list[Any]:
+                pg.execute("SET LOCAL statement_timeout = '4000ms'")
+                if pg.execute("SELECT to_regclass(%s)", (f"{guarded}.attachments",)).fetchone()[0] is None:
+                    return []
+                if pg.execute("SELECT to_regclass(%s)", (f"{guarded}.emails",)).fetchone()[0] is None:
+                    return []
+                where = ["ba.object_ids[1] = ANY(%(ids)s::text[])"]
+                if dated["since"]:
+                    where.append("pe.received_date >= %(since)s::date")
+                if dated["until"]:
+                    where.append("pe.received_date <= %(until)s::date")
+                return pg.execute(
+                    f"SELECT ga.handle, ga.name, COALESCE(ga.seen_at, pe.received_at), "
+                    f"ba.object_ids[1] "
+                    f"FROM {bv.SCHEMA}.attachments ba "
+                    f"JOIN {guarded}.attachments ga ON ga.handle = ba.handle "
+                    f"JOIN {guarded}.emails pe ON pe.handle = split_part(ga.handle, '#attachment=', 1) "
+                    f"WHERE " + " AND ".join(where) + " LIMIT %(k)s",
+                    {**bound, "ids": att_oids, "k": room - len(out) + len(taken)},
+                ).fetchall()
+            try:
+                a_rows = self._comms_scoped(conn, get_comms_settings(), read_atts, actor)
+            except ToolError as exc:
+                if exc.code not in ("not_ready", "not_served"):
+                    self._classify_subleg_error(exc, "chunks:attachments", timeouts, failures)
+                a_rows = []
+            for handle, name, seen_at, oid in a_rows:
+                if handle in taken:
+                    continue
+                taken.add(handle)
+                meta = att_meta.get(oid) or {}
+                date_str = None
+                if hasattr(seen_at, "isoformat"):
+                    at = seen_at if seen_at.tzinfo else seen_at.replace(tzinfo=dt.timezone.utc)
+                    date_str = at.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                out.append({
+                    "citation": handle,
+                    "kind": "attachment",
+                    "title": rs._text(name or meta.get("title") or handle, handle),
+                    "date": date_str,
+                    "snippet": rs.chunk_snippet(meta.get("body"), words, name or "Mail attachment",
+                                                citation=handle),
+                    "match": rs.CHUNK_MATCH_LABEL["map_stage"],
+                })
+                if len(out) >= room:
+                    return out
+
+        # 4. map_stage SharePointFiles gated strictly through guarded.sharepoint_files + item_gate.
+        if sp_oids and len(out) < room and self._files_reader(actor):
+            from operating.pg import business_comms as bc
+            sp_settings = {**get_comms_settings(), bc.FILES_SETTING: bc.FILES_SEARCH}
+
+            def read_sp(pg: Any) -> list[Any]:
+                pg.execute("SET LOCAL statement_timeout = '4000ms'")
+                if pg.execute("SELECT to_regclass(%s)", (f"{guarded}.sharepoint_files",)).fetchone()[0] is None:
+                    return []
+                where = ["bf.object_ids[1] = ANY(%(ids)s::text[])", "bf.ai_ok"]
+                if dated["since"]:
+                    where.append("gf.modified_date >= %(since)s::date")
+                if dated["until"]:
+                    where.append("gf.modified_date <= %(until)s::date")
+                return pg.execute(
+                    f"SELECT gf.handle, coalesce(nullif(btrim(gf.path), ''), gf.name), "
+                    f"gf.modified_at, bf.object_ids[1] "
+                    f"FROM {bv.SCHEMA}.sharepoint_files bf "
+                    f"JOIN {guarded}.sharepoint_files gf ON gf.handle = bf.handle "
+                    f"WHERE " + " AND ".join(where) + " LIMIT %(k)s",
+                    {**bound, "ids": sp_oids, "k": 2 * (room - len(out)) + len(taken)},
+                ).fetchall()
+            try:
+                sf_rows = self._comms_scoped(conn, sp_settings, read_sp, actor)
+            except ToolError as exc:
+                if exc.code not in ("not_ready", "not_served"):
+                    self._classify_subleg_error(
+                        exc, "chunks:sharepoint_files", timeouts, failures)
+                sf_rows = []
+            for handle, title_name, mod_at, oid in sf_rows:
+                if handle in taken or not self.base._item_allowed(actor, handle):
+                    continue
+                taken.add(handle)
+                meta = sp_meta.get(oid) or {}
+                date_str = None
+                if hasattr(mod_at, "isoformat"):
+                    at = mod_at if mod_at.tzinfo else mod_at.replace(tzinfo=dt.timezone.utc)
+                    date_str = at.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                out.append({
+                    "citation": handle,
+                    "kind": "sharepoint_file",
+                    "title": rs._text(title_name or meta.get("title") or handle, handle),
+                    "date": date_str,
+                    "snippet": rs.chunk_snippet(meta.get("body"), words,
+                                                title_name or "SharePoint file", citation=handle),
+                    "match": rs.CHUNK_MATCH_LABEL["map_stage"],
+                })
+                if len(out) >= room:
+                    return out
+
         return out
 
     def _records_stemmed(self, conn: Any, bound: Mapping[str, Any],
-                         dated: Mapping[str, bool], seen: set, room: int, read: Any
-                         ) -> list[Any]:
+                         dated: Mapping[str, bool], seen: set, room: int, read: Any, *,
+                         timeouts: list[str] | None = None,
+                         failures: list[str] | None = None) -> list[Any]:
         """Up to ``room`` rows of the reader's guarded ``records`` (``read``: the door's
         own statement) whose label holds every word of the query by its English stem,
         none in ``seen``: the store names the candidates (``rs.stem_candidates_sql``, a
@@ -1781,7 +2456,10 @@ class SqlTool:
                 finally:
                     if not pg.closed and pg.info.transaction_status == 0:
                         pg.isolation_level, pg.read_only = kept
-        except (psycopg.Error, ToolError, rs.SearchInputError):
+        except rs.SearchInputError:
+            return []
+        except (psycopg.Error, ToolError) as exc:
+            self._classify_subleg_error(exc, "stem", timeouts, failures)
             return []
         handles = [h for h in handles if h not in seen]
         if not handles:
@@ -1790,7 +2468,9 @@ class SqlTool:
         return [r for r in rows if r[0] not in seen][:room]
 
     def _records_typed(self, conn: Any, bound: Mapping[str, Any], dated: Mapping[str, bool],
-                       words: Sequence[str], seen: set, room: int, read: Any) -> list[Any]:
+                       words: Sequence[str], seen: set, room: int, read: Any, *,
+                       timeouts: list[str] | None = None,
+                       failures: list[str] | None = None) -> list[Any]:
         """Up to ``room`` rows of the reader's guarded ``records`` (``read``: the door's
         own statement) of a type the query names by its plain name's stems
         (``record_types.name``, ``rs.named_types``) whose label holds the query's other
@@ -1830,7 +2510,10 @@ class SqlTool:
                 finally:
                     if not pg.closed and pg.info.transaction_status == 0:
                         pg.isolation_level, pg.read_only = kept
-        except (psycopg.Error, ToolError, rs.SearchInputError):
+        except rs.SearchInputError:
+            return []
+        except (psycopg.Error, ToolError) as exc:
+            self._classify_subleg_error(exc, "typed", timeouts, failures)
             return []
         handles = [h for h in dict.fromkeys(handles) if h not in seen]
         if not handles:
@@ -1839,7 +2522,9 @@ class SqlTool:
         return [r for r in rows if r[0] not in seen][:room]
 
     def _records_close(self, conn: Any, bound: Mapping[str, Any], dated: Mapping[str, bool],
-                       seen: set, room: int, read: Any) -> list[Any]:
+                       seen: set, room: int, read: Any, *,
+                       timeouts: list[str] | None = None,
+                       failures: list[str] | None = None) -> list[Any]:
         """Up to ``room`` rows of the reader's guarded ``records`` (``read``: the door's
         own statement) whose label is spelled close to the query, closest first, none in
         ``seen``: the store names the candidates by the label's trigram index
@@ -1870,7 +2555,8 @@ class SqlTool:
                 finally:
                     if not pg.closed and pg.info.transaction_status == 0:
                         pg.isolation_level, pg.read_only = kept
-        except (psycopg.Error, ToolError):
+        except (psycopg.Error, ToolError) as exc:
+            self._classify_subleg_error(exc, "close", timeouts, failures)
             return []
         handles = [h for h in handles if h not in seen]
         if not handles:
@@ -1961,21 +2647,24 @@ class SqlTool:
         """One checked statement read as ``actor`` through the door (the one read of
         ``plx.sql``: ``_query`` shows it, ``chain`` walks with it): its columns, every row,
         the profile, the sources and what the reader's door withheld."""
-        views = sorted(v for v in bv.VIEWS if re.search(rf"\b{v}\b", sql, re.I))
-        derived = [v for v in COMMS_DERIVED if re.search(rf"\b{v}\b", sql, re.I)]
+        known = set(bv.VIEWS) | set(GENERIC) | set(COMMS_DERIVED) | set(_SNAPSHOT_VIEWS)
+        referenced = _referenced_views(sql, known)
+        base_views = [v for v in referenced if v in bv.VIEWS]
+        derived = [v for v in referenced if v in COMMS_DERIVED]
         # the communications views read their own settings beside the door's: only when
         # the statement names one or a view over them (unset, they show nothing: fail
         # closed)
         extra = self._comms_settings(scope, actor) \
-            if derived or any(bv.VIEWS[v].fill for v in views) else None
-        if extra is not None and ("sharepoint_files" in views
+            if derived or any(bv.VIEWS[v].fill for v in base_views) else None
+        if extra is not None and ("sharepoint_files" in base_views
                                   or "teams_message_files" in derived) \
                 and self._files_reader(actor):
             from operating.pg import business_comms as bc
             extra = {**extra, bc.FILES_SETTING: bc.FILES_FULL}   # a full reader: the door alone
-        # the generic door tables (``generic_views``): refused while rebuilt, withheld
-        # counts and build time as a curated view's
-        views += [v for v in GENERIC if re.search(rf"\b{v}\b", sql, re.I)]
+        # Every referenced view (curated, comms, generic, comms-derived, and snapshots) is
+        # recorded in ``views`` so answer cache watermarks, scope lines, and column meanings
+        # cover all of them accurately.
+        views = sorted(referenced)
         full = self._full(actor)
         door = Door(reader_grant(scope, full=full))
 
@@ -2012,10 +2701,13 @@ class SqlTool:
                 return _sources(pg, got[4])
 
         from operating.call_phases import phase
+        read_timeout_ms = _sql_read_timeout_ms()
+        read_timeout_s = (read_timeout_ms / 1000.0) if read_timeout_ms > 0 else 0.0
         while True:
             try:
                 (cols, rows, stopped, built, _seen, profile, read_at), sources = self._scoped(
-                    conn, door, work, extra=extra, after=lineage, full=True)
+                    conn, door, work, extra=extra, after=lineage, full=True,
+                    seconds=read_timeout_s)
                 break
             except _NoSlot:
                 # the slot wait holds no pooled connection: the try's transaction ended
@@ -2085,19 +2777,29 @@ class SqlTool:
         told = self._meanings(views, cols, actor)
         if told:
             out["meanings"] = told
+        if MEETINGS_COVERAGE_VIEWS.intersection(views):
+            out["coverage_note"] = MEETINGS_COVERAGE_NOTE
         if sources:
             out["sources"] = len(sources)
         if truncated:
             # how much was not seen: the model reads on before resting on the unseen rows
-            # (a newest-first mail read cut at its 28th of 176 rows hid the later reply)
+            # (a newest-first mail read cut at its 28th of 176 rows hid the later reply,
+            # and a 200-row truncated ranking hid the #3 CAD drop)
             out["rows_found"] = found
-            out["note"] = (f"only the first {len(shown)} of {found} rows are shown; the "
-                           "profile's counts and sums cover the whole result. Read the "
-                           "others by paging (profile.page) or with fewer or narrower "
-                           "columns or a filter past the last row shown")
+            out["total_rows"] = found
+            out["shown_rows"] = len(shown)
+            omitted = (found - len(shown)) if isinstance(found, int) else None
+            omitted_str = f" ({omitted} rows omitted)" if isinstance(omitted, int) and omitted > 0 else ""
+            out["note"] = (
+                f"WARNING: TRUNCATED RESULT — only the first {len(shown)} of {found} rows "
+                f"are shown{omitted_str}. Do NOT present this list or ranking as complete "
+                f"without paging (profile.page) or narrowing your WHERE / ORDER BY / LIMIT; "
+                f"the profile's counts and sums cover the whole result."
+            )
         if cut_cells:
             out["cells_cut"] = cut_cells
-        return out
+        fitted = fit_sql_rows(out, _fits_response)
+        return fitted if fitted is not None else out
 
     # a column's meaning is told once to a reader in this window, then left out
     MEANING_WINDOW = 30 * 60
@@ -2172,7 +2874,8 @@ class SqlTool:
             conn, scope = self._reader(actor)
             from operating import ontology_tools_dict
             return ontology_tools_dict.all_types(self, conn, scope, actor)
-        if isinstance(what, str) and (what in GENERIC or what in COMMS_DERIVED):
+        if isinstance(what, str) and (what in GENERIC or what in COMMS_DERIVED
+                                      or what in SNAPSHOT_TABLES):
             out = {**doc, "views": {what: doc["views"][what]}}
             if what == "records":
                 sp_lists = self._sharepoint_lists_for_actor(actor, limit=40)
@@ -2257,7 +2960,28 @@ class SqlTool:
                       if c.get("fill") is not None and c["fill"] < 0.5}
             if sparse:
                 sample_out["sparse_columns"] = sparse
-        return {**doc, "views": {what: doc["views"][what]}, "sample": sample_out}
+        out_view: dict[str, Any] = {**doc, "views": {what: doc["views"][what]}, "sample": sample_out}
+        if what == "sharepoint_list_items":
+            sp_lists = self._sharepoint_lists_for_actor(actor, limit=40)
+            if sp_lists:
+                out_view["sharepoint_lists"] = sp_lists
+                out_view["sharepoint_lists_note"] = (
+                    "Each entry is a SharePoint list you may read; query sharepoint_list_items "
+                    "WHERE list_id = '<list_id>' or list_name ILIKE '%<name>%' and read custom "
+                    "columns directly from fields->>'<Column>'."
+                )
+                out_view = _fit_sharepoint_lists(out_view)
+        elif what == "mission_control_items":
+            mc_summary = self._mission_control_summary_for_actor(actor, limit=25)
+            if mc_summary:
+                out_view["mission_control_summary"] = mc_summary
+                out_view["mission_control_summary_note"] = (
+                    "Reader-scoped summary of mission_control_items visible to you "
+                    "(by item_kind, source_system, and top projects). Query mission_control_items "
+                    "filtered by item_kind, source_system, project, or status."
+                )
+                out_view = _fit_mission_control_summary(out_view)
+        return out_view
 
     @staticmethod
     def _health(pg: Any, view: str) -> dict[str, Any]:
@@ -2398,6 +3122,34 @@ class SqlTool:
             return self._scoped(conn, Door(reader_grant(scope, full=self._full(actor))), work)
         except Exception:  # noqa: BLE001 - never break describe/names on transient timeout
             return []
+
+    def _mission_control_summary_for_actor(
+        self, actor: Any, *, limit: int = 25
+    ) -> Optional[dict[str, Any]]:
+        """Summarize ``mission_control_items`` strictly through this reader's own guarded door
+        (distinct ``item_kind``, ``source_system``, and top ``project`` counts; zero ACL leaks).
+        Returns None cleanly if PG/view is unavailable, empty, or times out."""
+        if self.base is None:
+            return None
+        try:
+            conn, scope = self._reader(actor)
+        except Exception:  # noqa: BLE001 - no PG door configured: skip cleanly
+            return None
+
+        def work(pg: Any) -> Optional[dict[str, Any]]:
+            pg.execute("SELECT set_config('statement_timeout', '2500', true)")
+            try:
+                return _mission_control_summary_in(pg, limit=limit)
+            finally:
+                pg.execute("SELECT set_config('statement_timeout', '0', true)")
+
+        try:
+            extra = self._comms_settings(scope, actor)
+            return self._scoped(
+                conn, Door(reader_grant(scope, full=self._full(actor))), work, extra=extra
+            )
+        except Exception:  # noqa: BLE001 - never break describe on transient timeout
+            return None
 
 
 # A record type's describe fits one response (``_fits_response``): a type
@@ -2608,6 +3360,111 @@ def _fit_sharepoint_lists(out: dict[str, Any]) -> dict[str, Any]:
         if _fits_response(with_flag):
             fitted = with_flag
     return fitted
+
+
+def _mission_control_summary_in(pg: Any, *, limit: int = 25) -> Optional[dict[str, Any]]:
+    """Query the caller's guarded ``mission_control_items`` view (already inside ``_scoped``)
+    for distinct ``item_kind``, ``source_system``, and top ``project`` counts."""
+    try:
+        with pg.transaction():
+            exists = pg.execute("SELECT to_regclass('mission_control_items') IS NOT NULL").fetchone()
+        if not exists or not exists[0]:
+            return None
+        with pg.transaction():
+            kinds = pg.execute(
+                "SELECT item_kind, count(*) FROM mission_control_items "
+                "WHERE item_kind IS NOT NULL GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 20"
+            ).fetchall()
+        with pg.transaction():
+            systems = pg.execute(
+                "SELECT source_system, count(*) FROM mission_control_items "
+                "WHERE source_system IS NOT NULL GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 20"
+            ).fetchall()
+        with pg.transaction():
+            projects = pg.execute(
+                "SELECT project, source_system, count(*) FROM mission_control_items "
+                "WHERE project IS NOT NULL AND btrim(project) <> '' "
+                "GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2 LIMIT %s",
+                (max(1, int(limit)),),
+            ).fetchall()
+    except Exception:  # noqa: BLE001 - timeout or absent view: skip cleanly
+        return None
+    by_kind = [{"item_kind": str(k).strip()[:64], "count": int(n)} for k, n in kinds if k and str(k).strip()]
+    by_system = [
+        {"source_system": str(s).strip()[:64], "count": int(n)}
+        for s, n in systems if s and str(s).strip()
+    ]
+    top_projects = [
+        {
+            "project": str(p).strip()[:160],
+            "source_system": str(s).strip()[:64] if s is not None and str(s).strip() else None,
+            "count": int(n),
+        }
+        for p, s, n in projects if p and str(p).strip()
+    ]
+    if not (by_kind or by_system or top_projects):
+        return None
+    return {
+        "by_item_kind": by_kind,
+        "by_source_system": by_system,
+        "top_projects": top_projects,
+    }
+
+
+def _is_missing_portal_po_error(exc: BaseException) -> bool:
+    """True only when PostgreSQL/ToolError reports missing ``portal_po_number`` (SQLSTATE 42703)
+    on a pre-Wave-27C ``purchase_orders`` table/view."""
+    if getattr(exc, "sqlstate", None) == "42703":
+        return "portal_po_number" in str(exc).lower()
+    if isinstance(exc, ToolError) and exc.code == "sql_error":
+        low = str(exc.message or "").lower()
+        return "portal_po_number" in low and ("does not exist" in low or "undefined" in low)
+    return False
+
+
+def _fit_mission_control_summary(out: dict[str, Any]) -> dict[str, Any]:
+    """Trim ``out['mission_control_summary']['top_projects']`` so ``out`` fits ``_fits_response``;
+    drops ``mission_control_summary`` cleanly if even the compact summary does not fit."""
+    summary = out.get("mission_control_summary")
+    if not isinstance(summary, dict) or _fits_response(out):
+        return out
+    projects = summary.get("top_projects")
+    if isinstance(projects, list) and projects:
+        lo, hi = 0, len(projects)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            cand_summary = {**summary, "top_projects": projects[:mid]}
+            if _fits_response({**out, "mission_control_summary": cand_summary}):
+                lo = mid
+            else:
+                hi = mid - 1
+        fitted = dict(out)
+        base_summary = {**summary, "top_projects": projects[:lo]}
+        if lo < len(projects):
+            with_flag = {
+                **fitted,
+                "mission_control_summary": {**base_summary, "top_projects_truncated": True},
+            }
+            if _fits_response(with_flag):
+                return with_flag
+            if lo > 0:
+                smaller = {
+                    **fitted,
+                    "mission_control_summary": {
+                        **summary,
+                        "top_projects": projects[: lo - 1],
+                        "top_projects_truncated": True,
+                    },
+                }
+                if _fits_response(smaller):
+                    return smaller
+        fitted["mission_control_summary"] = base_summary
+        if _fits_response(fitted):
+            return fitted
+    dropped = dict(out)
+    dropped.pop("mission_control_summary", None)
+    dropped.pop("mission_control_summary_note", None)
+    return dropped
 
 
 def _fitted_type(head: dict[str, Any], total: Optional[int], sample: Sequence[Any],
@@ -3054,10 +3911,13 @@ def scoped_read(pg: Any, door: Door | None, work: Any, seconds: float, *,
                 pg.execute("SET LOCAL ROLE NONE")
             return got, after(pg, got)
     except psycopg.errors.QueryCanceled:
-        raise ToolError("timeout", f"the query ran past {seconds:.0f} s" if seconds else
-                        "the query was cancelled",
-                        "narrow it (where on a date or a key), or aggregate") \
-            from None
+        secs_label = (f"{seconds:.0f} s" if seconds >= 1
+                      else f"{int(round(seconds * 1000))} ms") if seconds else ""
+        raise ToolError(
+            "timeout",
+            f"the query ran past {secs_label}" if secs_label else "the query was cancelled",
+            "narrow by date, sender, or handle, aggregate, or use plx.search",
+        ) from None
     except psycopg.errors.InsufficientPrivilege:
         raise ToolError("not_readable", "the statement reads something outside "
                         "the business views", "plx.sql {\"describe\": true} "
@@ -3258,10 +4118,221 @@ def _built(pg: Any, views: list[str]) -> str | None:
     return got[0] if got else None
 
 
+_CLAUSE_ENDS = frozenset({
+    "where", "group", "order", "having", "limit", "offset", "union", "intersect",
+    "except", "window", "fetch", "for", "set", "returning", "values", "select", "with",
+})
+
+
+def _referenced_views(sql: str, known: AbstractSet[str]) -> list[str]:
+    """Extract sorted view/table names from ``FROM`` / ``JOIN`` clauses of ``sql`` using
+    the SQL tokenizer (``ontology_tools_sql_check._tokens``), never naive regexes that
+    misfire on column aliases (``SELECT count(*) AS emails``), column names (``e.records``),
+    string literals, or CTEs shadowing a view name (``WITH emails AS (...)``; schema-
+    qualified ``biz_sql.emails`` is never shadowed)."""
+    if not isinstance(sql, str) or not sql.strip() or not known:
+        return []
+    try:
+        tokens = _tokens(sql)
+    except ToolError:
+        return []
+
+    def new_frame(*, in_from: bool = False, is_call: bool = False,
+                  expect_rel: bool = False, is_cte_body: bool = False) -> dict[str, Any]:
+        return {
+            "in_from": in_from,
+            "in_on": False,
+            "is_call": is_call,
+            "expect_rel": expect_rel,
+            "in_with": False,
+            "with_recursive": False,
+            "expect_cte": False,
+            "after_cte_name": False,
+            "saw_as": False,
+            "pending_cte": None,
+            "is_cte_body": is_cte_body,
+            "ctes": set(),
+        }
+
+    stack: list[dict[str, Any]] = [new_frame()]
+    found: set[str] = set()
+    n = len(tokens)
+    idx = 0
+    while idx < n:
+        kind, tok = tokens[idx]
+        frame = stack[-1]
+
+        # Handle CTE declarations inside WITH [RECURSIVE] cte [(cols)] AS [NOT] [MATERIALIZED] (...)
+        if frame["in_with"] and not frame["is_call"]:
+            if frame["expect_cte"]:
+                if kind == "word" and tok.lower() == "recursive":
+                    frame["with_recursive"] = True
+                    idx += 1
+                    continue
+                if kind in ("word", "qident"):
+                    cte_name = tok.lower()
+                    if frame["with_recursive"]:
+                        frame["ctes"].add(cte_name)
+                    else:
+                        frame["pending_cte"] = cte_name
+                    frame["expect_cte"] = False
+                    frame["after_cte_name"] = True
+                    frame["saw_as"] = False
+                    idx += 1
+                    continue
+                frame["in_with"] = False
+                frame["expect_cte"] = False
+            elif frame["after_cte_name"]:
+                if kind == "punct" and tok == "(" and not frame["saw_as"]:
+                    # Optional CTE column list: ``WITH cte(a, b) AS (...)`` — skip to matching ')'
+                    depth = 1
+                    idx += 1
+                    while idx < n and depth > 0:
+                        if tokens[idx] == ("punct", "("):
+                            depth += 1
+                        elif tokens[idx] == ("punct", ")"):
+                            depth -= 1
+                        idx += 1
+                    continue
+                if kind == "word" and tok.lower() == "as":
+                    frame["saw_as"] = True
+                    idx += 1
+                    continue
+                if kind == "word" and tok.lower() in ("not", "materialized") and frame["saw_as"]:
+                    idx += 1
+                    continue
+                if kind == "punct" and tok == "(" and frame["saw_as"]:
+                    frame["after_cte_name"] = False
+                    frame["saw_as"] = False
+                    stack.append(new_frame(is_cte_body=True))
+                    idx += 1
+                    continue
+                frame["in_with"] = False
+                frame["after_cte_name"] = False
+                frame["saw_as"] = False
+
+        if kind == "punct" and tok == "(":
+            prev = tokens[idx - 1] if idx else ("", "")
+            nxt = tokens[idx + 1] if idx + 1 < n else ("", "")
+            nxt_low = nxt[1].lower() if nxt[0] == "word" else ""
+            is_subquery = nxt_low in ("select", "with", "values")
+            is_call = (
+                not is_subquery
+                and prev[0] in ("word", "qident")
+                and not (prev[0] == "word" and prev[1].lower() in SYNTAX)
+                and not (prev[0] == "word" and prev[1].lower() == "as")
+            )
+            if is_subquery:
+                if frame["expect_rel"]:
+                    frame["expect_rel"] = False
+                stack.append(new_frame())
+            elif frame["expect_rel"] and not is_call:
+                # Parenthesized join expression: ``FROM (a JOIN b ON ...)``
+                frame["expect_rel"] = False
+                stack.append(new_frame(in_from=True, expect_rel=True))
+            else:
+                stack.append(new_frame(is_call=is_call))
+            idx += 1
+            continue
+        if kind == "punct" and tok == ")":
+            popped = stack.pop() if len(stack) > 1 else None
+            idx += 1
+            if popped is not None and popped["is_cte_body"] and stack[-1]["in_with"]:
+                parent = stack[-1]
+                if parent["pending_cte"] is not None:
+                    parent["ctes"].add(parent["pending_cte"])
+                    parent["pending_cte"] = None
+                if idx < n and tokens[idx] == ("punct", ","):
+                    parent["expect_cte"] = True
+                    idx += 1
+                else:
+                    parent["in_with"] = False
+            continue
+        if frame["is_call"]:
+            # Inside a function call (e.g. ``extract(day FROM received_at)``): ignore
+            # everything except nested scalar subqueries handled at '(' above.
+            idx += 1
+            continue
+        if kind == "punct" and tok == ",":
+            if frame["in_from"] or frame["in_on"]:
+                frame["in_from"] = True
+                frame["in_on"] = False
+                frame["expect_rel"] = True
+            idx += 1
+            continue
+        if kind == "word":
+            low = tok.lower()
+            if low == "with" and (idx == 0 or tokens[idx - 1] == ("punct", "(")):
+                frame["in_with"] = True
+                frame["with_recursive"] = False
+                frame["expect_cte"] = True
+                frame["after_cte_name"] = False
+                frame["saw_as"] = False
+                frame["in_from"] = False
+                frame["in_on"] = False
+                frame["expect_rel"] = False
+                idx += 1
+                continue
+            if low == "from":
+                prev = tokens[idx - 1] if idx else ("", "")
+                if not (prev[0] == "word" and prev[1].lower() == "distinct"):
+                    frame["in_from"] = True
+                    frame["in_on"] = False
+                    frame["expect_rel"] = True
+                idx += 1
+                continue
+            if low == "join":
+                frame["in_from"] = True
+                frame["in_on"] = False
+                frame["expect_rel"] = True
+                idx += 1
+                continue
+            if low in ("on", "using"):
+                if frame["in_from"]:
+                    frame["in_from"] = False
+                    frame["in_on"] = True
+                    frame["expect_rel"] = False
+                idx += 1
+                continue
+            if low in _CLAUSE_ENDS:
+                frame["in_from"] = False
+                frame["in_on"] = False
+                frame["expect_rel"] = False
+                idx += 1
+                continue
+            if frame["expect_rel"] and low in ("only", "lateral"):
+                idx += 1
+                continue
+        if frame["expect_rel"] and kind in ("word", "qident"):
+            # Schema-qualified relation ``schema.rel`` (never CTE-shadowed) or bare ``rel``.
+            nxt = tokens[idx + 1] if idx + 1 < n else ("", "")
+            nxt2 = tokens[idx + 2] if idx + 2 < n else ("", "")
+            if nxt == ("punct", ".") and nxt2[0] in ("word", "qident"):
+                rel = nxt2[1].lower()
+                after_rel = tokens[idx + 3] if idx + 3 < n else ("", "")
+                if after_rel != ("punct", "(") and rel in known:
+                    found.add(rel)
+                frame["expect_rel"] = False
+                idx += 3
+                continue
+            if nxt != ("punct", "("):
+                rel = tok.lower()
+                shadowed = any(rel in f["ctes"] for f in stack)
+                if rel in known and not shadowed:
+                    found.add(rel)
+            frame["expect_rel"] = False
+            idx += 1
+            continue
+        idx += 1
+    return sorted(found)
+
+
 from operating.ontology_tools_sql_catalog import (  # noqa: F401  (re-exported)
     RULES, RULES_GENERIC, RULES_TAIL, RULES_BASE, GENERIC_ABOUT, GENERIC, COMMS_DERIVED_ABOUT,
-    COMMS_DERIVED, GENERIC_TABLES, TYPE_SAMPLE, _CATALOG, CATALOG_KEYS, catalog_keys,
-    catalog_lines, _SERVED, SERVED_RECHECK_SECONDS, served_views, _dictionary)
+    COMMS_DERIVED, SNAPSHOT_TABLES, GENERIC_TABLES, TYPE_SAMPLE, _CATALOG, CATALOG_KEYS,
+    catalog_keys, catalog_lines, _SERVED, SERVED_RECHECK_SECONDS, served_views, _dictionary)
+
+_SNAPSHOT_VIEWS = tuple(dict.fromkeys((*SNAPSHOT_TABLES, "daily_changes")))
 
 
 def register(table: dict[str, dict[str, Any]], base: Any) -> SqlTool:

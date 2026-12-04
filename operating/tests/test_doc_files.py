@@ -293,6 +293,127 @@ class DocumentCitationsTest(unittest.TestCase):
         self.assertIn("1111", wparts["word/charts/chart1.xml"])
         self.assertIn("1111", wparts["word/document.xml"])
 
+    def test_xlsx_title_before_h2_sections_does_not_create_empty_summary_stub_tab(self):
+        import re as _re
+        md = (
+            "# Vendor AP Reconciliation 2025-2026\n\n"
+            "## Invoices\n"
+            "| Document no. | Date | USD |\n"
+            "| --- | --- | --- |\n"
+            "| 5099056 | 2025-07-16 | 2775.00 |\n"
+            "| 5101504 | 2025-10-06 | 2902.65 |\n\n"
+            "## Freight\n"
+            "| Bill | Date | CAD |\n"
+            "| --- | --- | --- |\n"
+            "| 1752 | 2025-07-18 | 650.00 |\n"
+        )
+        data = files.make(
+            "xlsx",
+            md,
+            citations=[{"title": "AP query", "sql": "SELECT 1", "as_of": "2026-12-03"}],
+        )
+        xparts = parts(data)
+        names = _re.findall(r'name="([^"]+)"', xparts["xl/workbook.xml"])
+        self.assertEqual(names, ["Invoices", "Freight", "Sources"])
+        preview = files.parse_xlsx_preview(data, "Reconciliation.xlsx", kind="xlsx")
+        self.assertEqual([s["name"] for s in preview["sheets"]], ["Invoices", "Freight", "Sources"])
+        # Title banner is cleanly carried onto the first real data sheet
+        self.assertEqual(preview["sheets"][0]["title"], "Vendor AP Reconciliation 2025-2026")
+        self.assertEqual(preview["sheets"][0]["headers"], ["Document no.", "Date", "USD"])
+        self.assertEqual(len(preview["sheets"][0]["rows"]), 2)
+
+        # Without citations, produces strictly the 2 real data tabs
+        data_no_cite = files.make("xlsx", md)
+        names_no_cite = _re.findall(r'name="([^"]+)"', parts(data_no_cite)["xl/workbook.xml"])
+        self.assertEqual(names_no_cite, ["Invoices", "Freight"])
+
+        # Structured sheets with title-only content also fold title onto sheet 1 with ZERO empty Summary stub
+        struct_data = files.make(
+            "xlsx",
+            "# Vendor AP Reconciliation 2025-2026",
+            sheets=[
+                {
+                    "name": "Invoices",
+                    "headers": ["Document no.", "USD"],
+                    "rows": [["5099056", "2775.00"], ["5101504", "2902.65"]],
+                },
+                {
+                    "name": "Freight",
+                    "headers": ["Bill", "CAD"],
+                    "rows": [["1752", "650.00"]],
+                },
+            ],
+        )
+        struct_preview = files.parse_xlsx_preview(struct_data, "Struct.xlsx", kind="xlsx")
+        self.assertEqual([s["name"] for s in struct_preview["sheets"]], ["Invoices", "Freight"])
+        self.assertEqual(struct_preview["sheets"][0]["title"], "Vendor AP Reconciliation 2025-2026")
+
+        # When an intro section DOES have real summary bullets, Summary stays as a rich first tab
+        rich_md = (
+            "# Summary\n"
+            "- Total USD invoiced: $5,677.65 across 2 invoices\n"
+            "- Total CAD freight: $650.00 across 1 bill\n"
+            "- Open balance: $0.00\n\n"
+            "## Invoices\n"
+            "| Document no. | USD |\n"
+            "| --- | --- |\n"
+            "| 5099056 | 2775.00 |\n\n"
+            "## Open points\n"
+            "- Verify customs charge on bill 1752\n"
+        )
+        rich_preview = files.parse_xlsx_preview(files.make("xlsx", rich_md), "Rich.xlsx", kind="xlsx")
+        self.assertEqual([s["name"] for s in rich_preview["sheets"]], ["Summary", "Invoices", "Open points"])
+        self.assertGreaterEqual(len(rich_preview["sheets"][0]["rows"]), 3)
+
+    def test_xlsx_preserves_one_paragraph_sections_and_names_consecutive_empty_h2_correctly(self):
+        # Trailing 1-paragraph prose section MUST NOT be dropped; truly empty trailing heading IS dropped
+        md_trailing = (
+            "# Vendor Reconciliation\n\n"
+            "## Invoices\n"
+            "| Document no. | USD |\n"
+            "| --- | --- |\n"
+            "| 5099056 | 2775.00 |\n\n"
+            "## Open points\n"
+            "Verify customs surcharge on bill 1752 before month-end close.\n\n"
+            "## Empty appendix\n"
+        )
+        prev_trailing = files.parse_xlsx_preview(files.make("xlsx", md_trailing), "Trailing.xlsx", kind="xlsx")
+        self.assertEqual([s["name"] for s in prev_trailing["sheets"]], ["Invoices", "Open points"])
+        open_rows = " ".join(" ".join(r) for r in prev_trailing["sheets"][1]["rows"])
+        self.assertIn("Verify customs surcharge on bill 1752", open_rows)
+
+        # structured_sheets[0] already having title+subtitle MUST NOT silently drop a 1-paragraph intro note
+        struct_with_note = files.make(
+            "xlsx",
+            "# Reconciliation note\nAll USD invoices matched bank remittances within 2 business days.",
+            sheets=[
+                {
+                    "name": "Invoices",
+                    "title": "Vendor Invoices 2025-2026",
+                    "subtitle": "All amounts in USD",
+                    "headers": ["Document no.", "USD"],
+                    "rows": [["5099056", "2775.00"]],
+                },
+            ],
+        )
+        prev_note = files.parse_xlsx_preview(struct_with_note, "WithNote.xlsx", kind="xlsx")
+        self.assertEqual([s["name"] for s in prev_note["sheets"]], ["Reconciliation note", "Invoices"])
+        note_rows = " ".join(" ".join(r) for r in prev_note["sheets"][0]["rows"])
+        self.assertIn("matched bank remittances", note_rows)
+
+        # Two consecutive empty H2 headings before a table name the sheet after the actual table heading ("Invoices")
+        md_consec = (
+            "# Vendor Reconciliation\n\n"
+            "## Empty\n\n"
+            "## Invoices\n"
+            "| Document no. | USD |\n"
+            "| --- | --- |\n"
+            "| 5099056 | 2775.00 |\n"
+        )
+        prev_consec = files.parse_xlsx_preview(files.make("xlsx", md_consec), "Consec.xlsx", kind="xlsx")
+        self.assertEqual([s["name"] for s in prev_consec["sheets"]], ["Invoices"])
+        self.assertEqual(prev_consec["sheets"][0]["title"], "Vendor Reconciliation")
+
 
 if __name__ == "__main__":
     unittest.main()

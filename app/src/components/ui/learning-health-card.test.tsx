@@ -68,6 +68,10 @@ describe("LearningHealthCard", () => {
     expect(screen.getByTestId("learning-health-routines")).toHaveTextContent("42 candidates · 3 promoted");
     expect(screen.getByTestId("learning-health-routines")).toHaveTextContent("28 chain · 14 clock");
 
+    // Formatted as-of date (no raw YYYY-MM-DD ISO date leak)
+    expect(card.textContent).not.toContain("2026-12-02");
+    expect(card.textContent).toContain("Dec 2026");
+
     // Zero forbidden labels
     const text = card.textContent?.toLowerCase() ?? "";
     expect(text).not.toContain("verified");

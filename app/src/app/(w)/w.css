@@ -1038,17 +1038,33 @@
 [data-dir="w"] .ask-table-card {
   box-shadow: 0 1px 2px rgb(12 40 50 / 0.04);
 }
-[data-dir="w"] .ask-table-card .table-scroll {
+[data-dir="w"] .ask-table-card .table-scroll,
+[data-dir="w"] .ask-table-editorial .table-scroll {
   overflow-x: auto;
   overscroll-behavior-x: contain;
 }
-[data-dir="w"] .ask-table-card .answer-table thead th {
+[data-dir="w"] .ask-table-card .answer-table thead th,
+[data-dir="w"] .ask-table-editorial .answer-table thead th {
   font-size: 12px;
   letter-spacing: 0.01em;
 }
 [data-dir="w"] .ask-main .ask-frame p,
 [data-dir="w"] .ask-main .ask-frame li {
   text-wrap: pretty;
+}
+[data-dir="w"] .ask-main .ask-prose {
+  font-size: 15.5px;
+  line-height: 1.7;
+  letter-spacing: -0.004em;
+}
+[data-dir="w"] .ask-main .ask-prose strong {
+  font-weight: 600;
+  color: var(--fg);
+}
+@container (max-width: 600px) {
+  [data-dir="w"] .ask-main [data-testid="composer-shortcut-hint"] {
+    display: none;
+  }
 }
 [data-dir="w"] .ask-footer-bar {
   row-gap: 4px;
@@ -2121,17 +2137,17 @@
 }
 
 /* ===================== Track O3-FE: Floating Refractive Ask Composer & 60fps Smoothness ===================== */
-/* Floating bottom Ask dock lets scrolled answers glide cleanly underneath the optical Liquid Glass composer pill */
+/* Floating bottom Ask dock lets scrolled answers fade cleanly into the warm page ground above the optical Liquid Glass composer pill */
 [data-dir="w"] .ask-dock {
   position: absolute !important;
   inset: auto 0 0 0;
   z-index: 24;
   pointer-events: none;
-  padding: 16px 0 max(16px, env(safe-area-inset-bottom)) !important;
+  padding: 20px 0 max(16px, env(safe-area-inset-bottom)) !important;
   background: linear-gradient(
     to top,
-    rgb(246 251 251 / 0.82) 0%,
-    rgb(246 251 251 / 0.34) 56%,
+    var(--w-page) 0%,
+    color-mix(in srgb, var(--w-page) 92%, transparent) 58%,
     transparent 100%
   ) !important;
 }

@@ -156,10 +156,27 @@ NEXT_ACT = {"reply": "reply", "forward": "forward", "send_document": "attach",
             "follow_up": "new_message"}
 ACT_WORDS = {  # guard-ok: the person's words for a typed next_act (display), decides nothing
     "reply": "Reply", "forward": "Pass it on", "attach": "Send the document",
-             "system_write": "Enter it in the system", "ask_person": "Decide",
-             "new_message": "Write to them", "nothing": "Nothing to do"}
+    "system_write": "Enter it in the system", "ask_person": "Decide",
+    "new_message": "Write to them", "call": "Call", "delegate": "Delegate",
+    "escalate": "Escalate", "nothing": "Nothing to do"}
 UNVERIFIED_WORDS = "could not be re-checked"  # guard-ok: the line shown for state unverified, decides nothing
 OPT_IN_UNREADABLE = "opt_in_unreadable"
+STALE_AGED_OUT_DAYS = 30        # auto-retire inactive conversation/wait/promise matters >30d old
+INGEST_RECENCY_DAYS = 30        # recency cutoff on initial ingestion of historical mail/tasks
+INGEST_RECENCY_ENV = "PLX_ASSIST_INGEST_RECENCY_DAYS"
+STALE_AGED_OUT_ENV = "PLX_ASSIST_AGED_OUT_DAYS"
+
+
+def _configured_days(env_name: str, default: int, override: Optional[int] = None) -> int:
+    if override is not None:
+        return max(0, int(override))
+    raw = os.environ.get(env_name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return max(0, int(str(raw).strip()))
+    except ValueError:
+        return default
 
 
 def matter_id(owner: str, kind: str, subject: str) -> str:
@@ -332,6 +349,226 @@ def retire_system_noise_matters(pg: Any) -> dict[str, int]:
     return {"retired": int(got.get("done", 0))}
 
 
+_FINANCE_POOLS = frozenset({"pool:finance", "pool:receivables", "pool:payables"})
+_FINANCE_AR_AP_RE = re.compile(
+    r"\b(?:overdue\s+invoice|past[\s-]+due\s+invoice|invoice\s+(?:payment|status|balance|"
+    r"overdue|past[\s-]+due|remittance|settlement|collection|aging)|payment\s+(?:chase|"
+    r"follow[\s-]?up|status|remittance|overdue|past[\s-]+due|confirmation|wire|ach|eft)|"
+    r"accounts?\s+(?:receivable|payable)|statement\s+of\s+account|remittance\s+advice|"
+    r"outstanding\s+(?:invoice|balance)|credit\s+memo|aging\s+report|wire\s+transfer|"
+    r"eft\s+payment|ach\s+payment|unpaid\s+invoice|billing\s+(?:inquiry|dispute|statement))\b",
+    re.IGNORECASE,
+)
+_FINANCE_TECH_EXCLUSION_RE = re.compile(
+    r"\b(?:api\s+error|sync\s+(?:bug|error|fail)|webhook|staging\s+db|server\s+(?:error|down)|"
+    r"deployment|pull\s+request|migration|stack\s+trace|sql\s+error|code\s+fix)\b",
+    re.IGNORECASE,
+)
+
+
+def is_finance_ar_ap_chase(
+    *,
+    subject: Any = "",
+    summary: Any = "",
+    act: Any = "",
+    quote: Any = "",
+) -> bool:
+    """True for AR/AP/finance invoice payment chase threads (excluding IT/software bug
+    discussions that happen to mention invoices)."""
+    joined = " ".join(str(x or "") for x in (subject, summary, act, quote))
+    if not joined.strip():
+        return False
+    if _FINANCE_TECH_EXCLUSION_RE.search(joined):
+        return False
+    return bool(_FINANCE_AR_AP_RE.search(joined))
+
+
+def _emails_by_person(pg: Any) -> dict[str, set[str]]:
+    """Invert ``_staff_addresses(pg)`` (email -> person_ids) into ``person_id_lower -> emails_lower``."""
+    staff_addrs = _staff_addresses(pg)
+    by_person: dict[str, set[str]] = {}
+    for email, pids in staff_addrs.items():
+        for pid in pids:
+            by_person.setdefault(pid, set()).add(email)
+    return by_person
+
+
+def _finance_skip_owner_keys(
+    pg: Any,
+    *,
+    recency_cutoff: Optional[dt.datetime] = None,
+) -> list[str]:
+    """Identify ``source|message_key|owner`` triples for AR/AP/finance invoice payment chase
+    readings where a finance/AR/AP owner is already on the thread or reading, so non-finance
+    and IT CC recipients do not get duplicate finance matters opened on them."""
+    _qa, non_op_ids, pools_by_person = _staff_role_sets(pg)
+    finance_ids = {
+        pid for pid, pools in pools_by_person.items() if pools & _FINANCE_POOLS
+    }
+    if not finance_ids:
+        return []
+    emails_by_person = _emails_by_person(pg)
+    finance_emails = {
+        addr for pid in finance_ids for addr in emails_by_person.get(pid, ())
+    }
+    rec_clause = " AND r.said_at >= %(recency_cutoff)s" if recency_cutoff is not None else ""
+    rows = pg.execute(
+        f"SELECT r.source, r.message_key, r.actor_person, r.also_persons, "
+        f"{_rd('r', 'summary')}, {_rd('r', 'act')}, {_rd('r', 'quote')}, "
+        f"e_info.subject, e_info.to_addresses, e_info.cc_addresses "
+        f"FROM {SCHEMA}.readings r "
+        f"LEFT JOIN LATERAL ("
+        f"  SELECT e.subject, e.to_addresses, e.cc_addresses "
+        f"  FROM unnest(r.handles) AS u(h) "
+        f"  JOIN {_comms_rel('emails')} e ON e.handle = u.h "
+        f"  WHERE r.source = 'emails' LIMIT 1"
+        f") e_info ON true "
+        f"WHERE r.status = 'ok' AND r.needs_act "
+        f"AND (r.actor_person IS NOT NULL OR cardinality(coalesce(r.also_persons, '{{}}')) > 0)"
+        f"{rec_clause}",
+        {"recency_cutoff": recency_cutoff} if recency_cutoff is not None else {},
+    ).fetchall()
+    skip: list[str] = []
+    for (source, mkey, actor_person, also_persons, summary, act, quote,
+         e_subject, e_to, e_cc) in rows:
+        if not is_finance_ar_ap_chase(subject=e_subject, summary=summary, act=act, quote=quote):
+            continue
+        primary_actor = str(actor_person).strip() if actor_person else ""
+        primary_lower = primary_actor.lower()
+        actors = [primary_actor] if primary_actor else []
+        also = [str(p).strip() for p in (also_persons or ()) if str(p or "").strip()]
+        also_lower = {p.lower() for p in also}
+        all_candidates = list(dict.fromkeys(actors + also))
+        actor_lower = {p.lower() for p in all_candidates}
+        to_lower = {str(a or "").strip().lower() for a in (e_to or ()) if a}
+        cc_lower = {str(a or "").strip().lower() for a in (e_cc or ()) if a}
+        finance_on_reading = bool(actor_lower & finance_ids)
+        finance_on_thread = finance_on_reading or bool((to_lower | cc_lower) & finance_emails)
+        if not finance_on_thread:
+            continue
+        for owner in all_candidates:
+            ol = owner.lower()
+            if ol in finance_ids:
+                continue
+            owner_emails = emails_by_person.get(ol, set())
+            is_cc_only = bool(owner_emails) and bool(owner_emails & cc_lower) and not bool(owner_emails & to_lower)
+            is_secondary_only = (ol in also_lower) and (ol != primary_lower)
+            # Suppress non-finance secondary also_persons, any non-operational/IT recipient,
+            # or CC-only non-finance recipient when a finance/AR owner is already on the thread.
+            if is_secondary_only or ol in non_op_ids or is_cc_only:
+                skip.append(f"{source}|{mkey}|{owner}")
+    return skip
+
+
+def retire_misrouted_finance_matters(pg: Any) -> dict[str, int]:
+    """Idempotently auto-close open/unverified conversation matters for AR/AP/finance
+    invoice payment chases that were opened on non-finance/IT CC recipients while a
+    finance/AR/AP owner is already on the reading or email thread
+    (``done_reason = 'misrouted_role'``)."""
+    _qa, non_op_ids, pools_by_person = _staff_role_sets(pg)
+    finance_ids = {
+        pid for pid, pools in pools_by_person.items() if pools & _FINANCE_POOLS
+    }
+    if not finance_ids:
+        return {"retired": 0}
+    emails_by_person = _emails_by_person(pg)
+    finance_emails = {
+        addr for pid in finance_ids for addr in emails_by_person.get(pid, ())
+    }
+    rows = pg.execute(
+        f"SELECT m.matter_id, m.owner_person, m.title, m.detail, "
+        f"b.actor_person, b.also_persons, {_rd('b', 'summary')}, {_rd('b', 'act')}, {_rd('b', 'quote')}, "
+        f"e_info.subject, e_info.to_addresses, e_info.cc_addresses "
+        f"FROM {_mrel()} m "
+        f"JOIN {SCHEMA}.readings b "
+        f"  ON jsonb_typeof(m.sources->'readings') = 'array' "
+        f" AND b.source = m.sources->'readings'->-1->>0 "
+        f" AND b.message_key = m.sources->'readings'->-1->>1 "
+        f"LEFT JOIN LATERAL ("
+        f"  SELECT e.subject, e.to_addresses, e.cc_addresses "
+        f"  FROM unnest(b.handles) AS u(h) "
+        f"  JOIN {_comms_rel('emails')} e ON e.handle = u.h "
+        f"  WHERE b.source = 'emails' LIMIT 1"
+        f") e_info ON true "
+        f"WHERE m.kind = 'conversation' AND m.state IN ('open', 'unverified')"
+    ).fetchall()
+    verdicts: list[dict[str, str]] = []
+    for (mid, owner, title, detail, actor_person, also_persons, summary, act, quote,
+         e_subject, e_to, e_cc) in rows:
+        ol = str(owner or "").strip().lower()
+        if not ol or ol in finance_ids:
+            continue
+        if not is_finance_ar_ap_chase(
+            subject=e_subject, summary=title or summary, act=detail or act, quote=quote
+        ):
+            continue
+        primary_lower = str(actor_person or "").strip().lower()
+        also_lower = {str(p).strip().lower() for p in (also_persons or ()) if str(p or "").strip()}
+        actors_lower = ({primary_lower} if primary_lower else set()) | also_lower
+        to_lower = {str(a or "").strip().lower() for a in (e_to or ()) if a}
+        cc_lower = {str(a or "").strip().lower() for a in (e_cc or ()) if a}
+        if not ((actors_lower & finance_ids) or ((to_lower | cc_lower) & finance_emails)):
+            continue
+        owner_emails = emails_by_person.get(ol, set())
+        is_cc_only = bool(owner_emails) and bool(owner_emails & cc_lower) and not bool(owner_emails & to_lower)
+        is_secondary_only = (ol in also_lower) and (ol != primary_lower)
+        if is_secondary_only or ol in non_op_ids or is_cc_only:
+            verdicts.append({"matter": mid, "state": "done", "reason": "misrouted_role"})
+    if not verdicts:
+        return {"retired": 0}
+    got = set_states(pg, verdicts)
+    return {"retired": int(got.get("done", 0))}
+
+
+def retire_aged_out_matters(
+    pg: Any,
+    *,
+    now: Optional[dt.datetime] = None,
+    max_age_days: Optional[int] = None,
+) -> dict[str, int]:
+    """Auto-close inactive ``conversation``, ``wait``, and ``promise`` matters older than
+    ``max_age_days`` (default ``STALE_AGED_OUT_DAYS = 30``) with no recent movement
+    (``greatest(coalesce(touched_at, basis_at), basis_at) < cutoff``) and no future due date
+    (``done_reason = 'aged_out'``)."""
+    days = _configured_days(STALE_AGED_OUT_ENV, STALE_AGED_OUT_DAYS, max_age_days)
+    if days <= 0:
+        return {"retired": 0}
+    ref = now or dt.datetime.now(dt.timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=dt.timezone.utc)
+    cutoff = ref - dt.timedelta(days=days)
+    cur = pg.execute(
+        f"""
+WITH stale AS (
+  SELECT m.matter_id
+  FROM {SCHEMA}.matters m
+  WHERE m.kind IN ('conversation', 'wait', 'promise')
+    AND m.state IN ('open', 'unverified')
+    AND greatest(coalesce(m.touched_at, m.basis_at), m.basis_at) < %(cutoff)s
+    AND (m.due_at IS NULL OR m.due_at < %(now)s)
+),
+upd AS (
+  UPDATE {SCHEMA}.matters m
+  SET state = 'done',
+      done_reason = 'aged_out',
+      done_at = now(),
+      verify_note = ''
+  FROM stale s
+  WHERE m.matter_id = s.matter_id
+  RETURNING m.matter_id
+),
+lg AS (
+  INSERT INTO {SCHEMA}.matter_log (matter_id, what, detail)
+  SELECT matter_id, 'closed', jsonb_build_object('reason', 'aged_out')
+  FROM upd
+  RETURNING 1
+)
+SELECT count(*) FROM upd""",
+        {"cutoff": cutoff, "now": ref},
+    )
+    return {"retired": int(cur.fetchone()[0] or 0)}
+
+
 def _readings_sql() -> str:
     acts = " ".join(f"WHEN '{k}' THEN '{v}'" for k, v in NEXT_ACT.items())
     mid = _ID_SQL.format(o="b.owner", k="'conversation'", s="b.tk")
@@ -341,14 +578,16 @@ def _readings_sql() -> str:
     return f"""
 WITH r AS MATERIALIZED (
   -- one row per person the message asks (the actor and everyone ``also_persons`` names: a mail
-  -- asking two people is on both their lists, 12-02)
+  -- asking two people is on both their lists, 12-02), bounded by recency cutoff and role sanity
   SELECT r.source, r.message_key, r.handles, r.said_at, o.owner,
          coalesce(r.thread_key, r.message_key) AS tk, {summary}, {act}, r.act_class, r.due,
          r.counterpart, r.counterpart_party, r.records
   FROM {SCHEMA}.readings r
   CROSS JOIN LATERAL unnest(array_prepend(r.actor_person, r.also_persons)) AS o(owner)
   WHERE r.status = 'ok' AND r.needs_act AND o.owner IS NOT NULL
+    AND (%(recency_cutoff)s::timestamptz IS NULL OR r.said_at >= %(recency_cutoff)s::timestamptz)
     AND NOT ((r.source || '|' || r.message_key) = ANY(%(noise_keys)s::text[]))
+    AND NOT ((r.source || '|' || r.message_key || '|' || o.owner) = ANY(%(skip_owner_keys)s::text[]))
     ),
 b AS (SELECT DISTINCT ON (owner, tk) * FROM r ORDER BY owner, tk, said_at DESC, message_key DESC),
 s AS (SELECT owner, tk, jsonb_agg(jsonb_build_array(source, message_key)
@@ -530,21 +769,41 @@ def _backfill_one_on_one_teams_actors(pg: Any) -> int:
     return len(updates)
 
 
-def open_from_readings(pg: Any, *, now: dt.datetime) -> dict[str, int]:
+def open_from_readings(
+    pg: Any,
+    *,
+    now: dt.datetime,
+    recency_days: Optional[int] = None,
+) -> dict[str, int]:
     """One conversation matter per (actor, thread) of the readings that need an act, skipping
-    automated IT/system monitoring alerts; returns ``changed``, ``opened``, ``basis_moved``,
-    ``actor_unresolved``, ``teams_1on1_resolved``, and ``system_noise_skipped``."""
+    automated IT/system monitoring alerts, ancient readings past ``INGEST_RECENCY_DAYS``, and
+    non-finance/IT CC recipients on AR/AP finance chases when a finance owner is on the thread;
+    returns ``changed``, ``opened``, ``basis_moved``, ``actor_unresolved``,
+    ``teams_1on1_resolved``, ``system_noise_skipped``, and ``finance_role_skipped``."""
     resolved_teams = _backfill_one_on_one_teams_actors(pg)
     noise_keys = _system_noise_reading_keys(pg)
+    days = _configured_days(INGEST_RECENCY_ENV, INGEST_RECENCY_DAYS, recency_days)
+    ref = now if now.tzinfo else now.replace(tzinfo=dt.timezone.utc)
+    recency_cutoff = (ref - dt.timedelta(days=days)) if days > 0 else None
+    skip_owner_keys = _finance_skip_owner_keys(pg, recency_cutoff=recency_cutoff)
     if app_seal.mode() == "on":   # the owners' keys before the statement that seals
         prepare_keys(pg, [r[0] for r in pg.execute(
             f"SELECT DISTINCT o FROM {SCHEMA}.readings, unnest(array_prepend(actor_person, "
             "also_persons)) o WHERE status = 'ok' AND needs_act AND o IS NOT NULL").fetchall()])
-    row = pg.execute(_readings_sql(), {"tz": _tz(), "noise_keys": noise_keys}).fetchone()
+    row = pg.execute(
+        _readings_sql(),
+        {
+            "tz": _tz(),
+            "noise_keys": noise_keys,
+            "skip_owner_keys": skip_owner_keys,
+            "recency_cutoff": recency_cutoff,
+        },
+    ).fetchone()
     out = dict(zip(("changed", "opened", "basis_moved", "actor_unresolved"),
                    (int(v or 0) for v in row)))
     out["teams_1on1_resolved"] = resolved_teams
     out["system_noise_skipped"] = len(noise_keys)
+    out["finance_role_skipped"] = len(skip_owner_keys)
     return out
 
 
@@ -755,18 +1014,63 @@ def is_zombie_task(
     return False
 
 
+def _is_explicitly_co_owned(props: Mapping[str, Any]) -> bool:
+    raw = props.get("co_owned")
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str) and raw.strip().lower() in ("true", "1", "yes"):
+        return True
+    return bool(props.get("explicit_co_owners"))
+
+
+def _is_aged_out_task(
+    props: Mapping[str, Any],
+    basis_at: Optional[dt.datetime],
+    *,
+    now: dt.datetime,
+    recency_days: int,
+) -> bool:
+    """True when an open task has no upcoming due date and has had no update or creation
+    within ``recency_days`` (prevents re-opening ancient >30d historical tasks)."""
+    if recency_days <= 0:
+        return False
+    ref = now if now.tzinfo else now.replace(tzinfo=dt.timezone.utc)
+    due_at = _instant(props.get("due_at") or props.get("due_date"))
+    if due_at is not None and due_at >= ref:
+        return False
+    updated_at = (
+        _instant(props.get("updated_at") or props.get("modified_at") or props.get("last_modified_at"))
+        or basis_at
+    )
+    if updated_at is None:
+        return False
+    cutoff = ref - dt.timedelta(days=recency_days)
+    return updated_at < cutoff and (due_at is None or due_at < cutoff)
+
+
 def tasks(pg: Any, people: People, questions: Optional[Callable[[], list[dict]]] = None, *,
-          now: Optional[dt.datetime] = None
+          now: Optional[dt.datetime] = None,
+          recency_days: Optional[int] = None,
           ) -> tuple[list[dict], list[dict], dict[str, int]]:
     """(matters to open, verdicts, counts) of the open MC and Planner tasks assigned to a
     person and the open MC questions asked of one (``questions()``: rows of the MC
     capture, see ``mc_questions``). An assignee no staff id resolves is counted
     ``assignee_unresolved``, never guessed. Stale legacy Planner/unupdated zombie tasks
-    are closed as ``stale_legacy_task``."""
+    are closed as ``stale_legacy_task``; inactive tasks past ``INGEST_RECENCY_DAYS`` without
+    an upcoming due date are closed as ``aged_out``. Each task is assigned to ONE primary
+    owner unless explicitly co-owned (preventing multi-assignee fan-out)."""
     from operating.autopilot_queue import TASK_DONE
     ref = now or dt.datetime.now(dt.timezone.utc)
-    opened, verdicts, counts = [], [], {"assignee_unresolved": 0, "questions_unreadable": 0,
-                                        "zombie_tasks_closed": 0}
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=dt.timezone.utc)
+    days = _configured_days(INGEST_RECENCY_ENV, INGEST_RECENCY_DAYS, recency_days)
+    opened, verdicts, counts = [], [], {
+        "assignee_unresolved": 0,
+        "questions_unreadable": 0,
+        "zombie_tasks_closed": 0,
+        "aged_out_tasks": 0,
+        "task_fanout_suppressed": 0,
+    }
     for otype in ("MCTask", "PlannerTask"):
         for r in _objects(pg, otype):
             p, oid = r["props"], r["object_id"]
@@ -779,17 +1083,34 @@ def tasks(pg: Any, people: People, questions: Optional[Callable[[], list[dict]]]
                 counts["zombie_tasks_closed"] += 1
                 verdicts.append({"subject": oid, "state": "done", "reason": "stale_legacy_task"})
                 continue
+            if _is_aged_out_task(p, basis_at, now=ref, recency_days=days):
+                counts["aged_out_tasks"] += 1
+                verdicts.append({"subject": oid, "state": "done", "reason": "aged_out"})
+                continue
             names = [a for a in _assignees(otype, p) if a]
-            owners = [people.person(a) for a in names]
-            counts["assignee_unresolved"] += sum(1 for o in owners if o is None)
-            owners = sorted({o for o in owners if o})
-            # an open task: open for its assignees, reassigned for anyone else
+            resolved_owners = [people.person(a) for a in names]
+            counts["assignee_unresolved"] += sum(1 for o in resolved_owners if o is None)
+            ordered_owners: list[str] = []
+            for o in resolved_owners:
+                if o and o not in ordered_owners:
+                    ordered_owners.append(o)
+            if _is_explicitly_co_owned(p):
+                owners = ordered_owners
+                extra_assignees: list[str] = []
+            else:
+                owners = ordered_owners[:1]
+                extra_assignees = ordered_owners[1:]
+                counts["task_fanout_suppressed"] += len(extra_assignees)
+            # an open task: open for its primary owner (or explicit co-owners), reassigned for anyone else
             verdicts.append({"subject": oid, "state": "done", "reason": "reassigned"})
             for owner in owners:
                 verdicts.append({"subject": oid, "owner": owner, "state": "open", "reason": ""})
+                sources: dict[str, Any] = {"records": [oid]}
+                if extra_assignees:
+                    sources["also_assignees"] = extra_assignees
                 opened.append({
                     "owner": owner, "kind": "task", "subject": oid,
-                    "sources": {"records": [oid]},
+                    "sources": sources,
                     "basis_at": basis_at,
                     "title": str(p.get("title") or "Task"),
                     "detail": ("Mission Control task " + str(p.get("task_id") or "")
@@ -2617,6 +2938,7 @@ def cycle(pg: Any, *, now: Optional[dt.datetime] = None, queue: Optional[Path] =
         out["waits"] = assist_waits.open_from_readings(pg, _tz())
         out["waits_deduped"] = assist_waits.reconcile_duplicate_promises(pg)
         out["system_noise"] = retire_system_noise_matters(pg)
+        out["finance_misrouted"] = retire_misrouted_finance_matters(pg)
         out["unstated_dues_cleared"] = clear_unstated_conversation_dues(pg)
         from operating import assist_routines
         out["routines"] = {**assist_routines.open_from_routines(pg, now), **assist_routines.reverify(pg)}
@@ -2626,6 +2948,7 @@ def cycle(pg: Any, *, now: Optional[dt.datetime] = None, queue: Optional[Path] =
         from operating import assist_activity
         out["activity"] = assist_activity.cycle(pg)
         out["waits_closed"] = assist_waits.reverify(pg, now=now)
+        out["aged_out"] = retire_aged_out_matters(pg, now=now)
         out["still_true"] = reverify_still_true(pg)
         pg.execute(f"INSERT INTO {SCHEMA}.matter_log (matter_id, what, detail) VALUES "
                    "('_cycle', 'verified', %s)", (json.dumps({"cycle": out}, default=str),))

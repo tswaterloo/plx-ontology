@@ -49,7 +49,6 @@ import { BENCHMARKS_STORAGE_KEY } from "./benchmarks-panel";
 import { DeepResearchPanel, computeLocalAnomalies, computeLocalForecast } from "./deep-research";
 import { GENIE_MODE_STORAGE_KEY, askRequestExtraForGenieMode, loadGenieMode } from "./genie-one-bar";
 import { GenieSpaceDrawer } from "./genie-space-drawer";
-import { extractSqlSources } from "./sql-lineage";
 import { InsightsDashboard } from "./dashboard";
 
 const measureItem: InsightInfo = {
@@ -119,14 +118,6 @@ beforeEach(() => {
   forgetMemory.mockReset().mockResolvedValue(undefined);
   sendNoteFeedback.mockReset().mockResolvedValue({ ok: true, feedback_id: "fb-9" });
   getInsight.mockReset().mockResolvedValue(sampleResult);
-});
-
-describe("Genie Parity: Verified SQL & Query Lineage Inspector", () => {
-  it("extracts SQL source tables cleanly when work.views is absent", () => {
-    expect(extractSqlSources(sampleResult.sql, null)).toEqual(["biz.sales_invoices", "biz.customers"]);
-    expect(extractSqlSources(sampleResult.sql, ["sales_invoices"])).toEqual(["sales_invoices"]);
-  });
-
 });
 
 describe("Genie Parity: Deep Research (Forecast, Anomalies) & Feedback Loop", () => {

@@ -100,7 +100,7 @@
     },
     "plx-assist-worker.timer": {
      "late_h": 1,
-     "why": "every 15 s after the last run"
+     "why": "every 20 s after the last run"
     },
     "plx-assist-workflows.timer": {
      "late_h": 1,
@@ -194,9 +194,9 @@
      "why": "every 10 min"
     },
     "plx-reply-drafts.timer": {
-     "late_h": 2,
+     "late_h": 3,
      "skip_h": 1,
-     "why": "every 15 min"
+     "why": "hourly at :08 (no-op prepares_on_open unless PLX_ASSIST_PREPARE_AHEAD=1)"
     },
     "plx-alerts.timer": {
      "late_h": 2,
@@ -234,7 +234,7 @@
     "plx-assist-prepared.timer": {
      "late_h": 3,
      "skip_h": 1,
-     "why": "15 min after the last run"
+     "why": "hourly at :38 (no-op prepares_on_open unless PLX_ASSIST_PREPARE_AHEAD=1)"
     },
     "plx-business-views.timer": {
      "late_h": 3,

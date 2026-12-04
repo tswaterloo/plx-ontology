@@ -24,9 +24,6 @@ import threading
 import time
 from typing import Any, Mapping, Optional, Sequence
 
-from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel, Field
-
 from .auth import Reader
 
 ASK_MODES: tuple[dict[str, Any], ...] = (
@@ -659,9 +656,12 @@ def _dynamic_transcripts_count() -> Optional[int]:
     """Meeting transcripts captured (``biz.meeting_transcripts``); None when it cannot be read (logged)."""
     def _load() -> Optional[int]:
         try:
-            import psycopg
-            from operating.pg import config
-            with psycopg.connect(config.dsn(), connect_timeout=5) as pg:
+            from operating.pg import config, pool as pg_pool
+            with pg_pool.connect(
+                config.dsn(),
+                connect_timeout=5,
+                options="-c statement_timeout=2000",
+            ) as pg:
                 return int(pg.execute("SELECT count(*) FROM (SELECT 1 FROM biz.meeting_transcripts LIMIT 1) t"
                                       ).fetchone()[0])
         except Exception as exc:  # noqa: BLE001 - not known: no transcript is promised
@@ -676,20 +676,48 @@ def list_display_formats() -> list[dict[str, str]]:
     return [dict(f) for f in DISPLAY_FORMATS]
 
 
+_FINANCE_ALLOWLIST = frozenset({
+    "finance",
+    "staff:finance",
+    "role:finance",
+    "marking:finance",
+    "exec",
+    "executive",
+    "staff:exec",
+    "staff:executive",
+    "role:exec",
+    "role:executive",
+    "owner",
+    "staff:owner",
+    "role:owner",
+    "ops",
+    "staff:ops",
+    "role:ops",
+    "admin",
+    "staff:admin",
+    "role:admin",
+    "full",
+    "all",
+})
+
+
 def _can_see_finance(reader: Any) -> bool:
+    """True only when ``reader`` holds an explicitly allowlisted finance-authorized principal
+    or marking grant (exact normalized match, fail-closed on None/empty or unknown prefixes
+    like ``admin:audit`` or ``user:all-hands``)."""
     if reader is None:
-        return True
+        return False
     session = getattr(reader, "session", reader)
     principals = getattr(session, "principals", None) or ()
     grants = getattr(session, "marking_grants", None) or ()
-    held = {str(p).lower() for p in principals} | {str(g).lower() for g in grants}
+    held = {
+        str(item).strip().lower()
+        for item in (*principals, *grants)
+        if str(item).strip()
+    }
     if not held:
-        return True
-    return any(
-        token in item
-        for item in held
-        for token in ("finance", "exec", "ops", "admin", "full", "all")
-    )
+        return False
+    return bool(held & _FINANCE_ALLOWLIST)
 
 
 _DYNAMIC_TTL_S = 60.0
@@ -926,21 +954,6 @@ def resolve_command(
     }
 
 
-class ResolveRequest(BaseModel):
-    text: str = Field(default="", max_length=4000)
-    mode: Optional[str] = None
-    display_format: Optional[str] = None
-    sources: Optional[list[str]] = None
-    skill_id: Optional[str] = None
-
-
-def _reader_from_request(request: Request) -> Reader:
-    reader = getattr(request.state, "reader", None)
-    if reader is None:
-        raise HTTPException(status_code=401, detail="Authentication required")
-    return reader
-
-
 class AskOptionalityMixin:
     """Backend mixin ready for mounting optionality endpoints on the API service."""
 
@@ -968,41 +981,6 @@ class AskOptionalityMixin:
             sources=sources,
             skill_id=skill_id,
         )
-
-
-router = APIRouter(prefix="/api/ask/optionality", tags=["ask-optionality"])
-
-
-@router.get("")
-def get_ask_optionality(
-    request: Request,
-    department: Optional[str] = Query(default=None),
-) -> dict[str, Any]:
-    """Return dynamic Ask modes, slash commands, skills, MCP sources, and display formats."""
-    return catalog(_reader_from_request(request), department=department)
-
-
-@router.post("/resolve")
-def post_resolve_ask_optionality(
-    request: Request,
-    body: ResolveRequest,
-) -> dict[str, Any]:
-    """Resolve a slash command, mode, display format, and source scope for Ask."""
-    if body.mode is not None and body.mode not in _VALID_MODES:
-        raise HTTPException(status_code=422, detail=f"Unknown Ask mode: {body.mode}")
-    if body.display_format is not None and body.display_format not in _FORMAT_MAP:
-        raise HTTPException(
-            status_code=422, detail=f"Unknown display format: {body.display_format}"
-        )
-    resolved = resolve_command(
-        body.text,
-        mode=body.mode,
-        display_format=body.display_format,
-        sources=body.sources,
-        skill_id=body.skill_id,
-    )
-    resolved["reader_authenticated"] = _reader_from_request(request) is not None
-    return resolved
 
 
 _MODE_GUIDANCE: dict[str, str] = {
@@ -1169,7 +1147,6 @@ __all__ = [
     "mode_effort",
     "optionality_context_lines",
     "resolve_command",
-    "router",
     "scope_gaps",
     "search_sources_for",
 ]

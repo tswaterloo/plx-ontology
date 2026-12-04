@@ -245,7 +245,7 @@ class WarmPrereadTest(unittest.TestCase):
             )
             ran = sa.run(asker, object(), "Status of PO100523 from Croda?",
                          emit=lambda k, d: emitted.append((k, dict(d))),
-                         conversation="conv-1", tools=[sa.legs_tool()])
+                         conversation="conv-1", tools=[])
         finally:
             sa.WARM = old
             warm.close_all()

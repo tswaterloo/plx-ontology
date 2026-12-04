@@ -423,6 +423,19 @@ def recount(write: Any, schema: str, name: str, table: str | None = None) -> Non
                   f"count(*) FROM {schema}.{table or name} GROUP BY 2, 3", (name,))
 
 
+# Empirical Postgres planner crossover thresholds on ``biz.lineage`` (37.3M rows, GIN on
+# ``object_ids`` and ``read_ids``, PK on ``(view, handle)``):
+# - Full-lineage ``among`` scan (``only is None``): GIN ``BitmapOr`` stays active up to
+#   ~500 ids (12-209 ms) and flips to a 37.3M-row Seq Scan with O(N*M) linear ``&&`` by
+#   1,000 ids.
+# - Single-view ``among`` scan (``only is not None``): GIN ``BitmapAnd`` stays active up
+#   to ~50 ids (~11 ms) and flips to PK scan + O(|view|*M) linear ``&&`` by 100 ids,
+#   whereas ``EXISTS (... unnest(...) AS o(id) WHERE o.id = ANY(%(among)s::text[]))``
+#   uses hashed scalar ``= ANY`` in O(|view|) (~22 ms even for 5,000 ids).
+_GIN_AMONG_MAX = 500
+_GIN_AMONG_VIEW_MAX = 50
+
+
 def exclude(write: Any, schema: str, *, only: str | None = None, record: bool = True,
             among: Sequence[str] | None = None, staged: tuple[str, str] | None = None) -> int:
     """Make every row of every v2 table (``only``: of that view) whose lineage names an
@@ -445,16 +458,46 @@ def exclude(write: Any, schema: str, *, only: str | None = None, record: bool = 
         raise ValueError("a staged exclusion names one view and records nothing")
     lineage_ref = staged[1] if staged else f"{schema}.{LINEAGE}"
     view_only = "AND l.view = %(only)s" if only else ""
-    params: dict[str, Any] = {"only": only, "among": list(among or ())}
+    among_list = list(among) if among is not None else None
+    params: dict[str, Any] = {"only": only, "among": among_list or []}
     with write.transaction():
         ensure(write, schema)
         set_stamp = exclusion_stamp(write)   # first: a set grown after it stays refused
-        if among is None:
-            hit = (f"EXISTS (SELECT 1 FROM unnest(l.object_ids || l.read_ids) o "
-                   f"JOIN {EXCLUDED} p ON p.object_id = o)")
+        if among_list is not None and not among_list:
+            if record:
+                write.execute(f"UPDATE {schema}.{STATE} SET excluded_at = %s", (set_stamp,))
+            return 0
+        if among_list is None:
+            # Never materialize ``people_excluded_objects`` (~1.28M rows) into a text[]
+            # for ``&&``: on unindexed staging tables (``lineage_<view>_next``) or any
+            # non-GIN plan, Postgres executes O(rows * 1.28M) linear array overlap.
+            # Probe ``people_excluded_objects_by_object`` (hash index) per unnested id.
+            hit = (
+                "EXISTS (SELECT 1 FROM unnest("
+                "coalesce(l.object_ids, '{}'::text[]) || coalesce(l.read_ids, '{}'::text[])"
+                f") AS o(id) JOIN {EXCLUDED} p ON p.object_id = o.id)"
+            )
+            view_hit = hit
             named = f"JOIN {EXCLUDED} p ON p.object_id = o"
         else:
-            hit = ("(l.object_ids && %(among)s::text[] OR l.read_ids && %(among)s::text[])")
+            gin_among = "(l.object_ids && %(among)s::text[] OR l.read_ids && %(among)s::text[])"
+            exists_among = (
+                "EXISTS (SELECT 1 FROM unnest("
+                "coalesce(l.object_ids, '{}'::text[]) || coalesce(l.read_ids, '{}'::text[])"
+                ") AS o(id) WHERE o.id = ANY(%(among)s::text[]))"
+            )
+            is_main_lineage = staged is None
+            if is_main_lineage and (
+                (only is None and len(among_list) <= _GIN_AMONG_MAX)
+                or (only is not None and len(among_list) <= _GIN_AMONG_VIEW_MAX)
+            ):
+                hit = gin_among
+            else:
+                hit = exists_among
+            view_hit = (
+                gin_among if (is_main_lineage and len(among_list) <= _GIN_AMONG_VIEW_MAX)
+                else exists_among
+            )
             named = "WHERE o = ANY(%(among)s::text[])"
         views = {r[0] for r in write.execute(
             f"SELECT DISTINCT l.view FROM {lineage_ref} l WHERE {hit} {view_only}",
@@ -462,7 +505,8 @@ def exclude(write: Any, schema: str, *, only: str | None = None, record: bool = 
         cells: dict[tuple[str, str], list[str]] = {}
         for view, col, handle in write.execute(
                 f"SELECT l.view, e.k, l.handle FROM {lineage_ref} l, "
-                "jsonb_each(l.col_objects) e(k, ids) WHERE jsonb_typeof(e.ids) = 'array' "
+                "jsonb_each(l.col_objects) e(k, ids) "
+                "WHERE l.col_objects <> '{}'::jsonb AND jsonb_typeof(e.ids) = 'array' "
                 f"AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(e.ids) o "
                 f"{named}) {view_only}", params).fetchall():
             cells.setdefault((view, col), []).append(handle)
@@ -493,7 +537,7 @@ def exclude(write: Any, schema: str, *, only: str | None = None, record: bool = 
                               (col, col, view, handles))
             gone += owner_only(write, schema, target,
                                f"SELECT l.handle FROM {lineage_ref} l WHERE "
-                               f"l.view = %(view)s AND {hit}", {**params, "view": view})
+                               f"l.view = %(view)s AND {view_hit}", {**params, "view": view})
             if not staged:
                 recount(write, schema, view)
         if gone and not staged:
@@ -531,28 +575,48 @@ def owner_only(write: Any, schema: str, target: str, handles_sql: str,
     moved."""
     from operating.pg.access_classes import OWNER_KEY
     c = f"{schema}.{CLASSES}"
+    # Materialize matched handles ONCE before acquiring LOCK TABLE on access_classes so the
+    # lineage scan never runs twice and never runs while holding the table lock.
+    write.execute("DROP TABLE IF EXISTS pg_temp._door_handles")
     write.execute("DROP TABLE IF EXISTS pg_temp._door_owner")
-    write.execute(f"CREATE TEMP TABLE _door_owner ON COMMIT DROP AS SELECT DISTINCT "
-                  f"t.access_class AS id FROM {target} t WHERE t.handle IN ({handles_sql})",
-                  params)
+    write.execute(
+        f"CREATE TEMP TABLE _door_handles ON COMMIT DROP AS "
+        f"SELECT DISTINCT h.handle FROM ({handles_sql}) h(handle) "
+        f"WHERE h.handle IS NOT NULL",
+        params,
+    )
+    write.execute("ALTER TABLE pg_temp._door_handles ADD PRIMARY KEY (handle)")
+    write.execute("ANALYZE pg_temp._door_handles")
+    write.execute(
+        f"CREATE TEMP TABLE _door_owner ON COMMIT DROP AS "
+        f"SELECT DISTINCT t.access_class AS id "
+        f"FROM {target} t JOIN pg_temp._door_handles dh ON dh.handle = t.handle"
+    )
+    has_rows = write.execute("SELECT EXISTS (SELECT 1 FROM pg_temp._door_owner)").fetchone()[0]
+    if not has_rows:
+        write.execute("DROP TABLE IF EXISTS pg_temp._door_owner")
+        write.execute("DROP TABLE IF EXISTS pg_temp._door_handles")
+        return 0
     write.execute(f"LOCK TABLE {c} IN SHARE ROW EXCLUSIVE MODE")
     write.execute(f"""
         INSERT INTO {c} (id, audience_keys, rec_marks, doc_marks, blocked)
         SELECT (SELECT COALESCE(max(id), 0) FROM {c}) + row_number() OVER (ORDER BY p.id),
                p.aks, p.rec_marks, p.doc_marks, p.blocked
         FROM (SELECT x.id, {_owner_keys("x.audience_keys")} AS aks, x.rec_marks,
-                     x.doc_marks, x.blocked FROM {c} x JOIN _door_owner o ON o.id = x.id
+                     x.doc_marks, x.blocked FROM {c} x JOIN pg_temp._door_owner o ON o.id = x.id
               WHERE NOT ('{OWNER_KEY}' = ANY(x.audience_keys))) p
         WHERE NOT EXISTS (SELECT 1 FROM {c} y WHERE y.audience_keys = p.aks
             AND y.rec_marks = p.rec_marks AND y.doc_marks = p.doc_marks
             AND y.blocked = p.blocked)""")
     moved = write.execute(f"""
-        UPDATE {target} t SET access_class = y.id FROM {c} x, {c} y
-        WHERE t.handle IN ({handles_sql}) AND x.id = t.access_class
+        UPDATE {target} t SET access_class = y.id
+        FROM pg_temp._door_handles dh, {c} x, {c} y
+        WHERE t.handle = dh.handle AND x.id = t.access_class
           AND NOT ('{OWNER_KEY}' = ANY(x.audience_keys))
           AND y.audience_keys = {_owner_keys("x.audience_keys")} AND y.rec_marks = x.rec_marks
-          AND y.doc_marks = x.doc_marks AND y.blocked = x.blocked""", params).rowcount
+          AND y.doc_marks = x.doc_marks AND y.blocked = x.blocked""").rowcount
     write.execute("DROP TABLE IF EXISTS pg_temp._door_owner")
+    write.execute("DROP TABLE IF EXISTS pg_temp._door_handles")
     return moved
 
 
@@ -966,12 +1030,32 @@ def reader_scope(pg: Any, schema: str, *, audience_keys: Iterable[str],
                 dclasses.append(cid)
         elif holds_every_doc or all(d in token_set for d in dms):
             classes.append(cid)
+    count_rows = pg.execute(
+        f"SELECT view, access_class, col_class, rows FROM {schema}.{COUNTS}").fetchall()
+    dclass_set = set(dclasses)
+    active_dclass_pairs = [
+        (view, ac) for view, ac, _cc, n in count_rows
+        if n and int(n) > 0 and ac in dclass_set
+    ]
+    active_dclasses = sorted({ac for _v, ac in active_dclass_pairs})
+    active_dclass_views = sorted({v for v, _ac in active_dclass_pairs})
     hidden = sorted({d for d in hidden_docs if isinstance(d, str)}) if not callable(
         hidden_docs) else []
+    # Only admit ``dclasses`` that have live rows (``rows > 0`` in ``class_counts``), and
+    # only query ``lineage`` for those ``active_dclass_views``: dead/uncounted ``dclasses``
+    # stay out of BOTH ``plx.dclasses``/``DHELD`` and the ``lineage`` scan (100% fail-closed).
+    # Restrict the scan via the PK ``(view, handle)`` + hashed ``o.id = ANY(%s::text[])``
+    # over ``LATERAL unnest(...)``: ``object_ids && %s OR read_ids && %s`` with 20k+ hidden
+    # doc ids makes Postgres choose a 37M-row GIN BitmapOr across every view (32+ min), or
+    # O(rows * |hidden|) linear array overlap per row. ``LATERAL unnest`` + scalar ``= ANY``
+    # forces the PK scan on ``active_dclass_views`` with an O(1) hashed probe (~25 ms).
     hidden_handles = sorted({h for (h,) in pg.execute(
-        f"SELECT DISTINCT handle FROM {schema}.{LINEAGE} WHERE object_ids && %s::text[] "
-        "OR read_ids && %s::text[]", (hidden, hidden)).fetchall()}) if (
-            hidden and dclasses) else []
+        f"SELECT DISTINCT l.handle FROM {schema}.{LINEAGE} l "
+        "CROSS JOIN LATERAL unnest("
+        "COALESCE(l.object_ids, '{}'::text[]) || COALESCE(l.read_ids, '{}'::text[])"
+        ") AS o(id) WHERE l.view = ANY(%s::text[]) AND o.id = ANY(%s::text[])",
+        (active_dclass_views, hidden)).fetchall()}) if (
+            hidden and active_dclass_views) else []
     held_sets, key_set = set_held, key_held
     masks: dict[str, list[int]] = {}
     marked: dict[int, frozenset[str]] = {}
@@ -991,11 +1075,10 @@ def reader_scope(pg: Any, schema: str, *, audience_keys: Iterable[str],
     allowed = {col: sorted(set(marked) - set(ids)) for col, ids in masks.items()}
     views = {v: set(m) for v, m in pg.execute(
         f"SELECT view, masked FROM {schema}.{VIEWS_TABLE}").fetchall()}
-    held_set = set(classes) | set(dclasses)
+    held_set = set(classes) | set(active_dclasses)
     withheld: dict[str, dict[str, int]] = {}
     per_view: dict[str, set[str]] = {}
-    for view, ac, cc, n in pg.execute(
-            f"SELECT view, access_class, col_class, rows FROM {schema}.{COUNTS}").fetchall():
+    for view, ac, cc, n in count_rows:
         per_view.setdefault(view, set()).update(marked.get(cc, ()))
         if ac not in held_set:
             continue
@@ -1007,8 +1090,8 @@ def reader_scope(pg: Any, schema: str, *, audience_keys: Iterable[str],
 
     def arr(xs: Iterable[Any]) -> str:
         return "{" + ",".join(map(str, xs)) + "}"
-    settings = {"plx.classes": arr(classes), "plx.dclasses": arr(dclasses),
-                HELD: ranges(classes), DHELD: ranges(dclasses),
+    settings = {"plx.classes": arr(classes), "plx.dclasses": arr(active_dclasses),
+                HELD: ranges(classes), DHELD: ranges(active_dclasses),
                 "plx.d_hidden": arr(_quoted(h) for h in hidden_handles)}
     for col, ids in sorted(allowed.items()):
         settings[setting_for(col)] = arr(ids)

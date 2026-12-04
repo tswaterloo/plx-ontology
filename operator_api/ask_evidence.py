@@ -59,6 +59,7 @@ _VALID_SYSTEMS = frozenset({
 _HANDLE_PREFIXES = (
     "graph-mail://",
     "sharepoint://",
+    "sharepoint-list://",
     "teams-chat://",
     "teams-channel://",
     "calendar-event://",
@@ -140,13 +141,14 @@ _VIEW_TO_TYPE: dict[str, tuple[str, str]] = {
 _VIEW_TO_SYSTEM: dict[str, str] = {
     "purchase_orders": "BC",
     "purchase_order_lines": "BC",
-    "sales_orders": "BC",
-    "sales_order_lines": "BC",
-    "sales_invoices": "BC",
-    "sales_invoice_lines": "BC",
-    "supplier_invoices": "BC",
+    "sales_orders": "Sage",
+    "sales_order_lines": "Sage",
+    "sales_invoices": "Sage",
+    "sales_invoice_lines": "Sage",
+    "supplier_invoices": "Sage",
     "supplier_balances": "Sage",
     "customer_balances": "Sage",
+    "receivable_documents": "Sage",
     "quotes": "BC",
     "sales_quotes": "BC",
     "customers": "BC",
@@ -167,8 +169,6 @@ _VIEW_TO_SYSTEM: dict[str, str] = {
     "sharepoint_files": "File",
     "meetings": "Calendar",
     "meeting_transcripts": "Calendar",
-    "records": "BC",
-    "record_links": "BC",
 }
 
 _TYPE_TO_KIND: dict[str, str] = {
@@ -395,6 +395,8 @@ def _kind_for_handle(handle: str, view_kind: Optional[str] = None) -> str:
         if "#attachment=" in handle:
             return "Email attachment"
         return "Email"
+    if handle.startswith("sharepoint-list://"):
+        return "SharePoint list item"
     if handle.startswith("sharepoint://"):
         return "SharePoint file"
     if handle.startswith("teams-chat://"):
@@ -422,7 +424,7 @@ def _kind_for_handle(handle: str, view_kind: Optional[str] = None) -> str:
 
 
 def _system_for_handle(handle: str, fallback: str = "BC") -> str:
-    if handle.startswith("https://"):
+    if handle.startswith(("https://", "sharepoint-list://")):
         return "File"
     if handle.startswith("portal://"):
         return "Portal"
@@ -623,12 +625,14 @@ def _extract_from_mapping(
             "url",
             "number",
             "no",
+            "bc_number",
             "po_number",
             "so_number",
             "order_number",
             "invoice_number",
             "quote_number",
             "document_number",
+            "erp_code",
             "code",
             "customer_code",
             "vendor_code",
@@ -770,15 +774,18 @@ def _cited_in_answer(item: Mapping[str, Any], answer_lower: str) -> bool:
     return False
 
 
-def _view_meta(views: Sequence[str]) -> tuple[Optional[str], Optional[str], str, str]:
-    """Return ``(record_type, kind, system, bare_view)`` for the first recognized SQL view."""
+def _view_meta(views: Sequence[str]) -> tuple[Optional[str], Optional[str], Optional[str], str]:
+    """Return ``(record_type, kind, system, bare_view)`` for the first recognized SQL view.
+    Multi-system views (such as ``records`` / ``record_links``) return ``None`` for system
+    so rows derive their system from ``source_systems``/``system``/``handle`` rather than
+    mislabeling as ``BC``."""
     for v in views:
         bare = str(v).strip().lower().split(".")[-1]
         if bare in _VIEW_TO_TYPE:
             vt, vk = _VIEW_TO_TYPE[bare]
-            return vt, vk, _VIEW_TO_SYSTEM.get(bare, "BC"), bare
+            return vt, vk, _VIEW_TO_SYSTEM.get(bare), bare
     bare = str(views[0]).strip().lower().split(".")[-1] if views else "records"
-    return None, None, _VIEW_TO_SYSTEM.get(bare, "BC"), bare
+    return None, None, _VIEW_TO_SYSTEM.get(bare), bare
 
 
 def _extract_sql_card(
@@ -823,7 +830,21 @@ _WINDOW = 8   # the longest run of words an identifier or title is matched as
 _REPLY_MARKS = frozenset({"re", "fw", "fwd", "aw"})
 _EXTENSIONS = frozenset({"pdf", "xlsx", "xls", "xlsm", "csv", "docx", "doc", "png", "jpg",
                          "jpeg", "webp", "gif", "msg", "eml", "txt", "pptx", "ppt", "zip"})
-_SYSTEM_NAMES = {"bc": "BC", "portal": "Portal", "sage": "Sage", "filemaker": "FileMaker"}
+_SYSTEM_NAMES = {
+    "bc": "BC",
+    "portal": "Portal",
+    "sage": "Sage",
+    "filemaker": "FileMaker",
+    "email": "Email",
+    "mail": "Email",
+    "teams": "Teams",
+    "sharepoint": "File",
+    "mc": "MC",
+    "mission": "MC",
+    "calendar": "Calendar",
+    "meetings": "Calendar",
+    "planner": "Planner",
+}
 
 
 def _row_ref(result: Mapping[str, Any], row: Mapping[str, Any]) -> tuple[str, Optional[int]]:
@@ -837,18 +858,29 @@ def _systems_of(value: Any) -> list[str]:
     return [_SYSTEM_NAMES[w] for w in _TOKEN.findall(text.lower()) if w in _SYSTEM_NAMES]
 
 
-def _row_system(row_map: Mapping[str, Any], default: str) -> str:
-    """A row's system from its own ``source_systems`` (one system: that one), else the
-    view's: never "BC" for a Sage row (12-02: Sage 300 is the live ERP)."""
-    got = list(dict.fromkeys(_systems_of(row_map.get("source_systems"))))
-    return got[0] if len(got) == 1 else default
+def _row_system(row_map: Mapping[str, Any], default: Optional[str]) -> Optional[str]:
+    """A row's system from its own ``source_systems`` or ``system`` (one system: that one),
+    else from its ``handle`` when present, else the view's default (never ``BC`` for a Sage
+    or multi-system view)."""
+    for col in ("source_systems", "system"):
+        got = list(dict.fromkeys(_systems_of(row_map.get(col))))
+        if len(got) == 1:
+            return got[0]
+    h = _is_handle(row_map.get("handle"))
+    if h:
+        sys_name = _system_for_handle(h, fallback="")
+        if sys_name:
+            return sys_name
+    return default
 
 
-def _rows_system(col_names: Sequence[str], rows: Sequence[Any], default: str) -> str:
-    """A whole result's system: the one ``source_systems`` every row names, else the view's."""
-    if "source_systems" not in col_names:
+def _rows_system(col_names: Sequence[str], rows: Sequence[Any], default: Optional[str]) -> Optional[str]:
+    """A whole result's system: the one ``source_systems`` or ``system`` every row names,
+    else the view's default."""
+    col = next((c for c in ("source_systems", "system") if c in col_names), None)
+    if col is None:
         return default
-    at = list(col_names).index("source_systems")
+    at = list(col_names).index(col)
     seen: set[str] = set()
     for row in rows:
         cells = row.get("cells") if isinstance(row, Mapping) else None
@@ -1204,6 +1236,8 @@ def resolve_rows(items: list[dict[str, Any]], find: Any) -> int:
         if got:
             it["handle"] = got
             it["open_url"] = source_open_url(got)
+            if not it.get("system") or it.get("system") not in _VALID_SYSTEMS:
+                it["system"] = _system_for_handle(got, fallback="File")
             done += 1
     return done
 
@@ -1441,9 +1475,27 @@ def evidence_items(
                             if got and parent[0]:
                                 got["_parent"] = parent
                             add(got)
-            for row in result.get("items") or ():
-                if isinstance(row, Mapping):
-                    add(_extract_from_mapping(row, ref_map=ref_map, opened=True))
+            items = result.get("items") or ()
+            if items:
+                for row in items:
+                    if isinstance(row, Mapping):
+                        add(_extract_from_mapping(row, ref_map=ref_map, opened=True))
+            else:
+                cols = result.get("columns") if isinstance(result.get("columns"), list) else []
+                for row in result.get("rows") or ():
+                    if not isinstance(row, Mapping):
+                        continue
+                    cite = _is_handle(row.get("cite"), ref_map)
+                    cells = row.get("cells") if isinstance(row.get("cells"), list) else []
+                    row_map: dict[str, Any] = {
+                        str(cols[i]): cells[i] for i in range(min(len(cols), len(cells)))
+                    }
+                    if cite:
+                        row_map.setdefault("handle", cite)
+                    add(_extract_from_mapping(row_map, ref_map=ref_map, fallback_handle=cite, opened=True))
+            for rec in result.get("receipts_7d") or ():
+                if isinstance(rec, Mapping):
+                    add(_extract_from_mapping(rec, ref_map=ref_map, opened=True))
 
         elif name == "plx.projects":
             def _add_project_item(entry: Mapping[str, Any], *, opened: bool,

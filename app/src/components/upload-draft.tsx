@@ -8,6 +8,7 @@ import { useState } from "react";
 import { approveUpload, getUpload } from "@/lib/api";
 import { sizeWords } from "@/lib/attachments";
 import { ApiError, plainError } from "@/lib/errors";
+import { safeHref } from "@/lib/format";
 import type { InstructDocument, UploadPreview } from "@/lib/types";
 import { Button } from "./ui/button";
 
@@ -33,12 +34,17 @@ export function Upload({ doc }: { doc: InstructDocument }) {
       setArmed(false);
     }
   };
+  const downloadHref = safeHref(doc.download_url);
   return (
     <li className="space-y-1.5 border-l-2 border-border-strong pl-3" data-testid="instruct-document">
       <p className="text-[13px] leading-5">
-        <a className="font-medium text-fg underline decoration-border-strong underline-offset-2 hover:decoration-fg" href={doc.download_url} download={doc.name}>
-          {doc.name}
-        </a>{" "}
+        {downloadHref ? (
+          <a className="font-medium text-fg underline decoration-border-strong underline-offset-2 hover:decoration-fg" href={downloadHref} download={doc.name}>
+            {doc.name}
+          </a>
+        ) : (
+          <span className="font-medium text-fg">{doc.name}</span>
+        )}{" "}
         <span className="text-muted">
           {doc.kind.toUpperCase()}, {sizeWords(doc.size)}
           {doc.folder ? `, to file in ${doc.folder}` : ", no SharePoint folder chosen"}

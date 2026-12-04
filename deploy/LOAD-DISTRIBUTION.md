@@ -64,12 +64,13 @@ All Spark workloads read the Spark's local hot standby Postgres (`--pg standby` 
 | `:04` (`*:4/15`, `*:4/5`) | 15 / 5 min | `plx-assist-readings.timer`, `plx-ingest-keeper.timer` | `45s` / `20s` |
 | `:06` (`*:6/10`) | 10 min | `plx-master-roll.timer` | `30s` |
 | `:07` (`*:7/30`, `*:07`) | 30 / 60 min | `plx-business-views.timer`, `ops-daily-summary.timer` | `60s` / — |
-| `:08` (`*:8/15`) | 15 min | `plx-reply-drafts.timer` | `45s` |
+| `:08` (`*:08:00`) | hourly | `plx-reply-drafts.timer` (no-op unless `PLX_ASSIST_PREPARE_AHEAD=1`) | `45s` |
 | `:11` (`*:11/15`) | 15 min | `plx-own-issued.timer` (Spark `sb4ec`) | `60s` |
 | `:17` | hourly | `plx-learning.timer` | `AccuracySec=5min` |
 | `:23` | hourly | `plx-self-check.timer` | — |
 | `:25` | hourly | `plx-team-activity.timer` | `120s` |
 | `:37` | hourly | `plx-truth-check.timer` (+ drop-in) | `180s` |
+| `:38` (`*:38:00`) | hourly | `plx-assist-prepared.timer` (no-op unless `PLX_ASSIST_PREPARE_AHEAD=1`) | `45s` |
 | `:41` | hourly | `plx-ai-watcher.timer` (drop-in), `plx-host-drift.timer` | — |
 | `:47` | hourly | `plx-tmp-sweep.timer` | `300s` |
 

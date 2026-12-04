@@ -113,6 +113,7 @@ SETTLED = ("verified", "reviewed")
 SUBTOTAL = "subtotal"
 LINE_DISCOUNT = "line_discount_percent"
 LINE_PROPS = ("line_total", "ordered_quantity", "unit_price", LINE_DISCOUNT)
+SHIPPED_LINE_PROPS = ("shipped_quantity", "unit_price", LINE_DISCOUNT)
 # read only to tell a line from an exact repeat of another (never a money input)
 LINE_TEXT = ("description",)
 # Sage's quantity still to ship (``qtyordered``): read only to tell a header holding the
@@ -488,6 +489,29 @@ def _line_amount(props: Mapping[str, Sequence[Mapping[str, Any]]], currency: Cal
         rows.append(d_row)
     elif _binding(props) in DISCOUNT_STATED_BY_SOURCE:
         # the source states a discount this line's cells do not: the price may be gross
+        return "line_discount_unknown"
+    else:
+        percent = Decimal(0)
+    return qty * price * (1 - percent / 100), currency(p_row), rows
+
+
+def _shipped_line_amount(props: Mapping[str, Sequence[Mapping[str, Any]]], currency: Callable
+                         ) -> tuple[Decimal, str | None, list] | str:
+    """Actual shipped line value: ``shipped_quantity`` x ``unit_price`` net of line
+    discount, under the same unit-match and ``DISCOUNT_STATED_BY_SOURCE`` discipline as
+    :func:`_line_amount`. Zero shipped quantity returns ``Decimal(0)`` (never unpriced)
+    so closed cancelled/short-shipped Sage lines expose their true shipped value."""
+    qty, q_row = _one(props.get("shipped_quantity"))
+    price, p_row = _one(props.get("unit_price"))
+    if qty is None or price is None or qty < 0 or _unit(q_row) != _unit(p_row):
+        return "line_unpriced"
+    rows = [q_row, p_row]
+    if props.get(LINE_DISCOUNT):
+        percent, d_row = _one(props.get(LINE_DISCOUNT))
+        if percent is None or not Decimal(0) <= percent <= Decimal(100):
+            return "line_unpriced"
+        rows.append(d_row)
+    elif _binding(props) in DISCOUNT_STATED_BY_SOURCE:
         return "line_discount_unknown"
     else:
         percent = Decimal(0)

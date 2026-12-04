@@ -39,7 +39,7 @@ from datetime import date, timedelta
 from html import escape, unescape
 import io
 import re
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional
 import zipfile
 
 TEXT_KINDS = {".txt": "text/plain", ".md": "text/markdown", ".csv": "text/csv"}
@@ -49,6 +49,25 @@ PPTX = "application/vnd.openxmlformats-officedocument.presentationml.presentatio
 MAX_TEXT = 32_000
 MAX_CHANGES = 500
 MAX_FIELDS_LISTED = 250
+MAX_EXCEL_ROWS = 5_000
+MAX_EXCEL_COLS = 100
+MAX_EXCEL_FORMULAS = 200
+MAX_EXCEL_FORMULA_LEN = 500
+_XML_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_SAFE_EXCEL_FUNCS = frozenset({
+    "SUM", "AVERAGE", "AVG", "COUNT", "COUNTA", "COUNTBLANK", "MIN", "MAX",
+    "ROUND", "ROUNDUP", "ROUNDDOWN", "ABS", "IF", "IFERROR", "IFNA",
+    "SUMIF", "SUMIFS", "COUNTIF", "COUNTIFS", "AVERAGEIF", "AVERAGEIFS",
+    "SUBTOTAL", "PRODUCT", "MEDIAN", "INDEX", "MATCH", "VLOOKUP", "HLOOKUP",
+    "XLOOKUP", "NPV", "IRR", "PMT", "AND", "OR", "NOT", "ISBLANK", "ISNUMBER",
+    "MAXIFS", "MINIFS",
+})
+_FORBIDDEN_FORMULA = re.compile(
+    r"[\[\]|\\]|(?:https?|ftp|file):|!cmd|\b(?:WEBSERVICE|HYPERLINK|IMPORTXML|IMPORTHTML|"
+    r"IMPORTDATA|IMPORTRANGE|IMPORTFEED|EXEC|CALL|REGISTER|RTD|INDIRECT|INFO|CELL|"
+    r"SQL\.REQUEST|DDE|CMD|POWERSHELL|SHELL|CUBEVALUE|CUBEMEMBER|CUBESET)\b",
+    re.I,
+)
 
 
 class Refused(ValueError):
@@ -111,9 +130,24 @@ def edit(name: str, data: bytes, change: Mapping[str, Any]) -> tuple[bytes, list
             raise Refused("Blanks are filled by label in a Word form; in Excel name the cell "
                           "(sheet, cell, value), elsewhere quote the text to replace.")
         return _fill(data, change["fields"])
+    if any(k in change for k in ("add_sheet", "append_rows", "named_cells")):
+        if ext != ".xlsx":
+            raise Refused("add_sheet, append_rows and named_cells apply only to Excel (.xlsx) workbooks.")
+        if "add_sheet" in change:
+            if set(change) != {"add_sheet"}:
+                raise Refused("add_sheet must be given alone (or as one entry in changes).")
+            return _xlsx_add_sheet(data, change["add_sheet"])
+        if "append_rows" in change:
+            if set(change) != {"append_rows"}:
+                raise Refused("append_rows must be given alone (or as one entry in changes).")
+            return _xlsx_append_rows(data, change["append_rows"])
+        if set(change) - {"named_cells", "sheet"}:
+            raise Refused("named_cells maps each named range or cell ref to its value (with optional sheet).")
+        return _xlsx_named_cells(data, change["named_cells"], sheet=change.get("sheet"))
     if ext == ".xlsx":
         if set(change) != {"sheet", "cell", "value"}:
-            raise Refused("An Excel edit names the sheet, the cell and its new value.")
+            raise Refused("An Excel edit names the sheet, the cell and its new value "
+                          "(or add_sheet, append_rows, or named_cells).")
         return _xlsx(data, change)
     if set(change) != {"find", "replace"}:
         raise Refused("A document edit names the text to find and its replacement.")
@@ -437,6 +471,327 @@ def _xlsx(data: bytes, change: Mapping[str, Any]) -> tuple[bytes, list[dict[str,
     xml_new = xml[:found[0].start()] + new + xml[found[0].end():]
     return _rezip(data, {part: xml_new.encode("utf-8")}), [
         {"field": f"{sheet}!{cell}", "before": before, "after": value}]
+
+
+def _clean_excel_scalar(value: Any, what: str) -> Any:
+    """Validate and clean one cell scalar for structured Excel ops: rejects non-scalars,
+    oversized text, and NUL bytes; strips XML control chars, doubt marks, and card numbers."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
+            raise Refused(f"The {what} cannot be NaN or infinity.")
+        return value
+    if not isinstance(value, str):
+        raise Refused(f"The {what} must be text, a number, a boolean, or empty.")
+    if len(value) > MAX_TEXT or "\x00" in value:
+        raise Refused(f"The {what} must be text of up to {MAX_TEXT} characters with no NUL bytes.")
+    from operating.card_text import mask_served
+    cleaned = _XML_CTRL.sub("", str(_no_doubt(value)))
+    return mask_served(cleaned)
+
+
+def _validate_excel_formula(expr: Any, target: Any, *, allow_placeholders: bool = False) -> str:
+    """Allow only safe arithmetic/aggregation formulas in ``add_sheet.formulas``."""
+    if not isinstance(expr, str):
+        raise Refused(f"Formula for {target!r} must be text.")
+    from operating.card_text import mask_served
+    text = mask_served(str(_no_doubt(expr))).strip()
+    if not text or len(text) > MAX_EXCEL_FORMULA_LEN or "\n" in text or "\r" in text \
+            or _XML_CTRL.search(text):
+        raise Refused(f"Formula for {target!r} is empty, too long, or contains control characters.")
+    if _FORBIDDEN_FORMULA.search(text):
+        raise Refused(f"Formula for {target!r} uses a disallowed function or external reference.")
+    body = text[1:].strip() if text.startswith("=") else text
+    if not body:
+        raise Refused(f"Formula for {target!r} is empty.")
+    # Allow bare aggregate shorthand (SUM, AVERAGE, AVG, COUNT, MIN, MAX) or validated expressions.
+    if body.upper() in ("SUM", "AVERAGE", "AVG", "COUNT", "MIN", "MAX"):
+        return body.upper()
+    if allow_placeholders:
+        probe = body.replace("{col}", "A").replace("{first}", "2").replace("{last}", "2")
+        if "{" in probe or "}" in probe:
+            raise Refused(f"Formula for {target!r} contains unsupported brace syntax.")
+    else:
+        if "{" in body or "}" in body:
+            raise Refused(f"Formula for {target!r} contains unsupported brace syntax.")
+    for fn in re.findall(r"([A-Za-z_][A-Za-z0-9_.]*)\s*\(", body):
+        if fn.upper() not in _SAFE_EXCEL_FUNCS:
+            raise Refused(f"Formula function {fn!r} is not allowed in workbook edits.")
+    return text
+
+
+def _clean_excel_rows(raw_rows: Any, *, max_rows: int = MAX_EXCEL_ROWS) -> list[Any]:
+    if not isinstance(raw_rows, list):
+        raise Refused("rows must be a list of row lists or objects.")
+    if len(raw_rows) > max_rows:
+        raise Refused(f"At most {max_rows:,} rows may be written in one workbook edit.")
+    cleaned_rows: list[Any] = []
+    for r_idx, row in enumerate(raw_rows, 1):
+        if isinstance(row, Mapping):
+            if len(row) > MAX_EXCEL_COLS:
+                raise Refused(f"Row {r_idx} exceeds {MAX_EXCEL_COLS} columns.")
+            cleaned_rows.append({
+                str(_clean_excel_scalar(str(k), f"row {r_idx} key")): _clean_excel_scalar(v, f"row {r_idx} cell")
+                for k, v in row.items()
+            })
+        elif isinstance(row, list):
+            if len(row) > MAX_EXCEL_COLS:
+                raise Refused(f"Row {r_idx} exceeds {MAX_EXCEL_COLS} columns.")
+            cleaned_rows.append([_clean_excel_scalar(v, f"row {r_idx} cell") for v in row])
+        else:
+            raise Refused(f"Row {r_idx} must be a list of values or a column-to-value object.")
+    return cleaned_rows
+
+
+def _xlsx_add_sheet(data: bytes, spec: Any) -> tuple[bytes, list[dict[str, Any]]]:
+    from operating import doc_excel_ops as deo
+    allowed = {"name", "headers", "rows", "title", "formulas", "number_formats", "if_exists"}
+    if not isinstance(spec, Mapping) or set(spec) - allowed:
+        raise Refused("add_sheet takes name, headers, rows, and optional title, formulas, number_formats, if_exists.")
+    raw_name = spec.get("name")
+    if not isinstance(raw_name, str) or not raw_name.strip() or "\x00" in raw_name:
+        raise Refused("add_sheet.name must be a non-empty sheet name.")
+    sheet_name = str(_clean_excel_scalar(raw_name, "sheet name")).strip()
+    if not sheet_name:
+        raise Refused("add_sheet.name must be a non-empty sheet name.")
+
+    raw_rows = spec.get("rows") if spec.get("rows") is not None else []
+    cleaned_rows = _clean_excel_rows(raw_rows)
+
+    raw_headers = spec.get("headers")
+    cleaned_headers: list[str] = []
+    if raw_headers is not None:
+        if not isinstance(raw_headers, list) or len(raw_headers) > MAX_EXCEL_COLS:
+            raise Refused(f"add_sheet.headers must be a list of up to {MAX_EXCEL_COLS} column names.")
+        cleaned_headers = [str(_clean_excel_scalar(str(h), "column header")) for h in raw_headers]
+    elif cleaned_rows and isinstance(cleaned_rows[0], Mapping):
+        cleaned_headers = list(cleaned_rows[0].keys())
+    if not cleaned_headers:
+        raise Refused("add_sheet requires at least one column header.")
+
+    title = spec.get("title")
+    cleaned_title: Optional[str] = None
+    if title is not None:
+        cleaned_title = str(_clean_excel_scalar(title, "sheet title"))
+
+    cleaned_formulas: Optional[dict[str, str]] = None
+    if spec.get("formulas") is not None:
+        raw_formulas = spec["formulas"]
+        if not isinstance(raw_formulas, Mapping) or len(raw_formulas) > MAX_EXCEL_FORMULAS:
+            raise Refused(f"add_sheet.formulas must be an object with at most {MAX_EXCEL_FORMULAS} entries.")
+        cleaned_formulas = {}
+        for fk, fv in raw_formulas.items():
+            key_str = str(_clean_excel_scalar(str(fk), "formula target")).strip()
+            if not key_str:
+                raise Refused("Formula target cannot be empty.")
+            is_cell_ref = bool(deo._CELL_REF_RE.fullmatch(key_str))
+            if is_cell_ref:
+                c_idx, r_num = deo._parse_cell_ref(key_str)
+                if not (0 <= c_idx < MAX_EXCEL_COLS) or not (1 <= r_num <= MAX_EXCEL_ROWS + 10):
+                    raise Refused(
+                        f"Formula target {key_str!r} exceeds workbook bounds "
+                        f"(at most {MAX_EXCEL_COLS} columns and {MAX_EXCEL_ROWS + 10} rows)."
+                    )
+            elif re.fullmatch(r"[A-Za-z]{1,3}", key_str) and key_str not in cleaned_headers:
+                if not (0 <= deo._col_index(key_str) < MAX_EXCEL_COLS):
+                    raise Refused(f"Formula column {key_str!r} exceeds {MAX_EXCEL_COLS} columns.")
+            cleaned_formulas[key_str] = _validate_excel_formula(
+                fv, key_str, allow_placeholders=not is_cell_ref
+            )
+
+    cleaned_fmts: Optional[dict[str, str]] = None
+    if spec.get("number_formats") is not None:
+        raw_fmts = spec["number_formats"]
+        if not isinstance(raw_fmts, Mapping) or len(raw_fmts) > MAX_EXCEL_COLS:
+            raise Refused(f"add_sheet.number_formats must be an object with at most {MAX_EXCEL_COLS} entries.")
+        cleaned_fmts = {
+            str(_clean_excel_scalar(str(k), "format key")): str(_clean_excel_scalar(str(v), "number format"))
+            for k, v in raw_fmts.items()
+        }
+
+    if_exists = str(spec.get("if_exists") or "error")
+    if if_exists not in ("error", "rename", "replace"):
+        raise Refused("add_sheet.if_exists must be 'error', 'rename', or 'replace'.")
+
+    def _post_expand_validate(expanded_body: str, target: Any) -> None:
+        try:
+            _validate_excel_formula(expanded_body, target, allow_placeholders=False)
+        except Refused as err:
+            raise deo.ExcelOpError(str(err)) from None
+
+    try:
+        before_meta = deo.inspect_workbook(data)
+        new_bytes = deo.add_sheet_to_workbook(
+            data,
+            sheet_name,
+            cleaned_headers,
+            cleaned_rows,
+            title=cleaned_title,
+            formulas=cleaned_formulas,
+            number_formats=cleaned_fmts,
+            if_exists=if_exists,
+            allow_raw_formulas=False,
+            formula_validator=_post_expand_validate,
+        )
+        after_meta = deo.inspect_workbook(new_bytes)
+    except deo.ExcelOpError as err:
+        raise Refused(str(err)) from None
+
+    before_names = {s["name"].lower(): s for s in before_meta["sheets"]}
+    added_sheet = next(
+        (s for s in after_meta["sheets"] if s["name"].lower() not in before_names),
+        next((s for s in after_meta["sheets"] if s["name"].lower() == deo.sanitize_sheet_name(sheet_name).lower()), None),
+    )
+    final_name = added_sheet["name"] if added_sheet else deo.sanitize_sheet_name(sheet_name)
+    prev = before_names.get(final_name.lower())
+    before_text = f"existing sheet ({prev['row_count']} rows)" if prev else None
+    formula_note = f", {len(cleaned_formulas)} formulas" if cleaned_formulas else ""
+    after_text = (
+        f"{'replaced' if prev else 'added'} sheet '{final_name}' "
+        f"({len(cleaned_headers)} columns, {len(cleaned_rows)} rows{formula_note})"
+    )
+    return new_bytes, [{"field": f"sheet:{final_name}", "before": before_text, "after": after_text}]
+
+
+def _xlsx_append_rows(data: bytes, spec: Any) -> tuple[bytes, list[dict[str, Any]]]:
+    from operating import doc_excel_ops as deo
+    allowed = {"sheet", "rows", "match_headers", "create_if_missing", "headers", "number_formats"}
+    if not isinstance(spec, Mapping) or set(spec) - allowed:
+        raise Refused("append_rows takes sheet and rows (and optional match_headers, create_if_missing, headers, number_formats).")
+    raw_sheet = spec.get("sheet")
+    if not isinstance(raw_sheet, str) or not raw_sheet.strip() or "\x00" in raw_sheet:
+        raise Refused("append_rows.sheet must be a non-empty sheet name.")
+    sheet_name = str(_clean_excel_scalar(raw_sheet, "sheet name")).strip()
+    cleaned_rows = _clean_excel_rows(spec.get("rows"))
+    if not cleaned_rows:
+        raise Refused("append_rows.rows must contain at least one row.")
+    match_headers = bool(spec.get("match_headers", True))
+    create_if_missing = bool(spec.get("create_if_missing", False))
+    cleaned_headers: Optional[list[str]] = None
+    if spec.get("headers") is not None:
+        raw_h = spec["headers"]
+        if not isinstance(raw_h, list) or len(raw_h) > MAX_EXCEL_COLS:
+            raise Refused(f"append_rows.headers must be a list of up to {MAX_EXCEL_COLS} column names.")
+        cleaned_headers = [str(_clean_excel_scalar(str(h), "column header")) for h in raw_h]
+    cleaned_fmts: Optional[dict[str, str]] = None
+    if spec.get("number_formats") is not None:
+        raw_fmts = spec["number_formats"]
+        if not isinstance(raw_fmts, Mapping) or len(raw_fmts) > MAX_EXCEL_COLS:
+            raise Refused(f"append_rows.number_formats must be an object with at most {MAX_EXCEL_COLS} entries.")
+        cleaned_fmts = {
+            str(_clean_excel_scalar(str(k), "format key")): str(_clean_excel_scalar(str(v), "number format"))
+            for k, v in raw_fmts.items()
+        }
+
+    try:
+        before_meta = deo.inspect_workbook(data)
+        prev_sheet = next(
+            (s for s in before_meta["sheets"] if s["name"] == sheet_name),
+            next((s for s in before_meta["sheets"] if s["name"].lower() == sheet_name.lower()), None),
+        )
+        new_bytes = deo.append_rows_to_sheet(
+            data,
+            sheet_name,
+            cleaned_rows,
+            match_headers=match_headers,
+            create_if_missing=create_if_missing,
+            headers=cleaned_headers,
+            number_formats=cleaned_fmts,
+            allow_raw_formulas=False,
+        )
+        after_meta = deo.inspect_workbook(new_bytes)
+    except deo.ExcelOpError as err:
+        raise Refused(str(err)) from None
+
+    after_sheet = next(
+        (s for s in after_meta["sheets"] if s["name"] == sheet_name),
+        next((s for s in after_meta["sheets"] if s["name"].lower() == sheet_name.lower()), None),
+    )
+    resolved_name = after_sheet["name"] if after_sheet else sheet_name
+    before_count = prev_sheet["row_count"] if prev_sheet else 0
+    after_count = after_sheet["row_count"] if after_sheet else (before_count + len(cleaned_rows))
+    return new_bytes, [{
+        "field": f"{resolved_name} (append)",
+        "before": f"{before_count} rows" if prev_sheet else None,
+        "after": f"{after_count} rows (+{len(cleaned_rows)} appended)",
+    }]
+
+
+def _xlsx_named_cells(data: bytes, raw_updates: Any, *, sheet: Any = None
+                      ) -> tuple[bytes, list[dict[str, Any]]]:
+    from operating import doc_excel_ops as deo
+    if not isinstance(raw_updates, Mapping) or not raw_updates or len(raw_updates) > MAX_CHANGES:
+        raise Refused(f"named_cells must be an object with 1 to {MAX_CHANGES} entries.")
+    sheet_name: Optional[str] = None
+    if sheet is not None:
+        if not isinstance(sheet, str) or not sheet.strip() or "\x00" in sheet:
+            raise Refused("sheet must be a non-empty sheet name.")
+        sheet_name = str(_clean_excel_scalar(sheet, "sheet name")).strip()
+
+    cleaned_updates: dict[str, Any] = {}
+    for k, v in raw_updates.items():
+        if not isinstance(k, str) or not k.strip() or "\x00" in k:
+            raise Refused("Each named_cells key must be a non-empty name or cell reference.")
+        key = _XML_CTRL.sub("", k).strip()
+        cleaned_updates[key] = _clean_excel_scalar(v, f"cell {key!r}")
+
+    # Capture current values before update for accurate before/after diff entries.
+    before_values: dict[str, tuple[str, Any]] = {}
+    try:
+        with deo._open_zip(data) as zf:
+            sheets = deo._workbook_sheets(zf)
+            by_name = {s["name"]: s for s in sheets}
+            by_lower = {s["name"].lower(): s for s in sheets}
+            defined = deo._defined_names(zf)
+            defined_lower = {k.lower(): v for k, v in defined.items()}
+            shared = deo._shared_strings(zf)
+            grids: dict[str, dict[int, dict[int, dict[str, Any]]]] = {}
+            for key in cleaned_updates:
+                target_sheet: Optional[str] = None
+                cell_ref = ""
+                if key in defined:
+                    target_sheet, cell_ref = deo._parse_sheet_and_cell(defined[key])
+                elif key.lower() in defined_lower:
+                    target_sheet, cell_ref = deo._parse_sheet_and_cell(defined_lower[key.lower()])
+                elif "!" in key:
+                    target_sheet, cell_ref = deo._parse_sheet_and_cell(key)
+                elif sheet_name and deo._CELL_REF_RE.fullmatch(key):
+                    target_sheet, cell_ref = sheet_name, key.replace("$", "").upper()
+                if not target_sheet:
+                    target_sheet = sheet_name or (sheets[0]["name"] if sheets else None)
+                entry = (by_name.get(target_sheet) or by_lower.get(target_sheet.lower())) if target_sheet else None
+                prev_val: Any = None
+                label = f"{key} ({target_sheet}!{cell_ref})" if (
+                    key in defined or key.lower() in defined_lower
+                ) and target_sheet and cell_ref else (
+                    f"{target_sheet}!{cell_ref}" if target_sheet and cell_ref else key
+                )
+                if entry is not None and cell_ref and deo._CELL_REF_RE.fullmatch(cell_ref):
+                    part = entry["target"]
+                    if part not in grids and part in zf.namelist():
+                        grids[part] = deo._read_sheet_grid(zf.read(part).decode("utf-8"), shared)[0]
+                    c_idx, r_num = deo._parse_cell_ref(cell_ref)
+                    prev_val = (grids.get(part) or {}).get(r_num, {}).get(c_idx, {}).get("value")
+                before_values[key] = (label, prev_val)
+
+        new_bytes = deo.update_named_cells(
+            data,
+            cleaned_updates,
+            sheet_name=sheet_name,
+            allow_formula_overwrite=False,
+            allow_raw_formulas=False,
+        )
+    except deo.ExcelOpError as err:
+        raise Refused(str(err)) from None
+
+    diff = [
+        {"field": before_values[k][0], "before": before_values[k][1], "after": v}
+        for k, v in cleaned_updates.items()
+    ]
+    return new_bytes, diff
 
 
 _ISO_DAY = re.compile(r"(\d{4})-(\d{2})-(\d{2})")

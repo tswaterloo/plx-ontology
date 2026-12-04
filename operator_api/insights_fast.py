@@ -421,10 +421,13 @@ class Fast:
         except BaseException as exc:
             with self._lock:
                 self._flight = None
-            flying.set_exception(exc if isinstance(exc, Unserved) else Unserved(repr(exc)))
             if isinstance(exc, Unserved):
+                flying.set_exception(exc)
                 raise
-            raise Unserved(type(exc).__name__) from None
+            LOG.warning("insights_fast copy build failed", exc_info=True)
+            safe_err = Unserved("fast_copy_unavailable")
+            flying.set_exception(safe_err)
+            raise safe_err from None
         with self._lock:
             self._made, self._flight = result, None
         flying.set_result(result)

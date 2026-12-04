@@ -5574,13 +5574,21 @@ def run(parser: argparse.ArgumentParser, args: argparse.Namespace, mode: str,
         # named, else the state directory's, the one the reader host serves
         # (``case_workspace_live``: captures=state_dir)
         from integrations import capture_sharepoint as _sp
-        backend.sharepoint_capture_dir = ctx.get("sharepoint_capture_dir") or (
+        _sp_ctx = ctx.get("sharepoint_capture_dir")
+        if _sp_ctx and not _sp.store_exists(_sp_ctx) \
+                and Path(_sp_ctx).name == _sp.STORE_DIR and _sp.store_exists(Path(_sp_ctx).parent):
+            _sp_ctx = Path(_sp_ctx).parent
+        backend.sharepoint_capture_dir = _sp_ctx or (
             Path(ctx["state_dir"]) if ctx.get("state_dir")
             and _sp.store_exists(ctx["state_dir"]) else None)
         # the mail capture a read of a mail attachment's whole file starts from
         # (``prepared_area._pw_mail_attachment``)
         from integrations import capture_mail as _cm
-        backend.mail_capture_dir = ctx.get("mail_capture_dir") or (
+        _cm_ctx = ctx.get("mail_capture_dir")
+        if _cm_ctx and not _cm.store_exists(_cm_ctx) \
+                and Path(_cm_ctx).name == _cm.STORE_DIR and _cm.store_exists(Path(_cm_ctx).parent):
+            _cm_ctx = Path(_cm_ctx).parent
+        backend.mail_capture_dir = _cm_ctx or (
             Path(ctx["state_dir"]) if ctx.get("state_dir")
             and _cm.store_exists(ctx["state_dir"]) else None)
         if resolver is not None and not args.dev_fixture_principal:

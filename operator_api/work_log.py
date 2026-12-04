@@ -1263,7 +1263,7 @@ def say(event: Mapping[str, Any]) -> str:
     elif loop.get("state") == "waiting":
         line += " (waiting for a reply)"
     if loop.get("possible_reply_at") and loop.get("state") in ("waiting", "overdue"):
-        line += (f" (mail from them arrived {str(loop['possible_reply_at'])[:16]} outside "
+        line += (f" (mail from them arrived {str(loop['possible_reply_at']).strip()} outside "
                  "the thread: check whether it answers)")
     return line
 

@@ -294,12 +294,13 @@ class DeployFilesTest(unittest.TestCase):
             # enables both
             views = Path(tmp, "s", "plx-business-views.service").read_text()
             self.assertRegex(views, r"(?m)^OnSuccess=plx-alerts\.service$")
-            # owner 11-18: a build runs at full speed (no nice, CPU or IO caps), bounded by
-            # memory and its disk floor only
+            # Pass G P0-1: plx-business-views stays throttled in plx-bg.slice so background
+            # view refreshes never starve live API/Postgres/T3 serving
             for name in ("plx-business-views",):
                 unit = Path(tmp, "s", f"{name}.service").read_text()
-                self.assertNotRegex(unit, r"(?m)^(Nice|CPUWeight|IOWeight|IOSchedulingClass)=",
-                                    name)
+                self.assertRegex(unit, r"(?m)^Slice=plx-bg\.slice$", name)
+                self.assertRegex(unit, r"(?m)^CPUWeight=20$", name)
+                self.assertRegex(unit, r"(?m)^IOWeight=15$", name)
                 self.assertRegex(unit, r"(?m)^MemoryMax=", name)
             self.assertRegex(views, r"(?m)^Environment=PLX_BIZ_READ_WORKERS=8$")
             alerts = Path(tmp, "s", "plx-alerts.service").read_text()
@@ -358,6 +359,7 @@ class DeployFilesTest(unittest.TestCase):
             "plx-graph-subscriptions": "AZURE_CLIENT_SECRET",   # token + Graph /subscriptions
             "plx-org-capture": "MICROSOFT_GRAPH_CLIENT_SECRET",   # GET-only directory read
             "plx-mail-links": "MICROSOFT_GRAPH_CLIENT_SECRET",   # GET-only Graph id translation
+            "plx-mail-exclusion-purge": "MICROSOFT_GRAPH_CLIENT_SECRET",   # GET-only Graph exclusion check
         }
         checked = []
         for path in sorted([*(DEPLOY / "systemd").glob("*.service"),

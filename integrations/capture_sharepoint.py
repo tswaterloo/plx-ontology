@@ -403,8 +403,8 @@ from .captured_text import (COMPRESSED_SUFFIX, DROPPED_SUFFIX, OCR_DEFERRED,  # 
                             ocr_digest, read_blob, read_dropped, reading_key, readings_of,
                             split_member, write_dropped)
 from .text_formats import terminal_class
-from .capture_store import (SourceKind, register_source_kind, sqlite_bytes,
-                            checkpoint, wal_journal)
+from .capture_store import (BLOB_FILE_MODE, SourceKind, blob_dir_mode,
+                            register_source_kind, sqlite_bytes, checkpoint, wal_journal)
 from .live_source_guard import MAX_CONTENT_BYTES as MAX_DOWNLOAD_BYTES
 from .live_source_guard import (LiveSourceAudience, NotVisible, SourceNotFound,
                                 SourceUnavailable, parse_handle, q, tenant_download_hosts,
@@ -571,6 +571,71 @@ def is_non_text_file(record: Mapping[str, Any]) -> bool:
         return False
     suf = _suffix(name)
     return bool(suf) and (suf in BINARY_SUFFIXES or suf in NOT_TEXT_SUFFIXES)
+
+
+# Extractable business-document extensions allowed a higher byte cap (up to
+# MAX_DOWNLOAD_BYTES = 100 MB) when a production base cap (>= 10 MB, e.g. 20 MB in scope
+# JSON) is configured, while binary media (.mp4, .mov, .psd, .bmp, etc.) stays at the base
+# cap. Explicit small test caps (< 10 MB) are respected verbatim.
+EXTRACTABLE_DOC_SUFFIXES = frozenset((".pdf", ".xlsx", ".xls", ".docx", ".pptx"))
+EXTRACTABLE_DOC_MAX_CONTENT_BYTES = MAX_DOWNLOAD_BYTES
+_DOCUMENT_CAP_THRESHOLD = 10_000_000
+
+
+def is_extractable_document(record: Mapping[str, Any]) -> bool:
+    """Whether ``record`` is an extractable business document (PDF/Office) eligible for
+    the selective higher document byte cap."""
+    from .text_formats import _suffix
+    name = record.get("name") or record.get("path") or ""
+    return isinstance(name, str) and bool(name) and _suffix(name) in EXTRACTABLE_DOC_SUFFIXES
+
+
+# Repair priority tiers for degraded current versions:
+#   0: transient failures (http_429, http_5xx, http_408, unclassified, item_changed,
+#      timeout, throttle_hold, urlerror, connection_reset) and metadata-only skips
+#   1: other unavailable statuses (e.g. http_403, not_visible)
+#   2: persistent content_mismatch (never allowed to head-of-line starve tier 0/1)
+#   3: exceeds_cap (when uncapped or eligible for selective document cap recovery)
+_TRANSIENT_DEGRADED = frozenset({
+    "skipped_metadata_only",
+    "unavailable:http_429", "unavailable:retried.http_429",
+    "unavailable:http_408", "unavailable:retried.http_408",
+    "unavailable:unclassified", "unavailable:retried.unclassified",
+    "unavailable:item_changed", "unavailable:retried.item_changed",
+    "unavailable:timeout", "unavailable:retried.timeout",
+    "unavailable:throttle_hold", "unavailable:retried.throttle_hold",
+    "unavailable:urlerror", "unavailable:retried.urlerror",
+    "unavailable:connection_reset", "unavailable:retried.connection_reset",
+})
+
+_DEGRADED_TIER_SQL = (
+    "CASE "
+    "WHEN content_status = 'skipped_metadata_only' "
+    "  OR content_status IN ('unavailable:http_429', 'unavailable:retried.http_429', "
+    "     'unavailable:http_408', 'unavailable:retried.http_408', "
+    "     'unavailable:unclassified', 'unavailable:retried.unclassified', "
+    "     'unavailable:item_changed', 'unavailable:retried.item_changed', "
+    "     'unavailable:timeout', 'unavailable:retried.timeout', "
+    "     'unavailable:throttle_hold', 'unavailable:retried.throttle_hold', "
+    "     'unavailable:urlerror', 'unavailable:retried.urlerror', "
+    "     'unavailable:connection_reset', 'unavailable:retried.connection_reset') "
+    "  OR content_status LIKE 'unavailable:http_5%' "
+    "  OR content_status LIKE 'unavailable:retried.http_5%' THEN 0 "
+    "WHEN content_status LIKE 'unavailable:%content_mismatch%' THEN 2 "
+    "WHEN content_status = 'exceeds_cap' THEN 3 "
+    "ELSE 1 END"
+)
+
+
+def _degraded_tier(status: str | None) -> int:
+    s = status or ""
+    if s in _TRANSIENT_DEGRADED or s.startswith(("unavailable:http_5", "unavailable:retried.http_5")):
+        return 0
+    if s.startswith("unavailable:") and "content_mismatch" in s:
+        return 2
+    if s == EXCEEDS_CAP:
+        return 3
+    return 1
 # A file a metadata-only capture (``SharePointCapture(read_content=False)``) recorded
 # without reading its bytes: terminal for that capture, a gap a content capture fills.
 CONTENT_SKIPPED = "skipped_metadata_only"
@@ -724,10 +789,10 @@ class SharePointCaptureStore:
         self.root = state / STORE_DIR
         self.blobs = self.root / "blobs" / "sha256"
         state.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.blobs.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.blobs.mkdir(parents=True, exist_ok=True, mode=0o750)
         os.chmod(self.root, private_mode(self.root, 0o700))
-        for directory in (self.root / "blobs", self.blobs):  # ours only: group-readable
-            os.chmod(directory, 0o700)
+        for directory in (self.root / "blobs", self.blobs):  # group-readable (0o750 / 0o2750)
+            os.chmod(directory, blob_dir_mode(directory))
         self.path = self.root / DB_FILE
         self._clock = clock
         self.max_store_bytes = max_store_bytes
@@ -823,13 +888,13 @@ class SharePointCaptureStore:
             if known is None and self.max_store_bytes is not None and \
                     self.store_bytes() + len(content) > self.max_store_bytes:
                 raise CaptureError("store_full")
-            folder.mkdir(exist_ok=True, mode=0o700)
-            os.chmod(folder, 0o700)
+            folder.mkdir(exist_ok=True, mode=0o750)
+            os.chmod(folder, blob_dir_mode(folder))
             temporary = folder / f".{digest}.{os.getpid()}.tmp"
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, BLOB_FILE_MODE)
             with os.fdopen(descriptor, "wb") as handle:
                 handle.write(content)
-            os.chmod(temporary, 0o600)
+            os.chmod(temporary, BLOB_FILE_MODE)
             os.replace(temporary, target)
             with self.db:
                 self.db.execute("INSERT OR IGNORE INTO blobs (sha256, kind, bytes, stored_at) "
@@ -855,9 +920,9 @@ class SharePointCaptureStore:
                 if known is None and self.max_store_bytes is not None and \
                         self.store_bytes() + size > self.max_store_bytes:
                     raise CaptureError("store_full")
-                folder.mkdir(exist_ok=True, mode=0o700)
-                os.chmod(folder, 0o700)
-                os.chmod(src, 0o600)
+                folder.mkdir(exist_ok=True, mode=0o750)
+                os.chmod(folder, blob_dir_mode(folder))
+                os.chmod(src, BLOB_FILE_MODE)
                 os.replace(src, target)
             except BaseException:
                 src.unlink(missing_ok=True)
@@ -1384,25 +1449,97 @@ class SharePointCaptureStore:
             self.db.execute("INSERT INTO item_events VALUES (?,?,?)",
                             (row["l1_handle"], "columns_reread", now))
 
+    def repair_cursor(self, drive_id: str, root_path: str) -> tuple[int, int]:
+        """Per-(drive, root) ``(tier, version_id)`` cursor for degraded byte repair so
+        persistently failing versions (e.g. ``content_mismatch``) rotate across runs
+        instead of starving later versions."""
+        key = f"repair_cursor:{drive_id}:{root_path}"
+        row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        if row is None:
+            return (0, 0)
+        try:
+            got = json.loads(row[0])
+            if isinstance(got, list) and len(got) == 2 and all(isinstance(x, int) for x in got):
+                return (got[0], got[1])
+        except ValueError:
+            pass
+        return (0, 0)
+
+    def save_repair_cursor(self, drive_id: str, root_path: str, tier: int, version_id: int) -> None:
+        key = f"repair_cursor:{drive_id}:{root_path}"
+        with self.db:
+            if tier <= 0 and version_id <= 0:
+                self.db.execute("DELETE FROM meta WHERE key=?", (key,))
+            else:
+                self.db.execute(
+                    "INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (key, json.dumps([int(tier), int(version_id)])))
+
     def degraded(self, drive_id: str, root_path: str, limit: int, *,
-                 after: int = 0, include_exceeds_cap: bool = False) -> list[dict[str, Any]]:
+                 after: int | tuple[int, int] = 0, include_exceeds_cap: bool = False,
+                 include_exceeds_cap_suffixes: Sequence[str] = (),
+                 max_exceeds_cap_bytes: int | None = None,
+                 max_tier: int | None = None) -> list[dict[str, Any]]:
         """Current versions under a root whose bytes failed to read, a metadata-only
-        capture skipped, or (when ``include_exceeds_cap`` is true, i.e. uncapped mode)
-        previously hit ``exceeds_cap``, in version order; ``after``: keyset page."""
+        capture skipped, or (when ``include_exceeds_cap`` is true or
+        ``include_exceeds_cap_suffixes`` matches, bounded by ``max_exceeds_cap_bytes``
+        when given) previously hit ``exceeds_cap``.
+
+        Ordered by repair priority tier first (transient ``http_429``/``http_5xx``/
+        ``unclassified``/``item_changed`` and metadata-only skips first, other
+        ``unavailable:*`` second, ``content_mismatch`` third, ``exceeds_cap`` last),
+        then ``version_id``. Keyset pagination accepts ``after=(tier, version_id)``
+        (recommended) or ``after=0``; a legacy positive integer ``after`` paginates
+        strictly by ``version_id`` for backwards compatibility."""
+        params: list[Any] = [drive_id, root_path]
         if include_exceeds_cap:
-            rows = self.db.execute(
-                "SELECT * FROM items WHERE drive_id=? AND root_path=? AND superseded_at IS NULL "
-                "AND (content_status LIKE ? OR content_status IN (?,?)) AND version_id > ? "
-                "ORDER BY version_id LIMIT ?",
-                (drive_id, root_path, _UNAVAILABLE + "%", CONTENT_SKIPPED, EXCEEDS_CAP,
-                 after, limit)).fetchall()
+            status_sql = "(content_status LIKE ? OR content_status IN (?,?))"
+            params.extend([_UNAVAILABLE + "%", CONTENT_SKIPPED, EXCEEDS_CAP])
+        elif include_exceeds_cap_suffixes:
+            suf_clauses = " OR ".join("lower(path) LIKE ?" for _ in include_exceeds_cap_suffixes)
+            size_sql = ""
+            if max_exceeds_cap_bytes is not None:
+                size_sql = (" AND (json_extract(record, '$.size') IS NULL "
+                            "OR CAST(json_extract(record, '$.size') AS INTEGER) <= ?)")
+            status_sql = (f"(content_status LIKE ? OR content_status=? "
+                          f"OR (content_status=? AND ({suf_clauses}){size_sql}))")
+            params.extend([_UNAVAILABLE + "%", CONTENT_SKIPPED, EXCEEDS_CAP])
+            params.extend(f"%{s.lower()}" for s in include_exceeds_cap_suffixes)
+            if max_exceeds_cap_bytes is not None:
+                params.append(int(max_exceeds_cap_bytes))
         else:
-            rows = self.db.execute(
-                "SELECT * FROM items WHERE drive_id=? AND root_path=? AND superseded_at IS NULL "
-                "AND (content_status LIKE ? OR content_status=?) AND version_id > ? "
-                "ORDER BY version_id LIMIT ?",
-                (drive_id, root_path, _UNAVAILABLE + "%", CONTENT_SKIPPED, after,
-                 limit)).fetchall()
+            status_sql = "(content_status LIKE ? OR content_status=?)"
+            params.extend([_UNAVAILABLE + "%", CONTENT_SKIPPED])
+
+        extra_sql = ""
+        if max_tier is not None:
+            extra_sql += f" AND ({_DEGRADED_TIER_SQL}) <= ?"
+            params.append(int(max_tier))
+
+        if isinstance(after, tuple):
+            after_tier, after_vid = int(after[0]), int(after[1])
+            sql = (
+                f"SELECT * FROM items WHERE drive_id=? AND root_path=? AND superseded_at IS NULL "
+                f"AND {status_sql}{extra_sql} "
+                f"AND (({_DEGRADED_TIER_SQL}) > ? OR (({_DEGRADED_TIER_SQL}) = ? AND version_id > ?)) "
+                f"ORDER BY ({_DEGRADED_TIER_SQL}), version_id LIMIT ?"
+            )
+            params.extend([after_tier, after_tier, after_vid, limit])
+        elif after == 0:
+            sql = (
+                f"SELECT * FROM items WHERE drive_id=? AND root_path=? AND superseded_at IS NULL "
+                f"AND {status_sql}{extra_sql} "
+                f"ORDER BY ({_DEGRADED_TIER_SQL}), version_id LIMIT ?"
+            )
+            params.append(limit)
+        else:
+            sql = (
+                f"SELECT * FROM items WHERE drive_id=? AND root_path=? AND superseded_at IS NULL "
+                f"AND {status_sql}{extra_sql} AND version_id > ? "
+                f"ORDER BY version_id LIMIT ?"
+            )
+            params.extend([int(after), limit])
+        rows = self.db.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
     def content_skipped(self, drive_id: str, root_path: str) -> int:
@@ -1568,10 +1705,10 @@ class SharePointCaptureStore:
         packed = zlib.compress(content, 6)
         target = blob_path(self.blobs, digest, COMPRESSED_SUFFIX)
         temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, BLOB_FILE_MODE)
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(packed)
-        os.chmod(temporary, 0o600)
+        os.chmod(temporary, BLOB_FILE_MODE)
         os.replace(temporary, target)
         with self.db:
             self.db.execute("UPDATE blobs SET stored_bytes=? WHERE sha256=?",
@@ -2769,6 +2906,19 @@ class SharePointCapture:
             columns["text_sha256"] = self.store.put_blob(text.encode("utf-8"), kind="text")
         _count_text(status, counts)
 
+    def _effective_max_bytes(self, record: Mapping[str, Any]) -> int | None:
+        """Effective download byte cap for ``record``: ``None`` when uncapped; for
+        extractable business documents (PDF/Office) under a production base cap (>= 10 MB),
+        raised selectively up to ``EXTRACTABLE_DOC_MAX_CONTENT_BYTES`` (100 MB) while
+        binary media (.mp4, .mov, .psd, .bmp, etc.) stays at ``self.max_content_bytes``."""
+        cap = self.max_content_bytes
+        if cap is None:
+            return None
+        if _DOCUMENT_CAP_THRESHOLD <= cap < EXTRACTABLE_DOC_MAX_CONTENT_BYTES \
+                and is_extractable_document(record):
+            return EXTRACTABLE_DOC_MAX_CONTENT_BYTES
+        return cap
+
     def _bytes(self, reader: Any, record: Mapping[str, Any], counts: dict[str, int],
                listed: bool = False) -> tuple[dict[str, Any], Mapping[str, Any], bytes | Path | None]:
         """(content columns but the text's, the record the bytes belong to, the bytes or
@@ -2779,9 +2929,10 @@ class SharePointCapture:
         if not self.read_content:
             counts["contents_skipped"] += 1
             return {"content_status": CONTENT_SKIPPED, "text_status": "not_read"}, record, None
+        effective_cap = self._effective_max_bytes(record)
         size = record.get("size")
-        if self.max_content_bytes is not None and isinstance(size, int) \
-                and size > self.max_content_bytes:
+        if effective_cap is not None and isinstance(size, int) \
+                and size > effective_cap:
             counts["contents_exceeds_cap"] += 1
             return {"content_status": EXCEEDS_CAP, "text_status": "not_read"}, record, None
         if self.max_content_bytes is None and is_non_text_file(record):
@@ -2793,19 +2944,19 @@ class SharePointCapture:
         tmp_path: Path | None = None
         headroom: _DiskHeadroom | None = None
         if stream_to_disk:
-            self.store.blobs.mkdir(parents=True, exist_ok=True, mode=0o700)
-            os.chmod(self.store.blobs, 0o700)
+            self.store.blobs.mkdir(parents=True, exist_ok=True, mode=0o750)
+            os.chmod(self.store.blobs, blob_dir_mode(self.store.blobs))
             tmp_path = self.store.blobs / f".stream.{os.getpid()}.{threading.get_ident()}.tmp"
             headroom = _DiskHeadroom(self.store.blobs)
         try:
             if stream_to_disk:
                 read = self._throttled(lambda: reader.get_content(
-                    self.actor, record["id"], max_bytes=self.max_content_bytes,
+                    self.actor, record["id"], max_bytes=effective_cap,
                     may_retry=lambda: not self._run_spent(), from_listing=listed,
                     dest_path=tmp_path, headroom=headroom))
             else:
                 read = self._throttled(lambda: reader.get_content(
-                    self.actor, record["id"], max_bytes=self.max_content_bytes,
+                    self.actor, record["id"], max_bytes=effective_cap,
                     may_retry=lambda: not self._run_spent(), from_listing=listed))
         except NotVisible:
             if tmp_path is not None:
@@ -3118,8 +3269,10 @@ class SharePointCapture:
         alone: an ACL that could not be read, a refused download, no download URL, a size
         or hash mismatch)."""
         try:
+            cap = self._effective_max_bytes(json.loads(row["record"])) if row.get("record") \
+                else self.max_content_bytes
             read = self._throttled(lambda: reader.get_content(
-                self.actor, row["item_id"], max_bytes=self.max_content_bytes,
+                self.actor, row["item_id"], max_bytes=cap,
                 may_retry=lambda: not self._run_spent()))
         except SourceNotFound:
             return None, "final", "not_found"
@@ -3142,8 +3295,10 @@ class SharePointCapture:
         """A dropped original of ``row`` read again (one guarded GET) when it still hashes
         to the version's pin, else None."""
         try:
+            cap = self._effective_max_bytes(json.loads(row["record"])) if row.get("record") \
+                else self.max_content_bytes
             read = self._throttled(lambda: reader.get_content(
-                self.actor, row["item_id"], max_bytes=self.max_content_bytes,
+                self.actor, row["item_id"], max_bytes=cap,
                 may_retry=lambda: not self._run_spent()))
         except (NotVisible, SourceNotFound, SourceUnavailable):
             return None
@@ -3203,20 +3358,93 @@ class SharePointCapture:
         # A slice's opening repair (``share``) never re-reads what this run's earlier slice
         # just failed on, so the walk advances; the end-of-walk repair retries it once.
         failed = self.failed_reads if share is not None else frozenset()
-        rows = self.store.degraded(
-            drive_id, root, left + len(self.first_tried) + len(failed),
-            include_exceeds_cap=self.max_content_bytes is None)
-        rows = [r for r in rows if r["l1_handle"] not in self.first_tried
-                and r["item_id"] not in failed]
-        for row in rows[:left]:
-            record = json.loads(row["record"])
-            if self.retry_first is not None and self.retry_first(record):
-                continue   # the first pass's (within its share), never a walk's budget
-            if self._spent() or (until is not None and self._checked_at >= until):
-                return   # the rest waits for a later run
-            self.first_tried.add(row["l1_handle"])
-            self.repaired[(drive_id, root)] = self.repaired.get((drive_id, root), 0) + 1
-            self._retry_bytes(reader, row, record, counts)
+        fetch = left + len(self.first_tried) + len(failed)
+        include_all_cap = self.max_content_bytes is None
+        cap_suffixes: tuple[str, ...] = (
+            tuple(sorted(EXTRACTABLE_DOC_SUFFIXES))
+            if (self.max_content_bytes is not None
+                and _DOCUMENT_CAP_THRESHOLD <= self.max_content_bytes < EXTRACTABLE_DOC_MAX_CONTENT_BYTES)
+            else ()
+        )
+        max_cap_bytes = EXTRACTABLE_DOC_MAX_CONTENT_BYTES if cap_suffixes else None
+        cursor = self.store.repair_cursor(drive_id, root)
+        # Always check higher-priority tiers (e.g. newly arrived http_429 / http_5xx /
+        # unclassified / item_changed) ahead of a cursor paused inside content_mismatch,
+        # then resume from the saved per-root (tier, version_id) cursor, wrapping around
+        # to (0, 0) once the tail is exhausted so persistent content_mismatch files rotate.
+        ordered_candidates: list[tuple[bool, dict[str, Any]]] = []
+        seen_handles: set[str] = set()
+        if cursor[0] > 0:
+            for r in self.store.degraded(
+                drive_id, root, fetch, after=(0, 0), max_tier=cursor[0] - 1,
+                include_exceeds_cap=include_all_cap,
+                include_exceeds_cap_suffixes=cap_suffixes,
+                max_exceeds_cap_bytes=max_cap_bytes,
+            ):
+                h = r["l1_handle"]
+                if h not in seen_handles and h not in self.first_tried and r["item_id"] not in failed:
+                    seen_handles.add(h)
+                    ordered_candidates.append((False, r))
+        tail = self.store.degraded(
+            drive_id, root, fetch, after=cursor,
+            include_exceeds_cap=include_all_cap,
+            include_exceeds_cap_suffixes=cap_suffixes,
+            max_exceeds_cap_bytes=max_cap_bytes,
+        )
+        tail_exhausted = len(tail) < fetch
+        for r in tail:
+            h = r["l1_handle"]
+            if h not in seen_handles and h not in self.first_tried and r["item_id"] not in failed:
+                seen_handles.add(h)
+                ordered_candidates.append((True, r))
+        wrapped = False
+        if cursor != (0, 0) and len(ordered_candidates) < left:
+            wrapped = True
+            for r in self.store.degraded(
+                drive_id, root, fetch, after=(0, 0),
+                include_exceeds_cap=include_all_cap,
+                include_exceeds_cap_suffixes=cap_suffixes,
+                max_exceeds_cap_bytes=max_cap_bytes,
+            ):
+                h = r["l1_handle"]
+                if h not in seen_handles and h not in self.first_tried and r["item_id"] not in failed:
+                    seen_handles.add(h)
+                    ordered_candidates.append((True, r))
+
+        next_cursor: tuple[int, int] | None = None
+        attempted_tail = 0
+        budget_cut = False
+        try:
+            for from_cursor, row in ordered_candidates:
+                if attempted_tail >= left:
+                    break
+                record = json.loads(row["record"])
+                if self.retry_first is not None and self.retry_first(record):
+                    continue   # the first pass's (within its share), never a walk's budget
+                if row["content_status"] == EXCEEDS_CAP:
+                    cap = self._effective_max_bytes(record)
+                    size = record.get("size")
+                    if cap is not None and isinstance(size, int) and size > cap:
+                        if from_cursor:
+                            next_cursor = (_degraded_tier(row["content_status"]), row["version_id"])
+                        continue
+                if self._spent() or (until is not None and self._checked_at >= until):
+                    budget_cut = True
+                    return   # the rest waits for a later run
+                self.first_tried.add(row["l1_handle"])
+                self.repaired[(drive_id, root)] = self.repaired.get((drive_id, root), 0) + 1
+                attempted_tail += 1
+                if from_cursor:
+                    next_cursor = (_degraded_tier(row["content_status"]), row["version_id"])
+                self._retry_bytes(reader, row, record, counts)
+        finally:
+            if next_cursor is not None:
+                if not budget_cut and tail_exhausted and not wrapped and attempted_tail < left:
+                    self.store.save_repair_cursor(drive_id, root, 0, 0)
+                else:
+                    self.store.save_repair_cursor(drive_id, root, next_cursor[0], next_cursor[1])
+            elif cursor != (0, 0) and not budget_cut and tail_exhausted:
+                self.store.save_repair_cursor(drive_id, root, 0, 0)
 
     def _retry_bytes(self, reader: Any, row: Mapping[str, Any], record: Mapping[str, Any],
                      counts: dict[str, int]) -> None:
@@ -3371,12 +3599,12 @@ class SharePointCapture:
             self._slice = now + max(0.0, self._deadline - now) * FIRST_PASS_SHARE
         try:
             for _entry, reader, drive_id, root, _target in plans:
-                after = 0
+                after: tuple[int, int] = (0, 0)
                 while True:
                     page = self.store.degraded(drive_id, root, REPAIRS_PER_ROOT, after=after)
                     if not page:
                         break
-                    after = page[-1]["version_id"]
+                    after = (_degraded_tier(page[-1]["content_status"]), page[-1]["version_id"])
                     for row in page:
                         if row["l1_handle"] in self.first_tried:
                             continue

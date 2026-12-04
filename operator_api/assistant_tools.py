@@ -77,18 +77,24 @@ REMEMBER_SPEC = {
 TEMPLATE_SPEC = {
     "name": TEMPLATE,
     "description": (
-        "Document templates: both the person's manual templates and real learned org "
-        "templates (formatted .xlsx, .docx, .pptx files learned from documents the person "
-        "may read). Whenever creating a quote, proposal, price list, spec sheet, COA, "
-        "letter, invoice, or order confirmation, ALWAYS call action list first (with "
-        "doc_type or query) to find a real matching template instead of building a raw "
-        "Markdown file from scratch. "
-        "action list (optional doc_type, query): returns both manual templates and "
-        "visible learned templates (source: manual | learned, template_id, name, "
-        "doc_type/kind, format, has_exemplar, fields). "
-        "action get: fetch one manual template by numeric id, OR one learned template by "
-        "template_id (returns its layout, sheets/sections, fields/slots, conventions, and "
-        "clone instructions). "
+        "Document templates: the person's manual templates, real learned org templates "
+        "(formatted .xlsx, .docx, .pptx files learned from documents the person may read), "
+        "and versioned repo templates (multi-tab dual-currency live-formula .xlsx quote and "
+        "costing workbooks plus structured Markdown drafts). Whenever creating a quote, "
+        "cost sheet, proposal, price list, spec sheet, COA, letter, invoice, or order "
+        "confirmation, ALWAYS call action list first (with doc_type or query) to find a "
+        "matching template instead of building a raw Markdown file from scratch. "
+        "action list (optional doc_type, query): returns manual and learned templates in "
+        "'templates' plus versioned repo templates in 'repo_templates' (source: repo, "
+        "template_id: 'repo:<id>', name, doc_type, format, renderable). "
+        "action get: fetch one manual template by numeric id, one learned template by "
+        "template_id, OR one repo template by template_id (e.g. 'repo:<id>': returns its "
+        "schema, required fields, currency policy, tabs or placeholders, and render instructions). "
+        "action render (template_id, data, optional name): renders a versioned repo template "
+        "with your structured data; for .xlsx templates (requiring attributed fx_rate, "
+        "fx_source, fx_date), writes a formatted multi-tab live-formula workbook into the "
+        "person's own file: store and returns file_id, citation ('file:<id>'), and "
+        "download_url; for Markdown templates, returns the rendered draft text. "
         "action clone (template_id, optional name): copies a learned template's real "
         ".xlsx/.docx/.pptx exemplar into the person's own file: store preserving all "
         "formatting, styles, logos, and formulas; returns file_id and citation "
@@ -102,20 +108,21 @@ TEMPLATE_SPEC = {
         "(po_number, supplier_name, customer_name, required_date, ...; an unknown field "
         "is refused with the list). Templates never hold amounts or prices. id with save: "
         "change one of theirs. action delete: id (manual templates only). "
-        "doc_type: quote | order_confirmation | supplier_email | customer_email | po_note "
-        "| form | phrasing | price_list | proposal | spec_sheet | coa | letter | invoice "
-        "| other."),
+        "doc_type: quote | cost_sheet | purchasing_followup | order_confirmation | "
+        "supplier_email | customer_email | po_note | form | phrasing | price_list | "
+        "proposal | spec_sheet | coa | letter | invoice | other."),
     "inputSchema": {
         "type": "object", "additionalProperties": False, "required": ["action"],
         "properties": {
-            "action": {"type": "string", "enum": ["list", "get", "clone", "save", "delete"]},
+            "action": {"type": "string", "enum": ["list", "get", "clone", "render", "save", "delete"]},
             "id": {"type": "integer"},
             "template_id": {"type": "string", "maxLength": 120},
             "name": {"type": "string"},
             "doc_type": {"type": "string"},
             "query": {"type": "string", "maxLength": 200},
             "body": {"type": "string"},
-            "source": {"type": "string"}}},
+            "source": {"type": "string"},
+            "data": {"type": "object"}}},
     "annotations": {"readOnlyHint": False, "destructiveHint": False},
 }
 
@@ -681,17 +688,34 @@ class AssistantToolsMixin:
                             "doc_type": r["doc_type"], "mine": r["mine"]})
                 learned_out, learned_err, has_style = self._learned_templates_list(
                     reader, doc_type=doc_type or None, query=query or None)
-                if store is None and not has_style:
+                repo_out, repo_err = self._repo_templates_list(
+                    doc_type=doc_type or None, query=query or None)
+                if store is None and not has_style and not repo_out and repo_err is None:
                     return {"refused": tp.REFUSED["unavailable"]}
                 if learned_err is not None:
                     if store is None or learned_err == tp.REFUSED["people_exclusion_unavailable"]:
                         return {"refused": learned_err}
-                    return {"templates": manual_out[:MOST_LISTED],
-                            "learned_refused": learned_err}
-                return {"templates": manual_out[:MOST_LISTED] + (learned_out or [])[:MOST_LISTED]}
+                    out_list: dict[str, Any] = {
+                        "templates": manual_out[:MOST_LISTED],
+                        "learned_refused": learned_err,
+                    }
+                    if repo_out:
+                        out_list["repo_templates"] = repo_out[:MOST_LISTED]
+                    return out_list
+                if repo_err is not None:
+                    if store is None and not has_style:
+                        return {"refused": repo_err}
+                    if repo_err == tp.REFUSED["people_exclusion_unavailable"]:
+                        return {"refused": repo_err}
+                out_list = {"templates": manual_out[:MOST_LISTED] + (learned_out or [])[:MOST_LISTED]}
+                if repo_out:
+                    out_list["repo_templates"] = repo_out[:MOST_LISTED]
+                return out_list
             if action == "get":
                 template_id = _words(args.get("template_id"))
                 if template_id:
+                    if template_id.startswith("repo:") or self._is_repo_template_id(template_id):
+                        return self._repo_template_get(template_id)
                     return self._learned_template_get(reader, template_id)
                 if store is None:
                     return {"refused": tp.REFUSED["unavailable"]}
@@ -701,9 +725,30 @@ class AssistantToolsMixin:
                 return {"id": row["id"], "source": "manual", "name": row["name"],
                         "doc_type": row["doc_type"], "body": row["body"],
                         "placeholders": [p["name"] for p in row["placeholders"]]}
+            if action == "render":
+                return self._repo_template_render(
+                    reader,
+                    _words(args.get("template_id")),
+                    args.get("data"),
+                    custom_name=_words(args.get("name")) or None,
+                )
             if action == "clone":
+                tid = _words(args.get("template_id"))
+                if tid and (tid.startswith("repo:") or self._is_repo_template_id(tid)):
+                    if args.get("data") is not None:
+                        return self._repo_template_render(
+                            reader, tid, args.get("data"),
+                            custom_name=_words(args.get("name")) or None,
+                        )
+                    return {
+                        "refused": (
+                            f"'{tid}' is a structured repo template: call plx.template with "
+                            "action 'render', this template_id, and data (use action 'get' first "
+                            "to see its required fields)."
+                        )
+                    }
                 return self._learned_template_clone(
-                    reader, _words(args.get("template_id")),
+                    reader, tid,
                     custom_name=_words(args.get("name")) or None)
             if action == "delete":
                 if store is None:
@@ -712,7 +757,7 @@ class AssistantToolsMixin:
                     return {"refused": tp.REFUSED["not_found"]}
                 return {"deleted": int(args["id"])}
             if action != "save":
-                return {"refused": "action is list, get, clone, save or delete."}
+                return {"refused": "action is list, get, clone, render, save or delete."}
             if store is None:
                 return {"refused": tp.REFUSED["unavailable"]}
             terms = df.load_terms()
@@ -1053,6 +1098,243 @@ class AssistantToolsMixin:
             ),
         }
 
+    # -- repo templates (operating.repo_templates) --------------------------------------
+
+    @staticmethod
+    def _strip_repo_prefix(template_id: str) -> str:
+        tid = str(template_id or "").strip()
+        return tid[len("repo:"):].strip() if tid.startswith("repo:") else tid
+
+    def _repo_templates_dir(self) -> Any:
+        fn = getattr(self, "repo_templates_dir", None)
+        return fn() if callable(fn) else None
+
+    def _is_repo_template_id(self, template_id: str) -> bool:
+        from operating import repo_templates as rt
+        key = self._strip_repo_prefix(template_id)
+        if not key:
+            return False
+        try:
+            rt.get_repo_template(key, templates_dir=self._repo_templates_dir())
+            return True
+        except rt.TemplateNotFoundError:
+            return False
+
+    def _repo_guard(self) -> tuple[Any, Optional[str]]:
+        from . import templates as tp
+        guard_fn = getattr(self, "_instruct_guard", None)
+        if not callable(guard_fn):
+            return None, tp.REFUSED["people_exclusion_unavailable"]
+        guard = guard_fn()
+        if guard is None or getattr(guard, "unavailable", False):
+            return None, tp.REFUSED["people_exclusion_unavailable"]
+        return guard, None
+
+    def _repo_templates_list(
+        self, *, doc_type: Optional[str], query: Optional[str],
+    ) -> tuple[list[dict[str, Any]], Optional[str]]:
+        from operating import repo_templates as rt
+        _guard, err = self._repo_guard()
+        if err is not None:
+            return [], err
+        rows = rt.list_repo_templates(
+            doc_type=doc_type or None,
+            query=query or None,
+            templates_dir=self._repo_templates_dir(),
+        )
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            fmt = str(r.get("output_format") or "").lower()
+            ext = ".md" if fmt == "markdown" else (f".{fmt}" if fmt else "")
+            out.append({
+                "source": "repo",
+                "template_id": f"repo:{r['template_id']}",
+                "repo_id": r["template_id"],
+                "name": r["title"],
+                "title": r["title"],
+                "doc_type": r["doc_type"],
+                "kind": r["doc_type"],
+                "format": ext,
+                "output_format": fmt,
+                "version": r["version"],
+                "description": r["description"],
+                "tags": list(r.get("tags") or []),
+                "renderable": True,
+            })
+        return out, None
+
+    def _repo_template_get(self, template_id: str) -> dict[str, Any]:
+        from operating import repo_templates as rt
+        from . import templates as tp
+        _guard, err = self._repo_guard()
+        if err is not None:
+            return {"refused": err}
+        repo_id = self._strip_repo_prefix(template_id)
+        try:
+            tpl = rt.get_repo_template(repo_id, templates_dir=self._repo_templates_dir())
+        except rt.TemplateNotFoundError:
+            return {"refused": tp.REFUSED["not_found"]}
+        fmt = str(tpl.get("output_format") or "").lower()
+        ext = ".md" if fmt == "markdown" else (f".{fmt}" if fmt else "")
+        out: dict[str, Any] = {
+            "source": "repo",
+            "template_id": f"repo:{tpl['template_id']}",
+            "repo_id": tpl["template_id"],
+            "name": tpl["title"],
+            "title": tpl["title"],
+            "version": tpl["version"],
+            "doc_type": tpl["doc_type"],
+            "kind": tpl["doc_type"],
+            "output_format": fmt,
+            "format": ext,
+            "description": tpl["description"],
+            "tags": list(tpl.get("tags") or []),
+            "renderable": True,
+        }
+        if fmt == "xlsx":
+            spec = tpl.get("spec") or {}
+            out["required_fields"] = list(spec.get("required_fields") or [])
+            out["currency_policy"] = dict(spec.get("currency_policy") or {})
+            out["tabs"] = list(spec.get("tabs") or [])
+            out["standard_terms"] = list(spec.get("standard_terms") or [])
+            for extra in ("default_tier_breaks", "default_margin_targets_pct",
+                          "default_units_per_case", "default_cases_per_pallet"):
+                if extra in spec:
+                    out[extra] = spec[extra]
+            out["next"] = (
+                "Call plx.template with action 'render', this template_id, and data "
+                "(including attributed fx_rate, fx_source, fx_date, and quote/cost fields) "
+                "to render a formatted multi-tab live-formula .xlsx workbook into your file: store."
+            )
+        else:
+            out["body"] = str(tpl.get("body") or "")
+            out["placeholders"] = list(tpl.get("placeholders") or [])
+            out["next"] = (
+                "Call plx.template with action 'render', this template_id, and data "
+                "(mapping placeholder names to values) to render this Markdown draft."
+            )
+        return out
+
+    @staticmethod
+    def _clean_repo_data(value: Any) -> Any:
+        from operating.card_text import mask_served
+        from operating.doc_render import without_doubt_marks
+        if isinstance(value, Mapping):
+            return {str(k): AssistantToolsMixin._clean_repo_data(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [AssistantToolsMixin._clean_repo_data(item) for item in value]
+        if isinstance(value, str):
+            return mask_served(without_doubt_marks(value))
+        return value
+
+    @staticmethod
+    def _flatten_strings(value: Any) -> list[str]:
+        out: list[str] = []
+        if isinstance(value, Mapping):
+            for k, v in value.items():
+                out.append(str(k))
+                out.extend(AssistantToolsMixin._flatten_strings(v))
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                out.extend(AssistantToolsMixin._flatten_strings(item))
+        elif value is not None:
+            out.append(str(value))
+        return out
+
+    def _repo_template_render(
+        self, reader: Any, template_id: str, raw_data: Any, *,
+        custom_name: Optional[str] = None,
+    ) -> dict[str, Any]:
+        from operating import doc_edit
+        from operating import instruct_files as files
+        from operating import repo_templates as rt
+        from . import templates as tp
+        from .feedback import _ADDRESS
+        if not template_id:
+            return {"refused": "Name template_id (from plx.template action list)."}
+        guard, err = self._repo_guard()
+        if err is not None:
+            return {"refused": err}
+        repo_id = self._strip_repo_prefix(template_id)
+        try:
+            tpl = rt.get_repo_template(repo_id, templates_dir=self._repo_templates_dir())
+        except rt.TemplateNotFoundError:
+            return {"refused": tp.REFUSED["not_found"]}
+        if raw_data is None:
+            data: Mapping[str, Any] = {}
+        elif isinstance(raw_data, Mapping):
+            data = self._clean_repo_data(raw_data)
+        else:
+            return {"refused": "data must be an object mapping template fields to values."}
+        clean_name = str(self._clean_repo_data(custom_name)).strip() if custom_name else None
+        input_text = "\n".join([clean_name or "", *self._flatten_strings(data)])
+        withheld = self._learned_text_withheld(input_text, guard)
+        if withheld:
+            return {"refused": withheld.replace(": edit it in SharePoint.", ".")}
+
+        fmt = str(tpl.get("output_format") or "").lower()
+        if fmt == "markdown":
+            try:
+                rendered = rt.render_markdown_template(
+                    repo_id, data, templates_dir=self._repo_templates_dir(),
+                )
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                return {"refused": str(exc)}
+            withheld_out = self._learned_text_withheld(rendered, guard)
+            if withheld_out:
+                return {"refused": withheld_out.replace(": edit it in SharePoint.", ".")}
+            return {
+                "source": "repo",
+                "template_id": f"repo:{repo_id}",
+                "name": clean_name or tpl["title"],
+                "format": ".md",
+                "output_format": "markdown",
+                "text": rendered,
+            }
+
+        if fmt != "xlsx":
+            return {"refused": f"Unsupported repo template output format: {fmt!r}."}
+        uploads_fn = getattr(self, "_uploads", None)
+        if not callable(uploads_fn):
+            return {"refused": "File storage is not configured on this server."}
+        try:
+            xlsx_bytes = rt.render_quote_workbook_bytes(
+                repo_id, data, templates_dir=self._repo_templates_dir(),
+            )
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            return {"refused": str(exc)}
+        out_name = files.file_name(clean_name or tpl["title"], "xlsx")
+        try:
+            text = doc_edit.text_of(out_name, xlsx_bytes)
+        except doc_edit.Refused:
+            return {"refused": "Rendered workbook could not be verified."}
+        withheld_out = self._learned_text_withheld(f"{out_name}\n{text}", guard)
+        if withheld_out:
+            return {"refused": withheld_out.replace(": edit it in SharePoint.", ".")}
+        people = sorted({a.lower() for a in _ADDRESS.findall(text)})
+        row = uploads_fn().prepare(
+            reader.key, name=out_name, kind="xlsx", data=xlsx_bytes, target=None, people=people,
+        )
+        file_id = str(row["file_id"])
+        spec = tpl.get("spec") or {}
+        return {
+            "source": "repo",
+            "file_id": file_id,
+            "citation": f"file:{file_id}",
+            "name": str(row["name"]),
+            "format": ".xlsx",
+            "kind": "xlsx",
+            "size": int(row["size"]),
+            "download_url": f"/api/instruct/files/{file_id}",
+            "template_id": f"repo:{repo_id}",
+            "tabs": [str(t.get("name") or "") for t in (spec.get("tabs") or ()) if isinstance(t, Mapping)],
+            "next": (
+                "Workbook rendered for the person only (shown under your answer to download). "
+                "To refine cells or add tabs, call plx.edit_document with this file: citation; "
+                "to email or save to SharePoint, pass file_id to plx.prepare_write."
+            ),
+        }
+
     # -- plx.make_document --------------------------------------------------------------
 
     def _document_call(self, reader: Any, args: Mapping[str, Any]) -> Any:
@@ -1188,7 +1470,7 @@ def documents(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         name = str(event.get("name") or "").split("__")[-1].replace(".", "_")
         if event.get("type") != "tool_call" or event.get("is_error") \
                 or name not in (DOCUMENT.replace(".", "_"), EDITED.replace(".", "_"),
-                                "plx_quote"):
+                                TEMPLATE.replace(".", "_"), "plx_quote"):
             continue
         result = _parsed(event.get("result"))
         if name == "plx_quote":   # a finished quote's customer document (``quote_api``)
@@ -1210,7 +1492,7 @@ def documents(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 or any(d["download_url"] == url for d in out):
             continue
         shown = str(result.get("name") or "Document")[:200]
-        kind = result.get("kind") if result.get("kind") in KINDS else "docx"
+        kind = result.get("kind") if result.get("kind") in (*KINDS, "txt", "md") else "docx"
         if name == DOCUMENT.replace(".", "_"):
             # a file made again under the same name and kind is the session's revision of
             # it: the newer copy takes the older one's place (the person gets it once)

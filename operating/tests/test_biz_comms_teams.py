@@ -68,6 +68,12 @@ class TeamsThroughTheDoor(ttp.TableTeamsParity):
 
     def setUp(self) -> None:
         super().setUp()
+        # biz.teams_messages surfaces both TeamsChatMessage and TeamsChannelMessage rows
+        self.messages = {row[0]: row[1] for row in self.sqlite.execute(
+            "SELECT o.object_id, v.l1_handle FROM objects o JOIN object_versions v ON "
+            "v.object_id = o.object_id AND v.superseded_at IS NULL "
+            "WHERE o.object_type IN ('TeamsChatMessage', 'TeamsChannelMessage')")}
+        self.assertEqual(len(self.messages), 68)
         import psycopg
         from ontology import schema as schema_loader
         from operating.pg.migrate import MIGRATIONS_DIR
@@ -111,8 +117,11 @@ class TeamsThroughTheDoor(ttp.TableTeamsParity):
 
     def test_sql_scoped_set_is_the_item_gates_row_for_row(self):
         bulk = {f"4{k:03d}" for k in range(60)}
+        general = {"1001", "10011", "10012", "1002"}
+        private = {"2001"}
         expected = {tct.OUTSIDER: set(), ttp.WITHHELD: set(),
-                    tct.VINCE_ONLY: {"3002"} | bulk, tct.COS_ONLY: {"3001", "3002"} | bulk}
+                    tct.VINCE_ONLY: {"3002"} | bulk | general | private,
+                    tct.COS_ONLY: {"3001", "3002"} | bulk | general}
         for actor in READERS:
             with self.subTest(actor=sorted(actor.principals)):
                 got = self.oids(actor)
@@ -122,6 +131,9 @@ class TeamsThroughTheDoor(ttp.TableTeamsParity):
                 out = self.sql(actor, "SELECT count(*), count(DISTINCT chat) FROM "
                                       "teams_messages")
                 self.assertEqual(int(_cell(out["rows"][0]["cells"][0])), len(got))
+        # Channel messages carry chat_type = 'channel' and channel display name
+        ch = self.sql(tct.VINCE_ONLY, "SELECT count(*) FROM teams_messages WHERE chat_type = 'channel'")
+        self.assertEqual(int(_cell(ch["rows"][0]["cells"][0])), len(general | private))
 
     def found(self, actor, query):
         """Every plx.search hit (mail and Teams path) for ``query``, page by page."""
@@ -566,11 +578,12 @@ class TeamsThroughTheDoor(ttp.TableTeamsParity):
             self.assertEqual(author, who.get("display_name") or None, handle)
             self.assertEqual(kind, who.get("kind") or None, handle)
         with psycopg.connect(self.dsn, autocommit=True) as pg:
+            total_rows = pg.execute("SELECT count(*) FROM biz.teams_messages").fetchone()[0]
             pg.execute("UPDATE ontology.text_fields SET markings = '[\"finance\"]' WHERE "
                        "version_handle = %s", (rows[0][0],))
             got = teams_text.apply(pg, "biz.teams_messages")
             self.assertEqual(got["marked_text_withheld"], 1)
-            self.assertEqual(got["with_text"], len(rows) - 1)
+            self.assertEqual(got["with_text"], total_rows - 1)
             self.assertIsNone(pg.execute("SELECT said FROM biz.teams_messages WHERE handle = %s",
                                          (rows[0][0],)).fetchone()[0])   # no stale text
 
@@ -585,25 +598,24 @@ class TeamsThroughTheDoor(ttp.TableTeamsParity):
         from pathlib import Path
         import psycopg
         from operating.pg import text_remark
+        def said(actor):
+            out = self.sql(actor, "SELECT handle, said FROM teams_messages")
+            return {_cell(r["cells"][0]): _cell(r["cells"][1]) for r in out["rows"]}
+        before = {a: said(a) for a in READERS}
+        handles = sorted(h for h, v in before[tct.COS_ONLY].items() if v)[:3]
+        self.assertEqual(len(handles), 3)
         with psycopg.connect(self.dsn, autocommit=True) as pg:
-            handles = [h for (h,) in pg.execute(
-                "SELECT handle FROM biz.teams_messages WHERE said IS NOT NULL ORDER BY handle "
-                "LIMIT 3").fetchall()]
-            self.assertEqual(len(handles), 3)
             fields = {h: f for h, f in pg.execute(
                 "SELECT version_handle, field_id FROM ontology.text_fields WHERE "
                 "version_handle = ANY(%s) AND document_kind = 'teams_message'",
                 (handles,)).fetchall()}
         self.assertEqual(set(fields), set(handles))
-
-        def said(actor):
-            out = self.sql(actor, "SELECT handle, said FROM teams_messages")
-            return {_cell(r["cells"][0]): _cell(r["cells"][1]) for r in out["rows"]}
-        before = {a: said(a) for a in READERS}
         self.assertTrue(all(before[tct.COS_ONLY][h] for h in handles))
         self.assertTrue(any(v for v in before[tct.VINCE_ONLY].values()))
-        for actor in READERS:   # a restricted reader sees no row it may not, and no text of one
-            self.assertLessEqual(set(before[actor]), set(before[tct.COS_ONLY]))
+        self.assertEqual(before[tct.OUTSIDER], {})
+        self.assertEqual(before[ttp.WITHHELD], {})
+        for actor in READERS:   # each reader sees only their gated rows, and no text of another
+            self.assertEqual(set(before[actor]), self.handles(actor))
         with tempfile.TemporaryDirectory() as tmp:
             # the writer under test is text_remark's undo: it sets each field's markings back
             # to ``old`` (here a mark) where they are ``new`` (now none)
@@ -811,12 +823,16 @@ class TeamsThroughTheDoor(ttp.TableTeamsParity):
                     (state,) = pg.execute("SELECT notes FROM biz.state WHERE view = "
                                           "'teams_messages'").fetchone()
                     bc.refresh_changed(pg, "teams_messages", state["marks"])
-                    self.assertTrue(pg.execute("SELECT bool_and(excluded) FROM "
-                                               "biz.teams_messages").fetchone()[0])
+                    self.assertTrue(pg.execute(
+                        "SELECT bool_and(excluded) FROM biz.teams_messages "
+                        "WHERE chat_type IS DISTINCT FROM 'channel'").fetchone()[0])
             for actor in READERS:
                 with self.subTest(actor=sorted(actor.principals), refreshed=refreshed):
-                    self.assertEqual(self.gated(actor), set())
-                    self.assertEqual(self.handles(actor), set())
+                    self.assertEqual(self.oids(actor), self.gated(actor))
+                    self.assertEqual(
+                        {h for h in self.handles(actor) if h.startswith("teams-chat://")},
+                        set(),
+                    )
 
     def door(self, base, actor):
         """The handles ``plx.sql`` returns ``actor`` from ``teams_messages`` over ``base``."""
@@ -1019,9 +1035,14 @@ class TeamsThroughTheDoor(ttp.TableTeamsParity):
                        "WHERE object_id = %s AND superseded_at IS NULL", (chat_oid,))
             got = teams_members.apply(pg, "biz.teams_messages")
             self.assertEqual(got["marked_withheld"], 1)
-            self.assertEqual(got["with_members"], 0)
             self.assertEqual(pg.execute(
-                "SELECT count(*) FROM biz.teams_messages WHERE cardinality(members) > 0"
+                "SELECT count(*) FROM biz.teams_messages "
+                "WHERE chat_type IS DISTINCT FROM 'channel' AND cardinality(members) > 0"
+            ).fetchone()[0], 0)
+            # Unmarked TeamsChannel rows keep their members
+            self.assertGreater(pg.execute(
+                "SELECT count(*) FROM biz.teams_messages "
+                "WHERE chat_type = 'channel' AND cardinality(members) > 0"
             ).fetchone()[0], 0)
             # unmark and advance the conversation's ver (and its value_sources) so refresh_changed sees it
             old_ver = pg.execute(
@@ -1037,7 +1058,8 @@ class TeamsThroughTheDoor(ttp.TableTeamsParity):
                        (top_ver + 1, old_ver))
             bc.refresh_changed(pg, "teams_messages", state["marks"])
             self.assertGreater(pg.execute(
-                "SELECT count(*) FROM biz.teams_messages WHERE cardinality(members) > 0"
+                "SELECT count(*) FROM biz.teams_messages "
+                "WHERE chat_type IS DISTINCT FROM 'channel' AND cardinality(members) > 0"
             ).fetchone()[0], 0)
 
     def test_teams_linker_resolves_bare_and_prefixed_codes_and_skips_ambiguous(self):

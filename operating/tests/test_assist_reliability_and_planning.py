@@ -269,11 +269,16 @@ class PromiseAndWaitPlanningTests(unittest.TestCase):
                             basis_at=NOW - dt.timedelta(days=4),
                             due_at=dt.datetime(2026, 11, 27, 12, 0, tzinfo=dt.timezone.utc),
                             title="Waiting for sample confirmation")
-        # Stale >60d past-due Planner task -> eligible, MUST be planned LAST
+        # Stale >60d past-due Planner task -> outside 30d/14d recency cutoff (skipped to save quota)
         self._insert_matter("m-task-stale", "task",
                             basis_at=NOW - dt.timedelta(days=90),
                             due_at=NOW - dt.timedelta(days=80),
                             title="Thermometer calibration - 07-2026")
+        # Active Planner task within 30d window -> eligible, planned after fresh conversation
+        self._insert_matter("m-task-active", "task",
+                            basis_at=NOW - dt.timedelta(days=5),
+                            due_at=NOW + dt.timedelta(days=3),
+                            title="Calibration review - active")
 
         seen_order: list[str] = []
         answer = json.dumps({"acts": [{"act": "new_message", "to": ["vendor@x.example"],
@@ -290,8 +295,9 @@ class PromiseAndWaitPlanningTests(unittest.TestCase):
         )
         self.assertEqual(out["planned"], 4)
         self.assertEqual(seen_order[0], "m-conv-fresh")
-        self.assertEqual(set(seen_order[1:3]), {"m-promise-due", "m-wait-overdue"})
-        self.assertEqual(seen_order[3], "m-task-stale")
+        self.assertEqual(seen_order[1], "m-task-active")
+        self.assertEqual(set(seen_order[2:4]), {"m-promise-due", "m-wait-overdue"})
+        self.assertNotIn("m-task-stale", seen_order)
         self.assertNotIn("m-promise-future", seen_order)
         self.assertNotIn("m-wait-fresh", seen_order)
 

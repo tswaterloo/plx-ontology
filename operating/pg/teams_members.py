@@ -127,15 +127,17 @@ def _load_conversations(write: Any, chats: set[str] | None = None
             marked_withheld += 1
             continue
         topic_key = "topic" if rec["type"] == "TeamsChat" else "display_name"
-        type_key = "chat_type" if rec["type"] == "TeamsChat" else "membership_type"
         if topic_key in marks:
             topic = None
         else:
             raw_topic = vals.get(topic_key)
             topic = raw_topic.strip() if isinstance(raw_topic, str) and raw_topic.strip() else None
-        raw_type = vals.get(type_key)
-        ctype = (raw_type.strip() if isinstance(raw_type, str) and raw_type.strip()
-                 and type_key not in marks else None)
+        if rec["type"] == "TeamsChannel":
+            ctype = "channel"
+        else:
+            raw_type = vals.get("chat_type")
+            ctype = (raw_type.strip() if isinstance(raw_type, str) and raw_type.strip()
+                     and "chat_type" not in marks else None)
         if "participants" in marks:
             marked_withheld += 1
             members, addresses, domains, member_ids = [], [], [], []
@@ -199,7 +201,8 @@ def apply(write: Any, table: str, where: str = "true") -> dict[str, int]:
                 + f" WHERE t.chat IN (SELECT chat_key FROM pg_temp.tm_members) AND ({where})"
             ).fetchall())
         write.execute(
-            f"UPDATE {table} t SET chat_topic = {topic}, chat_type = m.chat_type, "
+            f"UPDATE {table} t SET chat_topic = {topic}, "
+            "chat_type = coalesce(m.chat_type, CASE WHEN starts_with(t.handle, 'teams-channel://') THEN 'channel' END), "
             "members = m.members, addresses = m.addresses, domains = m.domains, "
             f"member_ids = m.member_ids FROM pg_temp.tm_members m WHERE m.chat_key = t.chat "
             f"AND ({where})")

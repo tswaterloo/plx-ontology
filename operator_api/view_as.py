@@ -73,7 +73,8 @@ ROUTES = frozenset({
     "/api/insights", "/api/insights/all/stream", "/api/insights/pages", "/api/insight-news",
     # Documents & Templates
     "/api/templates", "/api/templates/learned", "/api/templates/suggest",
-    "/api/templates/answer-bank", "/api/sharepoint/folders",
+    "/api/templates/answer-bank", "/api/templates/repo", "/api/brand-kit",
+    "/api/sharepoint/folders",
     # Records, Search & Trust
     "/api/records/views", "/api/records/list", "/api/biz/page", "/api/suggest",
     "/api/order", "/api/account",

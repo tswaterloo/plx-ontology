@@ -272,8 +272,9 @@ def _pack_xlsx(sheets: Sequence[tuple[str, str]]) -> bytes:
         'Target="xl/workbook.xml"/>'
         "</Relationships>"
     )
+    attr_esc = {'"': "&quot;"}
     wb_sheets = "".join(
-        f'<sheet name="{escape(name)}" sheetId="{i}" r:id="rId{i}"/>'
+        f'<sheet name="{escape(name, attr_esc)}" sheetId="{i}" r:id="rId{i}"/>'
         for i, (name, _xml) in enumerate(sheets, start=1)
     )
     workbook_xml = (

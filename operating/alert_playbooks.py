@@ -622,8 +622,10 @@ def source_links(oid: str, number: str | None, config: Mapping[str, Any],
         if "{number}" in pattern and not number:
             return [{"system": name, "url": None, "status": "not_configured",
                      "reason": "the record's number is not readable for you"}]
-        url = base + pattern.format(number=quote(number or "", safe=""),
-                                    key=quote(key, safe=""))
+        num_val = (number or "").replace("'", "''") if "'{number}'" in pattern else (number or "")
+        key_val = key.replace("'", "''") if "'{key}'" in pattern else key
+        url = base + pattern.format(number=quote(num_val, safe=""),
+                                    key=quote(key_val, safe=""))
         return [{"system": name, "url": url, "status": "ready", "reason": None}]
     return [{"system": binding.split(".", 1)[0] or "source", "url": None,
              "status": "not_configured", "reason": "no source link pattern for this system"}]

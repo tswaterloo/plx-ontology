@@ -915,6 +915,7 @@ def _pg_replies_from_pool(
     today: Optional[date] = None,
     extra_identities: Iterable[str] = (),
     grant_override: Optional[tuple[Any, Any]] = None,
+    doors: Any = None,
 ) -> Optional[dict[str, Any]]:
     """Read open ``needs_my_reply`` / ``reply_owed`` alerts from Postgres ``biz.alerts``,
     strictly fail-closed on ``view.access.grant()`` (or pre-decided door ``grant_override``),
@@ -951,6 +952,10 @@ def _pg_replies_from_pool(
             return ak in may_set
     ref_today = today or date.today()
     people_guard = _people()
+    if people_guard is not None and getattr(people_guard, "unavailable", None):
+        return None
+    allowed_handles: Optional[set[str]] = None
+    excluded_handles: set[str] = set()
     try:
         pool = pool_or_fn() if callable(pool_or_fn) else pool_or_fn
         if pool is None:
@@ -1018,11 +1023,22 @@ def _pg_replies_from_pool(
                 mailboxes=sorted(mailboxes), me=sorted(mailboxes),
                 kinds=["reply_owed"], state="open", ai=False, limit=bf_max(),
             )
-            # Filter out alerts tied to excluded people when the exclusion table is present
-            excluded_handles: set[str] = set()
+            # Fail-closed people-exclusion filtering on reply alert handles:
+            # 1) Prefer the reader's guarded ``biz_person.emails`` door when ``doors`` is present
+            #    (enforces ACL + people exclusion under plx_api without needing raw biz.emails);
+            #    run the door lookup AFTER releasing ``conn`` so we never hold 2 pool connections.
+            # 2) Otherwise query ``biz.emails`` + ``ontology.people_excluded_objects``; NEVER
+            #    swallow InsufficientPrivilege / query errors into an empty exclusion set!
+            door_lookup: Optional[tuple[list[str], Any, Any]] = None
             if rows:
-                try:
-                    handles = [str(r["handle"]) for r in rows if r.get("handle")]
+                handles = [str(r["handle"]) for r in rows if r.get("handle")]
+                if handles and doors is not None:
+                    held_door = doors.get(reader)
+                    if held_door is None and callable(getattr(doors, "decide_now", None)):
+                        held_door = doors.decide_now(reader)
+                    if held_door is not None and len(held_door) >= 3 and held_door[2]:
+                        door_lookup = (handles, held_door[1], held_door[2])
+                if handles and door_lookup is None:
                     with _subtx():
                         ex_rows = conn.execute(
                             "SELECT e.handle FROM biz.emails e "
@@ -1035,8 +1051,26 @@ def _pg_replies_from_pool(
                             (handles,),
                         ).fetchall()
                     excluded_handles = {str(r[0]) for r in ex_rows or () if r and r[0]}
-                except Exception:  # noqa: BLE001 - best-effort table check; people_guard still runs below
-                    excluded_handles = set()
+        if door_lookup is not None:
+            door_handles, door_dsn, comms = door_lookup
+            from operating.ontology_tools_sql import scoped_read
+            from operating.page_reads import pool_for
+            from operating.pg import business_views as bv, sql_views
+            person_schema = sql_views.person_schema(bv.SCHEMA)
+
+            def _read_allowed(pconn: Any) -> set[str]:
+                found = pconn.execute(
+                    f"SELECT handle FROM {person_schema}.emails "
+                    "WHERE handle = ANY(%(handles)s)",
+                    {"handles": door_handles},
+                ).fetchall()
+                return {str(r[0]) for r in found or () if r and r[0]}
+
+            with pool_for(door_dsn).connection() as door_pg:
+                allowed_handles = scoped_read(
+                    door_pg, None, _read_allowed, 3.0,
+                    person=True, as_role=False, extra=comms, lock_ms=200,
+                )
     except Exception:  # noqa: BLE001 - fail closed, fall back to gap_inbox if needed
         return None
     lines: list[dict[str, Any]] = []
@@ -1044,6 +1078,8 @@ def _pg_replies_from_pool(
         if row.get("rule") and row.get("rule") != "needs_my_reply" and row.get("kind") != "reply_owed":
             continue
         handle = str(row.get("handle") or "")
+        if allowed_handles is not None and (not handle or handle not in allowed_handles):
+            continue
         if handle and handle in excluded_handles:
             continue
         since = row.get("since")
@@ -1442,6 +1478,7 @@ class BriefsMixin:
             self.pg, reader, None, today=today,
             extra_identities=self._my_oids(reader),
             grant_override=resolved,
+            doors=getattr(self, "doors", None),
         )
 
     def reply_triage(self, reader: Reader) -> m.ReplyTriage:
@@ -1473,6 +1510,7 @@ class BriefsMixin:
         today = self.today() if getattr(self, "today", None) else date.today()
         return _pg_replies_from_pool(
             self.pg, reader, view, today=today, extra_identities=self._my_oids(reader),
+            doors=getattr(self, "doors", None),
         )
 
     def _owed_lines(self, reader: Reader, lines: list[dict[str, Any]]

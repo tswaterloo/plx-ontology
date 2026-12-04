@@ -1219,42 +1219,92 @@ class MCPServer(CallsMixin, CaseMixin):
                                              separators=(",", ":"))
                         payload["content"] = [{"type": "text", "text": encoded}]
                         payload["structuredContent"] = value
-                tiers = [(meta, True), (_meta_summary(meta), True)]
-                if encoded_is_value:
-                    tiers.append((_meta_summary(meta), False))
-                for candidate, structured in tiers:
-                    if not structured:
-                        payload.pop("structuredContent", None)
-                    payload["_meta"] = {FRESHNESS_META_KEY: candidate,
-                                        AGENT_META_KEY: run.meta(escalation)}
-                    if not structured:
-                        payload["_meta"][tool_results.TEXT_ONLY_KEY] = dict(
-                            tool_results.TEXT_ONLY_STUB)
-                    if self._unkept is not None:
-                        payload["_meta"][EVIDENCE_META_KEY] = {"kept": False,
-                                                               "reason": self._unkept}
-                    # Keeping the result's evidence may find its item permissions
-                    # unreadable (``_bind``): room for that note is left.
+                def _try_send(cur_built: Any, cur_value: Any, cur_encoded: str) -> Any | None:
+                    cur_payload: dict[str, Any] = {
+                        "content": [{"type": "text", "text": cur_encoded}],
+                        "structuredContent": cur_value,
+                        "isError": False,
+                    }
+                    cur_tiers = [(meta, True), (_meta_summary(meta), True)]
+                    if encoded_is_value:
+                        cur_tiers.append((_meta_summary(meta), False))
+                    for candidate, structured in cur_tiers:
+                        if not structured:
+                            cur_payload.pop("structuredContent", None)
+                        cur_payload["_meta"] = {FRESHNESS_META_KEY: candidate,
+                                                AGENT_META_KEY: run.meta(escalation)}
+                        if not structured:
+                            cur_payload["_meta"][tool_results.TEXT_ONLY_KEY] = dict(
+                                tool_results.TEXT_ONLY_STUB)
+                        if self._unkept is not None:
+                            cur_payload["_meta"][EVIDENCE_META_KEY] = {
+                                "kept": False, "reason": self._unkept}
+                        # Keeping the result's evidence may find its item permissions
+                        # unreadable (``_bind``): room for that note is left.
+                        spare = _UNKEPT_NOTE_BYTES if self._unkept is None \
+                            and name in RETURNING_TOOLS else 0
+                        if _envelope_size(cur_payload) + spare <= result_bound(name) \
+                                and shown_fits(name, cur_encoded):
+                            self._note_returned(name, arguments, cur_built,
+                                                None if host_code else cur_value)
+                            if not host_code and name != "plx.case_get" \
+                                    and len(self.returned_names) < answer_gate.MAX_RETURNED_NAMES:
+                                self.returned_names |= answer_gate.returned_names(
+                                    [{"type": "tool_call", "name": name, "result": cur_value}])
+                            if self._unkept is not None:
+                                cur_payload["_meta"][EVIDENCE_META_KEY] = {
+                                    "kept": False, "reason": self._unkept}
+                            if self.peer_role == host_peers.HELPER and not host_code:
+                                exported = self._peer_export(name, arguments, cur_built, cur_value)
+                                if exported is not None:
+                                    cur_payload["_meta"][host_peers.EXPORT_KEY] = exported
+                            if phases:   # where the call's time went (never the model's text)
+                                cur_payload["_meta"][call_phases.META_KEY] = phases
+                            return _result(request_id, cur_payload)
+                    return None
+
+                sent = _try_send(built, value, encoded)
+                if sent is not None:
+                    return sent
+
+                # Post-firewall row-trimming safety net for plx.sql (including wide compare
+                # measures): binary-search rows against the exact post-firewall + _meta
+                # envelope so valid SQL/measure results NEVER fail with result_too_large.
+                if encoded_is_value and name == "plx.sql" and isinstance(built, dict) \
+                        and isinstance(built.get("rows"), list) and built["rows"]:
+                    from operating.ontology_tools_sql_rows import fit_sql_rows
                     spare = _UNKEPT_NOTE_BYTES if self._unkept is None \
                         and name in RETURNING_TOOLS else 0
-                    if _envelope_size(payload) + spare <= result_bound(name) \
-                            and shown_fits(name, encoded):
-                        self._note_returned(name, arguments, built,
-                                            None if host_code else value)
-                        if not host_code and name != "plx.case_get" \
-                                and len(self.returned_names) < answer_gate.MAX_RETURNED_NAMES:
-                            self.returned_names |= answer_gate.returned_names(
-                                [{"type": "tool_call", "name": name, "result": value}])
+                    meta_sm = _meta_summary(meta)
+
+                    def _fits_post_firewall(cand: Mapping[str, Any]) -> bool:
+                        fw_val = cand if host_code else _firewall(dict(cand), name)
+                        fw_enc = json.dumps(fw_val, ensure_ascii=False, separators=(",", ":"))
+                        if not shown_fits(name, fw_enc):
+                            return False
+                        cand_payload: dict[str, Any] = {
+                            "content": [{"type": "text", "text": fw_enc}],
+                            "isError": False,
+                            "_meta": {
+                                FRESHNESS_META_KEY: meta_sm,
+                                AGENT_META_KEY: run.meta(escalation),
+                                tool_results.TEXT_ONLY_KEY: dict(tool_results.TEXT_ONLY_STUB),
+                            },
+                        }
                         if self._unkept is not None:
-                            payload["_meta"][EVIDENCE_META_KEY] = {
+                            cand_payload["_meta"][EVIDENCE_META_KEY] = {
                                 "kept": False, "reason": self._unkept}
-                        if self.peer_role == host_peers.HELPER and not host_code:
-                            exported = self._peer_export(name, arguments, built, value)
-                            if exported is not None:
-                                payload["_meta"][host_peers.EXPORT_KEY] = exported
-                        if phases:   # where the call's time went (never the model's text)
-                            payload["_meta"][call_phases.META_KEY] = phases
-                        return _result(request_id, payload)
+                        return _envelope_size(cand_payload) + spare <= result_bound(name)
+
+                    fitted_built = fit_sql_rows(built, _fits_post_firewall)
+                    if fitted_built is not None:
+                        fitted_value = fitted_built if host_code else _firewall(fitted_built, name)
+                        fitted_encoded = json.dumps(
+                            fitted_value, ensure_ascii=False, separators=(",", ":"))
+                        sent = _try_send(fitted_built, fitted_value, fitted_encoded)
+                        if sent is not None:
+                            return sent
+
                 return _result(request_id, _tool_error(
                     self._cleared_note(name, arguments)
                     + "result_too_large: narrow the query or context bounds"))

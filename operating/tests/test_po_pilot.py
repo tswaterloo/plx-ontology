@@ -38,7 +38,7 @@ class PilotPurchaseOrder(unittest.TestCase):
             self.assertIn("NOT coalesce(pilot, false)", by[mid]["sql"], mid)
             self.assertNotIn("source_systems", by[mid]["sql"].split("late_po AS")[-1], mid)
         late = where_sql("late_purchase_orders")
-        self.assertIn("NOT (pilot)", late)
+        self.assertIn("(pilot) IS NOT TRUE", late)
         self.assertIn(late, alerts.RULES["po_late"].select)
         for rule in ("po_due", "po_undated"):
             self.assertIn("NOT " + bc_pilot_po_sql("r"), alerts.RULES[rule].select, rule)

@@ -856,12 +856,15 @@ function KnowsCard({ k }: { k: PersonKnows | null }) {
         <div key={title} className="mt-2">
           <span className="block text-[12px] leading-4 text-muted">{title}</span>
           <ul className="space-y-1">
-            {rows.map((r) => (
-              <li key={r.object_id} className="flex justify-between gap-2 text-[13px] leading-[18px]">
-                <a href={r.url} className="min-w-0 truncate">{r.label}</a>
-                <span className="text-muted">{r.messages}</span>
-              </li>
-            ))}
+            {rows.map((r) => {
+              const rowHref = safeHref(r.url);
+              return (
+                <li key={r.object_id} className="flex justify-between gap-2 text-[13px] leading-[18px]">
+                  {rowHref ? <a href={rowHref} className="min-w-0 truncate">{r.label}</a> : <span className="min-w-0 truncate">{r.label}</span>}
+                  <span className="text-muted">{r.messages}</span>
+                </li>
+              );
+            })}
           </ul>
         </div>
       ))}
@@ -907,10 +910,11 @@ function FormulaCard({ f }: { f: ProductFormula | null }) {
       <SectionTitle>Formula</SectionTitle>
       {(f.sheets ?? []).map((sh) => {
         const priced = (sh.components ?? []).some((c) => c.last_price);
+        const docHref = safeHref(sh.document.open_url);
         return (
         <div key={sh.document.object_id} className="mb-4">
           <p className="mb-1 text-[13px] leading-[18px]">
-            <a href={sh.document.open_url} className="hover:underline">{sh.formula_code ?? sh.document.label}</a>
+            {docHref ? <a href={docHref} className="hover:underline">{sh.formula_code ?? sh.document.label}</a> : <span>{sh.formula_code ?? sh.document.label}</span>}
             <span className="text-muted">
               {sh.formula_code ? ` · ${sh.document.label}` : ""}
               {sh.dated ? ` · ${sh.dated}` : ""}
@@ -929,9 +933,12 @@ function FormulaCard({ f }: { f: ProductFormula | null }) {
               </tr>
             </thead>
             <tbody>
-              {(sh.components ?? []).map((c, i) => (
+              {(sh.components ?? []).map((c, i) => {
+                const itemHref = safeHref(c.item?.open_url);
+                const poHref = safeHref(c.last_price?.po?.open_url);
+                return (
                 <tr key={`${c.part}-${i}`} className="border-b border-border align-top">
-                  <td className="py-1.5 pr-3 num whitespace-nowrap">{c.item ? <a href={c.item.open_url} className="hover:underline">{c.part}</a> : c.part}</td>
+                  <td className="py-1.5 pr-3 num whitespace-nowrap">{itemHref ? <a href={itemHref} className="hover:underline">{c.part}</a> : c.part}</td>
                   <td className="py-1.5 pr-3">
                     {c.description}
                     {c.check ? <span className="block text-[12px] text-risk">{c.check}</span> : null}
@@ -941,14 +948,21 @@ function FormulaCard({ f }: { f: ProductFormula | null }) {
                   {priced && (
                     <td className="py-1.5 text-right num whitespace-nowrap">
                       {c.last_price ? (
-                        <a href={c.last_price.po?.open_url ?? undefined} className="hover:underline" title={[c.last_price.po?.label, c.last_price.dated].filter(Boolean).join(", ")}>
-                          {c.last_price.price} {c.last_price.currency ?? ""}{c.last_price.uom ? ` / ${c.last_price.uom}` : ""}
-                        </a>
+                        poHref ? (
+                          <a href={poHref} className="hover:underline" title={[c.last_price.po?.label, c.last_price.dated].filter(Boolean).join(", ")}>
+                            {c.last_price.price} {c.last_price.currency ?? ""}{c.last_price.uom ? ` / ${c.last_price.uom}` : ""}
+                          </a>
+                        ) : (
+                          <span title={[c.last_price.po?.label, c.last_price.dated].filter(Boolean).join(", ")}>
+                            {c.last_price.price} {c.last_price.currency ?? ""}{c.last_price.uom ? ` / ${c.last_price.uom}` : ""}
+                          </span>
+                        )
                       ) : ""}
                     </td>
                   )}
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
             {sh.share_total ? (
               <tfoot>

@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import * as React from "react";
 import {
   ALL_MCP_SOURCE_IDS,
@@ -27,6 +28,7 @@ import { useGlass, useLiquidGlide } from "@/app/(w)/glass";
 import { VoiceMicButton } from "./voice-mic-button";
 import {
   ArrowLeft,
+  ArrowUpRight,
   BarChart3,
   BookOpen,
   Building2,
@@ -442,7 +444,7 @@ export function AskCommandBar({
         "relative",
         openMenu !== null ? "z-50" : slot === "bottom" ? "z-10" : "z-20",
         isCompactMode
-          ? "inline-flex min-w-0 flex-wrap items-center gap-1.5"
+          ? "inline-flex min-w-0 flex-nowrap items-center gap-1"
           : slot === "bottom"
             ? "inline-flex shrink-0 items-center"
             : compact
@@ -452,7 +454,7 @@ export function AskCommandBar({
       )}
     >
       {isCompactMode ? (
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           {/* 1. Unified `+` Tools button: tucks Attach, Commands, Playbooks, Sources, and Output Format cleanly away */}
           <button
             ref={toolsBtnRef}
@@ -800,6 +802,17 @@ export function AskCommandBar({
             </div>
             <ChevronRight className="size-3.5 shrink-0 text-faint" aria-hidden />
           </button>
+          <div className="my-1 border-t border-border/70" />
+          <Link
+            href="/artifacts?tab=templates"
+            data-testid="tools-templates-link"
+            onClick={() => setMenu(null)}
+            className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[12.5px] text-muted transition-colors hover:bg-hover hover:text-fg"
+          >
+            <FileText className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+            <span className="min-w-0 flex-1 truncate font-medium">Templates &amp; Brand Kit</span>
+            <ArrowUpRight className="size-3.5 shrink-0 text-faint" aria-hidden />
+          </Link>
         </div>
       )}
 

@@ -1,5 +1,6 @@
 import * as React from "react";
 import { cn } from "@/lib/cn";
+import { formatDate } from "@/lib/format";
 import type {
   LearningHealthResponse,
   LearningScoreBucket,
@@ -83,9 +84,8 @@ function formatReasonLabel(reason: string): string {
 
 function formatAsOfDate(asOf: string | null | undefined): string | null {
   if (!asOf) return null;
-  const parsed = new Date(asOf);
-  if (Number.isNaN(parsed.getTime())) return asOf.slice(0, 10);
-  return parsed.toISOString().slice(0, 10);
+  const formatted = formatDate(asOf);
+  return formatted || formatDate(asOf.slice(0, 10)) || null;
 }
 
 /**

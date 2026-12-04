@@ -42,6 +42,7 @@ import {
 } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
+import { safeHref } from "@/lib/format";
 import type { Answer, AskEvent, AskRequest } from "@/lib/types";
 import {
   LEASE_AGENT_PRESETS,
@@ -1538,9 +1539,21 @@ export function DecisionBotPanel({
                         {optEvidence.length > 0 && (
                           <div className="flex flex-wrap items-center gap-1 pt-0.5">
                             {optEvidence.map((ev) => {
-                              const href = ev.externalUrl || ev.openUrl;
-                              if (!href) return null;
-                              const isExt = Boolean(ev.externalUrl);
+                              const extHref = safeHref(ev.externalUrl);
+                              const openHref = safeHref(ev.openUrl);
+                              const href = extHref || openHref;
+                              if (!href) {
+                                return (
+                                  <span
+                                    key={ev.id}
+                                    className="inline-flex max-w-[180px] items-center gap-1 rounded border border-border bg-surface px-1.5 py-0.5 text-[10.5px] text-muted"
+                                  >
+                                    <span className="font-mono">{ev.system}</span>
+                                    <span className="truncate">{ev.title}</span>
+                                  </span>
+                                );
+                              }
+                              const isExt = Boolean(extHref);
                               return isExt ? (
                                 <a
                                   key={ev.id}
@@ -1718,8 +1731,10 @@ export function DecisionBotPanel({
                   </span>
                   <div className="flex flex-wrap items-center gap-1.5">
                     {brief.evidence.map((ev) => {
-                      const href = ev.externalUrl || ev.openUrl;
-                      const isExternal = Boolean(ev.externalUrl);
+                      const extHref = safeHref(ev.externalUrl);
+                      const openHref = safeHref(ev.openUrl);
+                      const href = extHref || openHref;
+                      const isExternal = Boolean(extHref);
                       const label = `${ev.system} · ${ev.title}`;
                       if (!href) {
                         return (
@@ -1760,10 +1775,10 @@ export function DecisionBotPanel({
                               <ArrowUpRight className="size-3 shrink-0 text-faint" aria-hidden />
                             </Link>
                           )}
-                          {isExternal && ev.openUrl && (
+                          {isExternal && openHref && (
                             <Link
                               prefetch={false}
-                              href={ev.openUrl}
+                              href={openHref}
                               onClick={onNavigate}
                               title={`Open ${ev.title} in Workbench`}
                               data-testid="bot-evidence-record-link"
@@ -2500,18 +2515,31 @@ export function DecisionBotPanel({
             {relaySources.length > 0 && (
               <div className="flex flex-wrap items-center gap-1 pt-0.5 text-[11px] text-muted">
                 <span className="text-faint">Attached source links:</span>
-                {relaySources.map((s) => (
-                  <a
-                    key={s.url}
-                    href={s.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 rounded border border-border bg-bg px-1.5 py-0.5 text-fg hover:border-accent hover:text-accent"
-                  >
-                    <span>{s.label}</span>
-                    <ExternalLink className="size-2.5" aria-hidden />
-                  </a>
-                ))}
+                {relaySources.map((s) => {
+                  const href = safeHref(s.url);
+                  if (!href) {
+                    return (
+                      <span
+                        key={`${s.label}-${s.url}`}
+                        className="inline-flex items-center gap-1 rounded border border-border bg-bg px-1.5 py-0.5 text-muted"
+                      >
+                        <span>{s.label}</span>
+                      </span>
+                    );
+                  }
+                  return (
+                    <a
+                      key={s.url}
+                      href={href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 rounded border border-border bg-bg px-1.5 py-0.5 text-fg hover:border-accent hover:text-accent"
+                    >
+                      <span>{s.label}</span>
+                      <ExternalLink className="size-2.5" aria-hidden />
+                    </a>
+                  );
+                })}
               </div>
             )}
 

@@ -122,6 +122,43 @@ def service_route(session: Any, method: str, path: str) -> bool:
     return (method, path) in CANARY_ROUTES
 
 
+def _check_session_gate(
+    auth: Any,
+    who: Reader,
+    *,
+    method: str,
+    path: str,
+    route_path: Optional[str] = None,
+    has_view_as_header: bool = False,
+    allow_warm_ahead: bool = False,
+) -> Optional[str]:
+    """Shared pure session authorization gate enforced by both ``reader()`` and
+    ``_StreamingSafeGZipMiddleware._cache_key()`` before any hot-read cache lookup.
+
+    Enforces ``warm_ahead``, ``view_as``, ``service_login.allowed()``,
+    ``service_login.walk_refusal()``, and ``canary`` route/view-as restrictions identically.
+    Returns the session's ``service`` name (or None) on allow; raises ``AuthRequired`` on refusal."""
+    session = getattr(who, "session", None)
+    if not allow_warm_ahead and getattr(session, "warm_ahead", False):
+        raise AuthRequired("sign_in_required")
+    if getattr(session, "view_as", False):
+        raise AuthRequired("sign_in_required")
+    service = getattr(session, "service", None)
+    if service is not None:
+        login = getattr(auth, "service_login", None)
+        if login is not None and not login.allowed(service):
+            raise AuthRequired("service_off", 403)
+        if service == sl.SERVICE_WALK:
+            refused = sl.walk_refusal(method, route_path)
+            if refused is not None:
+                raise AuthRequired(refused, 403)
+    if getattr(session, "canary", False) and (
+        not service_route(session, method, path) or has_view_as_header
+    ):
+        raise AuthRequired("canary_route_refused", 403)
+    return service
+
+
 # /api/teams/callback: Microsoft's cross-site redirect carries no session; the signed,
 # single-use state it returns binds the sign-in to the person who started it
 # (``integrations.teams_delegated.finish``)
@@ -342,7 +379,7 @@ def _is_read_post(path: str) -> bool:
 # rest stay current.
 WRITE_SCREENS: dict[str, frozenset[str]] = {
     "/api/briefing/seen": frozenset({"briefing", "briefing_items", "home"}),
-    "/api/home/item-state": frozenset({"home_needs", "home", "briefing", "briefing_items"}),
+    "/api/home/item-state": frozenset({"home_needs", "home", "briefing", "briefing_items", "assist_drafts"}),
 }
 _ASSIST_WORKFLOW_SCREENS = frozenset({"assist_drafts", "autopilot", "autopilot_drafts", "home_needs"})
 # Mapping from WorkspaceBackend screen name -> _HotReadCache path prefixes invalidated on write.
@@ -1213,11 +1250,13 @@ class _StreamingSafeGZipMiddleware:
             or "live=true" in query
         ):
             return None, None, 0.0, None
+        has_view_as_header = False
         if warm_reader is not None:
             who = warm_reader
         else:
             hdrs = Headers(scope=scope)
-            if hdrs.get(va.HEADER) is not None:
+            has_view_as_header = hdrs.get(va.HEADER) is not None
+            if has_view_as_header:
                 return None, None, 0.0, None
             raw_cookie = hdrs.get("cookie")
             cookies = cookie_parser(raw_cookie) if raw_cookie else {}
@@ -1225,10 +1264,21 @@ class _StreamingSafeGZipMiddleware:
                 who = self.auth.authenticate(hdrs, cookies)
             except Exception:  # noqa: BLE001 - let normal route auth handler report 401
                 return None, None, 0.0, None
-        session = getattr(who, "session", None)
-        if getattr(session, "view_as", False) or getattr(session, "canary", False):
+        method = str(scope.get("method") or "GET").upper()
+        try:
+            _check_session_gate(
+                self.auth,
+                who,
+                method=method,
+                path=path,
+                route_path=path,
+                has_view_as_header=has_view_as_header,
+                allow_warm_ahead=(warm_reader is not None),
+            )
+        except AuthRequired:
             return None, None, 0.0, None
-        if warm_reader is None and getattr(session, "warm_ahead", False):
+        session = getattr(who, "session", None)
+        if getattr(session, "canary", False):
             return None, None, 0.0, None
         doors = getattr(self.backend, "doors", None)
         if doors is not None and hasattr(doors, "access_mark"):
@@ -1764,9 +1814,9 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                 elif req_path == "/api/insights" or req_path.startswith("/api/insights/"):
                     hot_cache.invalidate_reader_paths(wrote[0].key, ("/api/insights", "/api/insights/"))
                 elif req_path in ("/api/purchase-orders/close", "/api/purchase-orders/reopen"):
-                    hot_cache.invalidate_path("/api/purchase-orders/closure")
-                    hot_cache.invalidate_path("/api/late")
-                    hot_cache.invalidate_path("/api/sidebar")
+                    for p in ("/api/purchase-orders/closure", "/api/late", "/api/sidebar",
+                              "/api/home", "/api/home/needs", "/api/home/bundle", "/api/po/"):
+                        hot_cache.invalidate_path(p)
             if response.status_code < 400:
                 center.publish_mine(wrote[0].key)
             again = getattr(backend, "reread_after_write", None)
@@ -1784,8 +1834,13 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                 hot_cache.invalidate_path("/api/work-log")
                 hot_cache.invalidate_path("/api/home")
                 hot_cache.invalidate_path("/api/home/bundle")
-            elif request.url.path == "/api/auth/dev-login":
-                pass   # login is not a data write; keep warm caches intact
+            elif request.url.path in ("/api/purchase-orders/close", "/api/purchase-orders/reopen"):
+                for p in ("/api/purchase-orders/closure", "/api/late", "/api/sidebar",
+                          "/api/home", "/api/home/needs", "/api/home/bundle", "/api/po/"):
+                    hot_cache.invalidate_path(p)
+            elif request.url.path in ("/api/auth/dev-login", "/api/auth/service-login",
+                                      "/api/auth/logout", "/graph/notify"):
+                pass   # login/webhook are not global data writes; logout invalidates only the logging-out reader
             elif not _is_read_post(request.url.path):
                 if request.url.path == "/api/artifacts/sharepoint-upload":
                     hot_cache.invalidate_path("/api/sharepoint/folders")
@@ -1840,32 +1895,19 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             doors = getattr(backend, "doors", None)
             access = doors.access_mark(who) if hasattr(doors, "access_mark") else None
             request.state.plx_door = door_value(who, access)
-        if getattr(who.session, "warm_ahead", False):   # read-ahead serves nobody
-            raise AuthRequired("sign_in_required")
-        if getattr(who.session, "view_as", False):   # only ever made below, per request
-            raise AuthRequired("sign_in_required")
         service = getattr(who.session, "service", None)
         if service is not None:
             # every request of a service session is logged with its service (the request
             # log's line), the refused ones too
             request.state.plx_service = service
-            login = getattr(auth, "service_login", None)
-            if login is not None and not login.allowed(service):
-                raise AuthRequired("service_off", 403)   # the kill switch, per request
-            if service == sl.SERVICE_WALK:
-                # the walk's one block: nothing that reaches the outside world, nor a write
-                # route nobody classified (``service_login.WALK_OUTSIDE``/``WALK_INSIDE``)
-                refused = sl.walk_refusal(request.method,
-                                          getattr(request.scope.get("route"), "path", None))
-                if refused is not None:
-                    raise AuthRequired(refused, 403)
-        if getattr(who.session, "canary", False) and (
-                not service_route(who.session, request.method, request.url.path)
-                or request.headers.get(va.HEADER) is not None):
-            # a service session: the Ask canary (operating.ask_canary) its one question,
-            # the page measure the screens' reads; never the reader's log or memory, a
-            # write or a view-as
-            raise AuthRequired("canary_route_refused", 403)
+        _check_session_gate(
+            auth,
+            who,
+            method=request.method,
+            path=request.url.path,
+            route_path=getattr(request.scope.get("route"), "path", None),
+            has_view_as_header=(request.headers.get(va.HEADER) is not None),
+        )
         asked = request.headers.get(va.HEADER)
         if asked is not None:
             # the owner viewing as someone (``operator_api.view_as``): read only, audited
@@ -2198,6 +2240,36 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         """The session's own event stream: no content, only marks that say what to re-read."""
         q = center.subscribe(who.key)
 
+        def _poll_session_and_door() -> tuple[bool, Optional[str]]:
+            """Re-validate session/revocation and compute the current door mark off the event loop."""
+            session = getattr(who, "session", None)
+            exp = getattr(session, "expires_at", None)
+            if isinstance(exp, (int, float)) and exp <= time.time():
+                return False, None
+            ref = getattr(session, "session_ref", None)
+            revoked = getattr(backend, "revoked", None)
+            if isinstance(ref, str) and callable(revoked):
+                try:
+                    if revoked(ref):
+                        return False, None
+                except Exception:  # noqa: BLE001 - fail closed on revocation check error
+                    return False, None
+            try:
+                fresh = auth.authenticate(request.headers, request.cookies)
+                _check_session_gate(
+                    auth,
+                    fresh,
+                    method="GET",
+                    path="/api/events",
+                    route_path="/api/events",
+                    has_view_as_header=(request.headers.get(va.HEADER) is not None),
+                )
+            except Exception:  # noqa: BLE001 - session expired, revoked, logged out, or kill-switched
+                return False, None
+            doors = getattr(backend, "doors", None)
+            access = doors.access_mark(who) if doors is not None and hasattr(doors, "access_mark") else None
+            return True, door_value(who, access)
+
         async def stream():
             from .page_store import code_version
             door = getattr(request.state, "plx_door", None)
@@ -2222,9 +2294,9 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                     now = time.monotonic()
                     if now - checked >= poll_s:
                         checked = now
-                        doors = getattr(backend, "doors", None)
-                        access = doors.access_mark(who) if doors is not None and hasattr(doors, "access_mark") else None
-                        moved = door_value(who, access)
+                        still_valid, moved = await asyncio.to_thread(_poll_session_and_door)
+                        if not still_valid:
+                            break
                         if moved and moved != door:
                             door = moved
                             yield sse("door", {"door": moved})
@@ -2972,6 +3044,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
     finance_routes.install(app, backend, reader)
     from . import learning_routes   # Live Assist learning & anticipation health
     learning_routes.install(app, backend, reader)
+    from . import brand_api         # Company brand kit, structured repo templates & file extract
+    brand_api.install(app, backend, reader)
 
     @app.get("/api/autopilot", response_model=m.AutopilotArea, tags=["actions"],
              responses={401: {"model": m.ErrorResponse}})
@@ -3223,7 +3297,11 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         data, kind, name = backend.instruct_file(who, file_id)
         # saved under the document's own name (an ASCII stand-in for older clients)
         plain = re.sub(r'[^A-Za-z0-9 ._()-]', "_", name).strip() or f"{file_id}.{kind}"
-        return Response(data, media_type=MEDIA.get(kind, "application/octet-stream"),
+        media = MEDIA.get(kind) or {
+            "txt": "text/plain; charset=utf-8",
+            "md": "text/markdown; charset=utf-8",
+        }.get(kind, "application/octet-stream")
+        return Response(data, media_type=media,
                         headers={"Cache-Control": "no-store",
                                  "Content-Disposition": f'attachment; filename="{plain}"; '
                                  f"filename*=UTF-8''{quote(name or plain, safe='')}"})
@@ -5129,7 +5207,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         """Your Ask conversations, pinned first then the most recent: open one with
         ``/ask?c=<conversation_id>`` and go on asking in it. ``q``: words in its name or
         its questions. Yours only."""
-        _ask_ready_background(who)   # non-blocking: warm next session without stalling list load
+        if not getattr(getattr(who, "session", None), "view_as", False):
+            _ask_ready_background(who)   # non-blocking: warm next session without stalling list load
         found = work.chats(who.key, q=q, limit=limit)
         chats_list = [dict(c) for c in (found or ())]
         if found is not None:

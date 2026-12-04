@@ -77,6 +77,7 @@ describe("ArtifactsStudio", () => {
     vi.clearAllMocks();
     window.localStorage.removeItem("plx.artifacts.local.v1");
     window.localStorage.removeItem(PINNED_IDS_KEY);
+    window.history.replaceState(null, "", "/artifacts");
     apiMocks.getSharePointFolders.mockResolvedValue(MOCK_SP_FOLDERS);
   });
 
@@ -409,5 +410,40 @@ describe("ArtifactsStudio", () => {
         'The flag is a false positive on the misc line MISC_NS ("Please see comments for the detailed billing explanation on this order")',
       ),
     ).toBe("The flag is a false positive on the misc line MISC_NS");
+  });
+
+  it("renders minimal underline tabs for Deliverables, Templates, and Brand & Logo, syncs ?tab= query, and defers deliverables fetches until active", async () => {
+    apiMocks.getAskChats.mockResolvedValue({ chats: [] });
+    apiMocks.getInsights.mockResolvedValue({ items: [] });
+    apiMocks.getAssistJobs.mockResolvedValue({ status: "ok", reason: "", jobs: [] });
+    window.history.replaceState(null, "", "/artifacts?tab=templates");
+
+    render(<ArtifactsStudio />);
+    await waitFor(() => {
+      expect(screen.getByTestId("artifacts-tab-templates")).toHaveAttribute("aria-selected", "true");
+    });
+    expect(screen.getByTestId("templates-skills-studio")).toBeInTheDocument();
+    // Landing directly on ?tab=templates defers deliverables fetches
+    expect(apiMocks.getAskChats).not.toHaveBeenCalled();
+    expect(apiMocks.getInsights).not.toHaveBeenCalled();
+    expect(apiMocks.getAssistJobs).not.toHaveBeenCalled();
+    expect(apiMocks.getSharePointFolders).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("artifacts-tab-brand"));
+    expect(screen.getByTestId("artifacts-tab-brand")).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("brand-kit-panel")).toBeInTheDocument();
+    expect(window.location.search).toBe("?tab=brand");
+    expect(apiMocks.getAskChats).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("artifacts-tab-deliverables"));
+    expect(screen.getByTestId("artifacts-tab-deliverables")).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("create-deliverable-studio")).toBeInTheDocument();
+    expect(window.location.search).toBe("");
+    await waitFor(() => {
+      expect(apiMocks.getAskChats).toHaveBeenCalledTimes(1);
+      expect(apiMocks.getInsights).toHaveBeenCalledTimes(1);
+      expect(apiMocks.getAssistJobs).toHaveBeenCalledTimes(1);
+      expect(apiMocks.getSharePointFolders).toHaveBeenCalledTimes(1);
+    });
   });
 });

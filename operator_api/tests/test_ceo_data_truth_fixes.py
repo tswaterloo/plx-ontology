@@ -30,10 +30,10 @@ class Bug1LateBcOnlyPoTests(unittest.TestCase):
         # BC's 26 purchase invoices is TEST/DEMO/UAT). It must not head Home's late list.
         where = measures.where_sql("late_purchase_orders")
         self.assertIn("verdict = 'late'", where)
-        self.assertIn("NOT (pilot)", where)
+        self.assertIn("(pilot) IS NOT TRUE", where)
         # asked for, the pilot orders count in (the parameter is said beside the figure)
         opt_in_sql, _ = measures.statement("late_purchase_orders", parameters={"bc_pilot": True})
-        self.assertNotIn("NOT (pilot)", opt_in_sql)
+        self.assertNotIn("(pilot) IS NOT TRUE", opt_in_sql)
         self.assertIn(where, alerts.RULES["po_late"].select)
         for name in ("alerts_late_po_count", "alerts_late_po_list", "alerts_late_po_suppliers"):
             self.assertIn(where, pr.QUERIES[name].sql, name)

@@ -68,8 +68,28 @@ def _schema_from_env() -> str:
 SCHEMA = _schema_from_env()
 IDENTITY_TIERS = ("verified", "reviewed")
 SOLID_TIERS = ("verified", "reviewed", "corroborated")
+CORROBORATED_TIER = "corroborated"
+# Corroborated identity links that cluster cross-system copies (guarded against merging two
+# system-of-record copies, and never touching NEVER_AUTHORITY_LINEAGES):
+# SalesOrder.erp_order joins FileMaker order_entry.erpcode -> Sage oe_order_header.ordnumber.
+CORROBORATED_IDENTITY_LINKS = frozenset({"SalesOrder.erp_order"})
 BUSINESS_SCHEMES = ("api", "bc", "mc")
 NEVER_AUTHORITY_LINEAGES = ("gold_native_staging",)
+_NEVER_AUTHORITY_SET = frozenset(NEVER_AUTHORITY_LINEAGES)
+STRUCTURAL_POSTING_SUFFIX = ".bc_posted_as"
+
+
+def _is_structural_posting_link(link_type: str) -> bool:
+    """Structural ERP posting identity links (e.g. ``Product.bc_posted_as``) written by
+    the BC entity map."""
+    return link_type.endswith(STRUCTURAL_POSTING_SUFFIX)
+
+
+def _member_sort_key(rec: "Rec") -> tuple[bool, int, str]:
+    """Authoritative copies always precede ``NEVER_AUTHORITY_LINEAGES`` copies so
+    non-authoritative Portal staging records never overwrite authoritative BC/Sage/FM
+    values when clustered together; within each tier, ``binding_rank`` and ``object_id``."""
+    return (bool(rec.lineages & _NEVER_AUTHORITY_SET), binding_rank(rec.binding), rec.object_id)
 BUSINESS_TZ = "America/New_York"
 # the common columns every view carries after its own
 COMMON = (("handle", "text"), ("access_class", "integer"), ("col_class", "integer"),
@@ -77,23 +97,25 @@ COMMON = (("handle", "text"), ("access_class", "integer"), ("col_class", "intege
 LINEAGE_COLS = ("view", "handle", "object_ids", "read_ids", "col_objects", "cites", "systems",
                 "copies")
 # indexed columns besides handle, the keys (*_handle) and the dates: what pages filter on
-STATUS_COLS = ("status", "order_status", "po_status", "verdict", "aging_bucket")
-NAME_COLS = ("name", "customer", "supplier", "item_name", "customer_chain", "chain")
+STATUS_COLS = ("status", "order_status", "po_status", "verdict", "aging_bucket",
+               "item_kind", "item_type")
+NAME_COLS = ("name", "customer", "supplier", "item_name", "customer_chain", "chain",
+             "list_name", "site", "title", "project", "bucket")
 # numbers and codes, indexed bytewise (``text_pattern_ops``): an equality or a prefix range
 # on one reaches the index through the guarded views (leakproof operators), as the search
 # box's number lookups do (``page_reads._find_sql``)
 NUMBER_COLS = ("order_number", "customer_po", "po_number", "supplier_po_number",
-               "invoice_number", "document_number", "shipment_number", "tracking_number",
-               "receipt_number", "batch_code", "lot_number", "item_code",
-               "customer_code", "supplier_code", "vendor_number", "bill_number",
-               "quote_number")
+               "portal_po_number", "invoice_number", "document_number", "shipment_number",
+               "tracking_number", "receipt_number", "batch_code", "lot_number", "item_code",
+               "source_item_code", "customer_code", "supplier_code", "vendor_number",
+               "bill_number", "quote_number", "item_id", "list_id")
 CLASS_MAX = 2**31 - 1   # integer ids (the canonical classes contract, migration 0041)
 EXCLUDED_TABLE = "ontology.people_excluded_objects"
 STREAM_BATCH = 20_000   # rows per server-cursor batch of a whole-type read
 UNRESOLVED = "*unresolved*"   # a read whose record is not known: never readable
 SQL_TYPES = {"text": "text", "money": "numeric", "numeric": "numeric", "date": "date",
              "integer": "integer", "boolean": "boolean", "currency": "text",
-             "timestamp": "timestamptz", "list": "text[]"}
+             "timestamp": "timestamptz", "list": "text[]", "jsonb": "jsonb"}
 _NAME = re.compile(r"^[a-z][a-z0-9_]{0,40}$")
 NATIONAL = "Customer.national_account"
 NATIONAL_TYPE = "RelSageArNat"
@@ -144,6 +166,35 @@ def _first_text(rec: "Rec", props: Sequence[str]) -> str:
     return ""
 
 
+_GENERIC_PARTY_NAMES = frozenset({
+    "unknown", "misc", "miscellaneous", "other", "none", "n a", "na",
+    "tbd", "test", "default", "cash", "cash sales", "walk in", "various",
+})
+
+
+def _non_generic_name(norm: str) -> bool:
+    return len(norm) >= 2 and not norm.isdigit() and norm not in _GENERIC_PARTY_NAMES
+
+
+def _bc_company(rec: "Rec") -> str | None:
+    """Distinct BC company key for a BC record: prefer the canonical company segment
+    of its ``bc://env/<company_guid>/...`` handle, then its ``bc:<company>/...``
+    audience key, then a unique ``bc_*`` lineage; None when not determinable."""
+    for h in sorted(rec.handles):
+        if h.startswith("bc://"):
+            parts = h[5:].split("/")
+            if len(parts) >= 2 and parts[1]:
+                return parts[1]
+    if rec.audience_key.startswith("bc:"):
+        comp = rec.audience_key[3:].split("/", 1)[0]
+        if comp:
+            return comp
+    bc_lins = sorted(lin for lin in rec.lineages if lin.startswith("bc_"))
+    if len(bc_lins) == 1:
+        return bc_lins[0]
+    return None
+
+
 def party_merge(spec: PartyMerge, recs: Mapping[str, "Rec"],
                 held: Mapping[str, list[tuple[str, str, str]]],
                 union: Callable[[str, str, bool], bool], find: Callable[[str], str],
@@ -167,21 +218,113 @@ def party_merge(spec: PartyMerge, recs: Mapping[str, "Rec"],
                 rule_of[a].add("same_code_and_name")
         else:
             named.append((a, b, marks))
-    # same name, different (or no) code: only when each side's same-name lead links reach
-    # the other side alone (a party lead-linked to two same-named parties joins neither)
-    reach: dict[str, set[str]] = defaultdict(set)
-    for a, b, _m in named:
+    # BC multi-company duplicates (e.g. bc_manufacturing vs bc_distribution) sharing
+    # identical non-empty code and identical non-generic normalized name: collapse cleanly
+    # so biz.customers / biz.suppliers match biz.parties without colliding same-company accounts.
+    bc_groups: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
+    for oid in sorted(recs):
+        rec = recs[oid]
+        if system_of(rec.binding) != "bc" or (rec.lineages & _NEVER_AUTHORITY_SET):
+            continue
+        c, nm = code[oid], name[oid]
+        if not c or not _non_generic_name(nm):
+            continue
+        comp = _bc_company(rec)
+        if comp:
+            bc_groups[(c, nm)].append((comp, oid))
+    for (_c, _nm), entries in sorted(bc_groups.items()):
+        if len(entries) < 2:
+            continue
+        by_company: dict[str, list[str]] = defaultdict(list)
+        for comp, oid in entries:
+            by_company[comp].append(oid)
+        # Only collapse when each BC company holds at most one record for this (code, name)
+        # and at least two distinct BC companies hold it.
+        if len(by_company) < 2 or any(len(oids) > 1 for oids in by_company.values()):
+            continue
+        reps = [oids[0] for _comp, oids in sorted(by_company.items())]
+        first = reps[0]
+        for other in reps[1:]:
+            if union(first, other, True):
+                rule_of[first].add("same_code_and_name")
+    # Same normalized non-generic name across systems (connected components of lead links):
+    # - 2-cluster components (unambiguous 1-to-1 pair): merge (guarded against 2 Sage accounts).
+    # - 3+-cluster components (e.g. 3-5 copy supplier cliques across Portal/FM/BC companies):
+    #   merge when the component holds at most one system-of-record (Sage) cluster and no two
+    #   distinct clusters hold conflicting non-empty codes in the same system/BC-company.
+    adj: dict[str, set[str]] = defaultdict(set)
+    comp_edges: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+    for a, b, marks in named:
+        if not _non_generic_name(name[a]):
+            continue
         ra, rb = find(a), find(b)
         if ra != rb:
-            reach[ra].add(rb)
-            reach[rb].add(ra)
-    for a, b, marks in named:
-        ra, rb = find(a), find(b)
-        if ra == rb or reach.get(ra) != {rb} or reach.get(rb) != {ra}:
+            adj[ra].add(rb)
+            adj[rb].add(ra)
+            comp_edges[ra].append((a, b, marks))
+            comp_edges[rb].append((a, b, marks))
+    if not adj:
+        return
+    cluster_recs: dict[str, list["Rec"]] = defaultdict(list)
+    for oid, rec in recs.items():
+        r = find(oid)
+        if r in adj:
+            cluster_recs[r].append(rec)
+    visited: set[str] = set()
+    for start in sorted(adj):
+        if start in visited:
             continue
-        if union(a, b, True):
-            link_marks[a].add(marks)
-            rule_of[a].add("same_name")
+        comp: list[str] = []
+        stack = [start]
+        visited.add(start)
+        while stack:
+            cur = stack.pop()
+            comp.append(cur)
+            for nxt in sorted(adj[cur]):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    stack.append(nxt)
+        if len(comp) >= 3:
+            sage_clusters = sum(
+                1 for r in comp
+                if any(system_of(rec.binding) == spec.record_system for rec in cluster_recs[r])
+            )
+            if sage_clusters > 1:
+                continue
+            # Check for conflicting codes across distinct clusters within the same system
+            # (or same BC company for BC records).
+            bucket_codes: dict[tuple[str, str], dict[str, set[str]]] = defaultdict(
+                lambda: defaultdict(set))
+            for r in comp:
+                for rec in cluster_recs[r]:
+                    c = code[rec.object_id]
+                    if not c:
+                        continue
+                    sys = system_of(rec.binding)
+                    bkey = (sys, _bc_company(rec) or "") if sys == "bc" else (sys, "")
+                    bucket_codes[bkey][c].add(r)
+            conflict = False
+            for _bkey, by_code in bucket_codes.items():
+                if len(by_code) > 1:
+                    # Distinct codes in the same bucket across different clusters -> ambiguous
+                    all_roots = set().union(*by_code.values())
+                    if len(all_roots) > 1:
+                        conflict = True
+                        break
+            if conflict:
+                continue
+        seen_edges: set[tuple[str, str, str]] = set()
+        for r in sorted(comp):
+            for edge in comp_edges[r]:
+                if edge in seen_edges:
+                    continue
+                seen_edges.add(edge)
+                a, b, marks = edge
+                if find(a) == find(b):
+                    continue
+                if union(a, b, True):
+                    link_marks[a].add(marks)
+                    rule_of[a].add("same_name")
 
 
 def handle_col(party: str, how: str) -> tuple[str, str, str]:
@@ -443,8 +586,10 @@ class Reader:
         link_marks: dict[str, set[str]] = defaultdict(set)
         rule_of: dict[str, set[str]] = defaultdict(set)
         spec = PARTY_MERGE.get(object_type)
+        record_sys = (spec.record_system if spec is not None
+                      else ORDER_RECORD_SYSTEM if object_type == "SalesOrder" else None)
         accounts: dict[str, set[str]] = {
-            oid: ({oid} if spec and system_of(r.binding) == spec.record_system else set())
+            oid: ({oid} if record_sys and system_of(r.binding) == record_sys else set())
             for oid, r in recs.items()}
 
         def find(x: str) -> str:
@@ -463,19 +608,47 @@ class Reader:
             accounts[rb] |= accounts.pop(ra)
             return True
         never = set(NEVER_AUTHORITY_LINEAGES)
-        tiers = IDENTITY_TIERS + (PARTY_KEY_TIERS + (LEAD_TIER,) if spec else ())
+        id_types = self.identity_types(object_type)
+        corrob_types = [lt for lt in id_types if lt in CORROBORATED_IDENTITY_LINKS]
+        tiers = IDENTITY_TIERS + (
+            PARTY_KEY_TIERS + (LEAD_TIER,) if spec else
+            ((CORROBORATED_TIER,) if corrob_types else ())
+        )
         held: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
-        for a, b, marks, _, tier in self.link_rows(self.identity_types(object_type), tiers):
+        corrob_edges: list[tuple[str, str, str]] = []
+        for a, b, marks, link_type, tier in self.link_rows(id_types, tiers):
             if a not in recs or b not in recs:
                 continue   # an end removed, missing or of another type: no twin
             if recs[a].lineages & never or recs[b].lineages & never:
-                continue
-            held[tier].append((a, b, marks))
+                # Verified/reviewed structural posting identity links (e.g. Product.bc_posted_as)
+                # still cluster endpoints while value precedence demotes NEVER_AUTHORITY_LINEAGES
+                # behind authoritative copies via _member_sort_key. Unverified/lead and
+                # non-posting links touching NEVER_AUTHORITY_LINEAGES remain excluded.
+                if not (tier in IDENTITY_TIERS and _is_structural_posting_link(link_type)):
+                    continue
+            if tier in IDENTITY_TIERS or spec is not None:
+                held[tier].append((a, b, marks))
+            elif tier == CORROBORATED_TIER and link_type in CORROBORATED_IDENTITY_LINKS:
+                corrob_edges.append((a, b, marks))
         for tier in IDENTITY_TIERS:
             for a, b, marks in held[tier]:
                 union(a, b, False)
                 link_marks[a].add(marks)
                 rule_of[a].add("identity_link")
+        if corrob_edges:
+            # Corroborated ERP identity links (e.g. SalesOrder.erp_order): cluster when the
+            # pre-corroboration source cluster targets one unambiguous target cluster and
+            # never merge two Sage records.
+            pre_edges = [(find(a), a, b, marks) for a, b, marks in sorted(corrob_edges)]
+            targets_by_from: dict[str, set[str]] = defaultdict(set)
+            for ra, _a, b, _marks in pre_edges:
+                targets_by_from[ra].add(find(b))
+            for ra, a, b, marks in pre_edges:
+                if len(targets_by_from[ra]) != 1:
+                    continue
+                if union(a, b, True):
+                    link_marks[a].add(marks)
+                    rule_of[a].add("erp_order")
         if spec is not None:
             party_merge(spec, recs, held, union, find, link_marks, rule_of)
         groups: dict[str, list[Rec]] = defaultdict(list)
@@ -483,7 +656,7 @@ class Reader:
             groups[find(oid)].append(recs[oid])
         things = []
         for members in groups.values():
-            members.sort(key=lambda r: (binding_rank(r.binding), r.object_id))
+            members.sort(key=_member_sort_key)
             marks = set().union(*(link_marks.get(r.object_id, set()) for r in members))
             rules = set().union(*(rule_of.get(r.object_id, set()) for r in members))
             things.append(Thing(members, marks, rules))
@@ -866,7 +1039,7 @@ CUSTOMER_PROPS = ("name", "erp_code", "code", "currency", "email", "bc_email",
        ("chain_basis", "text", "national_account, bill_to or name_prefix (store accounts "
         "named '<chain> - <store>', at least 3 of them)"),
        ("party_handles", "list", party_keys.HANDLES_DOC.format(kind="customer"))],
-      reads=("Customer", NATIONAL_TYPE), memos=("customers", "chains"))
+      reads=("Customer", NATIONAL_TYPE), memos=("customers", "chains"), version=2)
 def _customers(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     chains = customer_chains(rd)
     _r, things = customer_things(rd)
@@ -1259,11 +1432,20 @@ INVOICE_PROPS = ("invoice_number", "bc_number", "order_number", "customer_number
        ("total", "money", "total including tax (total_amount)"),
        ("remaining", "money", "still to pay, BC pilot invoices only (what customers owe "
         "now: customer_balances)"),
-       ("exchange_rate", "numeric", "Sage: home currency (CAD) per one unit of the invoice's "
-        "currency, as the invoice states it (1 for a CAD invoice); BC states none"),
-       ("pilot", "boolean", PILOT_DOC), CHAIN_COL,
-       handle_col("customer", "the invoice's SalesInvoice.billed_to link")],
-      reads=("SalesInvoice", "Customer"), memos=("customers", "chains", "invoices"))
+        ("exchange_rate", "numeric", "Sage: home currency (CAD) per one unit of the invoice's "
+         "currency, as the invoice states it (1 for a CAD invoice); BC states none"),
+        ("pilot", "boolean", PILOT_DOC),
+        ("is_test", "boolean", "true when the invoice or customer matches operating.test_records "
+         "(test/placeholder invoices are excluded from sales_invoices and revenue by default)"),
+        CHAIN_COL,
+        ("order_handle", "text", "the sales_orders row this invoice bills (join sales_orders on "
+         "handle), resolved via SalesInvoice.bills / SalesInvoice.posted_for_order"),
+        ("shipment_handle", "text", "the shipments row this invoice bills (join shipments on "
+         "handle), resolved via SalesInvoice.for_shipment, SalesInvoiceLine.of_shipment, or the "
+         "billed order's Shipment.ships link when unambiguous"),
+        handle_col("customer", "the invoice's SalesInvoice.billed_to link")],
+      reads=("SalesInvoice", "Customer", "SalesOrder", "Shipment", "SalesInvoiceLine"),
+      memos=("customers", "chains", "invoices"), version=3)
 def _sales_invoices(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     seen: set[int] = set()
     for row in invoice_heads(rd).values():
@@ -1278,11 +1460,82 @@ def invoice_heads(rd: Reader) -> dict[str, Row]:
     return rd.memo("invoices", lambda: _invoice_heads(rd))
 
 
-def _invoice_heads(rd: Reader) -> dict[str, Row]:
+def _resolve_invoice_order(
+    thing: Thing,
+    bills: Mapping[str, Sequence[tuple[str, str]]],
+    posted_for: Mapping[str, Sequence[tuple[str, str]]],
+    so_by_id: Mapping[str, Thing],
+) -> tuple[Thing | None, set[str]]:
+    """Resolve the one canonical SalesOrder cluster an invoice bills (via solid
+    ``SalesInvoice.bills`` / ``SalesInvoice.posted_for_order`` links); on conflict, prefer
+    the system-of-record (Sage) copies' links."""
+    def _gather(members: Sequence[Rec]) -> tuple[dict[str, Thing], set[str]]:
+        found: dict[str, Thing] = {}
+        marks: set[str] = set()
+        for m in members:
+            for target_oid, lm in (*bills.get(m.object_id, ()), *posted_for.get(m.object_id, ())):
+                ot = so_by_id.get(target_oid)
+                if ot is not None:
+                    found[ot.rep.object_id] = ot
+                    marks.add(lm)
+        return found, marks
+
+    found, marks = _gather(thing.members)
+    if len(found) > 1:
+        mine = [m for m in thing.members if system_of(m.binding) == ORDER_RECORD_SYSTEM]
+        if mine:
+            found, marks = _gather(mine)
+    if len(found) != 1:
+        return None, set()
+    return next(iter(found.values())), marks
+
+
+def _invoice_heads(rd: Reader, *, include_test: bool = False) -> dict[str, Row]:
+    from operating import test_records as _tr
     recs = rd.records("SalesInvoice", INVOICE_PROPS)
     customers, things = customer_things(rd)
     billed = rd.linked("SalesInvoice.billed_to", recs, customers)
     chains = customer_chains(rd)
+    named_tests = _tr.listed(None)
+
+    # Lightweight shell reads for SalesOrder and Shipment clusters so every invoice carries
+    # canonical order_handle (SalesInvoice.bills / posted_for_order -> biz.sales_orders.handle)
+    # and shipment_handle (SalesInvoice.for_shipment / SalesInvoiceLine.of_shipment /
+    # Shipment.ships -> biz.shipments.handle) with column-scoped Door v2 ACL provenance.
+    so_recs = rd.records("SalesOrder", ())
+    so_by_id: dict[str, Thing] = (
+        {r.object_id: t for t in rd.clusters("SalesOrder", so_recs) for r in t.members}
+        if so_recs else {}
+    )
+    bills = rd.linked("SalesInvoice.bills", recs, so_recs) if so_recs else {}
+    posted_for = rd.linked("SalesInvoice.posted_for_order", recs, so_recs) if so_recs else {}
+
+    ship_recs = rd.records("Shipment", ())
+    ship_by_id: dict[str, Thing] = (
+        {r.object_id: t for t in rd.clusters("Shipment", ship_recs) for r in t.members}
+        if ship_recs else {}
+    )
+    direct_ship = rd.linked("SalesInvoice.for_shipment", recs, ship_recs) if ship_recs else {}
+    ships_by_order: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    if ship_recs and so_recs:
+        for sh_oid, ends in rd.linked("Shipment.ships", ship_recs, so_recs).items():
+            for so_oid, lm in ends:
+                ot = so_by_id.get(so_oid)
+                if ot is not None:
+                    ships_by_order[ot.rep.object_id].append((sh_oid, lm))
+    inv_line_ships: dict[str, list[tuple[str, str, str, str]]] = defaultdict(list)
+    if ship_recs:
+        inv_line_ids = rd.ids("SalesInvoiceLine")
+        if inv_line_ids:
+            line_to_ship = rd.linked("SalesInvoiceLine.of_shipment", inv_line_ids, ship_recs)
+            if line_to_ship:
+                line_to_inv = rd.linked(INVOICE_LINE_LINK, line_to_ship, recs)
+                for ln_oid, inv_ends in line_to_inv.items():
+                    sh_ends = line_to_ship.get(ln_oid, ())
+                    for inv_oid, lo_lm in inv_ends:
+                        for sh_oid, sh_lm in sh_ends:
+                            inv_line_ships[inv_oid].append((sh_oid, sh_lm, ln_oid, lo_lm))
+
     out: dict[str, Row] = {}
     for thing in rd.clusters("SalesInvoice", recs):
         row = Row(thing)
@@ -1297,11 +1550,87 @@ def _invoice_heads(rd: Reader) -> dict[str, Row]:
         fill(row, thing, "due_date", "due_date", to_date)
         fill(row, thing, "order_number", "order_number")
         fill(row, thing, "customer_po", "customer_po")
+        is_test_row = _tr.is_test(
+            [row.values.get("invoice_number"), row.values.get("order_number"),
+             row.values.get("customer_po")],
+            named=named_tests,
+            parties=[row.values.get("customer")],
+        )
+        if is_test_row and not include_test:
+            continue
+        row.values["is_test"] = is_test_row
         fill(row, thing, "status", "status")
         for column, prop in (("subtotal", "subtotal"), ("tax", "total_tax"),
                              ("total", "total_amount"), ("remaining", "remaining_amount")):
             money_of(row, thing, column, prop)
         row.values["pilot"] = all(pilot_binding(r.binding) for r in thing.members)
+        order_thing, order_lmarks = _resolve_invoice_order(thing, bills, posted_for, so_by_id)
+        if order_thing is not None:
+            row.values["order_handle"] = _rep_handle(order_thing.rep)
+            for rec in order_thing.members:
+                row.read_record(rec.object_id, "*", column="order_handle")
+            for lm in order_lmarks | order_thing.link_marks:
+                row.col_link_marks["order_handle"].add(lm)
+        else:
+            row.values["order_handle"] = None
+
+        # Resolve canonical shipment_handle: direct solid link, else invoice lines'
+        # SalesInvoiceLine.of_shipment, else billed order's Shipment.ships (unambiguous 1).
+        ship_thing: Thing | None = None
+        ship_extra_oids: set[str] = set()
+        ship_lmarks: set[str] = set()
+        d_found: dict[str, Thing] = {}
+        d_marks: set[str] = set()
+        for m in thing.members:
+            for sh_oid, lm in direct_ship.get(m.object_id, ()):
+                st = ship_by_id.get(sh_oid)
+                if st is not None:
+                    d_found[st.rep.object_id] = st
+                    d_marks.add(lm)
+        if len(d_found) == 1:
+            ship_thing = next(iter(d_found.values()))
+            ship_lmarks = d_marks | ship_thing.link_marks
+        elif not d_found:
+            l_found: dict[str, Thing] = {}
+            l_marks: set[str] = set()
+            l_oids: set[str] = set()
+            for m in thing.members:
+                for sh_oid, sh_lm, ln_oid, lo_lm in inv_line_ships.get(m.object_id, ()):
+                    st = ship_by_id.get(sh_oid)
+                    if st is not None:
+                        l_found[st.rep.object_id] = st
+                        l_marks.add(sh_lm)
+                        l_marks.add(lo_lm)
+                        l_oids.add(ln_oid)
+            if len(l_found) == 1:
+                ship_thing = next(iter(l_found.values()))
+                ship_extra_oids = l_oids
+                ship_lmarks = l_marks | ship_thing.link_marks
+            elif not l_found and order_thing is not None:
+                o_found: dict[str, Thing] = {}
+                o_marks: set[str] = set()
+                for sh_oid, lm in ships_by_order.get(order_thing.rep.object_id, ()):
+                    st = ship_by_id.get(sh_oid)
+                    if st is not None:
+                        o_found[st.rep.object_id] = st
+                        o_marks.add(lm)
+                if len(o_found) == 1:
+                    ship_thing = next(iter(o_found.values()))
+                    ship_extra_oids = {rec.object_id for rec in order_thing.members}
+                    ship_lmarks = (
+                        o_marks | ship_thing.link_marks | order_lmarks | order_thing.link_marks
+                    )
+        if ship_thing is not None:
+            row.values["shipment_handle"] = _rep_handle(ship_thing.rep)
+            for rec in ship_thing.members:
+                row.read_record(rec.object_id, "*", column="shipment_handle")
+            for oid in ship_extra_oids:
+                row.read_record(oid, "*", column="shipment_handle")
+            for lm in ship_lmarks:
+                row.col_link_marks["shipment_handle"].add(lm)
+        else:
+            row.values["shipment_handle"] = None
+
         row.fx = invoice_rate(row, thing)
         row.discount = header_money(thing, "invoice_discount")
         row.subtotal_stated = header_money(thing, "subtotal")
@@ -1577,7 +1906,10 @@ def line_economics(rec: Rec, fx: Rate | None = None,
        ("margin_basis", "text", "same_currency or cost_converted_at_invoice_rate (margin "
         "stated); cost_in_other_currency (no usable invoice rate), cost_unknown or "
         "revenue_unknown (margin unstated)"),
-       ("pilot", "boolean", PILOT_DOC),
+       ("pilot", "boolean", PILOT_DOC + " (BC-only pilot invoices are excluded from the "
+        "governed revenue/margin measures by default; filter pilot IS NOT TRUE to match)"),
+       ("is_test", "boolean", "the invoice's is_test flag (test/placeholder invoices are "
+        "excluded from sales_invoice_lines and revenue by default)"),
        ("invoice_handle", "text", "the sales_invoices row it is a line of (join "
         "sales_invoices on handle), through its SalesInvoiceLine.line_of link"),
        ("customer_code", "text", "the invoice's customer_code (sales_invoices)"),
@@ -1586,7 +1918,7 @@ def line_economics(rec: Rec, fx: Rate | None = None,
        handle_col("product", "its line's item link: the key to join products on (item_code "
                   "is the code the line states, which the product row may carry differently)")],
       reads=("SalesInvoiceLine", "SalesInvoice", "Customer", "Product"),
-      memos=("customers", "chains", "invoices", "products"), version=2)
+      memos=("customers", "chains", "invoices", "products"), version=3)
 def _sales_invoice_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     heads = invoice_heads(rd)
     recs = rd.records("SalesInvoiceLine", INVOICE_LINE_PROPS)
@@ -1622,8 +1954,8 @@ def _sales_invoice_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             continue
         row = Row(thing)
         row.inherit(head, ((c, c) for c in ("invoice_number", "invoice_date", "customer",
-                                             "customer_chain", "pilot", "customer_handle",
-                                             "customer_code")))
+                                             "customer_chain", "pilot", "is_test",
+                                             "customer_handle", "customer_code")))
         row.marks |= {m for _i, m in ends}
         row.values["invoice_handle"] = head.handle
         product = name_linked(row, [e for r in thing.members for e in item_of.get(r.object_id, ())],
@@ -1812,12 +2144,16 @@ def _sales_orders_model(rd: Reader) -> dict[str, Any]:
         for o in orders:
             invoices_of[o].add(inv)
     lead_twins: dict[str, set[str]] = defaultdict(set)
+    solid_twin_edges: list[tuple[str, str, str]] = []
+    solid_set = set(SOLID_TIERS)
     for a, b, m, _lt, tier in rd.link_rows(so.twin_links(), None):
         if a in found and b in found and root[a] != root[b]:
             lead_twins[root[a]].add(b)
             lead_twins[root[b]].add(a)
             followed[a].add(m or "[]")
             followed[b].add(m or "[]")
+            if tier in solid_set:
+                solid_twin_edges.append((root[a], root[b], m or "[]"))
     binding = {oid: po_status.binding_of(oid) or "" for oid in found}
     props = {oid: rec.rows(header) for oid, rec in found.items()}
     state = {oid: so.record_status(props[oid], binding=binding[oid],
@@ -1925,7 +2261,37 @@ def _sales_orders_model(rd: Reader) -> dict[str, Any]:
                             marks, basis, order_kind, of_record.code, of_record.basis,
                             _cite_of(of_record.row))
         _activity(orders[top], group, props, lines, invoices, invoices_of)
-    return {"orders": orders, "lines": lines, "settle_days": _settle_days(orders.values())}
+    # Build connected components of solid cross-system twin clusters (verified/reviewed/
+    # corroborated SalesOrder.same_record_as, SalesOrder.erp_order, SalesOrder.bc_posted_as)
+    # so any copy (Sage, Portal, FileMaker, BC) surfaces all linked systems and twin copies.
+    twin_parent: dict[str, str] = {top: top for top in orders}
+    twin_marks: dict[str, set[str]] = defaultdict(set)
+
+    def _tfind(x: str) -> str:
+        while twin_parent[x] != x:
+            twin_parent[x] = twin_parent[twin_parent[x]]
+            x = twin_parent[x]
+        return x
+
+    for ra, rb, m in solid_twin_edges:
+        if ra in twin_parent and rb in twin_parent:
+            fa, fb = _tfind(ra), _tfind(rb)
+            if fa != fb:
+                twin_parent[fa] = fb
+            twin_marks[ra].add(m)
+            twin_marks[rb].add(m)
+    twin_groups: dict[str, list[str]] = defaultdict(list)
+    for top in sorted(orders):
+        twin_groups[_tfind(top)].append(top)
+    solid_twins: dict[str, tuple[list[str], set[str]]] = {}
+    for members in twin_groups.values():
+        if len(members) > 1:
+            gmarks = set().union(*(twin_marks.get(m, set()) for m in members))
+            for top in members:
+                solid_twins[top] = ([m for m in members if m != top], gmarks)
+    return {"orders": orders, "lines": lines, "settle_days": _settle_days(orders.values()),
+            "solid_twins": solid_twins,
+            "member_states": {oid: st.cls for oid, st in state.items()}}
 
 
 def _activity(order: "Order", group: Sequence[str], props: Mapping[str, Any],
@@ -1980,6 +2346,30 @@ def open_state(order: "Order", days_late: int | None, as_of: dt.date,
     return "live"
 
 
+_ORDER_NUMBER_PREFIX_RX = re.compile(r"^(?:OR|SO|DSO)\d+", re.IGNORECASE)
+
+
+def _fill_order_customer_code(row: Row, order_thing: Thing | None,
+                              customer: Thing | None) -> None:
+    """Fill ``customer_code`` from the linked ``Customer`` entity first (its Sage/record
+    system copy first), falling back to order-level ``erp_code`` / ``fm_erp_code`` only
+    when empty AND the candidate value does not look like an ERP order number
+    (``OR...``, ``SO...``, ``DSO...``)."""
+    code_from_party(row, "customer_code", customer, PARTY_MERGE["Customer"].code_props,
+                    PARTY_MERGE["Customer"].record_system)
+    if row.values.get("customer_code") is not None or order_thing is None:
+        return
+    for prop in ("erp_code", "fm_erp_code"):
+        cell, _ = pick(order_thing, prop)
+        if cell is None:
+            continue
+        val = _text(cell.value)
+        if val is None or _ORDER_NUMBER_PREFIX_RX.match(val):
+            continue
+        if fill(row, order_thing, "customer_code", prop) is not None:
+            return
+
+
 def _order_row(rd: Reader, order: Order, things: Mapping[str, Thing],
                ordered_by: Mapping[str, list]) -> Row:
     thing = order.thing
@@ -1989,12 +2379,10 @@ def _order_row(rd: Reader, order: Order, things: Mapping[str, Thing],
             row.read_record(oid, h)
     row.marks |= order.link_marks
     fill(row, thing, "order_number", "order_number")
+    fill(row, thing, "customer_po", "customer_po")
     customer = customer_link(row, thing, ordered_by, things, ORDER_RECORD_SYSTEM)
     add_chain(row, customer, customer_chains(rd))
-    if fill(row, thing, "customer_code", "erp_code") is None:
-        fill(row, thing, "customer_code", "fm_erp_code")
-    code_from_party(row, "customer_code", customer, PARTY_MERGE["Customer"].code_props,
-                    PARTY_MERGE["Customer"].record_system)
+    _fill_order_customer_code(row, thing, customer)
     row.values["of_record"] = any(system_of(r.binding) == ORDER_RECORD_SYSTEM
                                   for r in thing.members)
     return row
@@ -2084,10 +2472,20 @@ def _order_covers(orders: Mapping[str, Order], things: Mapping[str, Thing],
        ("salesperson", "text", "salesperson code"),
        ("line_count", "integer", "order lines (of the copy that holds them)"),
        ("as_of", "date", "the day days_late was computed"),
-       ("of_record", "boolean", OF_RECORD_DOC), CHAIN_COL,
+       ("of_record", "boolean", OF_RECORD_DOC),
+       ("is_test", "boolean", "true when the order or its customer matches operating.test_records "
+        "(e.g. Test Customer, UAT-*, TEST); excluded from revenue/sales measures by default"),
+       ("linked_systems", "text", "comma-separated sorted list of every system holding this "
+        "order or a solid-linked (verified/reviewed/corroborated) cross-system twin copy "
+        "(e.g. 'filemaker,portal,sage')"),
+        ("linked_orders", "text", "summary of clustered and solid-linked cross-system twin copies "
+         "in other systems (e.g. 'filemaker(closed), portal:SO-FM-57(closed)' or "
+         "'filemaker(closed), sage:OR1000147779(closed)'), so cross-system copies, ERP numbers, "
+         "and status disagreements are visible from any copy"),
+       CHAIN_COL,
        handle_col("customer", f"the order's {ORDER_LINK} link")],
       reads=("SalesOrder", "SalesOrderLine", "SalesInvoice", "Shipment", "Customer"),
-      memos=("customers", "sales_orders", "chains"))
+      memos=("customers", "sales_orders", "chains"), version=4)
 def _sales_orders(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     rows = list(_sales_order_rows(rd, as_of))
     mark_copies(rows)
@@ -2124,12 +2522,16 @@ def mark_copies(rows: Sequence[Row]) -> None:
 def _sales_order_rows(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from operating import order_cover
     from operating import sales_order_status as so
+    from operating import test_records as _tr
     model = sales_orders_model(rd)
     customers, things = customer_things(rd)
     found = {r.object_id: r for o in model["orders"].values() for r in o.thing.members}
     ordered_by = rd.linked(ORDER_LINK, found, customers)
     cover = _order_covers(model["orders"], things, ordered_by)
     covering = order_cover.covered_by(cover)
+    solid_twins = model.get("solid_twins") or {}
+    member_states = model.get("member_states") or {}
+    named_tests = _tr.listed(None)
 
     def number(top: str) -> str:
         cell, _ = pick(model["orders"][top].thing, "order_number")
@@ -2153,7 +2555,6 @@ def _sales_order_rows(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                                            if len(subs) == 1 else None)
         if row.values["covered_by_handle"]:
             read_from(row, subs[0], "covered_by_handle")
-        fill(row, thing, "customer_po", "customer_po")
         fill(row, thing, "order_date", "order_date", to_date)
         day = order.wanted.day if order.wanted is not None else None
         note = order.wanted.reason if order.wanted else None
@@ -2215,6 +2616,57 @@ def _sales_order_rows(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             fill(row, thing, "salesperson", "sage_salesperson_code")
         row.values["line_count"] = len(order.lines)
         row.values["as_of"] = as_of
+        row.values["is_test"] = _tr.is_test(
+            [row.values.get("order_number"), row.values.get("customer_po")],
+            named=named_tests,
+            parties=[row.values.get("customer")],
+        )
+        all_sys = set(row.systems)
+        peer_parts: list[str] = []
+        rep_sys = system_of(thing.rep.binding)
+        rep_num = row.values.get("order_number")
+        for mrec in thing.members[1:]:
+            msys = system_of(mrec.binding) or "other"
+            mcell = mrec.cell("order_number")
+            mnum = _text(mcell.value) if mcell is not None else None
+            if msys != rep_sys or (mnum and mnum != rep_num):
+                mstat = member_states.get(mrec.object_id, order.status)
+                peer_parts.append(f"{msys}:{mnum}({mstat})" if mnum else f"{msys}({mstat})")
+                row.read_record(mrec.object_id, "*", column="linked_systems")
+                row.read_record(mrec.object_id, "*", column="linked_orders")
+                if mcell is not None and mcell.marks not in ("", "[]"):
+                    row.col_link_marks["linked_orders"].add(mcell.marks)
+                for mk in thing.link_marks:
+                    row.col_link_marks["linked_systems"].add(mk)
+                    row.col_link_marks["linked_orders"].add(mk)
+        twins_info = solid_twins.get(top)
+        if twins_info:
+            peer_tops, tmarks = twins_info
+            for ptop in peer_tops:
+                porder = model["orders"][ptop]
+                psys = sorted({system_of(r.binding) for r in porder.thing.members if system_of(r.binding)})
+                all_sys.update(psys)
+                pcell, _ = pick(porder.thing, "order_number")
+                pnum = str(pcell.value) if pcell is not None else ""
+                sys_lbl = "/".join(psys) or "other"
+                peer_parts.append(f"{sys_lbl}:{pnum}({porder.status})" if pnum else f"{sys_lbl}({porder.status})")
+                read_from(row, ptop, "linked_systems")
+                read_from(row, ptop, "linked_orders")
+                if pcell is not None and pcell.marks not in ("", "[]"):
+                    row.col_link_marks["linked_orders"].add(pcell.marks)
+                for roid, rhandles in porder.reads.items():
+                    for rh in rhandles or {""}:
+                        row.read_record(roid, rh, column="linked_orders")
+                for mk in porder.link_marks:
+                    row.col_link_marks["linked_orders"].add(mk)
+                for mk in porder.thing.link_marks:
+                    row.col_link_marks["linked_systems"].add(mk)
+                    row.col_link_marks["linked_orders"].add(mk)
+            for mk in tmarks:
+                row.col_link_marks["linked_systems"].add(mk)
+                row.col_link_marks["linked_orders"].add(mk)
+        row.values["linked_orders"] = ", ".join(sorted(dict.fromkeys(peer_parts))) or None
+        row.values["linked_systems"] = ",".join(sorted(all_sys)) or None
         yield row
 
 
@@ -2238,12 +2690,18 @@ def _money_of_record(row: Row, column: str, cell: Cell | None, rec: Rec | None,
 
 
 @view("sales_order_lines", "The lines of every customer order once (the lines of the one "
-      "copy of the order that holds them), with the order's number, customer and status.",
+      "copy of the order that holds them), with the order's number, customer PO, customer "
+      "and status.",
       [("order_number", "text", "order number"),
+       ("customer_po", "text", "the order's customer PO (sales_orders.customer_po)"),
        ("customer", "text", "customer name"),
        ("order_status", "text", "the order's status (sales_orders.status)"),
        ("order_date", "date", "order date"),
-       ("item_code", "text", "item code"),
+       ("item_code", "text", "canonical item code: the linked product's item_code (matching "
+        "products.item_code and stock.item_code), falling back to the raw source line's item "
+        "code when no linked product exists"),
+       ("source_item_code", "text", "raw item code as stated on the source order line (e.g. "
+        "Sage sage_item_code), preserved alongside canonical item_code"),
        ("item_name", "text", "item name (the linked product)"),
        ("description", "text", "line description"),
        ("ordered_quantity", "numeric", "quantity ordered"),
@@ -2253,7 +2711,16 @@ def _money_of_record(row: Row, column: str, cell: Cell | None, rec: Rec | None,
        ("uom", "text", "unit of measure"),
        ("unit_price", "money", "unit price"),
        ("line_amount", "money", "line amount: the line's own stated total, else ordered_quantity "
-        "x unit_price less the line discount (order_value line rule)"),
+        "x unit_price less the line discount (order_value line rule); on closed Sage orders "
+        "where ordered_quantity (origqty) was cancelled or short-shipped, compare with "
+        "shipped_amount or sales_invoice_lines"),
+       ("shipped_amount", "money", "actual shipped line value: shipped_quantity x unit_price "
+        "less the line discount (0 when nothing shipped); use instead of line_amount on closed "
+        "Sage lines where ordered_quantity (origqty) reflects clerical or cancelled quantities"),
+       ("short_shipped", "boolean", "for a closed order whose line states both ordered_quantity "
+        "and shipped_quantity (> 0 ordered): true when shipped_quantity < ordered_quantity "
+        "(short-shipped, cancelled, or clerical origqty overstatement), false when shipped in "
+        "full; null for non-closed orders or unstated quantities"),
        ("line_type", "text", "source line type"),
        ("of_record", "boolean", "the order's of_record (sales_orders.of_record)"), CHAIN_COL,
        ("order_handle", "text", "the sales_orders row it is a line of (join sales_orders "
@@ -2261,12 +2728,11 @@ def _money_of_record(row: Row, column: str, cell: Cell | None, rec: Rec | None,
        ("customer_code", "text", "the order's customer_code (sales_orders)"),
        handle_col("customer", "its order's SalesOrder.ordered_by link (the order's "
                   "customer_handle)"),
-       handle_col("product", f"the line's {ITEM_LINK} link: the key to join products on. "
-                  "item_code is the code the Sage line states and often is not the code the "
-                  "product row carries (Sage 'BR900', the product's own 'PT-BR900'): 64,485 "
-                  "of 219,175 lines (29%) on 11-23 named no product row by code; join on this")],
+       handle_col("product", f"the line's {ITEM_LINK} link: the key to join products and stock "
+                  "on (item_code is also canonicalized from this linked product; raw ERP code "
+                  "stays in source_item_code)")],
       reads=("SalesOrderLine", "SalesOrder", "Product", "Customer"),
-      memos=("customers", "sales_orders", "products", "chains"), version=2)
+      memos=("customers", "sales_orders", "products", "chains"), version=5)
 def _sales_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from operating import order_value as ov
     model = sales_orders_model(rd)
@@ -2297,26 +2763,20 @@ def _sales_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             rec = lines[ln]
             lthing = Thing([rec])
             row = Row(lthing)
-            row.inherit(head, ((c, c) for c in ("order_number", "customer", "customer_chain",
-                                                "of_record", "customer_handle",
+            row.inherit(head, ((c, c) for c in ("order_number", "customer_po", "customer",
+                                                "customer_chain", "of_record", "customer_handle",
                                                 "customer_code")))
             row.values["order_handle"] = head.handle
             row.values["order_status"] = order.status
             row.read(odate[0], "order_date", to_date(odate[0].value) if odate[0] else None,
                      rec=odate[1])
-            product = None
-            if fill(row, lthing, "item_code", "sage_item_code") is None:
-                product = name_linked(row, item_of.get(ln, []), pthings, "item_code", "code")
-                if row.values.get("item_code") is None and product is not None:
-                    cell, prec = pick(product, "erp_code")
-                    row.read(cell, "item_code", _text(cell.value) if cell else None, rec=prec)
-            else:
-                ends = item_of.get(ln, [])
-                if len({pthings[c].rep.object_id for c, _ in ends if c in pthings}) == 1:
-                    product = pthings[next(c for c, _ in ends if c in pthings)]
-                    for _c, marks in ends:
-                        row.marks.add(marks)
-                    row.add_thing(product)
+            raw_code = fill(row, lthing, "source_item_code", "sage_item_code")
+            product = name_linked(row, item_of.get(ln, []), pthings, "item_code", "code")
+            if product is not None and row.values.get("item_code") is None:
+                cell, prec = pick(product, "erp_code")
+                row.read(cell, "item_code", _text(cell.value) if cell else None, rec=prec)
+            if row.values.get("item_code") is None and raw_code is not None:
+                fill(row, lthing, "item_code", "sage_item_code")
             party_handle(row, "product", product)
             if product is not None:
                 cell, prec = pick(product, "name")
@@ -2337,9 +2797,9 @@ def _sales_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             else:
                 _money_of_record(row, "unit_price", cell, crec, order)
             # priced by the one order-value rule; the cell's currency, else its order's
-            got = ov._line_amount(rec.rows(ov.LINE_PROPS),
-                                  (lambda r: to_currency(r.get("currency")) or code)
-                                  if stated else (lambda r: code))
+            cur_fn = ((lambda r: to_currency(r.get("currency")) or code)
+                      if stated else (lambda r: code))
+            got = ov._line_amount(rec.rows(ov.LINE_PROPS), cur_fn)
             if isinstance(got, tuple) and got[1] is not None:
                 amount, cur, used = got
                 row.values["line_amount"], row.values["line_amount_currency"] = cents(amount), cur
@@ -2351,6 +2811,29 @@ def _sales_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                 marks = sorted({m for u in used for m in json.loads(u["markings"] or "[]")})
                 if marks:
                     row.col_marks["line_amount"] = json.dumps(marks)
+            sgot = ov._shipped_line_amount(rec.rows(ov.SHIPPED_LINE_PROPS), cur_fn)
+            if isinstance(sgot, tuple) and sgot[1] is not None:
+                samount, scur, sused = sgot
+                row.values["shipped_amount"] = cents(samount)
+                row.values["shipped_amount_currency"] = scur
+                row.cites["shipped_amount"] = [sused[0]["l1_handle"], sused[0]["field_path"]]
+                if not stated and order.currency_from is not None:
+                    oid, handle, path = order.currency_from
+                    row.cites["shipped_amount_currency"] = [handle, path]
+                    row.read_record(oid, handle, column="shipped_amount_currency")
+                smarks = sorted({m for u in sused for m in json.loads(u["markings"] or "[]")})
+                if smarks:
+                    row.col_marks["shipped_amount"] = json.dumps(smarks)
+            else:
+                row.values["shipped_amount"] = row.values["shipped_amount_currency"] = None
+            oq = row.values.get("ordered_quantity")
+            sq = row.values.get("shipped_quantity")
+            if order.status == "closed" and oq is not None and sq is not None and oq > 0:
+                row.values["short_shipped"] = sq < oq
+                row.derive("short_shipped", row, "ordered_quantity")
+                row.derive("short_shipped", row, "shipped_quantity")
+            else:
+                row.values["short_shipped"] = None
             fill(row, lthing, "line_type", "line_type")
             yield row
 
@@ -2366,7 +2849,7 @@ def _register_submodules() -> None:
     """Import every business-view submodule once its prerequisites have finished loading so
     importing any submodule or running ``python3 -m operating.pg.business_views`` in any
     order never fails with a circular-import error."""
-    global _registering, _supply, _ar, _shipments, _chain, _chain_extra, _staff, _comms, _parties
+    global _registering, _supply, _ar, _shipments, _chain, _chain_extra, _work, _staff, _comms, _parties
     if _registering:
         return
     _registering = True
@@ -2391,6 +2874,10 @@ def _register_submodules() -> None:
         # typed chain views Part 3: receipt_lines, quotes, freight_bills (PLAN-A18 Part 3)
         from operating.pg import business_views_chain_extra as _chain_extra  # noqa: E402,F401
         if not hasattr(_chain_extra, "_freight_bills"):
+            return
+        # first-class SharePoint list items & Mission Control / Planner work items (Wave 26B)
+        from operating.pg import business_views_work as _work  # noqa: E402,F401
+        if "sharepoint_list_items" not in VIEWS or "mission_control_items" not in VIEWS:
             return
         # the org chart (staff), read from the org capture's store beside the staff Persons
         from operating.pg import business_staff as _staff  # noqa: E402,F401
@@ -2475,6 +2962,19 @@ def stamp(conn: Any) -> str:
     return "data:" + "/".join(str(x) for x in row)
 
 
+def _notify_ready(heartbeat: Any, vs: Any) -> None:
+    """Send ``READY=1`` on early-skip exits so systemd ``Type=notify`` units exit
+    ``0/SUCCESS`` instead of ``FAILED (Result=protocol)`` without spawning a thread."""
+    if heartbeat is None:
+        return
+    ready_fn = getattr(heartbeat, "ready", None)
+    if callable(ready_fn):
+        ready_fn()
+        return
+    env = getattr(heartbeat, "_env", None)
+    vs.notify("READY=1", env if env is not None else os.environ)
+
+
 def refresh(dsn: str, *, schema: Any = None, as_of: dt.date | None = None,
             force: bool = False, heartbeat: Any = None) -> dict[str, Any]:
     """Rebuild the views whose inputs moved since they were built (``stale_views``: the
@@ -2496,8 +2996,10 @@ def refresh(dsn: str, *, schema: Any = None, as_of: dt.date | None = None,
     when = as_of or today()
     with psycopg.connect(dsn, autocommit=True) as meta:
         if meta.execute(f"SELECT to_regclass('{SCHEMA}.state')").fetchone()[0] is None:
+            _notify_ready(heartbeat, vs)
             return {"skipped": "migration 0041_business_views not applied"}
         if not meta.execute("SELECT pg_try_advisory_lock(%s)", (REFRESH_LOCK,)).fetchone()[0]:
+            _notify_ready(heartbeat, vs)
             return {"skipped": "another refresh is running"}
         try:
             if heartbeat is not None:

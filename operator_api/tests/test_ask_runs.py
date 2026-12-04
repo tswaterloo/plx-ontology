@@ -313,7 +313,7 @@ class SimpleAskRepairResilienceTests(unittest.TestCase):
             [],
             lambda _line: None,
             threading.Event(),
-            redo=lambda _r: ("Please fix figure", simple_ask.replaced),
+            redo=lambda _r: ("Please fix chart", simple_ask.redone),
         )
         self.assertEqual(ran.final_text, "Soapbox bottles: 18,000 by air and 23,000 by boat.")
         self.assertEqual(ran.usage.get("figure_repair_error"), "RuntimeError")

@@ -632,6 +632,10 @@ def _resolve_reader_door(
     if doors is not None:
         held = doors.get(who) or doors.decide_now(who)
         if held is None:
+            rec_fn = getattr(doors, "record_door_now", None)
+            if callable(rec_fn):
+                held = rec_fn(who)
+        if held is None:
             raise UserFacing(
                 "not_ready",
                 "Your schedule overview access is updating; try again in a moment.",
@@ -849,6 +853,10 @@ def _load_overview_for_reader(
     doors = getattr(backend, "doors", None)
     if doors is not None:
         held = held_door if held_door is not None else (doors.get(who) or doors.decide_now(who))
+        if held is None:
+            rec_fn = getattr(doors, "record_door_now", None)
+            if callable(rec_fn):
+                held = rec_fn(who)
         if held is None:
             raise UserFacing(
                 "not_ready",

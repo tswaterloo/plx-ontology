@@ -13,7 +13,7 @@ import { PreparedChange } from "@/components/prepared-change";
 import { useProblemSlot } from "@/components/ui/notice";
 import { decideAutopilotItem, requestDraft, type PreparedItem, type TodoStep } from "@/lib/api";
 import { plainError } from "@/lib/errors";
-import { countedWords, formatDateTime } from "@/lib/format";
+import { countedWords, formatDateTime, safeHref } from "@/lib/format";
 import { cleanHeadline, formatSender, noteParts, saidOnce } from "@/components/autopilot/lines";
 import { cn } from "@/lib/cn";
 
@@ -64,7 +64,7 @@ export function PreparedOutputs({ item }: { item: PreparedItem }) {
           <ul className="space-y-2">
             {docs.map((d, idx) => {
               const title = d.name || d.summary || `Prepared file ${idx + 1}`;
-              const href = d.download_url || (d.file_id ? `/api/instruct/files/${encodeURIComponent(d.file_id)}` : null);
+              const href = safeHref(d.download_url) ?? (d.file_id ? `/api/instruct/files/${encodeURIComponent(d.file_id)}` : null);
               return (
                 <li
                   key={d.file_id || `${title}-${idx}`}
@@ -252,6 +252,11 @@ export function TodoCard({
     }
   };
 
+  const safeLinks = (item.links ?? []).flatMap((l) => {
+    const href = safeHref(l.href);
+    return href ? [{ ...l, href }] : [];
+  });
+
   if (detail) {
     const n = noteParts(item.note ?? "");
     const [subjectLine, summary, noteText, message] = saidOnce([item.subject ?? "", item.summary ?? "", n.text, item.message ?? ""]);
@@ -371,9 +376,9 @@ export function TodoCard({
               </section>
             )}
 
-            {(item.links ?? []).length > 0 && (
+            {safeLinks.length > 0 && (
               <div className="flex flex-wrap gap-3 border-t border-border pt-4 text-[13px]">
-                {(item.links ?? []).map((l) => (
+                {safeLinks.map((l) => (
                   <a key={l.href} href={l.href} {...(l.href.startsWith("/") ? {} : { target: "_blank", rel: "noopener noreferrer" })} className="font-medium text-accent underline-offset-2 hover:underline">
                     {l.label}
                   </a>
@@ -457,9 +462,9 @@ export function TodoCard({
         </ul>
       )}
       <TodoSteps todos={item.todos ?? []} />
-      {(item.links ?? []).length > 0 && (
+      {safeLinks.length > 0 && (
         <div className="flex flex-wrap gap-3 text-[13px]">
-          {(item.links ?? []).map((l) => (
+          {safeLinks.map((l) => (
             <a key={l.href} href={l.href} {...(l.href.startsWith("/") ? {} : { target: "_blank", rel: "noopener noreferrer" })} className="text-accent underline-offset-2 hover:underline">
               {l.label}
             </a>

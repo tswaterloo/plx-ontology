@@ -88,13 +88,66 @@ class FastFallbackIsSaid(unittest.TestCase):
                 mock.patch.object(ti.Backend, "_insight_fast", return_value=Maker(), create=True), \
                 self.assertLogs("operator_api.insights", "WARNING") as said:
             out = b._insight_read_as(ti.reader("owner"), "fb")
-        self.assertEqual(out["fast"], {"status": "failed", "reason": "InsufficientPrivilege"})
+        self.assertEqual(out["fast"], {"status": "failed", "reason": "fast_copy_unavailable"})
         self.assertEqual(out["got"], live["got"])
         self.assertIn("fast copy not served", " ".join(said.output))
+        self.assertIn("InsufficientPrivilege", " ".join(said.output))
         shown = ins.result(b, ti.reader("owner"), spec, b.scope, out)
         self.assertEqual((shown.served.status, shown.served.reason),
-                         ("failed", "InsufficientPrivilege"))
+                         ("failed", "fast_copy_unavailable"))
         self.assertIsNone(ins.result(b, ti.reader("owner"), spec, b.scope, live).served)
+
+    def test_fast_current_sanitizes_unexpected_exception_for_caller_and_waiter(self):
+        import threading
+        from operator_api import insights_fast as f
+
+        secret = "connection to server at 10.0.0.9 failed: password=topsecret"
+        entered = threading.Event()
+        release = threading.Event()
+
+        class _ExplodingConn:
+            def __enter__(self):
+                entered.set()
+                release.wait(timeout=2.0)
+                raise RuntimeError(secret)
+
+            def __exit__(self, *args):
+                return False
+
+        maker = f.Fast(
+            connect=lambda: _ExplodingConn(),
+            specs=lambda: [],
+            fresh=60.0,
+        )
+
+        waiter_err: list[BaseException] = []
+
+        def _waiter() -> None:
+            entered.wait(timeout=2.0)
+            try:
+                maker._current((1, 0, "h", 1))
+            except BaseException as exc:  # noqa: BLE001
+                waiter_err.append(exc)
+
+        t = threading.Thread(target=_waiter)
+        t.start()
+        entered.wait(timeout=2.0)
+        # Wait briefly for waiter to attach to in-flight future
+        threading.Event().wait(0.05)
+        release.set()
+
+        with self.assertLogs("operator_api.insights_fast", "WARNING") as logs, \
+                self.assertRaises(f.Unserved) as cm:
+            maker._current((1, 0, "h", 1))
+        t.join(timeout=2.0)
+
+        self.assertEqual(str(cm.exception), "fast_copy_unavailable")
+        self.assertNotIn("topsecret", str(cm.exception))
+        self.assertEqual(len(waiter_err), 1)
+        self.assertIsInstance(waiter_err[0], f.Unserved)
+        self.assertEqual(str(waiter_err[0]), "fast_copy_unavailable")
+        self.assertNotIn("topsecret", str(waiter_err[0]))
+        self.assertIn("topsecret", " ".join(logs.output))
 
 
 if __name__ == "__main__":

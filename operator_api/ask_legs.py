@@ -51,11 +51,10 @@ def spec(views: Sequence[str]) -> dict[str, Any]:
     return {
         "name": NAME,
         "description": (
-            "Call once, before your first read: the parts of the question and, for each, the "
+            "Optional on Turn 1 of a complex multi-part question (do NOT call on follow-up "
+            "turns or simple lookups): declare the question's parts and, for each, the "
             "sources it needs (business view names for plx.sql; graph_mail, teams, "
-            "sharepoint, original, records for plx.search) and the period. The app checks "
-            "each part against the reads you make and sends the answer back when a part was "
-            "never read. Call again to change the parts."),
+            "sharepoint, original, records for plx.search) and the period."),
         "inputSchema": {
             "type": "object", "additionalProperties": False, "required": ["legs"],
             "properties": {"legs": {"type": "array", "minItems": 1, "maxItems": 12, "items": {

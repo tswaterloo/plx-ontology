@@ -234,7 +234,7 @@ from .captured_text import (COMPRESSED_SUFFIX, DROPPED_SUFFIX, OCR_DEFERRED, OCR
                             member_view,
                             ocr_digest, read_dropped, reading_key, readings_of,
                             split_member, write_dropped)
-from .capture_store import (keep_store_modes,
+from .capture_store import (BLOB_FILE_MODE, blob_dir_mode, keep_store_modes,
                             private_mode)  # noqa: F401 (re-exported)
 from .capture_store import (SourceKind, register_source_kind, signal_new, sqlite_bytes,
                             checkpoint, wal_journal)
@@ -610,10 +610,10 @@ class MailCaptureStore:
         self.root = state / STORE_DIR
         self.blobs = self.root / "blobs" / "sha256"
         state.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.blobs.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.blobs.mkdir(parents=True, exist_ok=True, mode=0o750)
         os.chmod(self.root, private_mode(self.root, 0o700))
-        for directory in (self.root / "blobs", self.blobs):  # ours only: group-readable
-            os.chmod(directory, 0o700)
+        for directory in (self.root / "blobs", self.blobs):  # group-readable (0o750 / 0o2750)
+            os.chmod(directory, blob_dir_mode(directory))
         self.path = self.root / DB_FILE
         self._clock = clock
         self.max_store_bytes = max_store_bytes
@@ -957,8 +957,8 @@ class MailCaptureStore:
 
     @staticmethod
     def _write_file(target: Path, data: bytes) -> None:
-        target.parent.mkdir(exist_ok=True, mode=0o700)
-        os.chmod(target.parent, 0o700)
+        target.parent.mkdir(exist_ok=True, mode=0o750)
+        os.chmod(target.parent, blob_dir_mode(target.parent))
         # Unique even when two capture lanes of one test process write the same
         # content-addressed blob at once (in deployment they are separate processes).
         descriptor, temporary_name = tempfile.mkstemp(prefix=f".{target.name}.",
@@ -967,7 +967,7 @@ class MailCaptureStore:
         try:
             with os.fdopen(descriptor, "wb") as handle:
                 handle.write(data)
-            os.chmod(temporary, 0o600)
+            os.chmod(temporary, BLOB_FILE_MODE)
             os.replace(temporary, target)
         except BaseException:
             temporary.unlink(missing_ok=True)

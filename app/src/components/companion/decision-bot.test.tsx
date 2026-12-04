@@ -962,4 +962,55 @@ describe("Wave 7A Real Teammate Email Picker & Currency Audit Relay", () => {
     const outlookHref = screen.getByTestId("bot-relay-outlook").getAttribute("href") ?? "";
     expect(new URL(outlookHref).searchParams.get("to")).toBe("orders@supplier-partner.example");
   });
+
+  it("guards external evidence links with safeHref so javascript: URLs never render as anchors", async () => {
+    const hostileAnswer = {
+      ...sampleStructuredAnswer,
+      evidence: [
+        {
+          handle: "portal://order/PO-44102",
+          system: "Portal",
+          kind: "Purchase order",
+          title: "PO 44102 hostile link",
+          excerpt: "External ERP link",
+          external_url: "javascript:alert(1)",
+        },
+        {
+          handle: "",
+          system: "Portal",
+          kind: "Purchase order",
+          title: "PO 44103 safe link",
+          excerpt: "Safe HTTPS link with hostile open_url",
+          external_url: "https://portal.example.com/po/44103",
+          open_url: "javascript:alert(2)",
+        },
+        {
+          handle: "portal://order/PO-44104",
+          system: "Portal",
+          kind: "Purchase order",
+          title: "PO 44104 both safe",
+          excerpt: "Safe HTTPS link with safe open_url",
+          external_url: "https://portal.example.com/po/44104",
+          open_url: "/records/po/44104",
+        },
+      ],
+    } as unknown as Answer;
+    const { container } = render(
+      <DecisionBotPanel runAsk={makeMockAsk(hostileAnswer)} />,
+    );
+
+    fireEvent.change(screen.getByTestId("bot-input"), { target: { value: "Decide PO 44102" } });
+    fireEvent.click(screen.getByTestId("bot-submit-btn"));
+
+    await screen.findByTestId("bot-decision-brief");
+    const anchors = Array.from(container.querySelectorAll("a"));
+    for (const a of anchors) {
+      expect(a.getAttribute("href") ?? "").not.toMatch(/^\s*javascript:/i);
+    }
+    expect(anchors.some((a) => a.getAttribute("href") === "https://portal.example.com/po/44103")).toBe(true);
+    const recordLinks = screen.getAllByTestId("bot-evidence-record-link");
+    expect(recordLinks).toHaveLength(1);
+    expect(recordLinks[0].getAttribute("href")).toBe("/records/po/44104");
+    expect(container.textContent).toContain("PO 44102 hostile link");
+  });
 });

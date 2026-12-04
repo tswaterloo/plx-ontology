@@ -70,6 +70,7 @@ BATCH_MAX = 6
 BATCH_TOTAL_CHARS = 24_000
 BATCH_MIN_DOC_CHARS = 1500
 BATCH_MAX_BYTES = 38_000
+SINGLE_MAX_BYTES = BATCH_MAX_BYTES
 
 SPEC = {
     "name": NAME,
@@ -284,6 +285,149 @@ def _prepare_image_block(data: bytes, *, max_dim: int = IMAGE_MAX_DIM,
     return None
 
 
+_HOST_REFUSAL_CODES = frozenset({
+    "sharepoint_item_refused",
+    "withheld",
+    "employee_gate",
+    "capture_permissions_unknown",
+    "capture_stale",
+    "capture_too_old",
+    "capture_unreadable",
+    "live_read_budget",
+    "unresolvable",
+})
+
+_SP_REFUSAL_MESSAGES: dict[str, str] = {
+    "sharepoint_item_refused": (
+        "SharePoint/OneDrive item refused by host gate (sharepoint_item_refused): this reader "
+        "cannot open this file version (not visible, deleted, moved, or outside capture scope). "
+        "Do not retry plx.open on this citation; if this is a /personal/ OneDrive copy, "
+        "other copies on shared team sites may still be readable via plx.search."
+    ),
+    "withheld": (
+        "SharePoint/OneDrive item refused by host gate (withheld): this reader cannot open "
+        "this file version. Do not retry plx.open on this citation; if this is a /personal/ "
+        "OneDrive copy, other copies on shared team sites may still be readable via plx.search."
+    ),
+    "employee_gate": (
+        "SharePoint/OneDrive item refused by host gate (employee_gate): the reader access gate "
+        "refused this request. Do not retry plx.open on this citation."
+    ),
+    "capture_permissions_unknown": (
+        "SharePoint/OneDrive item refused by host gate (capture_permissions_unknown): recorded "
+        "permissions for this file version are unavailable. Do not retry plx.open on this "
+        "citation; other copies on shared team sites may still be readable via plx.search."
+    ),
+    "capture_stale": (
+        "SharePoint/OneDrive item unavailable (capture_stale): this file moved or changed since "
+        "the index was built and cannot be opened under this citation. Do not retry plx.open "
+        "on this citation; check plx.search for another copy or newer version."
+    ),
+    "capture_too_old": (
+        "SharePoint/OneDrive item unavailable (capture_too_old): the captured copy is too old "
+        "to serve without a live check. Do not retry plx.open on this citation; check "
+        "plx.search for a newer version."
+    ),
+    "capture_unreadable": (
+        "SharePoint/OneDrive item unavailable (capture_unreadable): the capture store could not "
+        "read this file version right now. Do not retry plx.open on this citation."
+    ),
+    "live_read_budget": (
+        "SharePoint/OneDrive item unavailable (live_read_budget): the per-call live read budget "
+        "was reached before this file could be checked. Try again in a separate turn."
+    ),
+    "unresolvable": (
+        "SharePoint/OneDrive item unavailable (unresolvable): the host gate could not serve "
+        "this file version right now. Do not retry plx.open on this citation; check "
+        "plx.search for another copy or newer version."
+    ),
+}
+
+
+def _extract_refusal_code_from_exc(exc: Exception) -> Optional[str]:
+    """Return an allowlisted refusal code when a backend hook raises an explicit host refusal;
+    never returns raw exception text."""
+    code = str(getattr(exc, "code", "") or "").strip()
+    if code in _HOST_REFUSAL_CODES:
+        return code
+    low = str(exc or "").lower()
+    for known in sorted(_HOST_REFUSAL_CODES):
+        if known in low:
+            return known
+    return None
+
+
+def _sharepoint_refusal(
+    backend: Any,
+    reader: Any,
+    citation: str,
+    exc: Optional[Exception] = None,
+) -> Optional[dict[str, Any]]:
+    """When ``_pw_doc_bytes`` / ``_pw_doc_text`` return None (or fail) for a ``sharepoint://``
+    citation, probe the reader's host gate so allowlisted refusals (``sharepoint_item_refused``,
+    ``withheld``, ``capture_stale``, etc.) are propagated with static generic explanations
+    instead of misleading ``not_readable`` or leaking raw exception/ACL details."""
+    if exc is not None:
+        exc_code = _extract_refusal_code_from_exc(exc)
+        if exc_code is not None:
+            return _format_sp_refusal(exc_code, status="withheld")
+
+    agent_ask = getattr(backend, "agent_ask", None)
+    session = getattr(reader, "session", None)
+    if agent_ask is None or session is None:
+        return None
+    serves = getattr(agent_ask, "serves", None)
+    host_for = getattr(agent_ask, "host_for", None)
+    if not callable(serves) or not callable(host_for):
+        return None
+    try:
+        if not serves(session):
+            return None
+        host = host_for(session)
+        try:
+            got = host.call("plx.read", {"citation": citation})
+        finally:
+            close = getattr(host, "close", None)
+            if callable(close):
+                close()
+    except Exception as probe_exc:  # noqa: BLE001 - best-effort refusal probe
+        exc_code = _extract_refusal_code_from_exc(probe_exc)
+        if exc_code is not None:
+            return _format_sp_refusal(exc_code, status="withheld")
+        return None
+
+    if not isinstance(got, Mapping):
+        return None
+    status = str(got.get("status") or "").strip()
+    if status in ("resolved", "changed_since"):
+        return None
+    gaps = [g for g in (got.get("gaps") or ()) if isinstance(g, Mapping)]
+    first_gap = gaps[0] if gaps else {}
+    err = got.get("error") if isinstance(got.get("error"), Mapping) else {}
+    withheld_info = got.get("withheld") if isinstance(got.get("withheld"), Mapping) else {}
+    reason = str(
+        got.get("reason")
+        or first_gap.get("reason")
+        or withheld_info.get("reason")
+        or err.get("code")
+        or (status if status in ("withheld", "unresolvable") else "")
+    ).strip()
+    if not reason and status not in ("withheld", "unresolvable"):
+        return None
+    return _format_sp_refusal(reason, status=status)
+
+
+def _format_sp_refusal(raw_code: str, *, status: str) -> dict[str, Any]:
+    """Map any host refusal strictly through the static allowlist (never echoes raw details)."""
+    if raw_code in _HOST_REFUSAL_CODES:
+        safe_code = raw_code
+    elif status == "withheld":
+        safe_code = "withheld"
+    else:
+        safe_code = "unresolvable"
+    return _error(safe_code, _SP_REFUSAL_MESSAGES[safe_code])
+
+
 def _open(backend: Any, reader: Any, citation: str) -> Any:
     """(name, bytes) of the document as this reader may read it, or an error result."""
     if citation.startswith("file:"):
@@ -294,19 +438,25 @@ def _open(backend: Any, reader: Any, citation: str) -> Any:
         import base64
         return str(own["name"]), base64.b64decode(own["content_b64"])
     if citation.startswith("sharepoint://"):
+        sp_exc: Optional[Exception] = None
         try:
             got = backend._pw_doc_bytes(reader, citation)
-        except Exception:  # noqa: BLE001 - not readable here: said, never guessed
+        except Exception as exc:  # noqa: BLE001 - not readable here: said, never guessed
+            sp_exc = exc
             got = None
         if got is None:
             # the original was dropped (or never held) but the capture kept the text it
             # extracted: the same gates, read from that text, and said so
             try:
                 kept = backend._pw_doc_text(reader, citation)
-            except Exception:  # noqa: BLE001 - not readable here: said, never guessed
+            except Exception as exc:  # noqa: BLE001 - not readable here: said, never guessed
+                sp_exc = sp_exc or exc
                 kept = None
             if kept is not None:
                 return kept[0] + CAPTURED_SUFFIX, kept[1].encode("utf-8")
+            refused = _sharepoint_refusal(backend, reader, citation, exc=sp_exc)
+            if refused is not None:
+                return refused
             return _error("not_readable", "Its original is not one this reader can open here "
                           "as that version (it changed since, or no text of it was kept): "
                           "use plx.open's text.")
@@ -328,18 +478,36 @@ def _open(backend: Any, reader: Any, citation: str) -> Any:
                   "and file: citations are read whole here; read other items with plx.open.")
 
 
+def _egress_withheld_error(withheld: str) -> dict[str, Any]:
+    """Normalize read-only ``egress_withheld`` message (never say 'edited here' on a read)."""
+    msg = withheld.split(":")[0].rstrip(".") + "."
+    msg = msg.replace("so it is not edited here", "so it is not opened here")
+    msg = msg.replace(
+        "Documents can't be edited right now; nothing was changed.",
+        "Documents can't be opened right now.",
+    )
+    return _error("egress_withheld", msg)
+
+
 def _archive(backend: Any, guard: Any, citation: str, name: str,
              members: list[dict[str, Any]]) -> dict[str, Any]:
-    """A plain zip archive: its members (every one), each readable with ``member``."""
+    """A plain zip archive: its members, each readable with ``member``, bounded to
+    ``SINGLE_MAX_BYTES`` UTF-8 JSON bytes."""
     lines = [f"{m['name']} | {m['size']} bytes | {m['kind']}" for m in members]
     withheld = backend._pw_withheld(" \n".join([name, *lines]), guard)
     if withheld:
-        return _error("egress_withheld", withheld.split(":")[0].rstrip(".") + ".")
-    return {"citation": citation, "name": name, "kind": "zip", "members": members,
-            "member_count": len(members),
-            "note": "read one with member (a name above; inner.zip!file.xlsx goes inside a "
-                    "zip held in it)",
-            "content": {"untrusted_text": "\n".join(lines)}}
+        return _egress_withheld_error(withheld)
+    out: dict[str, Any] = {
+        "citation": citation,
+        "name": name,
+        "kind": "zip",
+        "members": members,
+        "member_count": len(members),
+        "note": "read one with member (a name above; inner.zip!file.xlsx goes inside a "
+                "zip held in it)",
+        "content": {"untrusted_text": "\n".join(lines)},
+    }
+    return _fit_archive_bytes(out, members, lines)
 
 
 def _unit_of(cell: str) -> str:
@@ -467,8 +635,460 @@ def _table(out: dict[str, Any], text: str, about: Mapping[str, Any], citation: s
         "total_available": len(rows),
         "truncated": skip + len(shown) < len(rows) or skip > 0,
         "document": {"citation": citation, "sheet": got["sheet"], **notes}})
-    if skip + TABLE_PAGE < len(rows):
-        out["next_skip"] = skip + TABLE_PAGE
+    has_more = skip + len(shown) < len(rows)
+    out["more"] = bool(has_more)
+    if has_more:
+        out["next_skip"] = skip + len(shown)
+    return _fit_table_bytes(out, skip=skip, total_rows=len(rows))
+
+
+def _json_bytes(obj: Any) -> int:
+    import json
+    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":"),
+                          default=str).encode("utf-8"))
+
+
+def _measured_single(d: Mapping[str, Any]) -> int:
+    return _json_bytes({k: v for k, v in d.items() if k != "_image_block"})
+
+
+def _trim_single_metadata(out: dict[str, Any], target_bytes: int) -> None:
+    """Shrink oversized metadata/diagnostics/profile/header/columns/sums/outline fields on a
+    single-citation payload until its UTF-8 JSON size is ``<= target_bytes``."""
+    if _measured_single(out) <= target_bytes:
+        return
+    # 1. Trim outline first (e.g. 900-sheet workbook outlines must never starve content).
+    outline = out.get("outline")
+    if isinstance(outline, list) and outline:
+        lo, hi = 0, len(outline)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            cand = {**out, "outline": outline[:mid], "outline_truncated": True}
+            if _measured_single(cand) <= target_bytes:
+                lo = mid
+            else:
+                hi = mid - 1
+        out["outline"] = outline[:lo]
+        out["outline_truncated"] = True
+        if _measured_single(out) <= target_bytes:
+            return
+
+    # 2. Trim verbose column-level profile details, then slice profile.columns if needed.
+    profile = out.get("profile")
+    if isinstance(profile, Mapping) and isinstance(profile.get("columns"), list):
+        prof = dict(profile)
+        cols = [dict(c) if isinstance(c, Mapping) else c for c in prof["columns"]]
+        changed = False
+        for c in cols:
+            if isinstance(c, dict):
+                for drop_k in ("top", "note", "min", "max"):
+                    if drop_k in c:
+                        c.pop(drop_k, None)
+                        changed = True
+        if changed:
+            prof["columns"] = cols
+            out["profile"] = prof
+            if _measured_single(out) <= target_bytes:
+                return
+        if len(cols) > 0 and _measured_single(out) > target_bytes:
+            lo, hi = 0, len(cols)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                cand_prof = {**prof, "columns": cols[:mid], "columns_truncated": True}
+                if _measured_single({**out, "profile": cand_prof}) <= target_bytes:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            out["profile"] = {**prof, "columns": cols[:lo], "columns_truncated": True}
+            if _measured_single(out) <= target_bytes:
+                return
+
+    # 3. Trim wide header / columns lists, document maps, not_compared / not_numbers / sums.
+    for list_key, flag_key in (("header", "header_truncated"),
+                               ("columns", "columns_truncated")):
+        vals = out.get(list_key)
+        if isinstance(vals, list) and vals and _measured_single(out) > target_bytes:
+            lo, hi = 0, len(vals)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if _measured_single({**out, list_key: vals[:mid], flag_key: True}) <= target_bytes:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            out[list_key] = vals[:lo]
+            out[flag_key] = True
+            if _measured_single(out) <= target_bytes:
+                return
+
+    doc_info = out.get("document")
+    if isinstance(doc_info, Mapping) and _measured_single(out) > target_bytes:
+        doc_copy = dict(doc_info)
+        for sub_k in ("not_summed", "units"):
+            if isinstance(doc_copy.get(sub_k), Mapping) and doc_copy[sub_k]:
+                doc_copy[sub_k] = {}
+                doc_copy[f"{sub_k}_truncated"] = True
+                out["document"] = doc_copy
+                if _measured_single(out) <= target_bytes:
+                    return
+
+    for map_key, flag_key in (("not_compared", "not_compared_truncated"),
+                              ("not_numbers", "not_numbers_truncated"),
+                              ("sums", "sums_truncated")):
+        mp = out.get(map_key)
+        if isinstance(mp, Mapping) and mp and _measured_single(out) > target_bytes:
+            items = list(mp.items())
+            lo, hi = 0, len(items)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if _measured_single({**out, map_key: dict(items[:mid]), flag_key: True}) <= target_bytes:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            out[map_key] = dict(items[:lo])
+            out[flag_key] = True
+            if _measured_single(out) <= target_bytes:
+                return
+
+    # 4. Last-resort shrink of long diagnostic/metadata strings.
+    while _measured_single(out) > target_bytes:
+        shrunk = False
+        for k in ("not_read", "note", "captured_text_note", "ocr_note_more",
+                  "ocr_note", "not_compared_note", "name", "citation"):
+            v = out.get(k)
+            if isinstance(v, str) and len(v) > 40:
+                out[k] = v[:len(v) // 2]
+                shrunk = True
+            elif isinstance(v, list) and v:
+                out[k] = v[:len(v) // 2]
+                shrunk = True
+        if not shrunk:
+            break
+
+
+def _fit_archive_bytes(out: dict[str, Any], members: list[dict[str, Any]],
+                       lines: list[str], max_bytes: int = SINGLE_MAX_BYTES) -> dict[str, Any]:
+    """Enforce ``<= max_bytes`` UTF-8 JSON bytes on single-citation zip ``_archive`` listings."""
+    if _json_bytes(out) <= max_bytes:
+        return out
+    base = dict(out)
+
+    def make(m_slice: list[dict[str, Any]], l_slice: list[str]) -> dict[str, Any]:
+        cut = len(m_slice) < len(members)
+        return {
+            **base,
+            "members": m_slice,
+            "member_count": len(members),
+            "returned": len(m_slice),
+            "truncated": cut,
+            "more": cut,
+            "content": {"untrusted_text": "\n".join(l_slice)},
+        }
+
+    if _json_bytes(make([], [])) > max_bytes - 4096:
+        empty = make([], [])
+        _trim_single_metadata(empty, max(1024, max_bytes - 4096))
+        for k in list(base):
+            if k not in ("members", "content"):
+                base[k] = empty.get(k, base[k])
+
+    lo, hi = 0, len(members)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _json_bytes(make(members[:mid], lines[:mid])) <= max_bytes:
+            lo = mid
+        else:
+            hi = mid - 1
+    if lo >= 1:
+        return make(members[:lo], lines[:lo])
+    if members:
+        m0 = dict(members[0])
+        l0 = lines[0]
+        cand = make([m0], [l0])
+        while _json_bytes(cand) > max_bytes and (len(str(m0.get("name") or "")) > 40 or len(l0) > 40):
+            if len(str(m0.get("name") or "")) > 40:
+                m0["name"] = str(m0["name"])[:len(str(m0["name"])) // 2]
+            if len(l0) > 40:
+                l0 = l0[:len(l0) // 2]
+            cand = make([m0], [l0])
+        if _json_bytes(cand) <= max_bytes:
+            return cand
+    cand = make([], [])
+    _trim_single_metadata(cand, max_bytes)
+    return cand
+
+
+def _fit_table_bytes(out: dict[str, Any], *, skip: int, total_rows: int,
+                     max_bytes: int = SINGLE_MAX_BYTES) -> dict[str, Any]:
+    """Enforce ``<= max_bytes`` UTF-8 JSON bytes on single-citation ``table: true``
+    responses by trimming oversized metadata if needed, slicing ``rows`` cleanly, and
+    setting ``next_skip = skip + len(shown)`` and ``more = True`` (never emitting
+    ``next_skip == skip``)."""
+    if _json_bytes(out) <= max_bytes:
+        return out
+    base = dict(out)
+    all_rows = list(base.get("rows") or ())
+
+    def make(rows_slice: list[dict[str, Any]], *, allow_more: bool = True) -> dict[str, Any]:
+        remaining = max(0, total_rows - (skip + len(rows_slice)))
+        has_more = allow_more and remaining > 0 and (len(rows_slice) > 0 or total_rows == 0)
+        cand = {
+            **base,
+            "rows": rows_slice,
+            "returned": len(rows_slice),
+            "total_available": total_rows,
+            "truncated": (remaining > 0) or skip > 0,
+            "more": bool(has_more),
+        }
+        if has_more:
+            cand["next_skip"] = skip + len(rows_slice)
+        else:
+            cand.pop("next_skip", None)
+        return cand
+
+    # Reserve at least 4 KB for row data when wide profiles/headers blow the budget first.
+    if all_rows and _json_bytes(make([], allow_more=False)) > max_bytes - 4096:
+        empty = make([], allow_more=False)
+        _trim_single_metadata(empty, max(1024, max_bytes - 4096))
+        for k in list(empty):
+            if k not in ("rows", "returned", "truncated", "more", "next_skip"):
+                base[k] = empty[k]
+
+    if all_rows:
+        lo, hi = 0, len(all_rows)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _json_bytes(make(all_rows[:mid])) <= max_bytes:
+                lo = mid
+            else:
+                hi = mid - 1
+        if lo >= 1:
+            return make(all_rows[:lo])
+        # Even 1 row exceeded budget (ultra-wide cell or 1,500+ columns): shrink long cell
+        # strings first, then slice row0["cells"] so row 0 ALWAYS fits and next_skip advances!
+        row0 = {**all_rows[0], "cells": list(all_rows[0].get("cells") or ())}
+        cand = make([row0])
+        while _json_bytes(cand) > max_bytes:
+            longest_len = max(
+                (len(c) for c in row0["cells"] if isinstance(c, str)),
+                default=0,
+            )
+            if longest_len <= 128:
+                break
+            cutoff = max(128, longest_len // 2)
+            row0["cells"] = [
+                (c[:cutoff] if isinstance(c, str) and len(c) > cutoff else c)
+                for c in row0["cells"]
+            ]
+            row0["truncated"] = True
+            cand = make([row0])
+        if _json_bytes(cand) > max_bytes and len(row0["cells"]) > 1:
+            cells_all = list(row0["cells"])
+            c_lo, c_hi = 0, len(cells_all)
+            while c_lo < c_hi:
+                c_mid = (c_lo + c_hi + 1) // 2
+                trial = {**row0, "cells": cells_all[:c_mid], "truncated": True,
+                         "cells_truncated": True}
+                if _json_bytes(make([trial])) <= max_bytes:
+                    c_lo = c_mid
+                else:
+                    c_hi = c_mid - 1
+            row0["cells"] = cells_all[:c_lo]
+            row0["truncated"] = True
+            row0["cells_truncated"] = True
+            cand = make([row0])
+        if _json_bytes(cand) > max_bytes:
+            _trim_single_metadata(cand, max_bytes)
+        if _json_bytes(cand) <= max_bytes:
+            return cand
+        # Absolute fallback: never emit next_skip == skip or more=True with 0 rows returned.
+        cand = make([], allow_more=False)
+        _trim_single_metadata(cand, max_bytes)
+        return cand
+    _trim_single_metadata(base, max_bytes)
+    return base
+
+
+def _fit_query_bytes(out: dict[str, Any], row_lines: list[str], *, skip: int, matched: int,
+                     max_bytes: int = SINGLE_MAX_BYTES) -> dict[str, Any]:
+    """Enforce ``<= max_bytes`` UTF-8 JSON bytes on single-citation ``where``/``sum``
+    responses by trimming oversized metadata if needed, slicing displayed row lines cleanly,
+    and setting ``next_skip`` + ``more = bool(remaining > 0)`` (never ``next_skip == skip``)."""
+    base = dict(out)
+
+    def make(lines: list[str], *, allow_more: bool = True) -> dict[str, Any]:
+        remaining = max(0, matched - (skip + len(lines)))
+        has_more = allow_more and remaining > 0 and (len(lines) > 0 or matched == 0)
+        cand = {
+            **base,
+            "content": {"untrusted_text": "\n".join(lines)},
+            "returned": len(lines),
+            "total_available": matched,
+            "truncated": bool(remaining) or skip > 0,
+            "more": bool(has_more),
+        }
+        if has_more:
+            cand["next_skip"] = skip + len(lines)
+        else:
+            cand.pop("next_skip", None)
+        return cand
+
+    full = make(row_lines)
+    if _json_bytes(full) <= max_bytes:
+        return full
+
+    if row_lines and _json_bytes(make([], allow_more=False)) > max_bytes - 4096:
+        empty = make([], allow_more=False)
+        _trim_single_metadata(empty, max(1024, max_bytes - 4096))
+        for k in list(empty):
+            if k not in ("content", "returned", "truncated", "more", "next_skip"):
+                base[k] = empty[k]
+
+    if row_lines:
+        lo, hi = 0, len(row_lines)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _json_bytes(make(row_lines[:mid])) <= max_bytes:
+                lo = mid
+            else:
+                hi = mid - 1
+        if lo >= 1:
+            return make(row_lines[:lo])
+        # Even 1 row line exceeded budget: shrink that 1 line so pagination still advances.
+        line0 = row_lines[0]
+        l_lo, l_hi = 0, len(line0)
+        while l_lo < l_hi:
+            l_mid = (l_lo + l_hi + 1) // 2
+            if _json_bytes(make([line0[:l_mid]])) <= max_bytes:
+                l_lo = l_mid
+            else:
+                l_hi = l_mid - 1
+        cand = make([line0[:l_lo]])
+        if _json_bytes(cand) > max_bytes:
+            _trim_single_metadata(cand, max_bytes)
+        if _json_bytes(cand) <= max_bytes and l_lo > 0:
+            return cand
+        cand = make([], allow_more=False)
+        _trim_single_metadata(cand, max_bytes)
+        return cand
+    _trim_single_metadata(full, max_bytes)
+    return full
+
+
+def _fit_find_bytes(out: dict[str, Any], *, skip: int, matched_total: int,
+                    max_bytes: int = SINGLE_MAX_BYTES) -> dict[str, Any]:
+    """Enforce ``<= max_bytes`` UTF-8 JSON bytes on single-citation ``find`` responses,
+    keeping ``matches`` and ``content.untrusted_text`` strictly in sync with ``next_skip``
+    and ``more = bool(remaining > 0)`` (never emitting ``next_skip == skip``)."""
+    if _json_bytes(out) <= max_bytes:
+        return out
+    base = dict(out)
+    all_matches = list(base.get("matches") or ())
+
+    def make(matches_slice: list[dict[str, Any]], *, allow_more: bool = True) -> dict[str, Any]:
+        remaining = max(0, matched_total - (skip + len(matches_slice)))
+        has_more = allow_more and remaining > 0 and (len(matches_slice) > 0 or matched_total == 0)
+        cand = {
+            **base,
+            "matches": matches_slice,
+            "content": {"untrusted_text": _format_find_matches(matches_slice)},
+            "returned": len(matches_slice),
+            "total_available": matched_total,
+            "truncated": bool(remaining) or skip > 0,
+            "more": bool(has_more),
+        }
+        if has_more:
+            cand["next_skip"] = skip + len(matches_slice)
+        else:
+            cand.pop("next_skip", None)
+        return cand
+
+    if all_matches and _json_bytes(make([], allow_more=False)) > max_bytes - 4096:
+        empty = make([], allow_more=False)
+        _trim_single_metadata(empty, max(1024, max_bytes - 4096))
+        for k in list(empty):
+            if k not in ("matches", "content", "returned", "truncated", "more", "next_skip"):
+                base[k] = empty[k]
+
+    if all_matches:
+        lo, hi = 0, len(all_matches)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _json_bytes(make(all_matches[:mid])) <= max_bytes:
+                lo = mid
+            else:
+                hi = mid - 1
+        if lo >= 1:
+            return make(all_matches[:lo])
+        m0 = dict(all_matches[0])
+        cand = make([m0])
+        while _json_bytes(cand) > max_bytes and len(str(m0.get("line") or "")) > 32:
+            m0["line"] = str(m0["line"])[:len(str(m0["line"])) // 2]
+            m0["truncated"] = True
+            cand = make([m0])
+        if _json_bytes(cand) > max_bytes:
+            _trim_single_metadata(cand, max_bytes)
+        if _json_bytes(cand) <= max_bytes:
+            return cand
+        cand = make([], allow_more=False)
+        _trim_single_metadata(cand, max_bytes)
+        return cand
+    _trim_single_metadata(base, max_bytes)
+    return base
+
+
+def _fit_window_bytes(out: dict[str, Any], max_bytes: int = SINGLE_MAX_BYTES) -> dict[str, Any]:
+    """Enforce ``<= max_bytes`` UTF-8 JSON bytes on single-citation plain window reads
+    (e.g. multi-byte UTF-8 or huge outlines), excluding any binary ``_image_block``.
+    Trims oversized ``outline``/metadata FIRST so a huge outline never produces
+    ``returned=0, next_offset=offset``."""
+    if _measured_single(out) <= max_bytes:
+        return out
+    out = dict(out)
+    content = out.get("content")
+    text = content.get("untrusted_text") if isinstance(content, Mapping) else None
+    if isinstance(text, str) and text:
+        # Trim outline & metadata first whenever they consume more than half the budget,
+        # reserving at least half of max_bytes for document text so pagination always advances.
+        empty = {**out, "content": {"untrusted_text": ""}}
+        if _measured_single(empty) > max_bytes // 2:
+            _trim_single_metadata(empty, max_bytes // 2)
+            for k in list(empty):
+                if k != "content":
+                    out[k] = empty[k]
+        if _measured_single(out) <= max_bytes:
+            return out
+        lo, hi = 0, len(text)
+        offset = int(out.get("offset") or 0)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            cand = {
+                **out,
+                "content": {"untrusted_text": text[:mid]},
+                "returned": mid,
+                "next_offset": offset + mid,
+                "truncated": True,
+                "complete": False,
+            }
+            if _measured_single(cand) <= max_bytes:
+                lo = mid
+            else:
+                hi = mid - 1
+        # Snap back to a line boundary when possible so pagination never splits a line
+        # in half (matches doc_read.window's line-aligned offset semantics).
+        if lo < len(text):
+            cut = text.rfind("\n", 0, lo)
+            if cut > 0:
+                lo = cut + 1
+        out = {
+            **out,
+            "content": {"untrusted_text": text[:lo]},
+            "returned": lo,
+            "next_offset": offset + lo if lo > 0 else None,
+            "truncated": True,
+            "complete": False,
+        }
+    if _measured_single(out) > max_bytes:
+        _trim_single_metadata(out, max_bytes)
     return out
 
 
@@ -721,8 +1341,8 @@ def _call_single(backend: Any, reader: Any, arguments: Mapping[str, Any], *,
         and not tabular
     if tabular and (offset is not None or words is not None or "sum" in arguments):
         return _error("invalid_input", "table goes with sheet, header_row, where and skip only")
-    if "skip" in arguments and not tabular and words is None:
-        return _error("invalid_input", "skip goes with table or find")
+    if "skip" in arguments and not tabular and words is None and not asked_rows:
+        return _error("invalid_input", "skip goes with table, where/sum, or find")
     for name in ("skip",):
         value = arguments.get(name)
         if value is not None and (isinstance(value, bool) or not isinstance(value, int)
@@ -802,7 +1422,7 @@ def _call_single(backend: Any, reader: Any, arguments: Mapping[str, Any], *,
         screen_parts.append(meta_text)
     withheld = backend._pw_withheld(" \n".join(screen_parts), guard)
     if withheld:
-        return _error("egress_withheld", withheld.split(":")[0].rstrip(".") + ".")
+        return _egress_withheld_error(withheld)
     captured = name.endswith(CAPTURED_SUFFIX)
     about = dict(about, name=name[:-len(CAPTURED_SUFFIX)] if captured else name)
     out: dict[str, Any] = {"citation": citation, "name": about["name"], "kind": about["kind"],
@@ -842,21 +1462,28 @@ def _call_single(backend: Any, reader: Any, arguments: Mapping[str, Any], *,
         if header_row is not None and (isinstance(header_row, bool)
                                        or not isinstance(header_row, int)):
             return _error("invalid_input", "header_row must be a row number")
+        skip = arguments.get("skip") or 0
         try:
             got = doc_read.query(text, arguments.get("sheet"), where, sums, header_row,
-                                 sheets=_sheets_for(text, about))
+                                 keep=(skip > 0), sheets=_sheets_for(text, about))
         except ValueError as why:
             return _error("invalid_input", str(why))
-        out.update({k: v for k, v in got.items() if k != "rows"})
-        out["content"] = {"untrusted_text": "\n".join(got["rows"])}
-        return out
+        if skip > 0:
+            table_rows = got.pop("table", [])
+            page_slice = table_rows[skip:skip + doc_read.MAX_QUERY_ROWS]
+            row_lines = [f"r{num} | " + " | ".join(cells) for num, cells in page_slice]
+        else:
+            row_lines = list(got["rows"])
+        out.update({k: v for k, v in got.items() if k not in ("rows", "table")})
+        return _fit_query_bytes(out, row_lines, skip=skip, matched=int(got["matched"]))
     if words is not None:
-        got = doc_read.find(text, words, skip=arguments.get("skip") or 0,
+        skip = arguments.get("skip") or 0
+        got = doc_read.find(text, words, skip=skip,
                             max_line_chars=doc_read.FIND_LINE_CHARS)
         out.update(got)
-        out["content"] = {"untrusted_text": "\n".join(
-            f"@{m['offset']} [{m['in'] or '-'}] {m['line']}" for m in got["matches"])}
-        return out
+        out["more"] = bool(got.get("more"))
+        out["content"] = {"untrusted_text": _format_find_matches(got["matches"])}
+        return _fit_find_bytes(out, skip=skip, matched_total=int(got["matched_total"]))
     page = doc_read.window(text, offset or 0, chars or doc_read.WINDOW)
     if offset is None:
         out["outline"] = about["outline"]
@@ -885,7 +1512,7 @@ def _call_single(backend: Any, reader: Any, arguments: Mapping[str, Any], *,
             )
     elif is_raster and about.get("ocr_unread") and not text.strip():
         return _error("unreadable", str(about["ocr_unread"]))
-    return out
+    return _fit_window_bytes(out)
 
 
 def tool(backend: Any, reader: Any) -> Any:

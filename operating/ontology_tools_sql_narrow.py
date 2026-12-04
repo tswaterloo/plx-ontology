@@ -675,20 +675,24 @@ _DISABLED_PLAN_COST = 1e9
 
 
 def has_nested_seq_scan(node: Any, *, min_cost: float = _NESTED_SEQ_MIN_COST) -> bool:
-    """Whether a PostgreSQL JSON EXPLAIN plan contains a ``Nested Loop`` whose inner child
-    (unwrapping ``Materialize`` / ``Subquery Scan`` / ``Result`` / ``Memoize``) is an
-    unindexed ``Seq Scan`` costing at least ``min_cost``.
+    """Whether a PostgreSQL JSON EXPLAIN plan contains a pathological ``Nested Loop``:
+
+    1. Inner child (unwrapping ``Materialize`` / ``Subquery Scan`` / ``Result`` / ``Memoize``)
+       is an unindexed ``Seq Scan`` costing at least ``min_cost``; OR
+    2. A cartesian ``Nested Loop`` with a ``Join Filter`` (non-indexed join, never a
+       parameterized Index Scan) where either side is a costly ``Seq Scan`` (``>= min_cost``)
+       or the inner side is ``Materialize``.
 
     Because guarded ``security_barrier`` views filter on ``access_class <@ <InitPlan>``,
-    PostgreSQL's planner uses a 1% default selectivity and can estimate ``rows=1`` on the
-    outer side of a join (e.g. ``products WHERE name ILIKE '%...'`` -> 821 actual rows),
-    picking a Nested Loop over a 242k-row ``Seq Scan on sales_invoice_lines`` (~156 s)
-    instead of a ~100 ms Hash Join."""
+    PostgreSQL's planner uses a ~1% default selectivity and can estimate ``rows=6`` on
+    ``sales_orders WHERE status = 'open'`` (actually 759 rows) and ``rows=1726`` on
+    ``sales_order_lines`` (actually 219k rows), picking a cartesian Nested Loop
+    (166.5M comparisons, 15-28 s timeout) instead of a ~0.3 s Hash Join."""
     if not isinstance(node, dict):
         return False
     plans = node.get("Plans") or []
     if node.get("Node Type") == "Nested Loop" and len(plans) >= 2:
-        def _inner_seq(sub: Any) -> bool:
+        def _has_seq(sub: Any) -> bool:
             if not isinstance(sub, dict):
                 return False
             nt = sub.get("Node Type")
@@ -696,10 +700,17 @@ def has_nested_seq_scan(node: Any, *, min_cost: float = _NESTED_SEQ_MIN_COST) ->
                 return True
             if nt in ("Materialize", "Subquery Scan", "Result", "Memoize",
                       "Gather", "Gather Merge", "Sort", "Hash"):
-                return any(_inner_seq(c) for c in (sub.get("Plans") or ()))
+                return any(_has_seq(c) for c in (sub.get("Plans") or ()))
             return False
 
-        if _inner_seq(plans[1]):
+        def _is_materialized(sub: Any) -> bool:
+            return (isinstance(sub, dict)
+                    and sub.get("Node Type") == "Materialize"
+                    and float(sub.get("Total Cost") or 0.0) >= min_cost)
+
+        if _has_seq(plans[1]):
+            return True
+        if node.get("Join Filter") and (_has_seq(plans[0]) or _is_materialized(plans[1])):
             return True
     return any(has_nested_seq_scan(c, min_cost=min_cost) for c in plans)
 

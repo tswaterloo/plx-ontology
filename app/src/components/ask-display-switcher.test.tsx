@@ -2,7 +2,16 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { Answer } from "@/lib/types";
-import { AskDisplaySwitcher, deriveChart, extractTable } from "./ask-display-switcher";
+import {
+  AskDisplaySwitcher,
+  deriveChart,
+  disambiguateTableLabels,
+  extractTable,
+  formatChartTitle,
+  pickDefaultChartKind,
+  pickLabelColumnIndex,
+} from "./ask-display-switcher";
+import { formatCellValue, isExplicitMetricColumn, isIdColumn, isNonMetricColumn } from "./answer-format";
 
 const SAMPLE_ANSWER = {
   answer_id: "ans-1",
@@ -124,9 +133,10 @@ describe("AskDisplaySwitcher", () => {
 
     render(<AskDisplaySwitcher answer={wideAnswer} defaultView="chart" />);
     expect(screen.getByTestId("chart-metric-selector")).toBeInTheDocument();
-    expect(screen.getByTestId("chart-metric-5")).toHaveAttribute("aria-pressed", "true");
+    await userEvent.click(screen.getByTestId("chart-metric-trigger"));
+    expect(screen.getByTestId("chart-metric-5")).toHaveAttribute("aria-checked", "true");
     await userEvent.click(screen.getByTestId("chart-metric-6"));
-    expect(screen.getByTestId("chart-metric-6")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("chart-metric-trigger")).toHaveTextContent("Total USD");
 
     await userEvent.click(screen.getByTestId("display-tab-cards"));
     const card0 = screen.getByTestId("display-card-0");
@@ -484,19 +494,21 @@ describe("Chart and Table tabs show what the answer is about (walk 12-01)", () =
     const user = userEvent.setup();
     render(<AskDisplaySwitcher answer={multiAnswer} defaultView="chart" />);
 
-    // Server chart is "line" -> Line button is pressed initially
-    expect(screen.getByTestId("chart-kind-line")).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByTestId("chart-kind-bar")).toHaveAttribute("aria-pressed", "false");
+    // Server chart is "line" -> single compact top-right trigger reads "Line" (zero noisy inline BI pill row)
+    expect(screen.getByTestId("chart-type-trigger")).toHaveTextContent("Line");
+    expect(screen.queryByTestId("chart-kind-bar")).toBeNull();
 
-    // Switching server line chart to Bar activates Bar cleanly
+    // Opening the compact chart-type popover and switching to Bar activates Bar cleanly
+    await user.click(screen.getByTestId("chart-type-trigger"));
+    expect(screen.getByTestId("chart-kind-line")).toHaveAttribute("aria-checked", "true");
     await user.click(screen.getByTestId("chart-kind-bar"));
-    expect(screen.getByTestId("chart-kind-bar")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("chart-type-trigger")).toHaveTextContent("Bar");
 
     // Multi-chart switcher switches to chart #2 ("Share by Region")
     expect(screen.getByTestId("chart-picker")).toBeInTheDocument();
     await user.click(screen.getByTestId("chart-pick-1"));
     expect(screen.getByTestId("display-panel-chart")).toHaveTextContent("Share by Region");
-    expect(screen.getByTestId("chart-kind-pie")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("chart-type-trigger")).toHaveTextContent("Pie");
 
     // Evidence tab Query #2 "Inspect rows" selects Table #2 ("IN000999") before switching to Table
     await user.click(screen.getByTestId("display-tab-evidence"));
@@ -667,5 +679,190 @@ describe("Chart and Table tabs show what the answer is about (walk 12-01)", () =
     rerender(<AskDisplaySwitcher answer={second} defaultView="table" />);
     expect(screen.getByTestId("display-table-filter")).toHaveValue("");
     expect(screen.getByTestId("display-panel-table")).toHaveTextContent("PO-9999");
+  });
+
+  it("excludes ID/invoice/code columns from chart metrics and thousands-comma formatting, cleans verbose chart titles, and disambiguates duplicate table pills", async () => {
+    // Identifier detection rules: word-bounded ID tokens excluded unless explicit metric/amount named
+    expect(isNonMetricColumn("Vendor invoice")).toBe(true);
+    expect(isIdColumn("Vendor invoice")).toBe(true);
+    expect(isNonMetricColumn("Document no.")).toBe(true);
+    expect(isNonMetricColumn("Carrier BOL")).toBe(true);
+    expect(isNonMetricColumn("Tracking")).toBe(true);
+    expect(isNonMetricColumn("Phone")).toBe(true);
+    expect(isNonMetricColumn("Zip")).toBe(true);
+    expect(isNonMetricColumn("Postal")).toBe(true);
+    expect(isNonMetricColumn("Year")).toBe(true);
+    expect(isNonMetricColumn("Account")).toBe(true);
+    // Explicit metrics override identifier tokens
+    expect(isNonMetricColumn("Invoice total")).toBe(false);
+    expect(isNonMetricColumn("PO amount")).toBe(false);
+    expect(isNonMetricColumn("Account balance")).toBe(false);
+    expect(isNonMetricColumn("Invoice count")).toBe(false);
+    expect(isNonMetricColumn("USD")).toBe(false);
+    expect(isNonMetricColumn("Days late")).toBe(false);
+
+    // Entity-noun + date/descriptor tokens are NOT flagged as non-metric IDs, while explicit code/id tokens still are
+    expect(isNonMetricColumn("Invoice date")).toBe(false);
+    expect(isNonMetricColumn("Invoice month")).toBe(false);
+    expect(isNonMetricColumn("Account name")).toBe(false);
+    expect(isNonMetricColumn("SKU description")).toBe(false);
+    expect(isNonMetricColumn("Status code")).toBe(true);
+    expect(isNonMetricColumn("Invoice number")).toBe(true);
+
+    // Acronym-CamelCase splitting & currency-symbol / expanded metric tokens
+    expect(isNonMetricColumn("PONumber")).toBe(true);
+    expect(isIdColumn("PONumber")).toBe(true);
+    expect(isExplicitMetricColumn("POAmount")).toBe(true);
+    expect(isNonMetricColumn("POAmount")).toBe(false);
+    expect(isExplicitMetricColumn("USDTotal")).toBe(true);
+    expect(isNonMetricColumn("USDTotal")).toBe(false);
+    expect(isExplicitMetricColumn("Invoice ($)")).toBe(true);
+    expect(isExplicitMetricColumn("Fee €")).toBe(true);
+    expect(isExplicitMetricColumn("Cost £")).toBe(true);
+    for (const metricCol of ["Subtotal", "Net", "Gross", "Owed", "Paid", "Tax", "Units", "Lines", "Items", "Change"]) {
+      expect(isExplicitMetricColumn(metricCol)).toBe(true);
+      expect(isNonMetricColumn(metricCol)).toBe(false);
+    }
+    // Sales order / Sales invoice / Credit note stay non-metric (not misclassified as metrics)
+    expect(isNonMetricColumn("Sales order")).toBe(true);
+    expect(isNonMetricColumn("Sales invoice")).toBe(true);
+    expect(isExplicitMetricColumn("Credit note")).toBe(false);
+
+    // No thousands commas on numeric identifier columns
+    expect(formatCellValue("5099056", "Vendor invoice")).toBe("5099056");
+    expect(formatCellValue("15399215", "Vendor invoice")).toBe("15399215");
+    expect(formatCellValue("40100", "Account")).toBe("40100");
+    expect(formatCellValue("5551234", "Phone")).toBe("5551234");
+    expect(formatCellValue("2775", "USD")).toBe("2,775.00");
+
+    const longPrompt =
+      "Pull all supplier invoices and carrier freight bills for 2025 and 2026, reconcile every payment against open balances, verify zero discrepancies, and summarize the ledger in a clean workbook for finance review";
+
+    const vendorInvoiceAnswer = {
+      ...SAMPLE_ANSWER,
+      answer_id: "ans-vendor-inv",
+      direct_answer: "Two invoices were settled in full.",
+      facts: [],
+      subjects: [],
+      cited: [
+        {
+          about: "supplier invoices",
+          as_of: "2026-12-03T10:00:00Z",
+          query: "SELECT vendor_invoice, inv_date, usd, account FROM ap_ledger",
+          records: 2,
+          columns: ["Vendor invoice", "Date", "USD", "Account"],
+          rows: [
+            ["5099056", "2025-07-16", "2775.00", "40100"],
+            ["15399215", "2025-10-06", "2902.65", "40100"],
+          ],
+        },
+        {
+          about: "supplier invoices",
+          as_of: "2026-12-03T10:00:00Z",
+          query: "SELECT vendor_invoice, inv_date, usd, account FROM ap_ledger_2",
+          records: 2,
+          columns: ["Vendor invoice", "Date", "USD", "Account"],
+          rows: [
+            ["5099099", "2025-11-01", "1100.00", "40100"],
+            ["15399288", "2025-12-01", "1400.00", "40100"],
+          ],
+        },
+      ],
+    } as unknown as Answer;
+
+    // Derived chart picks USD (NOT Vendor invoice 5099056/15399215 or Account 40100) and derives a clean short title (never the raw user prompt)
+    const extracted = extractTable(vendorInvoiceAnswer, longPrompt, undefined, undefined);
+    const derived = deriveChart(extracted, "bar");
+    expect(derived?.series[0].name).toBe("USD");
+    expect(derived?.series[0].values).toEqual([2775, 2902.65]);
+    expect(derived?.title.length).toBeLessThanOrEqual(72);
+    expect(derived?.title).toBe("supplier invoices");
+    expect(formatChartTitle(longPrompt, "USD", "Date")).toBe("USD by Date");
+
+    // Verbose title without series/label caps cleanly at word boundary with ellipsis
+    const capped = formatChartTitle(longPrompt);
+    expect(capped.length).toBeLessThanOrEqual(72);
+    expect(capped.endsWith("\u2026")).toBe(true);
+
+    // Duplicate table picker labels disambiguate via distinct column or · #1 / · #2
+    expect(
+      disambiguateTableLabels([
+        { title: "supplier invoices", columns: ["Vendor invoice", "USD"], rows: [] },
+        { title: "supplier invoices", columns: ["Vendor invoice", "USD"], rows: [] },
+      ]),
+    ).toEqual(["supplier invoices · #1", "supplier invoices · #2"]);
+    expect(
+      disambiguateTableLabels([
+        { title: "supplier invoices", columns: ["Vendor invoice", "USD"], rows: [] },
+        { title: "supplier invoices", columns: ["Vendor invoice", "CAD"], rows: [] },
+      ]),
+    ).toEqual(["supplier invoices · USD", "supplier invoices · CAD"]);
+
+    // Rendered Table, Cards, and Chart views keep raw IDs without commas and disambiguated table pills
+    const user = userEvent.setup();
+    render(<AskDisplaySwitcher answer={vendorInvoiceAnswer} title={longPrompt} defaultView="table" />);
+    const tablePanel = screen.getByTestId("display-panel-table");
+    expect(tablePanel).toHaveTextContent("5099056");
+    expect(tablePanel).toHaveTextContent("15399215");
+    expect(tablePanel).toHaveTextContent("40100");
+    expect(tablePanel).not.toHaveTextContent("5,099,056");
+    expect(tablePanel).not.toHaveTextContent("15,399,215");
+    expect(tablePanel).not.toHaveTextContent("40,100");
+    expect(tablePanel).toHaveTextContent("2,775.00");
+
+    // Duplicate pills are distinguishable
+    expect(screen.getByTestId("table-table-pick-0")).not.toHaveTextContent(/^supplier invoices2$/);
+    const pick0 = screen.getByTestId("table-table-pick-0").textContent;
+    const pick1 = screen.getByTestId("table-table-pick-1").textContent;
+    expect(pick0).not.toBe(pick1);
+
+    // Cards view also preserves raw IDs without commas
+    await user.click(screen.getByTestId("display-tab-cards"));
+    const cardsPanel = screen.getByTestId("display-panel-cards");
+    expect(cardsPanel).toHaveTextContent("5099056");
+    expect(cardsPanel).toHaveTextContent("15399215");
+    expect(cardsPanel).not.toHaveTextContent("5,099,056");
+    expect(cardsPanel).not.toHaveTextContent("15,399,215");
+
+    // Chart view does not repeat the verbose 40-word prompt verbatim and does not offer IDs as metrics
+    await user.click(screen.getByTestId("display-tab-chart"));
+    const chartHeading = screen.getByTestId("chart-heading");
+    expect(chartHeading.textContent!.length).toBeLessThanOrEqual(72);
+    expect(chartHeading.textContent).not.toBe(longPrompt);
+    expect(screen.queryByTestId("chart-metric-selector")).toBeNull();
+  });
+
+  it("uses the same label column in pickDefaultChartKind() and deriveChart() when col 0 is an ID/code or repeating column", () => {
+    const timeSeriesWithLeadingCurrency = {
+      title: "Monthly spend",
+      columns: ["Currency", "Month", "Amount"],
+      rows: [
+        ["CAD", "2026-01-01", "1200"],
+        ["CAD", "2026-02-01", "1500"],
+        ["CAD", "2026-03-01", "1800"],
+        ["CAD", "2026-04-01", "2100"],
+      ],
+    };
+    expect(pickLabelColumnIndex(timeSeriesWithLeadingCurrency, [2])).toBe(1);
+    expect(pickDefaultChartKind(timeSeriesWithLeadingCurrency, 2)).toBe("area");
+    const derivedArea = deriveChart(timeSeriesWithLeadingCurrency, "auto", 2);
+    expect(derivedArea?.kind).toBe("area");
+    expect(derivedArea?.labels).toEqual(["1 Jan 2026", "1 Feb 2026", "1 Mar 2026", "1 Apr 2026"]);
+
+    const longNamesWithLeadingCode = {
+      title: "Spend by supplier",
+      columns: ["Vendor Code", "Supplier Name", "Total USD"],
+      rows: [
+        ["V01", "North American Fragrance & Botanicals Ltd", "42000"],
+        ["V02", "Pacific Natural Essential Oils Corp", "31000"],
+        ["V03", "Atlantic Specialty Packaging Group Inc", "19500"],
+      ],
+    };
+    expect(pickLabelColumnIndex(longNamesWithLeadingCode, [2])).toBe(1);
+    expect(pickDefaultChartKind(longNamesWithLeadingCode, 2)).toBe("hbar");
+    const derivedHbar = deriveChart(longNamesWithLeadingCode, "auto", 2);
+    expect(derivedHbar?.kind).toBe("bar");
+    expect(derivedHbar?.spec?.horizontal).toBe(true);
+    expect(derivedHbar?.labels[0]).toBe("North American Fragrance & Botanicals Ltd");
   });
 });

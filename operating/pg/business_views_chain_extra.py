@@ -17,7 +17,7 @@ from operating.pg.business_views import (
     binding_rank, customer_things, fill, money, name_linked, party_handle, pick,
     pilot_binding, to_date, view)
 from operating.pg.business_views_chain import _fill_num, _single_linked, lot_things
-from operating.pg.business_views_supply import PO_PROPS, product_things
+from operating.pg.business_views_supply import PO_PROPS, product_things, purchase_model, record_first
 
 DOC_SCHEMES = BUSINESS_SCHEMES + ("graph-mail", "sharepoint")
 
@@ -181,8 +181,8 @@ RECEIPT_PO_LINK = "Receipt.receives"
        ("product_handle", "text", "handle of linked item (join products on handle)"),
        ("lot_handle", "text", "handle of linked lot (join lots on handle)")],
       reads=("ReceiptLine", "Receipt", "PurchaseOrder", "Product", "Lot"),
-      memos=("products", "lots"),
-      covers=False, version=2)
+      memos=("products", "lots", "purchase_orders"),
+      covers=False, version=3)
 def _receipt_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records("ReceiptLine", RECEIPT_LINE_PROPS)
     if not recs:
@@ -195,9 +195,10 @@ def _receipt_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     rec_by_id = {r.object_id: t for t in rec_things for r in t.members}
     rl_to_rec = rd.linked(RL_RECEIPT_LINK, recs, rec_recs)
 
-    po_recs = rd.records("PurchaseOrder", PO_PROPS)
-    po_things = rd.clusters("PurchaseOrder", po_recs)
-    po_by_id = {r.object_id: t for t in po_things for r in t.members}
+    po_orders = purchase_model(rd, as_of)["orders"]
+    po_by_id = {r.object_id: po.thing for po in po_orders.values() for r in po.thing.members}
+    po_pilot_by_rep = {po.thing.rep.object_id: po.pilot for po in po_orders.values()}
+    po_recs = {r.object_id: r for po in po_orders.values() for r in po.thing.members}
     rec_to_po = rd.linked(RECEIPT_PO_LINK, rec_recs, po_recs)
 
     products, pthings = product_things(rd)
@@ -226,9 +227,10 @@ def _receipt_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
 
         if po_thing is not None:
             row.values["po_handle"] = _rep_handle(po_thing.rep)
-            if fill(row, po_thing, "po_number", "po_number") is None:
-                if fill(row, po_thing, "po_number", "sage_po_number") is None:
-                    fill(row, po_thing, "po_number", "fm_po_number")
+            numbered_po = Thing(record_first(po_thing, po_pilot_by_rep.get(po_thing.rep.object_id, False)))
+            if fill(row, numbered_po, "po_number", "po_number") is None:
+                if fill(row, numbered_po, "po_number", "sage_po_number") is None:
+                    fill(row, numbered_po, "po_number", "fm_po_number")
         else:
             row.values["po_handle"] = None
             row.values["po_number"] = None

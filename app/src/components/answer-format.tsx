@@ -97,7 +97,7 @@ export function formatCellValue(
     return cellText(s);
   }
   const col = (colName ?? "").trim();
-  if (col && isIdColumn(col)) return s;
+  if (col && (isIdColumn(col) || isNonMetricColumn(col))) return s;
   if (PLAIN_NUMBER_RE.test(s)) {
     const n = Number(s);
     if (!Number.isFinite(n)) return s;
@@ -131,7 +131,8 @@ const strip = (c: string | null | undefined) => (c ?? "").replace(/\*\*/g, "").t
  */
 export function amountColumns(head: string[], rows: (string | null)[][]): boolean[] {
   return head.map((h, j) => {
-    if (isIdColumn(h.replace(/\*\*/g, ""))) return false;
+    const cleanHead = h.replace(/\*\*/g, "");
+    if (isIdColumn(cleanHead) || isNonMetricColumn(cleanHead)) return false;
     const cells = rows.map((r) => strip(r[j])).filter((c) => c !== "" && !/^(?:[-–]|n\/a)$/i.test(c));
     if (cells.length === 0) return false;
     const decimals = cells.filter((c) => /^-?\d+\.\d{2,}$/.test(c)).length;
@@ -161,8 +162,165 @@ export function stripFocusPrefix(raw: string): { space: string | null; text: str
 const ID_HEAD = /^(?:(?:po|purchase order|sales order|so|ao|assembly order|order|batch|lot|invoice|supplier invoice|sales invoice|quote|shipment|receipt|mo|manufacturing order|item|product|sku)(?: (?:number|no\.?|#|id|code))?|(?:po|so|ao|order|batch|lot|invoice|quote) ?#)$/i;
 const ID_CELL = /^[A-Z]{0,5}[- ]?\d{3,}[A-Z0-9-]*$/i;
 
+const EXPLICIT_CODE_ID_TOKENS = new Set([
+  "id",
+  "no",
+  "num",
+  "number",
+  "code",
+  "ref",
+  "bol",
+  "tracking",
+  "phone",
+  "zip",
+  "postal",
+  "year",
+]);
+
+const ENTITY_NOUN_ID_TOKENS = new Set([
+  "invoice",
+  "inv",
+  "po",
+  "so",
+  "sku",
+  "lot",
+  "batch",
+  "doc",
+  "document",
+  "account",
+]);
+
+const EXPLICIT_METRIC_TOKENS = new Set([
+  "amount",
+  "total",
+  "balance",
+  "sum",
+  "count",
+  "qty",
+  "quantity",
+  "usd",
+  "cad",
+  "eur",
+  "gbp",
+  "price",
+  "cost",
+  "value",
+  "revenue",
+  "spend",
+  "margin",
+  "pct",
+  "percent",
+  "days",
+  "age",
+  "rate",
+  "subtotal",
+  "net",
+  "gross",
+  "owed",
+  "paid",
+  "tax",
+  "units",
+  "lines",
+  "items",
+  "change",
+]);
+
+const RECORD_ID_TOKENS = new Set([
+  "po",
+  "so",
+  "ao",
+  "mo",
+  "sku",
+  "lot",
+  "batch",
+  "invoice",
+  "inv",
+  "doc",
+  "document",
+  "bol",
+  "quote",
+  "shipment",
+  "receipt",
+]);
+
+const DATE_COL_TOKENS = new Set([
+  "date",
+  "due",
+  "eta",
+  "time",
+  "created",
+  "updated",
+  "promised",
+  "expected",
+  "posted",
+  "month",
+  "period",
+]);
+
+const NON_ID_DESCRIPTOR_TOKENS = new Set([
+  "status",
+  "type",
+  "name",
+  "notes",
+  "note",
+  "description",
+  "desc",
+  "reason",
+  "comment",
+  "comments",
+  "currency",
+  "method",
+  "terms",
+  "address",
+  "email",
+]);
+
+function cleanHeaderLabel(label: string): string {
+  return (label ?? "").replace(/\*\*|__|`/g, "").trim();
+}
+
+function headerTokens(label: string): string[] {
+  const clean = cleanHeaderLabel(label);
+  if (!clean) return [];
+  const normalized = colLabel(clean)
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .toLowerCase();
+  return normalized.match(/[a-z]+/g) ?? [];
+}
+
+/** True when a column header explicitly names a numeric metric or monetary amount. */
+export function isExplicitMetricColumn(label: string): boolean {
+  const clean = cleanHeaderLabel(label);
+  if (!clean) return false;
+  if (/[%$€£]/.test(clean)) return true;
+  return headerTokens(clean).some((t) => EXPLICIT_METRIC_TOKENS.has(t));
+}
+
+/** True when a column holds identifiers/codes/numbers that must never be plotted as a metric or comma-grouped. */
+export function isNonMetricColumn(label: string): boolean {
+  const clean = cleanHeaderLabel(label);
+  if (!clean) return false;
+  if (isExplicitMetricColumn(clean)) return false;
+  const tokens = headerTokens(clean);
+  if (tokens.some((t) => EXPLICIT_CODE_ID_TOKENS.has(t))) return true;
+  if (/[a-z0-9]\s*#$/i.test(clean)) return true;
+  if (tokens.some((t) => DATE_COL_TOKENS.has(t) || NON_ID_DESCRIPTOR_TOKENS.has(t))) return false;
+  if (ID_HEAD.test(colLabel(clean).trim())) return true;
+  if (tokens.some((t) => ENTITY_NOUN_ID_TOKENS.has(t))) return true;
+  return false;
+}
+
 /** True when a column holds record numbers a person would open (PO number, Batch, Invoice...). */
-export const isIdColumn = (label: string) => ID_HEAD.test(colLabel(label).trim());
+export function isIdColumn(label: string): boolean {
+  const clean = cleanHeaderLabel(label);
+  if (!clean) return false;
+  if (isExplicitMetricColumn(clean)) return false;
+  if (ID_HEAD.test(colLabel(clean).trim())) return true;
+  const tokens = headerTokens(clean);
+  if (tokens.some((t) => DATE_COL_TOKENS.has(t) || NON_ID_DESCRIPTOR_TOKENS.has(t))) return false;
+  return tokens.some((t) => RECORD_ID_TOKENS.has(t));
+}
 
 /** Asks the app around the page to open the record with this number (the Workbench shell listens; elsewhere it is plain text). */
 export function openRecordByNumber(q: string, kind?: string) {
@@ -293,7 +451,12 @@ export function chartFromRows(
 ): import("./answer-chart").AskChart | null {
   if (!columns.length || rows.length < 2 || rows.length > 60) return null;
   const val = (r: (string | null)[], j: number) => String(r[j] ?? "").trim();
-  const isNum = (j: number) => !SKIP_COL.test(columns[j]) && rows.every((r) => val(r, j) === "" || NUMERIC.test(val(r, j))) && rows.some((r) => val(r, j) !== "");
+  const isNum = (j: number) =>
+    !SKIP_COL.test(columns[j]) &&
+    !isIdColumn(columns[j]) &&
+    !isNonMetricColumn(columns[j]) &&
+    rows.every((r) => val(r, j) === "" || NUMERIC.test(val(r, j))) &&
+    rows.some((r) => val(r, j) !== "");
   const dateCol = columns.findIndex((_, j) => rows.every((r) => DATE.test(val(r, j))));
   const textCol = columns.findIndex((_, j) => !isNum(j) && rows.every((r) => val(r, j) !== "") && new Set(rows.map((r) => val(r, j))).size === rows.length);
   const label = dateCol >= 0 ? dateCol : textCol;

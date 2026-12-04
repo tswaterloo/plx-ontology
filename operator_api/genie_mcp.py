@@ -8,10 +8,19 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+import logging
 from typing import Any, Mapping, Optional
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
+
+from .errors import UserFacing
+
+LOG = logging.getLogger(__name__)
+
+
+class _InvalidToolParams(ValueError):
+    """Safe, explicitly constructed validation error for MCP tool arguments."""
 
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_INFO = {"name": "genie-mcp", "version": "1.0.0"}
@@ -249,7 +258,7 @@ def _list_views(backend: Any, who: Any, args: Mapping[str, Any] | None = None) -
 
     view_name = (args or {}).get("view")
     if view_name is not None and (not isinstance(view_name, str) or not view_name.strip()):
-        raise ValueError("view must be a non-empty string")
+        raise _InvalidToolParams("view must be a non-empty string")
     describe_arg: Any = view_name.strip() if isinstance(view_name, str) else True
 
     worker = getattr(backend, "reads", None) or getattr(backend, "access_worker", None)
@@ -391,7 +400,7 @@ def _space_context(backend: Any, who: Any, args: Mapping[str, Any] | None = None
 def _run_measure(backend: Any, who: Any, args: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
     measure_id = args.get("id")
     if not isinstance(measure_id, str) or not measure_id.strip():
-        raise ValueError("id must be a non-empty string")
+        raise _InvalidToolParams("id must be a non-empty string")
 
     from . import insights as ins
 
@@ -551,8 +560,15 @@ async def handle_mcp_request(request: Request, backend: Any, who: Any,
                     ]
                     res = {**res, "views": views_list}
                 return _rpc_result(req_id, _tool_result(res, is_error=is_error))
-            except Exception as exc:
-                return _rpc_result(req_id, _tool_result({"error": str(exc)}, is_error=True))
+            except _InvalidToolParams as exc:
+                return _rpc_result(req_id, _tool_result({"error": str(exc), "code": "invalid_params"}, is_error=True))
+            except UserFacing as exc:
+                return _rpc_result(req_id, _tool_result({"error": exc.message, "code": exc.code}, is_error=True))
+            except TimeoutError:
+                return _rpc_result(req_id, _tool_result({"error": "Tool execution timed out.", "code": "timeout"}, is_error=True))
+            except Exception:
+                LOG.warning("genie_mcp tool %s failed", name, exc_info=True)
+                return _rpc_result(req_id, _tool_result({"error": "Tool execution failed.", "code": "internal"}, is_error=True))
         if name == "genie_run_measure":
             try:
                 res, is_error = await asyncio.to_thread(_run_measure, backend, who, args)
@@ -560,15 +576,29 @@ async def handle_mcp_request(request: Request, backend: Any, who: Any,
                     from .insights import hide_statement
                     res = hide_statement(res)
                 return _rpc_result(req_id, _tool_result(res, is_error=is_error))
-            except Exception as exc:
-                return _rpc_result(req_id, _tool_result({"error": str(exc)}, is_error=True))
+            except _InvalidToolParams as exc:
+                return _rpc_result(req_id, _tool_result({"error": str(exc), "code": "invalid_params"}, is_error=True))
+            except UserFacing as exc:
+                return _rpc_result(req_id, _tool_result({"error": exc.message, "code": exc.code}, is_error=True))
+            except TimeoutError:
+                return _rpc_result(req_id, _tool_result({"error": "Tool execution timed out.", "code": "timeout"}, is_error=True))
+            except Exception:
+                LOG.warning("genie_mcp tool %s failed", name, exc_info=True)
+                return _rpc_result(req_id, _tool_result({"error": "Tool execution failed.", "code": "internal"}, is_error=True))
         from operating import ontology_tools_packages as pkg
         if name in pkg.TOOL_NAMES:
             try:
                 res, is_error = await asyncio.to_thread(_run_package_tool, backend, who, name, args)
                 return _rpc_result(req_id, _tool_result(res, is_error=is_error))
-            except Exception as exc:
-                return _rpc_result(req_id, _tool_result({"error": str(exc)}, is_error=True))
+            except _InvalidToolParams as exc:
+                return _rpc_result(req_id, _tool_result({"error": str(exc), "code": "invalid_params"}, is_error=True))
+            except UserFacing as exc:
+                return _rpc_result(req_id, _tool_result({"error": exc.message, "code": exc.code}, is_error=True))
+            except TimeoutError:
+                return _rpc_result(req_id, _tool_result({"error": "Tool execution timed out.", "code": "timeout"}, is_error=True))
+            except Exception:
+                LOG.warning("genie_mcp tool %s failed", name, exc_info=True)
+                return _rpc_result(req_id, _tool_result({"error": "Tool execution failed.", "code": "internal"}, is_error=True))
         return _rpc_error(req_id, METHOD_NOT_FOUND, f"Unknown or disallowed tool: {name!r}")
 
     return _rpc_error(req_id, METHOD_NOT_FOUND, f"Method not found: {method!r}")

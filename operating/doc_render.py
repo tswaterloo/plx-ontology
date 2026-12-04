@@ -759,8 +759,7 @@ def xlsx_sheet(rows: Sequence[Sequence[str]], max_cols: Optional[int] = None, *,
             if is_header:
                 kind, value, fmt = "s", stripped, "head"
             elif single and is_pre_header:
-                is_md_heading = raw_str.lstrip().startswith("#")
-                if not seen_title or is_md_heading:
+                if not seen_title:
                     fmt = "title"
                     seen_title = True
                 else:

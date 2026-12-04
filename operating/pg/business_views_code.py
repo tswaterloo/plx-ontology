@@ -32,7 +32,7 @@ from typing import Any, Iterable, Mapping
 
 MODULES = ("business_views", "business_views_supply", "business_views_ar",
            "business_views_shipments", "business_views_chain", "business_views_chain_extra",
-           "business_views_access", "business_comms", "business_staff")
+           "business_views_work", "business_views_access", "business_comms", "business_staff")
 ENGINE_ROOTS = ("Reader", "Row", "Cell", "Col", "View", "columns", "build_view",
                 "_resolved_rows", "_ddl")
 

@@ -275,7 +275,7 @@ class PackageToolsExecutionTests(unittest.TestCase):
                 return (["dom"], [("acme-internal.example",)])
             if "count(DISTINCT customer_handle)" in sql:
                 return (["c"], [(1,)])
-            if "GROUP BY customer_handle" in sql:
+            if "FROM customer_balances" in sql and "GROUP BY customer_handle" in sql:
                 return (["customer_handle", "customer", "sort_amt", "oldest_due"],
                         [(c_h, "Bluejay Hospitality", Decimal("1500.00"), dt.date(2026, 9, 1))])
             if "FROM customers" in sql:
@@ -295,6 +295,11 @@ class PackageToolsExecutionTests(unittest.TestCase):
                     [(c_h, "INV-500", "invoice", dt.date(2026, 8, 1), dt.date(2026, 9, 1),
                       Decimal("1500.00"), "CAD", Decimal("1500.00"), "CAD", 93, "SO-10",
                       "CPO-1", "api://ar/500", [])],
+                )
+            if "FROM sales_orders" in sql and "GROUP BY customer_handle" in sql:
+                return (
+                    ["customer_handle", "value_currency", "order_count", "total_value"],
+                    [(c_h, "CAD", 1, Decimal("3200.00"))],
                 )
             if "FROM sales_orders" in sql:
                 return (

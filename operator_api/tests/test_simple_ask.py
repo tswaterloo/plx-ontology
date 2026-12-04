@@ -413,8 +413,10 @@ class SessionTest(unittest.TestCase):
             self.assertNotIn(word, system)
         for word in ("sales_invoices", "customer_balances", "Columns most views have",
                      "plx.search", "currency", "digits for counts", "in one turn",
-                     "Say what you could not read", "emails.received_at", "plx.legs"):
+                     "Say what you could not read", "emails.received_at",
+                     "mission_control_items", "sharepoint_list_items"):
             self.assertIn(word, system)
+        self.assertNotIn("plx.legs", system)
         self.assertEqual(system, sa.system_prompt())
         # capable reasoning effort by default (never neutered down to low)
         self.assertEqual(argv[argv.index("--effort") + 1], "high")
@@ -723,44 +725,29 @@ class WarmTest(unittest.TestCase):
         self.assertEqual(len(self.opened[-1].prompts), 1)
         self.assertEqual(len(ran.charts), 1)
 
-    def test_an_answer_with_an_untraced_figure_goes_back_once_and_is_never_tagged(self):
-        """A2: a figure typed outside a reference that no result holds (here 9 USD; the
-        HARD20 '108 open POs' by eye) or a reference that does not resolve sends the whole
-        answer back to the same session once; its reply replaces the answer, references
-        printed. A figure still untraced after that is said in one line under the answer;
-        an answer with nothing to repair takes one turn."""
+    def test_an_answer_with_an_untraced_figure_is_recorded_without_prose_mutation(self):
+        """Wave 26A: passive ``ask_refs`` prints valid ``{{sql://...}}`` refs and records
+        untraced figures in ``ran.unverified`` without sending a prose-splicing
+        ``sentence_patch`` turn or tagging the answer prose."""
         rid = OCT["result"]["result"]
         self.answers = [
-            AgentRun(events=[OCT], final_text="October is in. It was 703,058.44 CAD and 9 USD; "
-                     "{{%s#row=7.total}}. Nothing else moved." % rid,
-                     usage={"subtype": "success"}),
-            AgentRun(events=[], final_text="1. It was {{%s#row=0.total}} CAD and "
-                     "{{%s#row=1.total}} USD." % (rid, rid), usage={"subtype": "success"})]
+            AgentRun(events=[OCT], final_text="October is in. It was {{%s#row=0.total}} CAD and 9 USD. "
+                     "Nothing else moved." % rid,
+                     usage={"subtype": "success"})]
         ran = self.ask("ann", "October sales?")
         session = self.opened[-1]
-        self.assertEqual(len(session.prompts), 2)
-        self.assertIn("9", session.prompts[1])
-        self.assertIn("#row=7.total}} does not resolve", session.prompts[1])
-        # one sentence is sent back and swapped; the rest of the answer is the first's own
-        self.assertNotIn("Write the whole answer again", session.prompts[1])
-        self.assertEqual(ran.text, "October is in. It was 703,058.44 CAD and 701,688.25 USD. "
+        self.assertEqual(len(session.prompts), 1)
+        self.assertEqual(ran.text, "October is in. It was 703,058.44 CAD and 9 USD. "
                          "Nothing else moved.")
-        self.assertEqual(ran.usage["sentence_patch"]["replaced"], 1)
-        self.assertEqual(ran.unverified, [])
+        self.assertNotIn("sentence_patch", ran.usage)
+        self.assertEqual(ran.unverified, ["9"])
         self.assertNotIn("unverified", ran.text)
-        # still untraced after the one repair: said under the answer, no third turn
-        self.answers = [AgentRun(events=[OCT], final_text="It was 9 USD.",
-                                 usage={"subtype": "success"}),
-                        AgentRun(events=[], final_text="It was 9 USD.",
-                                 usage={"subtype": "success"})]
-        ran = self.ask("ann", "And USD?", conversation="c2")
-        self.assertEqual(len(self.opened[-1].prompts), 2)
-        self.assertEqual((ran.text, ran.unverified), ("It was 9 USD.", ["9"]))
-        # nothing to repair: one turn
+        # clean grounded answer: one turn, zero unverified
         self.answers = [AgentRun(events=[OCT], final_text="It was 703,058.44 CAD.",
                                  usage={"subtype": "success"})]
-        self.ask("ann", "CAD only?", conversation="c3")
+        ran_clean = self.ask("ann", "CAD only?", conversation="c3")
         self.assertEqual(len(self.opened[-1].prompts), 1)
+        self.assertEqual(ran_clean.unverified, [])
 
     def test_the_shadow_check_never_changes_the_answer_and_is_only_logged_by_counts(self):
         """11-23 decision: the check runs in the background after the answer; no repair
@@ -805,20 +792,17 @@ class WarmTest(unittest.TestCase):
         self.assertIsNone(ran.check)
         self.assertEqual(len(seen), 1)
 
-    def test_the_check_sends_its_claims_back_once_and_shows_nothing_under_the_answer(self):
-        """A4 rev 2: after the answer (and its one reference repair), one call with no tools
-        reads it against what the session read; the claims it lists go back to the same
-        session once (no second check, no line under the answer while the pass line is not
-        met). A turn that read nothing is not checked."""
+    def test_the_check_records_read_only_flags_without_rewriting_prose(self):
+        """Wave 28A: post-turn verification never blocks synchronously or mutates prose.
+        Under ``PLX_ASK_CHECK=on`` or ``cover`` zero synchronous check calls run; under
+        ``PLX_ASK_CHECK=shadow`` telemetry runs asynchronously in a daemon thread."""
         import json as _json
+        import threading
         from unittest import mock
         from operator_api import ask_check
-        for patch in (mock.patch.object(ask_check, "SHADOW", False),
-                      mock.patch.dict("os.environ", {ask_check.ENABLE_ENV: "on"})):
-            patch.start()
-            self.addCleanup(patch.stop)
         rid = OCT["result"]["result"]
         prompts = []
+        done = threading.Event()
         found = _json.dumps({"claims": [
             {"claim": "no USD sales", "verdict": "contradicted",
              "cells": "701,688.25 USD in October", "read": 1,
@@ -827,72 +811,49 @@ class WarmTest(unittest.TestCase):
         def check_call(reply):
             def call(prompt, seconds=None):
                 prompts.append(prompt)
+                done.set()
                 return reply
             return call
         self.asker._check_call = check_call(found)
         first = "It was {{%s#row=0.total}} CAD; no USD sales." % rid
-        self.answers = [
-            AgentRun(events=[OCT], final_text=first, usage={"subtype": "success"}),
-            AgentRun(events=[], final_text="It was {{%s#row=0.total}} CAD and "
-                     "{{%s#row=1.total}} USD." % (rid, rid), usage={"subtype": "success"})]
-        ran = self.ask("ann", "October sales?")
-        session = self.opened[-1]
-        self.assertEqual(len(session.prompts), 2)
-        self.assertTrue(session.prompts[1].startswith("A check of your answer against your "
-                                                      "own reads found these."))
-        self.assertIn('"no USD sales" | contradicted | the reads hold: 701,688.25 USD in '
-                      'October', session.prompts[1])
-        self.assertEqual(len(prompts), 1)                      # one check, never a second
-        self.assertIn("ANSWER:\nIt was 703,058.44 CAD; no USD sales.", prompts[0])
-        self.assertIn("READ 1: plx.sql", prompts[0])           # the whole result is passed
-        self.assertEqual(ran.text, "It was 703,058.44 CAD and 701,688.25 USD.")
-        self.assertEqual((ran.check["status"], ran.check["claims"]), ("repaired", 1))
-        self.assertEqual(ran.usage["check_repair"], 1)
-        # the claim still written after the one repair: no line under the answer
-        self.answers = [AgentRun(events=[OCT], final_text=first, usage={"subtype": "success"}),
-                        AgentRun(events=[], final_text=first, usage={"subtype": "success"})]
-        ran = self.ask("ann", "October sales again?", conversation="c2")
-        self.assertEqual(len(self.opened[-1].prompts), 2)
-        self.assertEqual(ran.text, "It was 703,058.44 CAD; no USD sales.")
-        self.assertEqual((ran.check["status"], ran.check["disagrees"]), ("repaired", []))
-        self.assertEqual(ran.usage["check_repair"], 1)
-        # nothing listed: checked, one turn
-        self.asker._check_call = check_call(_json.dumps({"claims": []}))
-        self.answers = [AgentRun(events=[OCT], final_text=first, usage={"subtype": "success"})]
-        ran = self.ask("ann", "October sales, clean?", conversation="c4")
-        self.assertEqual((len(self.opened[-1].prompts), ran.check["status"]), (1, "checked"))
-        # a one-run session (no conversation) has no turn to send the claims back on: they
-        # are listed, the answer is shown as written and the status says so, never "repaired"
-        self.asker._check_call = check_call(found)
-        self.answers = [AgentRun(events=[OCT], final_text=first, usage={"subtype": "success"})]
-        ran = self.ask("ann", "October sales, one run?", conversation=None)
-        self.assertEqual((ran.check["status"], ran.check["claims"]), ("flagged", 1))
-        self.assertNotIn("check_repair", ran.usage)
-        self.assertEqual(ran.text, "It was 703,058.44 CAD; no USD sales.")
-        # nothing read: not checked, one turn, no call
+        for mode in ("on", "cover"):
+            with mock.patch.dict("os.environ", {ask_check.ENABLE_ENV: mode}):
+                self.answers = [AgentRun(events=[OCT], final_text=first, usage={"subtype": "success"})]
+                ran = self.ask("ann", "October sales?", conversation=f"c-{mode}")
+                self.assertEqual(len(self.opened[-1].prompts), 1)
+                self.assertEqual(ran.text, "It was 703,058.44 CAD; no USD sales.")
+                self.assertIsNone(ran.usage.get("check_repair"))
+                self.assertIsNone(ran.check)
+        self.assertEqual(prompts, [])
+        # Under PLX_ASK_CHECK=shadow: runs asynchronously without blocking or mutating prose
+        with mock.patch.dict("os.environ", {ask_check.ENABLE_ENV: "shadow"}):
+            self.answers = [AgentRun(events=[OCT], final_text=first, usage={"subtype": "success"})]
+            ran = self.ask("ann", "October sales shadow?", conversation="c-shadow")
+            self.assertEqual(ran.text, "It was 703,058.44 CAD; no USD sales.")
+            self.assertTrue(done.wait(timeout=2.0))
+            self.assertEqual(len(prompts), 1)
+            self.assertIn("ANSWER:\nIt was 703,058.44 CAD; no USD sales.", prompts[0])
+            self.assertIn("READ 1: plx.sql", prompts[0])
+        # nothing read: no shadow call spawned
         prompts.clear()
-        self.answers = [AgentRun(events=[], final_text="Hello.", usage={"subtype": "success"})]
-        ran = self.ask("ann", "hi", conversation="c3")
-        self.assertEqual((ran.check["status"], ran.check["why"]),
-                         ("not_checked", "nothing was read to check"))
-        self.assertEqual((len(self.opened[-1].prompts), prompts), (1, []))
+        with mock.patch.dict("os.environ", {ask_check.ENABLE_ENV: "shadow"}):
+            self.answers = [AgentRun(events=[], final_text="Hello.", usage={"subtype": "success"})]
+            ran = self.ask("ann", "hi", conversation="c3")
+            self.assertIsNone(ran.check)
+            self.assertEqual((len(self.opened[-1].prompts), prompts), (1, []))
 
-    def test_a_declared_part_nothing_read_goes_back_once_then_is_said(self):
-        """A3 (HARD20 h02: Teams never searched in either run): a part the session listed
-        with plx.legs that no read touched sends the answer back once; still unread, it is
-        said under the answer."""
+    def test_a_declared_part_nothing_read_is_recorded_in_coverage_without_rewrite(self):
+        """Wave 26A: unread legs declared with ``plx.legs`` are recorded passively in
+        ``ran.coverage`` without triggering a blocking whole-answer rewrite turn."""
         import json as _json
         legs = {"type": "tool_call", "name": "plx.legs", "arguments": {"legs": [
             {"part": "October sales", "sources": ["sales_invoices"]},
             {"part": "Teams talk", "sources": ["teams"]}]}, "result": _json.dumps({"legs": 2})}
         read = dict(OCT, result={**OCT["result"], "views": ["sales_invoices"]})
         self.answers = [AgentRun(events=[legs, read], final_text="It was 703,058.44 CAD.",
-                                 usage={"subtype": "success"}),
-                        AgentRun(events=[], final_text="It was 703,058.44 CAD.",
                                  usage={"subtype": "success"})]
         ran = self.ask("ann", "October sales and what Teams says?")
-        self.assertIn("Teams talk (teams)", self.opened[-1].prompts[1])
-        # still unread: said in the payload's coverage (the app's "What was read"), not text
+        self.assertEqual(len(self.opened[-1].prompts), 1)
         self.assertEqual(ran.text, "It was 703,058.44 CAD.")
         self.assertIn(("Teams talk", 0), [(p["part"], p["reads"]) for p in ran.coverage])
 
@@ -1002,7 +963,9 @@ class WarmTest(unittest.TestCase):
     def test_off_switch_and_cardinality(self):
         with mock.patch.dict("os.environ", {sa.WARM_ENV: "0"}):
             self.ask("ann", "Invoices last month?")
-        self.assertEqual((len(self.opened), len(self.runs)), (0, 1))
+        # Warm pool off still opens a unified dedicated session (closed after the turn, never pooled)
+        self.assertEqual((len(self.opened), len(self.runs), len(self.registry)), (1, 0, 0))
+        self.assertTrue(self.opened[0].closed)
         for n in (1, 10, 60):
             with self.subTest(n=n):
                 self.registry.close_all()
@@ -1845,7 +1808,8 @@ class HistoryBudgetTest(unittest.TestCase):
         prompt = sa.system_prompt()
         self.assertLessEqual(len(prompt), sa.PROMPT_MOST)
         for rule in (
-            "MCApproval, MCTask, MCTaskEvent",
+            "mission_control_items",
+            "sharepoint_list_items",
             ">50% of a grouped dimension is blank/NULL or undated",
             "[estimated]",
             "Never dismiss an open or overdue ERP record",

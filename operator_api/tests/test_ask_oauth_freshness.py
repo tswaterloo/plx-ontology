@@ -188,7 +188,7 @@ class CredentialsDigestAndWarmRecycleTests(unittest.TestCase):
             ran = warm.turn(
                 asker, object(), "c1", "q?", (), lambda line: None, None,
                 redo=lambda r: redo_called.append(1) or "repair",
-                check=lambda r, h: check_called.append(1) or ("check", sa.covered),
+                check=lambda r, h: check_called.append(1) or ("check", sa.redone),
             )
         self.assertEqual(redo_called, [])
         self.assertEqual(check_called, [])

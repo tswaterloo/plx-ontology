@@ -791,7 +791,7 @@ export function SuggestionOpened({ s, onBack, onDone }: { s: ProactiveSuggestion
     <div className="space-y-8" data-testid="wp-opened">
       <Back onBack={onBack} />
       <Status h1={sentence(s.headline)} meta={s.subject?.label ? `About ${s.subject.label}` : ""}>
-        {s.subject?.open_url && <Link href={s.subject.open_url} className="text-[13px] font-medium text-[var(--w-accent)] hover:underline">Open the record</Link>}
+        {safeHref(s.subject?.open_url) && <Link href={safeHref(s.subject?.open_url)!} className="text-[13px] font-medium text-[var(--w-accent)] hover:underline">Open the record</Link>}
       </Status>
       {s.draft && (
         <section className="space-y-2.5" data-testid="wp-draft">
@@ -802,9 +802,12 @@ export function SuggestionOpened({ s, onBack, onDone }: { s: ProactiveSuggestion
       <section className="space-y-3" data-testid="wp-why">
         <h2 className={H2}>Why Assist suggests this</h2>
         <ul className="max-w-[80ch] list-disc space-y-1 pl-5 text-[14px] leading-6 text-[var(--w-ink-2)]">
-          {(s.reasoning ?? []).map((x, i) => (
-            <li key={i}>{sentence(x.text)}{x.source?.open_url ? <> <a className="text-[var(--w-accent)] hover:underline" href={x.source.open_url} target="_blank" rel="noopener noreferrer">Open the source</a></> : null}</li>
-          ))}
+          {(s.reasoning ?? []).map((x, i) => {
+            const srcHref = safeHref(x.source?.open_url);
+            return (
+              <li key={i}>{sentence(x.text)}{srcHref ? <> <a className="text-[var(--w-accent)] hover:underline" href={srcHref} target="_blank" rel="noopener noreferrer">Open the source</a></> : null}</li>
+            );
+          })}
         </ul>
         {(s.missing ?? []).length > 0 && <p className="text-[13px] text-[var(--w-ink-2)]">Not known: {(s.missing ?? []).join(" ")}</p>}
       </section>

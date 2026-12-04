@@ -3,10 +3,6 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 
-vi.mock("@/lib/home-load", () => ({
-  loadHome: vi.fn().mockResolvedValue({ needs_attention: { late_pos: [], at_risk: [] } }),
-}));
-
 vi.mock("@/lib/api", async (orig) => ({
   ...(await orig<object>()),
   getAskChats: vi.fn().mockResolvedValue({
@@ -95,7 +91,7 @@ describe("De-bloated AskStart and compact Scope dropdown", () => {
 
     const strip = await screen.findByTestId("ask-quick-jump");
     expect(strip).toHaveTextContent("/revenue-why");
-    expect(strip).toHaveTextContent("Monthly Revenue by Customer");
+    expect(strip).toHaveTextContent("Monthly revenue by customer");
 
     await userEvent.click(screen.getByRole("button", { name: /\/revenue-why/ }));
     expect(onAsk).toHaveBeenCalledWith(expect.stringContaining("Explain the monthly revenue change"));

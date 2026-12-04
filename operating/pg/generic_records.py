@@ -897,8 +897,25 @@ def index(pg: Any, s: str, records: str, links: str) -> None:
 
 
 def _index_shape(method: str, key: str) -> str:
-    """An index's method and key as ``pg_get_indexdef`` spells them, spaces dropped."""
-    return re.sub(r"\s+", "", f"USING {method} ({key})").lower()
+    """An index's method and key as ``pg_get_indexdef`` spells them, spaces dropped.
+    Strips one redundant outer paren pair around a single parenthesized SQL expression
+    (e.g. ``(coalesce(message_id, handle))``), since PostgreSQL requires extra parens in
+    ``CREATE INDEX ... ((expr))`` while ``pg_get_indexdef`` prints ``(expr)``."""
+    k = key.strip()
+    if k.startswith("(") and k.endswith(")"):
+        depth = 0
+        wrapped = True
+        for i, ch in enumerate(k):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < len(k) - 1:
+                    wrapped = False
+                    break
+        if wrapped and depth == 0:
+            k = k[1:-1]
+    return re.sub(r"\s+", "", f"USING {method} ({k})").lower()
 
 
 LOCK_TIMEOUT_S = 600
@@ -1213,12 +1230,16 @@ def _dead_links(
         with psycopg.connect(dsn, autocommit=True) as pg:
             pg.execute("SET work_mem = '256MB'")
             pg.execute("SET default_transaction_read_only = on")
+            # link_type cardinality skews from 1 row to 1.4M rows: force custom plans so
+            # PostgreSQL uses per-type MCV stats and plan-time partition pruning instead of
+            # caching a one-size-fits-all generic plan across link types.
+            pg.execute("SET plan_cache_mode = force_custom_plan")
             for link_type in chunk:
                 found.extend(pg.execute(
                     "SELECT l.from_id, l.link_type, l.to_id FROM "
                     f"{s}.record_links l WHERE l.link_type = %(t)s AND NOT EXISTS (SELECT 1 "
                     f"FROM {ONT}.link_rows r WHERE r.link_type = %(t)s AND r.from_object = "
-                    "l.from_id AND r.link_type = l.link_type AND r.to_object = l.to_id AND "
+                    "l.from_id AND r.to_object = l.to_id AND "
                     "r.superseded_at IS NULL AND r.tier = l.tier)", {"t": link_type}).fetchall())
         return found
 

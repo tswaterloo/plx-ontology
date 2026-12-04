@@ -2882,7 +2882,9 @@
               "xlsx",
               "pdf",
               "pptx",
-              "csv"
+              "csv",
+              "txt",
+              "md"
             ],
             "title": "Kind",
             "type": "string"
@@ -9282,6 +9284,151 @@
         "title": "BizTable",
         "type": "object"
       },
+      "BrandKitPayload": {
+        "properties": {
+          "accent_color": {
+            "default": "#0f172a",
+            "maxLength": 16,
+            "title": "Accent Color",
+            "type": "string"
+          },
+          "company_name": {
+            "default": "",
+            "maxLength": 120,
+            "title": "Company Name",
+            "type": "string"
+          },
+          "footer_text": {
+            "default": "",
+            "maxLength": 240,
+            "title": "Footer Text",
+            "type": "string"
+          },
+          "header_text": {
+            "default": "",
+            "maxLength": 240,
+            "title": "Header Text",
+            "type": "string"
+          },
+          "logo_data_url": {
+            "anyOf": [
+              {
+                "maxLength": 760000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Logo Data Url"
+          },
+          "logo_filename": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Logo Filename"
+          }
+        },
+        "title": "BrandKitPayload",
+        "type": "object"
+      },
+      "BrandKitResponse": {
+        "properties": {
+          "accent_color": {
+            "default": "#0f172a",
+            "title": "Accent Color",
+            "type": "string"
+          },
+          "can_edit": {
+            "default": false,
+            "title": "Can Edit",
+            "type": "boolean"
+          },
+          "company_name": {
+            "default": "",
+            "title": "Company Name",
+            "type": "string"
+          },
+          "footer_text": {
+            "default": "",
+            "title": "Footer Text",
+            "type": "string"
+          },
+          "header_text": {
+            "default": "",
+            "title": "Header Text",
+            "type": "string"
+          },
+          "logo_data_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Logo Data Url"
+          },
+          "logo_filename": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Logo Filename"
+          },
+          "logo_mime": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Logo Mime"
+          },
+          "logo_size_bytes": {
+            "default": 0,
+            "title": "Logo Size Bytes",
+            "type": "integer"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          },
+          "updated_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated By"
+          }
+        },
+        "title": "BrandKitResponse",
+        "type": "object"
+      },
       "Brief": {
         "additionalProperties": false,
         "description": "A meeting prep brief or a weekly review, generated from\nthe records you may read (no model call). Every row and figure cites its sources;\nnothing hidden is counted.",
@@ -14469,6 +14616,112 @@
           }
         },
         "title": "ExportXlsxRequest",
+        "type": "object"
+      },
+      "ExtractTemplateFileRequest": {
+        "properties": {
+          "data": {
+            "maxLength": 7500000,
+            "minLength": 1,
+            "title": "Data",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "record": {
+            "anyOf": [
+              {
+                "maxLength": 700,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Record"
+          }
+        },
+        "required": [
+          "name",
+          "data"
+        ],
+        "title": "ExtractTemplateFileRequest",
+        "type": "object"
+      },
+      "ExtractTemplateFileResponse": {
+        "properties": {
+          "body": {
+            "title": "Body",
+            "type": "string"
+          },
+          "detected_format": {
+            "title": "Detected Format",
+            "type": "string"
+          },
+          "record": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ObjectRef"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "replaced": {
+            "items": {
+              "$ref": "#/components/schemas/TemplateReplaced"
+            },
+            "title": "Replaced",
+            "type": "array"
+          },
+          "sections": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "suggested_doc_type": {
+            "enum": [
+              "quote",
+              "order_confirmation",
+              "supplier_email",
+              "customer_email",
+              "po_note",
+              "form",
+              "phrasing",
+              "price_list",
+              "proposal",
+              "spec_sheet",
+              "coa",
+              "letter",
+              "other"
+            ],
+            "title": "Suggested Doc Type",
+            "type": "string"
+          },
+          "suggested_name": {
+            "title": "Suggested Name",
+            "type": "string"
+          },
+          "truncated": {
+            "default": false,
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "suggested_name",
+          "suggested_doc_type",
+          "detected_format",
+          "body"
+        ],
+        "title": "ExtractTemplateFileResponse",
         "type": "object"
       },
       "Fact": {
@@ -30176,6 +30429,142 @@
         "title": "ReplyTriage",
         "type": "object"
       },
+      "RepoTemplateEntry": {
+        "properties": {
+          "ask_prompt": {
+            "default": "",
+            "title": "Ask Prompt",
+            "type": "string"
+          },
+          "body_preview": {
+            "default": "",
+            "title": "Body Preview",
+            "type": "string"
+          },
+          "currency_policy": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency Policy"
+          },
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
+          "doc_type": {
+            "default": "other",
+            "title": "Doc Type",
+            "type": "string"
+          },
+          "output_format": {
+            "default": "xlsx",
+            "title": "Output Format",
+            "type": "string"
+          },
+          "placeholders": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Placeholders",
+            "type": "array"
+          },
+          "repo_id": {
+            "title": "Repo Id",
+            "type": "string"
+          },
+          "required_fields": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Required Fields",
+            "type": "array"
+          },
+          "source": {
+            "default": "repo",
+            "title": "Source",
+            "type": "string"
+          },
+          "standard_terms": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Standard Terms",
+            "type": "array"
+          },
+          "tabs": {
+            "items": {
+              "$ref": "#/components/schemas/RepoTemplateTab"
+            },
+            "title": "Tabs",
+            "type": "array"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
+          "template_id": {
+            "title": "Template Id",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "version": {
+            "default": "1.0.0",
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_id",
+          "template_id",
+          "title"
+        ],
+        "title": "RepoTemplateEntry",
+        "type": "object"
+      },
+      "RepoTemplateListResponse": {
+        "properties": {
+          "templates": {
+            "items": {
+              "$ref": "#/components/schemas/RepoTemplateEntry"
+            },
+            "title": "Templates",
+            "type": "array"
+          }
+        },
+        "title": "RepoTemplateListResponse",
+        "type": "object"
+      },
+      "RepoTemplateTab": {
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "purpose": {
+            "default": "",
+            "title": "Purpose",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "RepoTemplateTab",
+        "type": "object"
+      },
       "RoutineHealthSummary": {
         "additionalProperties": false,
         "description": "Read-only summary of mined routines from ``assist.routines``.",
@@ -43837,6 +44226,170 @@
         ]
       }
     },
+    "/api/brand-kit": {
+      "get": {
+        "description": "Read the workspace Company Brand & Logo Kit.",
+        "operationId": "brand_kit_get_api_brand_kit_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrandKitResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "summary": "Brand Kit Get",
+        "tags": [
+          "templates"
+        ]
+      },
+      "put": {
+        "description": "Update the workspace Company Brand & Logo Kit (owner/admin only).",
+        "operationId": "brand_kit_save_api_brand_kit_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrandKitPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrandKitResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Brand Kit Save",
+        "tags": [
+          "templates"
+        ]
+      }
+    },
+    "/api/brand-kit/logo": {
+      "delete": {
+        "description": "Remove the uploaded company logo while keeping company text and accent color.",
+        "operationId": "brand_kit_delete_logo_api_brand_kit_logo_delete",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrandKitResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Brand Kit Delete Logo",
+        "tags": [
+          "templates"
+        ]
+      }
+    },
     "/api/brief/meetings": {
       "get": {
         "description": "Calendar events in the next 14 days you may read, soonest first, each with the\nlink to its meeting prep brief.",
@@ -53528,6 +54081,78 @@
         ]
       }
     },
+    "/api/templates/extract-file": {
+      "post": {
+        "description": "Extract structured text and proposed placeholders from an uploaded template file.",
+        "operationId": "templates_extract_file_api_templates_extract_file_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExtractTemplateFileRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExtractTemplateFileResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Templates Extract File",
+        "tags": [
+          "templates"
+        ]
+      }
+    },
     "/api/templates/learned": {
       "get": {
         "description": "The kinds of document learned from your own sent documents (daily), each with\nthe words that ask Ask for one.",
@@ -53647,6 +54272,38 @@
           }
         },
         "summary": "Templates Propose",
+        "tags": [
+          "templates"
+        ]
+      }
+    },
+    "/api/templates/repo": {
+      "get": {
+        "description": "Versioned structured blueprints pinned in the repository.",
+        "operationId": "templates_repo_api_templates_repo_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepoTemplateListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "summary": "Templates Repo",
         "tags": [
           "templates"
         ]

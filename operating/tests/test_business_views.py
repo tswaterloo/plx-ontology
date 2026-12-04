@@ -617,6 +617,19 @@ def build():
     s.val(fb_base, "invoice_number", "text", "FB-BASE-1")
     s.val(fb_base, "carrier", "text", "Base Freight")
     s.val(fb_base, "tier", "text", "lead")
+    sp_base = "SharePointListItem:gen.sharepoint.list_items:sp-1"
+    s.obj(sp_base, "sharepoint-list:site-1/list-1",
+          "sharepoint-list://site-1/list-1/1@0000000000000001-1", "sharepoint")
+    s.val(sp_base, "id", "text", "1")
+    s.val(sp_base, "sharepoint_ids_list_id", "text", "list-1")
+    s.val(sp_base, "web_url", "text", "https://example.sharepoint.com/sites/Ops/Lists/Tasks/1_.000")
+    s.val(sp_base, "fields", "text", json.dumps({"Title": "Check line", "Status": "Open"}))
+    mc_base = "MCTask:mission_control.tasks:mc-1"
+    s.obj(mc_base, "mc:live/tasks/PRJ-BASE",
+          "mc://live/tasks/TASK-1@0000000000000001-1", "mission_control")
+    s.val(mc_base, "task_id", "text", "TASK-1")
+    s.val(mc_base, "title", "text", "Base MC task")
+    s.val(mc_base, "stage", "text", "open")
     label = obj(s, "Product", "portal.app_product", "lb", {"name": "Label", "code": "L-1"})
     # copies only a LEAD link joins: the same code and name are one item; a different name
     # stays two, and two Sage items never join
@@ -760,6 +773,9 @@ class BusinessViews(unittest.TestCase):
             # an excluded person's own record (the exclusion set, migration 0040)
             c.execute("INSERT INTO ontology.people_excluded_objects VALUES (%s, %s, "
                       "'own_unit')", (_api("portal.app_customer", "excl"), EXCLUDED_ID))
+            c.execute("INSERT INTO ontology.people_excluded_state (exclusion, built_at, objects, "
+                      "handles, covered_ver) VALUES ('fixture', 'now', 1, 1, "
+                      "(SELECT COALESCE(MAX(ver), 0) FROM ontology.object_versions))")
         cls.built = bv.build(cls.dsn, None, schema=SCHEMA, as_of=AS_OF)
 
     def base(self, owner=False):
@@ -2187,7 +2203,8 @@ class BusinessViews(unittest.TestCase):
         finally:
             defs.clear(); defs.update(saved[1])
             code._CACHE.clear(); code._CACHE.update(saved[0])
-        bumped = dataclasses.replace(bv.VIEWS["products"], version=2)
+        bumped = dataclasses.replace(
+            bv.VIEWS["products"], version=bv.VIEWS["products"].version + 1)
         with mock.patch.dict(bv.VIEWS, {"products": bumped}):
             moved = {n for n, v in bv.VIEWS.items() if code.fingerprint(v) != before[n]}
         self.assertEqual(moved, {"products"})
@@ -2425,6 +2442,8 @@ class BusinessViews(unittest.TestCase):
             def create(write, v, schema, **kw):
                 seen.append(kw)
         with psycopg.connect(self.dsn, autocommit=True) as c:
+            prior_pes = c.execute("SELECT exclusion, built_at, objects, handles, covered_ver FROM ontology.people_excluded_state").fetchall()
+            c.execute("DELETE FROM ontology.people_excluded_state")
             door.ensure(c, "biz")
             c.execute("INSERT INTO ontology.people_excluded_state (exclusion, built_at, "
                       "objects, handles, covered_ver) VALUES ('t', 'now', 0, 0, 1)")
@@ -2445,6 +2464,8 @@ class BusinessViews(unittest.TestCase):
         finally:
             with psycopg.connect(self.dsn, autocommit=True) as c:
                 c.execute("DELETE FROM ontology.people_excluded_state")
+                for rp in prior_pes:
+                    c.execute("INSERT INTO ontology.people_excluded_state (exclusion, built_at, objects, handles, covered_ver) VALUES (%s,%s,%s,%s,%s)", rp)
                 c.execute("DROP TABLE IF EXISTS biz.door_state, biz.door_views")
         self.assertEqual(seen, [{"follow": False}, {}])
 

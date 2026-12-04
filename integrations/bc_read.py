@@ -995,10 +995,13 @@ def select_pinned(items: Sequence[Mapping[str, Any]], environment: str,
 
 
 # BC codes of a 400 that says the page found nothing it needs in the company (the payment
-# journal pages fail on a missing journal template): the company does not serve the set.
+# journal pages fail on a missing journal template; ODataV4 Page 50 raises
+# Application_CallbackNotAllowed when a company's page triggers an interactive AL callback
+# disallowed in headless OData): the company does not serve the set.
 # The request is not at fault when another company served the same read (gap-1b49174b629f,
 # The daily d298b51 read internal_data_not_found_filter).
-UNSERVED_CODES = frozenset({"internal_data_not_found_filter"})
+UNSERVED_CODES = frozenset({"internal_data_not_found_filter",
+                            "application_callback_not_allowed"})
 _REFUSED_STATUSES = frozenset({401, 403})
 # Reasons a header unit fails with when its company refuses or does not serve the set.
 _HEADER_REFUSALS = frozenset({"source_refused", "not_exposed"})
@@ -1497,8 +1500,10 @@ class BcCapture:
         company completed the same set in this call is unserved (``later_ask``
         ``UNSERVED_LATER_ASK``): the request is valid there, so the company does not serve the
         set. It stays ``failed`` / ``source_refused``, is listed and never counted complete.
-        A set no company served, a 403 or another code is not."""
-        served = {u["entity_set"] for c in companies for u in c["units"] if u.get("complete")}
+        A set no company served (including an ``empty_parent`` short-circuit that sent no
+        upstream request), a 403 or another code is not."""
+        served = {u["entity_set"] for c in companies for u in c["units"]
+                  if u.get("complete") and not u.get("empty_parent")}
         unserved = []
         for index, company in enumerate(companies):
             for unit in company["units"]:
@@ -1861,25 +1866,43 @@ class BcCapture:
             return {"entity_set": REFERENCE_SET, "unit": unit, "state": "failed",
                     "reason": "company_name_refused", "complete": False}
         if self._reusable(unit):
-            return self._unit_report(actor, unit, REFERENCE_SET, reused=True)
+            prior_detail = _detail(self.store.run("bc", unit)) or {}
+            extra: dict[str, Any] = {"reused": True}
+            if prior_detail.get("empty_parent"):
+                extra["empty_parent"] = True
+            return self._unit_report(actor, unit, REFERENCE_SET, **extra)
         run = self.store.begin_run("bc", unit, [resource])
         if self._deferred(run):
             return self._unit_report(actor, unit, REFERENCE_SET, deferred=True)
         run_id = run["run_id"]
+        counts = dict.fromkeys(REFERENCE_COUNTS, 0)
+        held_orders = self.store.current_records("bc", bc_unit(company_id,
+                                                               REFERENCE_PARENT_SET))
+        if not held_orders:
+            # The settled purchaseOrders unit holds zero orders for this company (e.g.
+            # consolidation or distribution books): nothing to join Page 50 against, and
+            # querying ODataV4 Page 50 on an empty company triggers BC's 400
+            # Application_CallbackNotAllowed dialog callback. Save an empty page so any
+            # previously captured references are marked missing, and finish complete; mark
+            # empty_parent so _mark_unserved never treats this skipped call as proof that
+            # BC served purchaseOrderReferences.
+            self.store.save_page(run_id, [], None)
+            self.store.finish_run(run_id, "complete",
+                                  detail={"references": counts, "empty_parent": True})
+            return self._unit_report(actor, unit, REFERENCE_SET, references=counts,
+                                     empty_parent=True)
+        orders: dict[str, list[CapturedRecord]] = {}
+        for record in held_orders:
+            number = (record.payload.get("row") or {}).get("number")
+            if isinstance(number, str) and number:
+                orders.setdefault(number, []).append(record)
         try:
             listing = self.reader.purchase_order_references(
                 actor, company_id, company_name, page_size=page_size)
         except SourceUnavailable as exc:
             self._failure(run_id, exc, resumed=False)
             return self._unit_report(actor, unit, REFERENCE_SET)
-        counts = dict.fromkeys(REFERENCE_COUNTS, 0)
         counts["no_number"] = int(listing["completeness"].get("no_number") or 0)
-        orders: dict[str, list[CapturedRecord]] = {}
-        for record in self.store.current_records("bc", bc_unit(company_id,
-                                                               REFERENCE_PARENT_SET)):
-            number = (record.payload.get("row") or {}).get("number")
-            if isinstance(number, str) and number:
-                orders.setdefault(number, []).append(record)
         listed: dict[str, int] = {}
         for item in listing["items"]:
             listed[item["no"]] = listed.get(item["no"], 0) + 1

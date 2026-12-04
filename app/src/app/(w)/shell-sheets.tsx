@@ -6,6 +6,8 @@ import {
   ArrowUpRight,
   BookOpen,
   Building2,
+  Calculator,
+  Calendar,
   Check,
   ClipboardList,
   Copy,
@@ -18,6 +20,7 @@ import {
   Package,
   Search,
   Send,
+  ShieldCheck,
   Slash,
   Sparkles,
   Truck,
@@ -34,6 +37,7 @@ import { Dialog } from "radix-ui";
 import { bizPage, bizPagePath, getObjectCore, getSource, peekFresh, peekPane, prefetchBizPage, prefetchRecordHref, prefetchRouteData, prefetchSource, searchFiles, sourceReadPath, suggest } from "@/lib/api";
 import { cleanAlsoNumbered, fieldLabel, fieldValue, isInternalField, isUnsetDate, safeHref, typeLabel } from "@/lib/format";
 import { useRecentRecords } from "@/lib/saved";
+import { onViewingAs, viewingAs, type ViewingAs } from "@/lib/view-as";
 import { hoverPrefetchProps } from "@/lib/prefetch";
 import { handleLabel } from "../(main)/live";
 import {
@@ -68,7 +72,7 @@ import { readableFields, refFromView, refText } from "../_core/records";
 import { startJob, useRecordSearch } from "../_core/search";
 import { fileOpenHref, fileWhere, type FileHitWithContext } from "@/components/files";
 
-type Tell = { text: string; undo?: () => void };
+type Tell = { text: string; undo?: () => void | Promise<void> };
 type NavItem = { href: string; label: string; icon: React.ComponentType<{ className?: string; weight?: "duotone" | "fill" | "regular"; strokeWidth?: number }> };
 
 function rankRecordHits<T extends { object_id: string; label: string; type: string; match?: string }>(
@@ -157,12 +161,36 @@ type BrowseRecordItem = {
 
 const BROWSE_RECORDS: readonly BrowseRecordItem[] = [
   {
+    id: "quotes",
+    label: "Quotes & Pricing",
+    href: "/quotes",
+    hint: "Draft customer quotes, adjust costs and margin, and prepare PDFs",
+    words: "quotes quoting pricing margin cost bom pdf customer quote draft",
+    icon: Calculator,
+  },
+  {
+    id: "quality",
+    label: "Quality Holds & Batches",
+    href: "/quality",
+    hint: "Batches on quality hold waiting for a release decision",
+    words: "quality qc holds batches lots release production lab testing",
+    icon: ShieldCheck,
+  },
+  {
     id: "deliverables",
     label: "Deliverables & Form Fill",
     href: "/artifacts",
     hint: "Generate workbooks, briefs, decks, or fill a form",
-    words: "artifacts deliverables studio documents form fill excel word powerpoint slides pdf",
+    words: "artifacts deliverables studio templates brand kit documents form fill excel word powerpoint slides pdf",
     icon: FileText,
+  },
+  {
+    id: "meetings",
+    label: "Meetings & Briefs",
+    href: "/meetings",
+    hint: "Upcoming meetings, agendas, and pre-meeting briefs",
+    words: "meetings calendar briefs agenda notes transcript action items",
+    icon: Calendar,
   },
 ];
 
@@ -228,7 +256,7 @@ export function SearchSheet({
     const raf = window.requestAnimationFrame(focusInput);
     return () => window.cancelAnimationFrame(raf);
   }, [open, sheetMode, initialQuery]);
-  const { hits, searching } = useRecordSearch(q);
+  const { hits, searching, searchError, retrySearch } = useRecordSearch(q);
   const recent = useRecentRecords();
   // files by name or folder, beside the records: slower than the record search, so they join the list when they arrive
   const [fileHits, setFileHits] = useState<{ for: string; items: FileHitWithContext[]; more: boolean }>({ for: "", items: [], more: false });
@@ -275,15 +303,23 @@ export function SearchSheet({
     return list.filter((m) => wordPrefixMatch(m.label, low));
   }, [parsedSlash.hasSlash, q]);
   const playbooks = useMemo(() => [] as typeof DEPARTMENT_SKILLS[number][], []);
+  const [va, setVa] = useState<ViewingAs | null>(() => viewingAs());
+  useEffect(() => {
+    setVa(viewingAs());
+    return onViewingAs(() => setVa(viewingAs()));
+  }, []);
   const filteredBrowse = useMemo(() => {
+    const visible = va
+      ? BROWSE_RECORDS.filter((b) => b.href !== "/quality" && b.href !== "/artifacts" && b.href !== "/quotes")
+      : BROWSE_RECORDS;
     const trimmed = q.trim();
-    if (!trimmed) return BROWSE_RECORDS;
+    if (!trimmed) return visible;
     if (parsedSlash.hasSlash) return [];
     const low = trimmed.toLowerCase();
-    return BROWSE_RECORDS.filter(
+    return visible.filter(
       (b) => wordPrefixMatch(b.label, trimmed) || wordPrefixMatch(b.words, trimmed) || b.label.toLowerCase().includes(low),
     );
-  }, [parsedSlash.hasSlash, q]);
+  }, [va, parsedSlash.hasSlash, q]);
   const filteredNav = useMemo(() => {
     const trimmed = q.trim();
     if (!trimmed) return nav;
@@ -291,6 +327,53 @@ export function SearchSheet({
     const low = trimmed.toLowerCase();
     return nav.filter((n) => wordPrefixMatch(n.label, trimmed) || n.label.toLowerCase().includes(low));
   }, [nav, parsedSlash.hasSlash, q]);
+  const matchingPages = useMemo(() => {
+    const trimmed = q.trim();
+    if (!trimmed || parsedSlash.hasSlash) return [];
+    const low = trimmed.toLowerCase();
+    const browseByHref = new Map(BROWSE_RECORDS.map((b) => [b.href, b]));
+    const seen = new Set<string>();
+    const out: {
+      key: string;
+      value: string;
+      href: string;
+      label: string;
+      hint?: string;
+      icon: NavItem["icon"] | LucideIcon;
+      exact: boolean;
+    }[] = [];
+    for (const n of filteredNav) {
+      if (seen.has(n.href)) continue;
+      seen.add(n.href);
+      const b = browseByHref.get(n.href);
+      const lblLow = n.label.toLowerCase();
+      out.push({
+        key: `page-nav-${n.href}`,
+        value: `page ${n.href}`,
+        href: n.href,
+        label: n.label,
+        hint: b?.hint,
+        icon: n.icon,
+        exact: lblLow === low || lblLow.startsWith(low),
+      });
+    }
+    for (const b of filteredBrowse) {
+      if (seen.has(b.href)) continue;
+      seen.add(b.href);
+      const lblLow = b.label.toLowerCase();
+      const words = b.words.toLowerCase().split(/\s+/);
+      out.push({
+        key: `page-browse-${b.id}`,
+        value: `page ${b.href}`,
+        href: b.href,
+        label: b.label,
+        hint: b.hint,
+        icon: b.icon,
+        exact: lblLow === low || lblLow.startsWith(low) || words.some((w) => w === low),
+      });
+    }
+    return out.sort((a, b) => Number(b.exact) - Number(a.exact));
+  }, [filteredBrowse, filteredNav, parsedSlash.hasSlash, q]);
   const [selected, setSelected] = useState("");
   const userPicked = useRef(false);
   const defaultSelection = useMemo(() => {
@@ -302,6 +385,9 @@ export function SearchSheet({
     }
     const isQuestion = /\?$/.test(trimmed) || /^(?:who|what|where|when|why|how|show me|tell me|list|compare|summarize|explain)\b/i.test(trimmed);
     if (!isQuestion) {
+      if (matchingPages.length > 0 && (matchingPages[0].exact || (recordHits.length === 0 && personHits.length === 0))) {
+        return matchingPages[0].value;
+      }
       if (recordHits.length > 0) return "rec-0";
       if (personHits.length > 0) return "person-0";
     }
@@ -310,7 +396,7 @@ export function SearchSheet({
     if (slashCommands.length > 0) return `cmd ${slashCommands[0].command} ${slashCommands[0].label}`;
     if (filteredNav.length > 0) return `go ${filteredNav[0].label}`;
     return "";
-  }, [q, parsedSlash.hasSlash, recordHits, personHits, filteredBrowse, slashCommands, playbooks, filteredNav]);
+  }, [q, parsedSlash.hasSlash, matchingPages, recordHits, personHits, filteredBrowse, slashCommands, playbooks, filteredNav]);
   useEffect(() => {
     if (!open) {
       userPicked.current = false;
@@ -473,6 +559,42 @@ export function SearchSheet({
               }}
             >
               <Cmdk.Empty className="px-3 py-5 text-[15px] text-[var(--w-ink-2)]">Nothing matches yet. Press Return to ask it.</Cmdk.Empty>
+              {searchError && q.trim().length >= 2 && !parsedSlash.hasSlash && (
+                <div
+                  role="alert"
+                  data-testid="search-error-notice"
+                  className="mx-2 mb-2 flex items-center justify-between gap-3 rounded-[10px] border border-[var(--w-line-2)] bg-[var(--w-well)] px-3 py-2 text-[13px] text-[var(--w-ink-2)]"
+                >
+                  <span className="min-w-0 truncate">Record search unavailable: {searchError}</span>
+                  <button
+                    type="button"
+                    onClick={retrySearch}
+                    className="shrink-0 cursor-pointer rounded-md border border-[var(--w-line-2)] bg-[var(--w-canvas)] px-2.5 py-1 text-[12px] font-medium text-[var(--w-ink)] hover:bg-[var(--w-select)]"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+              {matchingPages.length > 0 && (
+                <Cmdk.Group key="group-pages" heading="Pages & Workspaces" className={head} data-testid="cmdk-pages-group">
+                  {matchingPages.map((p) => {
+                    const Icon = p.icon;
+                    return (
+                      <Cmdk.Item
+                        key={p.key}
+                        value={p.value}
+                        onSelect={() => go(p.href)}
+                        {...hoverPrefetchProps(`search-page:${p.href}`, () => prefetchRouteData?.(p.href))}
+                        className={row}
+                      >
+                        <Icon className="size-[18px] shrink-0 text-[var(--w-ink-2)]" strokeWidth={2} />
+                        <span className="shrink-0 font-medium">{p.label}</span>
+                        {p.hint && <span className="min-w-0 flex-1 truncate text-[13px] text-[var(--w-ink-3)]">{p.hint}</span>}
+                      </Cmdk.Item>
+                    );
+                  })}
+                </Cmdk.Group>
+              )}
               {recordHits.length > 0 && (
                 <Cmdk.Group key="group-records" heading="Records" className={head}>
                   {recordHits.map((h, idx) => {
@@ -563,8 +685,8 @@ export function SearchSheet({
                   ))}
                 </Cmdk.Group>
               )}
-              {filteredBrowse.length > 0 && (
-                <Cmdk.Group key="group-browse" heading="Also" className={head}>
+              {!q.trim() && filteredBrowse.length > 0 && (
+                <Cmdk.Group key="group-browse" heading="Workspaces" className={head}>
                   {filteredBrowse.map((b) => (
                     <Cmdk.Item
                       key={b.id}
@@ -661,7 +783,7 @@ export function SearchSheet({
                   ))}
                 </Cmdk.Group>
               )}
-              {filteredNav.length > 0 && (
+              {!q.trim() && filteredNav.length > 0 && (
                 <Cmdk.Group key="group-goto" heading="Go to" className={head}>
                   {filteredNav.map((n) => (
                     <Cmdk.Item

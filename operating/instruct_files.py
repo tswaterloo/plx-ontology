@@ -566,9 +566,46 @@ def _parse_pipe_row(line: str) -> list[str]:
     return [c.strip() for c in row.split("|")]
 
 
+def _section_is_heading_only(sec: Mapping[str, Any]) -> bool:
+    """True ONLY when a section holds zero tables, zero multi-column rows, zero bullets,
+    and zero body lines (strictly heading/title lines only)."""
+    from operating import doc_render as dr
+
+    if sec.get("has_table"):
+        return False
+    rows = sec.get("rows") or ()
+    if not rows:
+        return True
+    if any(len(r) >= 2 for r in rows):
+        return False
+    if sec.get("has_bullets") or any(dr.BULLET.match(str(r[0] or "")) for r in rows if r):
+        return False
+    return int(sec.get("body_count", 0)) == 0
+
+
+def _section_is_leading_banner(sec: Mapping[str, Any]) -> bool:
+    """True when an introductory section holds only a heading/title banner (or title +
+    a single plain subtitle line) with zero tables, multi-column rows, or bullets."""
+    from operating import doc_render as dr
+
+    if _section_is_heading_only(sec):
+        return True
+    if sec.get("has_table"):
+        return False
+    rows = sec.get("rows") or ()
+    if any(len(r) >= 2 for r in rows):
+        return False
+    if sec.get("has_bullets") or any(dr.BULLET.match(str(r[0] or "")) for r in rows if r):
+        return False
+    body_count = int(sec.get("body_count", 0))
+    return len(rows) <= 2 and body_count <= 1
+
+
 def _split_xlsx_sections(content: str, cap: int) -> list[dict[str, Any]]:
     """Split Markdown content into one worksheet section per heading/table block so
-    multi-table workbooks get separate named tabs instead of stacking onto Sheet1."""
+    multi-table workbooks get separate named tabs instead of stacking onto Sheet1.
+    Title-only introductory headings with no bullets or tables are carried onto the first
+    real data sheet rather than spawning an empty 1-row Summary stub tab."""
     from operating import doc_render as dr
 
     raw_lines = [
@@ -602,55 +639,119 @@ def _split_xlsx_sections(content: str, cap: int) -> list[dict[str, Any]]:
             tokens.append(("text", stripped))
     _flush_tbl()
 
+    def _new_sec(name: str = "", has_heading: bool = False, heading_level: int = 0,
+                 rows: Optional[list[list[str]]] = None, has_table: bool = False,
+                 body_count: int = 0, has_bullets: bool = False) -> dict[str, Any]:
+        return {
+            "name": name,
+            "has_heading": has_heading,
+            "heading_level": heading_level,
+            "rows": list(rows) if rows else [],
+            "has_table": has_table,
+            "body_count": body_count,
+            "has_bullets": has_bullets,
+        }
+
     sections: list[dict[str, Any]] = []
-    cur: dict[str, Any] = {"name": "", "has_heading": False, "rows": [], "has_table": False}
+    cur = _new_sec()
 
     def _flush_sec() -> None:
         nonlocal cur
         if cur["rows"]:
             sections.append(cur)
-        cur = {"name": "", "has_heading": False, "rows": [], "has_table": False}
+        cur = _new_sec()
 
     for idx, (kind, payload) in enumerate(tokens):
         has_later_table = any(k == "table" for k, _ in tokens[idx + 1:])
+        has_later_content = any(k in ("table", "text") for k, _ in tokens[idx + 1:])
         if kind == "heading":
             level, htext = payload
             if cur["has_table"]:
                 _flush_sec()
-                cur = {"name": htext, "has_heading": True, "rows": [[htext]], "has_table": False}
+                cur = _new_sec(name=htext, has_heading=True, heading_level=level, rows=[[htext]])
             elif not cur["rows"]:
-                cur = {"name": htext, "has_heading": True, "rows": [[htext]], "has_table": False}
+                cur = _new_sec(name=htext, has_heading=True, heading_level=level, rows=[[htext]])
             else:
-                # Already have an H1/intro without a table yet. If substantial prose exists
-                # before an H2 that has its own table, keep the intro as its own Overview tab.
-                if level >= 2 and len(cur["rows"]) >= 3 and has_later_table:
+                # Keep an intro as its own Summary/Overview tab ONLY when it holds real
+                # summary bullets or multi-line body content before a later section.
+                if level >= 2 and (cur["has_bullets"] or cur["body_count"] >= 2) and has_later_content:
                     _flush_sec()
-                    cur = {"name": htext, "has_heading": True, "rows": [[htext]], "has_table": False}
+                    cur = _new_sec(name=htext, has_heading=True, heading_level=level, rows=[[htext]])
                 else:
-                    if not cur["name"] or len(cur["rows"]) == 1:
+                    replacing_empty_same_level = (
+                        cur["body_count"] == 0
+                        and cur["heading_level"] >= 2
+                        and level <= cur["heading_level"]
+                    )
+                    if not cur["name"] or cur["heading_level"] <= 1 or replacing_empty_same_level:
                         cur["name"] = htext
+                        cur["heading_level"] = level
                     cur["has_heading"] = True
-                    cur["rows"].append([htext])
+                    if replacing_empty_same_level and len(cur["rows"]) >= 2:
+                        cur["rows"][-1] = [htext]
+                    else:
+                        prev = cur["rows"][-1][0].lower() if cur["rows"] and len(cur["rows"][-1]) == 1 else ""
+                        if prev != htext.lower():
+                            cur["rows"].append([htext])
         elif kind == "table":
             if cur["has_table"]:
                 _flush_sec()
-                cur = {"name": "", "has_heading": False, "rows": list(payload), "has_table": True}
+                cur = _new_sec(rows=list(payload), has_table=True)
             else:
                 cur["rows"].extend(payload)
                 cur["has_table"] = True
         else:  # text
             clean_txt = dr.strip_md(payload)
+            is_bullet = bool(dr.BULLET.match(payload))
             if cur["has_table"] and has_later_table:
                 _flush_sec()
-                short_name = clean_txt if len(clean_txt) <= 60 else ""
-                cur = {"name": short_name, "has_heading": bool(short_name),
-                       "rows": [[clean_txt]], "has_table": False}
+                short_name = clean_txt if (not is_bullet and len(clean_txt) <= 60) else ""
+                cur = _new_sec(
+                    name=short_name,
+                    has_heading=bool(short_name),
+                    rows=[[payload if is_bullet else clean_txt]],
+                    body_count=1 if is_bullet else 0,
+                    has_bullets=is_bullet,
+                )
             else:
                 # Skip a redundant label line that duplicates the heading immediately above
                 if cur["rows"] and len(cur["rows"][-1]) == 1 and cur["rows"][-1][0].lower() == clean_txt.lower():
                     continue
                 cur["rows"].append([payload])
+                cur["body_count"] += 1
+                if is_bullet:
+                    cur["has_bullets"] = True
     _flush_sec()
+
+    # Fold leading title/subtitle banners onto the first real sheet; drop non-leading
+    # sections ONLY when truly heading-only (body_count == 0), never silently deleting prose.
+    if len(sections) > 1 and any(not _section_is_heading_only(s) for s in sections):
+        cleaned: list[dict[str, Any]] = []
+        pending_banner: list[list[str]] = []
+        for idx_s, sec in enumerate(sections):
+            has_following_real = any(not _section_is_heading_only(s) for s in sections[idx_s + 1:])
+            if not cleaned and _section_is_leading_banner(sec) and has_following_real:
+                for r in sec["rows"]:
+                    txt = dr.strip_md(r[0]) if r else ""
+                    if txt and txt.lower() not in {dr.strip_md(b[0]).lower() for b in pending_banner}:
+                        pending_banner.append([txt])
+                continue
+            if cleaned and _section_is_heading_only(sec):
+                continue
+            if pending_banner:
+                existing_top = {
+                    dr.strip_md(r[0]).lower()
+                    for r in sec["rows"][:2]
+                    if len(r) == 1 and r[0]
+                }
+                prefix = [b for b in pending_banner if dr.strip_md(b[0]).lower() not in existing_top]
+                if prefix:
+                    sec["rows"] = prefix + sec["rows"]
+                pending_banner = []
+            cleaned.append(sec)
+        if cleaned:
+            sections = cleaned
+
     return sections
 
 
@@ -696,16 +797,45 @@ def _xlsx(content: str, charts: Sequence[Mapping[str, Any]] = (), cap: int = MAX
                        {f"/xl/worksheets/sheet{idx}.xml": ox.SHEET_CT}))
 
     if structured_sheets:
+        cleaned_sheets = [_clean_structured_sheet(raw_sh) for raw_sh in structured_sheets]
+        first_sh = cleaned_sheets[0]
+        banner_lines: list[str] = []
         if content.strip():
             intro_secs = _split_xlsx_sections(content, cap)
             for s_i, sec in enumerate(intro_secs, 1):
+                if _section_is_heading_only(sec):
+                    for r in sec["rows"]:
+                        txt = dr.strip_md(r[0]) if r else ""
+                        if txt and txt.lower() not in {b.lower() for b in banner_lines}:
+                            banner_lines.append(txt)
+                    continue
+                if _section_is_leading_banner(sec) and not banner_lines:
+                    sec_lines: list[str] = []
+                    for r in sec["rows"]:
+                        txt = dr.strip_md(r[0]) if r else ""
+                        if txt and txt.lower() not in {b.lower() for b in sec_lines}:
+                            sec_lines.append(txt)
+                    fits_first = (
+                        (not first_sh["title"] and (len(sec_lines) <= 1 or not first_sh["subtitle"]))
+                        or (len(sec_lines) == 1 and not first_sh["subtitle"])
+                    )
+                    if fits_first:
+                        banner_lines.extend(sec_lines)
+                        continue
                 tab = _sheet_name(sec["name"] or "Summary", f"Summary {s_i}", used_names)
                 _add_sheet(tab, dr.xlsx_sheet(sec["rows"], MAX_COLS, allow_formulas=False,
                                               auto_totals=True))
-        for idx, raw_sh in enumerate(structured_sheets, 1):
-            sh = _clean_structured_sheet(raw_sh)
+        for idx, sh in enumerate(cleaned_sheets, 1):
             tab = _sheet_name(sh["name"] or sh["title"], f"Sheet{idx}", used_names)
             sheet_rows: list[list[str]] = []
+            if idx == 1 and banner_lines:
+                if not sh["title"]:
+                    sh["title"] = banner_lines[0]
+                    if not sh["subtitle"] and len(banner_lines) > 1:
+                        sh["subtitle"] = banner_lines[1]
+                elif not sh["subtitle"] and banner_lines[0].lower() != sh["title"].lower():
+                    sh["subtitle"] = sh["title"]
+                    sh["title"] = banner_lines[0]
             if sh["title"]:
                 sheet_rows.append([sh["title"]])
             if sh["subtitle"]:

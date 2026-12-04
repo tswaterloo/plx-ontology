@@ -27,7 +27,10 @@ from operator_api.tests.test_genie_mcp import _rpc, _signed_in
 
 class AskOptionalityTests(unittest.TestCase):
     def test_catalog_exposes_all_modes_commands_sources_formats_and_departments(self) -> None:
-        cat = ao.catalog()
+        finance_reader = type(
+            "R", (), {"session": type("S", (), {"principals": ("staff:exec",), "marking_grants": ("finance",)})()}
+        )()
+        cat = ao.catalog(finance_reader)
         mode_ids = [m["id"] for m in cat["modes"]]
         self.assertEqual(mode_ids, ["auto", "deep", "action"])
 
@@ -54,6 +57,11 @@ class AskOptionalityTests(unittest.TestCase):
         self.assertIn("department_skill", kinds)
         self.assertIn("case_playbook", kinds)
         self.assertIn("alert_playbook", kinds)
+
+        # Unauthenticated / None reader fails closed on finance skills & department
+        anon_cat = ao.catalog(None)
+        self.assertNotIn("finance", [d["id"] for d in anon_cat["departments"]])
+        self.assertNotIn("finance", {s["department"] for s in anon_cat["skills"]})
 
     def test_finance_skills_are_withheld_from_restricted_reader(self) -> None:
         class _Session:
@@ -92,20 +100,14 @@ class AskOptionalityTests(unittest.TestCase):
             self.assertFalse(resolved["deep"], slash)
 
     def test_router_serves_catalog_and_validates_resolve(self) -> None:
-        bare = FastAPI()
-        bare.include_router(ao.router)
-        self.assertEqual(TestClient(bare).get("/api/ask/optionality").status_code, 401)
+        # Dead standalone router removed (P1-1); optionality routes are mounted exclusively on create_app
+        self.assertFalse(hasattr(ao, "router"))
+        self.assertFalse(hasattr(ao, "_reader_from_request"))
 
-        app = FastAPI()
-        fake_reader = type("R", (), {"session": type("S", (), {"principals": ("staff:exec",), "marking_grants": ("finance",)})()})()
-
-        @app.middleware("http")
-        async def _attach_reader(request, call_next):
-            request.state.reader = fake_reader
-            return await call_next(request)
-
-        app.include_router(ao.router)
-        client = TestClient(app)
+        auth = DevAuth(fixture_identity("plx", ["staff:exec"]), mode="mock")
+        client = TestClient(create_app(MockBackend(), auth, secure_cookie=False), base_url="http://testserver")
+        self.assertEqual(client.get("/api/ask/optionality").status_code, 401)
+        self.assertEqual(client.post("/api/auth/dev-login", json={}).status_code, 200)
 
         r = client.get("/api/ask/optionality", params={"department": "quality"})
         self.assertEqual(r.status_code, 200)
@@ -115,7 +117,6 @@ class AskOptionalityTests(unittest.TestCase):
         res = client.post("/api/ask/optionality/resolve", json={"text": "/brief Q4 margin risk"})
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.json()["mode"], "deep")
-        self.assertTrue(res.json()["reader_authenticated"])
 
         bad = client.post("/api/ask/optionality/resolve", json={"text": "hi", "mode": "bogus"})
         self.assertEqual(bad.status_code, 422)
@@ -379,10 +380,13 @@ class MountedAskOptionalityIntegrationTests(unittest.TestCase):
         self.assertIn('"graph_mail"', joined)
 
     def test_optionality_context_lines_with_valid_skill_never_raises_key_error(self) -> None:
-        skills = ao.list_skills()
+        finance_reader = type(
+            "R", (), {"session": type("S", (), {"principals": ("staff:finance",), "marking_grants": ("finance",)})()}
+        )()
+        skills = ao.list_skills(finance_reader)
         self.assertGreater(len(skills), 0)
         for s in skills:
-            lines = ao.optionality_context_lines(skill=s["id"])
+            lines = ao.optionality_context_lines(finance_reader, skill=s["id"])
             self.assertEqual(len(lines), 1)
             expected_title = s.get("title") or s.get("label") or s["id"]
             self.assertIn(f"Active playbook ({expected_title})", lines[0])

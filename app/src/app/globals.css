@@ -335,7 +335,7 @@
 
 .chart-bar {
   transform-box: fill-box;
-  transform-origin: center bottom;
+  transform-origin: 50% 100%;
   transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1), transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 [data-draw="in"] .chart-bar {
@@ -347,7 +347,7 @@
 
 .chart-bar-h {
   transform-box: fill-box;
-  transform-origin: left center;
+  transform-origin: 0% 50%;
   transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1), transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 [data-draw="in"] .chart-bar-h {

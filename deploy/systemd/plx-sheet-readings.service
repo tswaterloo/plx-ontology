@@ -27,8 +27,10 @@ ExecStart=/data/venv/bin/python3 -m integrations.sheet_readings \
   --state /data/plx-state \
   --store /data/plx-state/projection/ontology.sqlite \
   --out /data/plx-state/projection/sheet-readings.sqlite
-Nice=10
+Slice=plx-bg.slice
+Nice=15
 CPUWeight=20
+CPUQuota=200%
 IOSchedulingClass=idle
 MemoryHigh=3G
 MemoryMax=4G

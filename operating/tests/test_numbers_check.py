@@ -555,22 +555,24 @@ class OrderDefinition(unittest.TestCase):
     """What the truth side counts as a sales order, evaluated over one row of each kind the
     sales orders hold (12-02 live: quotes and FileMaker order-entry forms were counted)."""
 
-    ROWS = [  # (name, of_record, order_type, status, source_systems, open_state)
-        ("sage order", 1, "order", "open", "sage", "live"),
-        ("sage and portal order", 1, "order", "open", "portal,sage", "live"),
-        ("sage quote", 1, "quote", "open", "sage", "live"),
-        ("filemaker form", 0, None, "open", "filemaker", "live"),
-        ("portal only", 0, None, "open", "portal", "live"),
-        ("bc pilot copy", 0, None, "open", "bc", "copy_of_record"),
-        ("unknown kind", None, None, "open", None, None),
-        ("closed sage order", 1, "order", "closed", "sage", None),
+    ROWS = [  # (name, of_record, order_type, status, source_systems, open_state, is_test)
+        ("sage order", 1, "order", "open", "sage", "live", 0),
+        ("sage and portal order", 1, "order", "open", "portal,sage", "live", None),
+        ("sage quote", 1, "quote", "open", "sage", "live", 0),
+        ("filemaker form", 0, None, "open", "filemaker", "live", 0),
+        ("portal only", 0, None, "open", "portal", "live", 0),
+        ("bc pilot copy", 0, None, "open", "bc", "copy_of_record", 0),
+        ("unknown kind", None, None, "open", None, None, 0),
+        ("closed sage order", 1, "order", "closed", "sage", None, 0),
+        ("test sage order", 1, "order", "open", "sage", "live", 1),
+        ("test portal order", 0, None, "open", "portal", "live", 1),
     ]
 
     def names(self, cond):
         import sqlite3
         db = sqlite3.connect(":memory:")
-        db.execute("CREATE TABLE so (name, of_record, order_type, status, source_systems, open_state)")
-        db.executemany("INSERT INTO so VALUES (?, ?, ?, ?, ?, ?)", self.ROWS)
+        db.execute("CREATE TABLE so (name, of_record, order_type, status, source_systems, open_state, is_test)")
+        db.executemany("INSERT INTO so VALUES (?, ?, ?, ?, ?, ?, ?)", self.ROWS)
         return {r[0] for r in db.execute(f"SELECT name FROM so t WHERE {cond}")}
 
     def test_booked_is_a_sage_order_never_a_quote_a_form_or_an_order_held_elsewhere(self):

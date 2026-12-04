@@ -998,11 +998,22 @@ class SecurityAndReviewFindingsTest(unittest.TestCase):
                 },
             },
         }
+        readings_card_ev_replied = {
+            **readings_card_ev,
+            "result": {
+                **readings_card_ev["result"],
+                "card": {
+                    **readings_card_ev["result"]["card"],
+                    "newest": [{"date": "2026-11-28",
+                                "summary": "Acme replied with ship date Nov 28."}],
+                },
+            },
+        }
         h.responses = [
             AgentRun(events=[readings_card_ev],
                      final_text="PO1001 is waiting on Acme's ship date.",
                      usage={"subtype": "success"}),
-            AgentRun(events=[readings_card_ev],
+            AgentRun(events=[readings_card_ev_replied],
                      final_text="Acme replied with ship date Nov 28.",
                      usage={"subtype": "success"}),
         ]
@@ -1121,13 +1132,17 @@ class SecurityAndReviewFindingsTest(unittest.TestCase):
             "result": {"status": "ok", "as_of": "2026-11-25T10:05:00+00:00",
                        "matters_total": 1, "matters": [{"id": "m1", "kind": "task", "state": "open"}]},
         }
+        open_work_ev_2 = {
+            **open_work_ev,
+            "result": {**open_work_ev["result"], "notes_total": 2},
+        }
         h = _Harness()
         h.responses = [
             AgentRun(events=[open_work_ev], final_text="1 open matter, 1 note.",
                      usage={"subtype": "success"}),
-            AgentRun(events=[open_work_ev], final_text="1 open matter, 2 notes.",
+            AgentRun(events=[open_work_ev_2], final_text="1 open matter, 2 notes.",
                      usage={"subtype": "success"}),
-            AgentRun(events=[open_work_ev], final_text="Assist opted out.",
+            AgentRun(events=[open_work_ev_2], final_text="Assist opted out.",
                      usage={"subtype": "success"}),
         ]
         w1 = h.run_ask(question="What is on my plate?")

@@ -514,7 +514,7 @@ class SharedPrompt(unittest.TestCase):
         self.assertEqual(text, "")
         self.assertIn("session_refs_unresolved", "".join(logs.output))
         tools = made["agent"].local_tools
-        self.assertIn("plx.legs", tools)
+        self.assertNotIn("plx.legs", tools)
         self.assertTrue(tools["plx.prepare_write"].sees_results)
         self.assertEqual(tools["plx.prepare_write"].call(
             {"note": f"{{{{count({rid})}}}} open"}, [{"type": "tool_call", "name": "plx.sql",

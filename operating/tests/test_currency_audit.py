@@ -209,8 +209,9 @@ class CurrencyAuditTests(unittest.TestCase):
              report.months[0].margin_functional_cad),
             (200.0, 100.0, 350.0))
         margin_sql = next(sql for sql, _ in pg.queries if "margin_usd_converted_cad" in sql)
-        from operating import measures
-        self.assertIn(measures.where_sql("gross_margin"), margin_sql)   # one definition
+        from operating import governed_truth
+        self.assertIn(governed_truth.governed_where("gross_margin", alias="l"), margin_sql)   # one definition
+        self.assertNotIn("to_jsonb(sales_invoice_lines)", margin_sql)
         self.assertTrue(all("biz_page.sales_invoice_lines" in sql for sql, _ in pg.queries))
         self.assertTrue(all("NOT COALESCE(l.pilot, false)" in sql for sql, _ in pg.queries))
 

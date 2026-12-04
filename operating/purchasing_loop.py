@@ -193,15 +193,19 @@ class PurchasingLoopItem:
     lifecycle: tuple["LifecycleStep", ...] = ()
     updates: tuple["PreparedUpdate", ...] = ()
     mailboxes: tuple[str, ...] = ()     # the reader's visible copies of the PO's read mail
+    portal_po_number: Optional[str] = None
+    pilot: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "po_number": self.po_number,
+            "portal_po_number": self.portal_po_number,
             "supplier_po_number": self.supplier_po_number,
             "po_handle": self.po_handle,
             "supplier": self.supplier,
             "supplier_handle": self.supplier_handle,
             "status": self.status,
+            "pilot": self.pilot,
             "stage": self.stage,
             "stage_index": self.stage_index,
             "stage_timestamps": dict(self.stage_timestamps),
@@ -358,7 +362,7 @@ def _record_matches_po(
     if not _same_supplier(row, supplier_norm, party):
         return False
     return any(_norm_key(row.get(col)) in po_tokens or po_number_digits(row.get(col)) in po_digits
-               for col in ("po_number", "supplier_po_number", "order_number")
+               for col in ("po_number", "portal_po_number", "supplier_po_number", "order_number")
                if _norm_key(row.get(col)))
 
 
@@ -960,6 +964,7 @@ def evaluate_po_lifecycle(
     """Compute a single purchase order's 6-stage lifecycle state and exceptions."""
     today = business_today() if as_of is None else as_of
     po_number = _clean_text(po.get("po_number") or po.get("supplier_po_number") or "UNKNOWN")
+    portal_po = _clean_text(po.get("portal_po_number")) or None
     supplier_po = _clean_text(po.get("supplier_po_number")) or None
     po_handle = _clean_text(po.get("handle") or f"po:{po_number}")
     supplier = _clean_text(po.get("supplier") or "Unknown Supplier")
@@ -969,12 +974,14 @@ def evaluate_po_lifecycle(
     requested_date = _parse_date(po.get("requested_date"))
     ordered_qty = _parse_decimal(po.get("ordered_qty"))
 
-    po_tokens = {t for t in (_norm_key(po_number), _norm_key(supplier_po)) if t}
+    po_tokens = {t for t in (_norm_key(po_number), _norm_key(portal_po), _norm_key(supplier_po)) if t}
     supplier_norm = _norm_supplier(supplier)
     party = frozenset(str(h) for h in (po.get("supplier_party") or ()) if h) | (
         frozenset({supplier_handle}) if supplier_handle else frozenset())
-    po_digits = frozenset(d for d in (po_number_digits(po_number), po_number_digits(supplier_po))
-                          if d)
+    po_digits = frozenset(
+        d for d in (po_number_digits(po_number), po_number_digits(portal_po), po_number_digits(supplier_po))
+        if d
+    )
 
     pilot = bool(po.get("pilot"))
     matched_receipts = [
@@ -1437,6 +1444,8 @@ def evaluate_po_lifecycle(
         updates=updates,
         mailboxes=tuple(sorted({str(r.get("mailbox")) for r in events
                                 if r.get("po_handle") == po_handle and r.get("mailbox")})),
+        portal_po_number=portal_po,
+        pilot=pilot,
     )
 
 
@@ -1467,7 +1476,7 @@ def _index_rows_for_pos(
                 if rh:
                     by_handle.setdefault(rh, []).append(idx)
                     linked = True
-        for col in ("po_number", "supplier_po_number", "order_number"):
+        for col in ("po_number", "portal_po_number", "supplier_po_number", "order_number"):
             tok = _norm_key(row.get(col))
             if tok:
                 by_token.setdefault(tok, []).append(idx)
@@ -1551,12 +1560,14 @@ def build_purchasing_loop(
     for po in purchase_orders:
         if use_index:
             po_number = _clean_text(po.get("po_number") or po.get("supplier_po_number") or "UNKNOWN")
+            portal_po = _clean_text(po.get("portal_po_number")) or None
             supplier_po = _clean_text(po.get("supplier_po_number")) or None
             po_handle = _clean_text(po.get("handle") or f"po:{po_number}")
-            po_tokens = {t for t in (_norm_key(po_number), _norm_key(supplier_po)) if t}
+            po_tokens = {t for t in (_norm_key(po_number), _norm_key(portal_po), _norm_key(supplier_po)) if t}
             # the same order under another system's spelling of its number, and the AP
             # document of an invoice number its mail states (``evaluate_po_lifecycle``)
             wider = po_tokens | {f"d:{d}" for d in (po_number_digits(po_number),
+                                                    po_number_digits(portal_po),
                                                     po_number_digits(supplier_po)) if d} | {
                 f"doc:{_norm_key(e.get('invoice_number'))}"
                 for e in events_by_po.get(str(po.get("handle") or ""), ())
@@ -1771,7 +1782,15 @@ def load_purchasing_loop_from_pg(
     total_count = int(count_row["total"] if isinstance(count_row, Mapping) else count_row[0])
 
     # Select only columns needed for 6-stage evaluation (avoids unused col_class CASE checks).
-    po_cur = pg.execute(
+    po_rows = _query_dicts_fallback(
+        pg,
+        f"SELECT handle, po_number, portal_po_number, supplier_po_number, supplier, supplier_handle, "
+        f"order_date, requested_date, promised_date, status, source_systems, pilot "
+        f"FROM {schema}.purchase_orders "
+        "WHERE (status = 'open' OR (status = 'closed' AND order_date >= %s)) "
+        "AND pilot IS NOT TRUE "
+        "ORDER BY requested_date NULLS LAST, order_date DESC NULLS LAST, handle "
+        "LIMIT %s OFFSET %s",
         f"SELECT handle, po_number, supplier_po_number, supplier, supplier_handle, "
         f"order_date, requested_date, promised_date, status, source_systems, pilot "
         f"FROM {schema}.purchase_orders "
@@ -1781,7 +1800,6 @@ def load_purchasing_loop_from_pg(
         "LIMIT %s OFFSET %s",
         (cutoff, limit + 1, offset),
     )
-    po_rows = _rows_as_dicts(po_cur)
     has_more = len(po_rows) > limit
     if has_more:
         po_rows = po_rows[:limit]
@@ -1803,7 +1821,7 @@ def load_purchasing_loop_from_pg(
         {
             str(v).strip()
             for r in po_rows
-            for v in (r.get("po_number"), r.get("supplier_po_number"))
+            for v in (r.get("po_number"), r.get("portal_po_number"), r.get("supplier_po_number"))
             if v and str(v).strip()
         }
     )
@@ -1881,17 +1899,41 @@ def _matches_po_identity(row: Mapping[str, Any], *, handle: Optional[str] = None
     return True
 
 
+def _query_dicts_fallback(
+    pg: Any,
+    primary_sql: str,
+    fallback_sql: str,
+    params: Any = None,
+) -> list[dict[str, Any]]:
+    """Execute ``primary_sql`` and fall back to ``fallback_sql`` only on PostgreSQL
+    ``UndefinedColumn`` (SQLSTATE 42703) so pre-27C schemas/fixtures still work."""
+    if not hasattr(pg, "transaction"):
+        cur = pg.execute(primary_sql, params) if params is not None else pg.execute(primary_sql)
+        return _rows_as_dicts(cur)
+    try:
+        with pg.transaction():
+            cur = pg.execute(primary_sql, params) if params is not None else pg.execute(primary_sql)
+            return _rows_as_dicts(cur)
+    except Exception as exc:
+        if getattr(exc, "sqlstate", None) != "42703":
+            raise
+        with pg.transaction():
+            cur = pg.execute(fallback_sql, params) if params is not None else pg.execute(fallback_sql)
+            return _rows_as_dicts(cur)
+
+
 def load_lifecycle_from_pg(
     pg: Any, guarded_schema: str = "biz_sql", *, as_of: Optional[date] = None,
     po_number: Optional[str] = None, handle: Optional[str] = None,
     supplier: Optional[str] = None, system: Optional[str] = None,
+    include_pilot: bool = True,
 ) -> PurchasingLoopReport:
     """Lifecycle read through the reader's guarded schema; optional ``handle``/``supplier``/``system``
     narrow strictly to one canonical PO (fail closed)."""
     schema = validate_guarded_schema(guarded_schema)
     return _load_lifecycle(pg, schema, lambda handles: read_events(pg, schema, handles),
                            as_of=as_of, po_number=po_number, handle=handle,
-                           supplier=supplier, system=system)
+                           supplier=supplier, system=system, include_pilot=include_pilot)
 
 
 LIFECYCLE_GROUPS: tuple[str, ...] = (
@@ -1944,7 +1986,7 @@ def load_lifecycle_all(pg: Any, *, as_of: Optional[date] = None) -> PurchasingLo
             return [], "not_built: the steps read from mail are not built on this server yet"
         return _rows_as_dicts(pg.execute(pe.events_all_sql(), {"po": list(handles)})), "ok"
 
-    return _load_lifecycle(pg, SYSTEM_SCHEMA, events, as_of=as_of, po_number=None)
+    return _load_lifecycle(pg, SYSTEM_SCHEMA, events, as_of=as_of, po_number=None, include_pilot=False)
 
 
 def _load_lifecycle(
@@ -1957,17 +1999,24 @@ def _load_lifecycle(
     handle: Optional[str] = None,
     supplier: Optional[str] = None,
     system: Optional[str] = None,
+    include_pilot: bool = True,
 ) -> PurchasingLoopReport:
     """The one lifecycle read over ``schema`` (validated by the caller), its events from
     ``events_of(po handles)``: the POs, their receipts, AP invoices and mail steps."""
     from operating.purchasing_events import digits
     today = business_today() if as_of is None else as_of
-    cols = ("handle, po_number, supplier_po_number, supplier, supplier_handle, order_date, "
-            "requested_date, promised_date, status, source_systems, pilot")
+    cols = ("handle, po_number, portal_po_number, supplier_po_number, supplier, supplier_handle, "
+            "order_date, requested_date, promised_date, status, source_systems, pilot")
+    legacy_cols = ("handle, po_number, supplier_po_number, supplier, supplier_handle, order_date, "
+                   "requested_date, promised_date, status, source_systems, pilot")
+    pilot_clause = "" if include_pilot else " AND pilot IS NOT TRUE"
     if handle:
-        po_rows = _rows_as_dicts(pg.execute(
-            f"SELECT {cols} FROM {schema}.purchase_orders WHERE handle = %(h)s "
-            "AND pilot IS NOT TRUE", {"h": handle.strip()}))
+        po_rows = _query_dicts_fallback(
+            pg,
+            f"SELECT {cols} FROM {schema}.purchase_orders WHERE handle = %(h)s{pilot_clause}",
+            f"SELECT {legacy_cols} FROM {schema}.purchase_orders WHERE handle = %(h)s{pilot_clause}",
+            {"h": handle.strip()},
+        )
         po_rows = [r for r in po_rows if _matches_po_identity(
             r, handle=handle, supplier=supplier, system=system)]
     elif po_number is not None:
@@ -1980,19 +2029,34 @@ def _load_lifecycle(
         # is evaluated after its door on every row (14 s live, 12-02), equality is not
         typed = str(po_number).strip()
         spelled = sorted({typed, typed.upper(), want, f"PO{want}"})
-        po_rows = [r for r in _rows_as_dicts(pg.execute(
+        matched = _query_dicts_fallback(
+            pg,
             f"SELECT {cols} FROM {schema}.purchase_orders WHERE (po_number = ANY(%(n)s) OR "
-            "supplier_po_number = ANY(%(n)s)) AND pilot IS NOT TRUE ORDER BY order_date DESC "
-            "NULLS LAST, handle", {"n": spelled}))
-            if (want in (digits(r.get("po_number")), digits(r.get("supplier_po_number")))
+            f"portal_po_number = ANY(%(n)s) OR supplier_po_number = ANY(%(n)s)){pilot_clause} "
+            "ORDER BY order_date DESC NULLS LAST, handle",
+            f"SELECT {legacy_cols} FROM {schema}.purchase_orders WHERE (po_number = ANY(%(n)s) OR "
+            f"supplier_po_number = ANY(%(n)s)){pilot_clause} ORDER BY order_date DESC "
+            "NULLS LAST, handle",
+            {"n": spelled},
+        )
+        po_rows = [
+            r for r in matched
+            if (want in (digits(r.get("po_number")), digits(r.get("portal_po_number")),
+                         digits(r.get("supplier_po_number")))
                 or typed.upper() in (str(r.get("po_number") or "").upper(),
+                                     str(r.get("portal_po_number") or "").upper(),
                                      str(r.get("supplier_po_number") or "").upper()))
-            and _matches_po_identity(r, supplier=supplier, system=system)]
+            and _matches_po_identity(r, supplier=supplier, system=system)
+        ]
     else:
-        po_rows = _rows_as_dicts(pg.execute(
-            f"SELECT {cols} FROM {schema}.purchase_orders WHERE status = ANY(%(s)s) AND pilot IS "
-            "NOT TRUE ORDER BY "
-            "order_date DESC NULLS LAST, handle", {"s": list(LIFECYCLE_STATUSES)}))
+        po_rows = _query_dicts_fallback(
+            pg,
+            f"SELECT {cols} FROM {schema}.purchase_orders WHERE status = ANY(%(s)s){pilot_clause} "
+            "ORDER BY order_date DESC NULLS LAST, handle",
+            f"SELECT {legacy_cols} FROM {schema}.purchase_orders WHERE status = ANY(%(s)s){pilot_clause} "
+            "ORDER BY order_date DESC NULLS LAST, handle",
+            {"s": list(LIFECYCLE_STATUSES)},
+        )
         if supplier or system:
             po_rows = [r for r in po_rows if _matches_po_identity(
                 r, supplier=supplier, system=system)]
@@ -2000,7 +2064,8 @@ def _load_lifecycle(
     _attach_supplier_party(pg, schema, po_rows)
     handles = [str(r["handle"]) for r in po_rows if r.get("handle")]
     numbers = sorted({str(v).strip() for r in po_rows
-                      for v in (r.get("po_number"), r.get("supplier_po_number")) if v})
+                      for v in (r.get("po_number"), r.get("portal_po_number"),
+                                r.get("supplier_po_number")) if v})
     digit_keys = sorted({d for n in numbers if (d := po_number_digits(n))})
     events, status = events_of(handles)
     mailed = sorted({str(e.get("invoice_number") or "").strip() for e in events

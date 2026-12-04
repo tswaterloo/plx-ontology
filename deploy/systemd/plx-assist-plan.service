@@ -25,7 +25,8 @@ Environment=PLX_ONTOLOGY_PG=only
 Environment=PLX_AUTOPILOT_ENV_FILE=@PLX_HOME@/.config/plx/plx.env
 Environment=PLX_AUTOPILOT_MEMORY_DSN=postgresql:///plx
 ExecStart=/data/venv/bin/python3 -m operating.assist_plan run --state-dir /data/plx-state
-Nice=10
+Slice=plx-bg.slice
+Nice=15
 CPUWeight=30
 CPUQuota=200%
 IOSchedulingClass=best-effort

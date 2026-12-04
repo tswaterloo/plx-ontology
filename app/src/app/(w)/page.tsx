@@ -2373,9 +2373,10 @@ function Late({ wide, title, onSetAlert }: { wide: boolean; title?: string; onSe
           const amtText = p.amount?.amount != null && Number.isFinite(Number(p.amount.amount))
             ? `${money(Number(p.amount.amount), "CAD")} ${amtCur}`
             : null;
+          const poHref = safeHref(p.open_url) ?? "/?show=late";
           return (
             <li key={p.object_id}>
-              <Link href={p.open_url} className="row -mx-2 flex items-center gap-3 px-2 py-2.5">
+              <Link href={poHref} className="row -mx-2 flex items-center gap-3 px-2 py-2.5">
                 <span className="min-w-0 flex-1">
                   <span className="row-title">{cleanPoLabel}</span>
                   <span className="row-sub">{p.supplier ?? p.reason}</span>
@@ -3624,11 +3625,11 @@ function NeedSheet({
         </button>
       )}
       {item.matter_id && <CardEvidencePanel itemId={item.matter_id} open />}
-      {(dedupedLinks.length > 0 || needExternalAction) && (
+      {(dedupedLinks.length > 0 || safeHref(needExternalAction?.href)) && (
         <div className="flex flex-wrap items-center gap-2" data-testid="need-source-links">
-          {needExternalAction && !dedupedLinks.some((l) => l.href === needExternalAction.href) && (
+          {needExternalAction && safeHref(needExternalAction.href) && !dedupedLinks.some((l) => l.href === needExternalAction.href) && (
             <a
-              href={needExternalAction.href}
+              href={safeHref(needExternalAction.href)!}
               target="_blank"
               rel="noopener noreferrer"
               className="btn btn-sm inline-flex items-center gap-1"
@@ -3638,11 +3639,13 @@ function NeedSheet({
               <ExternalLink className="size-3.5" aria-hidden />
             </a>
           )}
-          {dedupedLinks.map((lk, idx) =>
-            lk.external ? (
+          {dedupedLinks.map((lk, idx) => {
+            const linkHref = safeHref(lk.href);
+            if (!linkHref) return null;
+            return lk.external ? (
               <a
                 key={`${lk.href}-${idx}`}
-                href={lk.href}
+                href={linkHref}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="btn btn-sm inline-flex items-center gap-1"
@@ -3651,12 +3654,12 @@ function NeedSheet({
                 <ExternalLink className="size-3.5" aria-hidden />
               </a>
             ) : (
-              <Link key={`${lk.href}-${idx}`} href={lk.href} onClick={onClose} className="btn btn-sm inline-flex items-center gap-1">
+              <Link key={`${lk.href}-${idx}`} href={linkHref} onClick={onClose} className="btn btn-sm inline-flex items-center gap-1">
                 <span>{lk.label}</span>
                 <ArrowUpRight className="size-3.5" aria-hidden />
               </Link>
-            ),
-          )}
+            );
+          })}
         </div>
       )}
     </section>
@@ -3870,9 +3873,9 @@ function NeedSheet({
                     className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--w-line)] bg-[var(--w-canvas)] px-6 py-3.5 max-sm:flex-wrap"
                     data-testid="need-sheet-footer"
                   >
-                    {needExternalAction && item.action === "approve" ? (
+                    {needExternalAction && safeHref(needExternalAction.href) && item.action === "approve" ? (
                       <a
-                        href={needExternalAction.href}
+                        href={safeHref(needExternalAction.href)!}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="btn btn-primary inline-flex min-w-0 shrink items-center gap-1.5"

@@ -365,16 +365,68 @@ def stated_kind(said: Any) -> Optional[str]:
 
 # the person asks to be reminded: a commitment they want kept, said back whether it was
 _REMIND = re.compile(r"\b(?:remind me|don'?t let me forget)\b", re.I)
+# scheduled time-bound calendar reminders ("remind me Monday at 9am to ...", "remind me
+# tomorrow to ...", "remind me on 2026-12-07 ...", "remind me at 3pm ...", "remind me next
+# week ...", or calendar/event reminders with a clock time / explicit calendar date): handled
+# by calendar event_create rather than hijacked as standing memory commitments
+_SCHEDULED_REMINDER_HEAD = re.compile(
+    r"\bremind\s+me\s+(?:"
+    r"(?:tomorrow|today|tonight|this\s+(?:morning|afternoon|evening|week|weekend|"
+    r"mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs(?:day)?)?|fri(?:day)?|"
+    r"sat(?:urday)?|sun(?:day)?)|"
+    r"next\s+(?:week|month|mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|"
+    r"thu(?:rs(?:day)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)|"
+    r"mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs(?:day)?)?|fri(?:day)?|"
+    r"sat(?:urday)?|sun(?:day)?|\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2})\b|"
+    r"(?:on|at|for)\s+(?:mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs(?:day)?)?|"
+    r"fri(?:day)?|sat(?:urday)?|sun(?:day)?|tomorrow|today|tonight|this|next|"
+    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|"
+    r"\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}|\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?)\b|"
+    r"in\s+(?:\d+|an?|one|two|three|four|five|ten|fifteen|twenty|thirty)\s+"
+    r"(?:min(?:ute)?s?|hours?|hrs?|days?|weeks?|months?)\b)",
+    re.I,
+)
+_SCHEDULED_REMINDER_TIME_OR_CAL = re.compile(
+    r"\b(?:\d{1,2}:\d{2}\s*(?:a\.?m\.?|p\.?m\.?)?|"
+    r"\d{1,2}\s*(?:a\.?m\.?|p\.?m\.?)|"
+    r"at\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?|et|est|edt|utc)?|"
+    r"20\d{2}-\d{2}-\d{2}|"
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+    r"\s+\d{1,2}(?:st|nd|rd|th)?|"
+    r"tomorrow|next\s+(?:week|month|mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|"
+    r"thu(?:rs(?:day)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)|"
+    r"calendar|outlook|invite|meeting|event|block\s+(?:time|my\s+calendar)|"
+    r"schedule\s+(?:a\s+)?(?:call|meeting|reminder|event|time|invite))\b",
+    re.I,
+)
+
+
+def is_scheduled_calendar_reminder(said: Any) -> bool:
+    """True when ``said`` is a time-bound calendar reminder rather than a standing memory note."""
+    text = str(said or "")
+    if not _REMIND.search(text):
+        return False
+    return bool(
+        _SCHEDULED_REMINDER_HEAD.search(text)
+        or _SCHEDULED_REMINDER_TIME_OR_CAL.search(text)
+    )
 
 
 def asked_to_keep(said: Any) -> Optional[str]:
     """``instruction`` or ``commitment`` when the person asks the assistant to keep
     something ("remember that ...", "from now on ...", "remind me to ..."), else None. A
     commitment merely mentioned ("follow up with Croda" in a task to create) is not asked
-    to be kept: the answer's record keeps it (``from_answer``), nothing is said of it."""
+    to be kept: the answer's record keeps it (``from_answer``), nothing is said of it.
+    Scheduled time-bound calendar reminders ("remind me Monday at 9am to ...") go to
+    calendar event preparation instead of standing memory commitments."""
     said = str(said or "")
-    return "instruction" if _instruction(said) or _steers_autopilot(said) else \
-        "commitment" if _REMIND.search(said) else None
+    if _instruction(said) or _steers_autopilot(said):
+        return "instruction"
+    if _REMIND.search(said) and not is_scheduled_calendar_reminder(said):
+        return "commitment"
+    return None
 
 
 def _steers_autopilot(said: str) -> bool:
@@ -758,7 +810,10 @@ class Memory:
         dsn = getattr(backend, "pg_dsn", None)
         if not dsn:
             return None
-        store = cls.for_dsn(dsn)
+        opts: dict[str, Any] = {}
+        if callable(getattr(backend, "people_guard", None)):
+            opts["guard"] = lambda: backend.people_guard()
+        store = cls.for_dsn(dsn, **opts)
         try:
             store.names()
         except Exception:  # noqa: BLE001 - fail closed; retried on demand

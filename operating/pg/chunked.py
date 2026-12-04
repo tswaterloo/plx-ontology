@@ -133,6 +133,11 @@ class StatementBudget(RuntimeError):
     """A statement of the slice ran past the budget."""
 
 
+class DeferResumable(RuntimeError):
+    """Transient host condition (e.g. sustained high load): leave the slice uncheckpointed
+    and stop the run cleanly as resumable (exit 3) instead of permanently failing."""
+
+
 class Stop:
     """Why the run stops starting slices (first reason wins); set from a signal too."""
 
@@ -509,6 +514,13 @@ def run(dsn: str, job: Job, *, workers: int = 4, budget_minutes: float = DEFAULT
                         failed = {"key": sl.key, "error": "statement_budget",
                                   "detail": str(error)}
                         stop.set("slice_failed")
+                        continue
+                    except DeferResumable as error:
+                        # Transient host pressure (e.g. sustained load): keep slice pending
+                        # so the run stops cleanly (exit 3, resumable) instead of failing.
+                        todo.insert(0, sl)
+                        reason = str(error).splitlines()[0][:300] if str(error) else "deferred"
+                        stop.set(reason)
                         continue
                     except Exception as error:  # noqa: BLE001 - reported, the run stops
                         failed = {"key": sl.key, "error": type(error).__name__,

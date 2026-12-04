@@ -434,7 +434,6 @@ _LINK_END = ("MAX(CASE WHEN l.superseded_at IS NULL THEN '~' "
              "ELSE ontology.sq_l9_time(l.superseded_at) END)")
 _ODD_TEXT = r"""text ~ '["\\\x01-\x1f]'"""
 # each part's latest end per (name, markings, gated) read by the workers that read it
-# each part's latest end per (name, markings, gated) read by the workers that read it
 def link_slice_sql(ranged: bool = False, owned: bool = False, typed: bool = False,
                    c: str = ' COLLATE "C"') -> str:
     """``LINK_SLICE_SQL``; ``ranged``: of the links whose id lies in
@@ -443,68 +442,102 @@ def link_slice_sql(ranged: bool = False, owned: bool = False, typed: bool = Fals
     full read splits into parts read side by
     side (``ontology_tools_traverse._read_pg_facts_parallel``); ``owned``: of the links
     from or to the objects ``%(owned)s`` alone, by their indexes (a delta layer's
-    objects, ``ontology_tools_traverse.catch_up_pg_facts``)."""
+    objects, ``ontology_tools_traverse.catch_up_pg_facts``).
+
+    Single-pass architecture: scans ``ontology.link_rows`` once into ``base`` (pre-folding
+    the ~99% of unpacked rows where ``evidence_id IS NULL`` inline with a ``strpos``
+    fast-path guard before calling ``sq_l9_gated``), parses only the ``link_skeletons``
+    referenced by packed rows (``evidence_id IS NOT NULL``) once via PK lookup, and probes
+    ``link_texts`` via ``link_texts_pkey`` (never forcing a full ``link_texts`` seq scan)."""
     part = ("" if not ranged else
             f" AND (%(lo)s::text IS NULL OR l.link_id{c} >= %(lo)s) "
             f"AND (%(hi)s::text IS NULL OR l.link_id{c} < %(hi)s)")
-    rows, lead = "ontology.link_rows", ""
+    ctes: list[str] = []
     if typed:
-        # one link type's rows by its index (``link_rows_by_type``): a host reading the
-        # slice of the types a call needs before the whole one is kept
-        rows = "lr"
-        lead = ("WITH lr AS MATERIALIZED (SELECT * FROM ontology.link_rows "
-                "WHERE link_type = %(name)s) ")
+        # one link type's rows by partition pruning / link_rows_by_type
+        src = "ontology.link_rows l"
+        where = f"l.link_type = %(name)s{part}"
     elif owned:
         # the objects' links read once by the from and the to index (left to the planner,
-        # an OR over thousands of ids scanned all 25M rows, four times)
-        rows = "lr"
-        lead = ("WITH lr AS MATERIALIZED (SELECT * FROM ontology.link_rows "
-                "WHERE from_object = ANY(%(owned)s::text[]) UNION ALL "
-                "SELECT * FROM ontology.link_rows WHERE to_object = ANY(%(owned)s::text[]) "
-                "AND NOT from_object = ANY(%(owned)s::text[])) ")
-    skeletons = _LINK_SKELETONS
-    if owned and not typed:
-        # only the skeletons the read links name (12-01: the planner otherwise merge-joined
-        # all 366k skeletons, their text replace()d and parsed, three times per read: 4 s
-        # mean, 97 s at worst on the live API). ``k`` is only ever joined on
-        # ``k.id = l.evidence_id`` with ``l`` in ``lr``: the same rows (measured on the live
-        # primary: 500 objects 25.4-28.3 s -> 0.13-0.16 s, 3,000 objects 30.6-31.0 s ->
-        # 4.7-4.9 s, rows identical). The typed read (a whole link type) is left as it was:
-        # not measured.
-        skeletons = _LINK_SKELETONS.replace(
-            "FROM ontology.link_skeletons) s) x",
-            "FROM ontology.link_skeletons WHERE id IN (SELECT evidence_id FROM lr)) s) x")
-        assert skeletons != _LINK_SKELETONS
-    return lead + (
+        # an OR over thousands of ids scanned all partitions)
+        ctes.append(
+            "lr AS MATERIALIZED ("
+            "SELECT l.link_type, l.markings, l.superseded_at, l.link_id, "
+            "l.evidence_id, l.evidence_handles, l.slots, l.ek "
+            "FROM ontology.link_rows l WHERE l.from_object = ANY(%(owned)s::text[]) "
+            "UNION ALL "
+            "SELECT l.link_type, l.markings, l.superseded_at, l.link_id, "
+            "l.evidence_id, l.evidence_handles, l.slots, l.ek "
+            "FROM ontology.link_rows l WHERE l.to_object = ANY(%(owned)s::text[]) "
+            "AND NOT l.from_object = ANY(%(owned)s::text[]))"
+        )
+        src = "lr l"
+        where = f"TRUE{part}"
+    else:
+        src = "ontology.link_rows l"
+        where = f"TRUE{part}"
+    ctes.append(
+        "base AS MATERIALIZED ("
+        "SELECT l.link_type AS name, l.markings, "
+        "CASE WHEN l.evidence_id IS NULL AND l.evidence_handles IS NOT NULL "
+        "AND (EXISTS (SELECT 1 FROM unnest(%(schemes)s::text[]) _sc(s) "
+        "WHERE strpos(l.evidence_handles, _sc.s || '://') > 0) "
+        "OR strpos(l.evidence_handles, chr(92)) > 0) "
+        "THEN ontology.sq_l9_gated(%(schemes)s::text[], l.evidence_handles) "
+        "ELSE NULL END AS gated, "
+        "CASE WHEN l.evidence_id IS NOT NULL THEN l.link_id END AS link_id, "
+        "l.evidence_id, "
+        "CASE WHEN l.evidence_id IS NOT NULL THEN l.evidence_handles END AS evidence_handles, "
+        "CASE WHEN l.evidence_id IS NOT NULL THEN l.slots END AS slots, "
+        "CASE WHEN l.evidence_id IS NOT NULL THEN l.ek END AS ek, "
+        f"{_LINK_END} AS until "
+        f"FROM {src} WHERE {where} GROUP BY 1, 2, 3, 4, 5, 6, 7, 8)"
+    )
+    skeletons = _LINK_SKELETONS.replace(
+        "FROM ontology.link_skeletons) s) x",
+        "FROM ontology.link_skeletons "
+        "WHERE id IN (SELECT DISTINCT evidence_id FROM base WHERE evidence_id IS NOT NULL)) s) x",
+    )
+    assert skeletons != _LINK_SKELETONS
+    ctes.append(f"skel AS MATERIALIZED ({skeletons})")
+    ctes.append(
+        "packed AS MATERIALIZED ("
+        "SELECT b.name, b.markings, b.until, b.link_id, b.evidence_id, b.evidence_handles, "
+        "b.slots, b.ek, k.lit AS k_lit, "
+        "(k.ok IS TRUE AND k.holes = cardinality(b.slots[1:b.ek]) "
+        "AND NOT (b.link_id = ANY(%(odd)s::text[]))) AS plain_packed "
+        "FROM base b LEFT JOIN skel k ON k.id = b.evidence_id "
+        "WHERE b.evidence_id IS NOT NULL)"
+    )
+    return (
+        "WITH " + ", ".join(ctes) + " "
         "SELECT name, markings, gated, MAX(until) FROM ("
         # every row's markings
-        f"SELECT l.link_type AS name, l.markings, NULL AS gated, {_LINK_END} AS until "
-        f"FROM {rows} l WHERE TRUE{part} GROUP BY 1, 2 "
+        "SELECT name, markings, NULL::text AS gated, MAX(until) AS until "
+        "FROM base GROUP BY 1, 2 "
         "UNION ALL "
-        # the gated handles of a row not read by join, as before
-        "SELECT l.link_type, l.markings, ontology.sq_l9_gated(%(schemes)s::text[], "
-        "coalesce(l.evidence_handles, ontology.link_text(l.evidence_id, l.slots, 1, l.ek))), "
-        f"{_LINK_END} FROM {rows} l "
-        f"LEFT JOIN ({skeletons}) k ON k.id = l.evidence_id "
-        "WHERE (l.evidence_id IS NOT NULL OR l.evidence_handles IS NOT NULL) "
-        "AND (l.evidence_id IS NULL OR k.ok IS NOT TRUE "
-        f"OR k.holes <> cardinality(l.slots[1:l.ek]) OR l.link_id = ANY(%(odd)s::text[])){part} "
-        "GROUP BY 1, 2, 3 "
+        # unpacked rows' gated handles (already extracted in base)
+        "SELECT name, markings, gated, MAX(until) AS until "
+        "FROM base WHERE evidence_id IS NULL AND gated IS NOT NULL GROUP BY 1, 2, 3 "
         "UNION ALL "
-        # a plain packed row's gated slot texts
-        f"SELECT l.link_type, l.markings, to_json(ARRAY[t.text])::text, {_LINK_END} "
-        f"FROM {rows} l JOIN ({skeletons}) k ON k.id = l.evidence_id "
-        "AND k.ok AND k.holes = cardinality(l.slots[1:l.ek]) "
-        "CROSS JOIN LATERAL unnest(l.slots[1:l.ek]) u(id) "
+        # packed rows that cannot be read by join (odd skeleton/slot or hole mismatch)
+        "SELECT p.name, p.markings, ontology.sq_l9_gated(%(schemes)s::text[], "
+        "coalesce(p.evidence_handles, ontology.link_text(p.evidence_id, p.slots, 1, p.ek))), "
+        "MAX(p.until) FROM packed p WHERE p.plain_packed IS NOT TRUE GROUP BY 1, 2, 3 "
+        "UNION ALL "
+        # plain packed rows' gated slot texts (PK probes on link_texts)
+        "SELECT p.name, p.markings, to_json(ARRAY[t.text])::text, MAX(p.until) "
+        "FROM packed p "
+        "CROSS JOIN LATERAL unnest(p.slots[1:p.ek]) u(id) "
         "JOIN ontology.link_texts t ON t.id = u.id AND strpos(t.text, '://') > 0 "
         "AND split_part(t.text, '://', 1) = ANY(%(schemes)s::text[]) "
-        f"WHERE l.evidence_id IS NOT NULL AND NOT l.link_id = ANY(%(odd)s::text[]){part} GROUP BY 1, 2, 3 "
+        "WHERE p.plain_packed GROUP BY 1, 2, 3 "
         "UNION ALL "
-        # a plain packed row's skeleton's gated literals
-        f"SELECT l.link_type, l.markings, k.lit, {_LINK_END} "
-        f"FROM {rows} l JOIN ({skeletons}) k ON k.id = l.evidence_id "
-        "AND k.ok AND k.holes = cardinality(l.slots[1:l.ek]) AND k.lit IS NOT NULL "
-        f"WHERE l.evidence_id IS NOT NULL AND NOT l.link_id = ANY(%(odd)s::text[]){part} GROUP BY 1, 2, 3) r GROUP BY 1, 2, 3")
+        # plain packed rows' skeleton gated literals
+        "SELECT p.name, p.markings, p.k_lit, MAX(p.until) "
+        "FROM packed p WHERE p.plain_packed AND p.k_lit IS NOT NULL GROUP BY 1, 2, 3"
+        ") r GROUP BY 1, 2, 3"
+    )
 
 
 # each part's latest end per (name, markings, gated) read by the workers that read it
@@ -1856,16 +1889,11 @@ class PgStoreReader(StoreReader):
                                 {"name": name, "schemes": schemes_list},
                             )
                             return cur.fetchall()
-                # each part aggregated by the workers that read it (the count lets them), and
-                # the gated slot texts joined by hash: estimated a few thousand rows, the
-                # planner probed millions of them one at a time
+                # Single-pass link_slice_sql probes link_skeletons and link_texts by PK
+                # for the ~1% packed rows (never disable enable_nestloop or enable_sort,
+                # which previously forced a 13.4M-row / 2.3 GB Seq Scan on link_texts).
                 with self.conn._pg.transaction():
-                    if objects is None and name is None:
-                        cur.execute("SET LOCAL enable_nestloop = off")
-                        # few groups (type, markings, gated texts): hashed in memory, where
-                        # a sort of each part's millions of rows spilled to temp files
-                        cur.execute("SET LOCAL enable_sort = off")
-                    elif objects is not None:   # a few objects' links: by index, nested
+                    if objects is not None:   # a few objects' links: by index, nested
                         cur.execute("SET LOCAL enable_seqscan = off")
                     params: dict[str, Any] = {"schemes": schemes_list, "odd": list(odd)}
                     if key_range is not None:

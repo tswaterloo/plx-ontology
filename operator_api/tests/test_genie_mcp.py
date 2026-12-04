@@ -384,6 +384,56 @@ class GenieMcpTests(unittest.TestCase):
             self.assertEqual(parsed["tool"], name)
         self.assertEqual(len(calls), 4)
 
+    def test_unexpected_tool_exceptions_are_sanitized_and_logged(self) -> None:
+        from operator_api.errors import UserFacing
+
+        backend = MockBackend()
+        secret_msg = "FATAL: password authentication failed for postgresql://plx:s3cr3t@10.0.0.5/prod"
+
+        class _ExplodingWorker:
+            def __init__(self, exc: Exception) -> None:
+                self._exc = exc
+
+            def run(self, reader, fn, *, timeout=None):
+                raise self._exc
+
+        backend.reads = _ExplodingWorker(RuntimeError(secret_msg))  # type: ignore[attr-defined]
+        app = create_app(
+            backend,
+            DevAuth(fixture_identity("plx", ["staff:demo"]), mode="mock"),
+            secure_cookie=False,
+        )
+        client = TestClient(app, base_url="http://testserver")
+        assert client.post("/api/auth/dev-login", json={}).status_code == 200
+
+        for tool_name, arguments in (
+            ("genie_list_views", {}),
+            ("genie_run_measure", {"id": "revenue"}),
+            ("plx.purchase_order_package", {"po": "PO7712"}),
+        ):
+            with self.assertLogs("operator_api.genie_mcp", "WARNING") as logs:
+                resp = _rpc(client, "tools/call", {"name": tool_name, "arguments": arguments})
+            self.assertEqual(resp.status_code, 200)
+            result = resp.json()["result"]
+            self.assertTrue(result["isError"])
+            payload = json.loads(result["content"][0]["text"])
+            self.assertEqual(payload, {"error": "Tool execution failed.", "code": "internal"})
+            self.assertNotIn("s3cr3t", result["content"][0]["text"])
+            self.assertNotIn("postgresql://", result["content"][0]["text"])
+            self.assertIn(secret_msg, " ".join(logs.output))
+
+        # Explicit parameter validation and UserFacing errors stay structured and safe
+        bad_param = _rpc(client, "tools/call", {"name": "genie_run_measure", "arguments": {"id": "   "}})
+        self.assertEqual(bad_param.status_code, 200)
+        bad_payload = json.loads(bad_param.json()["result"]["content"][0]["text"])
+        self.assertEqual(bad_payload["code"], "invalid_params")
+
+        backend.reads = _ExplodingWorker(UserFacing("view_denied", "You cannot open that view.", 403))  # type: ignore[attr-defined]
+        uf_resp = _rpc(client, "tools/call", {"name": "genie_list_views", "arguments": {}})
+        self.assertEqual(uf_resp.status_code, 200)
+        uf_payload = json.loads(uf_resp.json()["result"]["content"][0]["text"])
+        self.assertEqual(uf_payload, {"error": "You cannot open that view.", "code": "view_denied"})
+
 
 if __name__ == "__main__":
     unittest.main()

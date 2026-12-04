@@ -144,7 +144,7 @@ export function YourCommitments({ most = 5 }: { most?: number }) {
         })}
       </ul>
       {rows.length > most && (
-        <Link href="/memory" className="text-[12px] text-muted hover:underline">
+        <Link href="/assist?tab=memory" className="text-[12px] text-muted hover:underline">
           {rows.length - most} more in Memory
         </Link>
       )}

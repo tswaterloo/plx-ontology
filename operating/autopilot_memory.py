@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import logging
 import os
@@ -503,10 +504,228 @@ def _infer_scope_and_domain(entry: Mapping[str, Any], owner_tokens: set[str]
     return "user", ""
 
 
-def _query_pg_memory_items(pg: Any, owner_person: str, domain: Optional[str]) -> list[dict[str, Any]]:
+_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def _active_people_guard(
+    people_guard: Any = None,
+    *,
+    state_dir: Optional[Path] = None,
+    held: Optional[dict[str, Any]] = None,
+) -> Any:
+    """Resolve the active ``PeopleExclusion`` guard (cached in ``held`` when given).
+    Returns ``None`` on any load failure so callers fail closed."""
+    if people_guard is not None:
+        return people_guard
+    if held is not None and "_people_guard" in held:
+        return held["_people_guard"]
+    try:
+        from integrations.people_exclusion import (
+            PeopleExclusion,
+            environ_with_exclusion,
+            with_directory,
+        )
+        guard = PeopleExclusion.from_env(environ_with_exclusion())
+        if state_dir is not None and not getattr(guard, "unavailable", None):
+            try:
+                guard = with_directory(guard, state_dir)
+            except Exception:  # noqa: BLE001 - directory binding is best-effort over active OIDs
+                pass
+    except Exception:  # noqa: BLE001 - fail closed when exclusion guard cannot load
+        return None
+    if held is not None:
+        held["_people_guard"] = guard
+    return guard
+
+
+def _guard_excludes_token(guard: Any, token: Any) -> bool:
+    """Check any UUID or email address inside ``token`` against ``guard.is_excluded``
+    (matching ``work_log._person_excluded``; fails closed on guard errors, never passes
+    non-identity scope tags like ``company`` or ``role:sales`` to ``is_excluded``)."""
+    raw = str(token or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    if ":" in low:
+        prefix, _, tail = low.partition(":")
+        if prefix in ("employee", "user", "person", "staff") and tail:
+            low = tail.strip()
+        elif prefix in ("role", "domain", "company", "org", "scope"):
+            return False
+    if low in COMPANY_READERS:
+        return False
+    try:
+        for oid in _UUID_RE.findall(low):
+            if guard.is_excluded(oid):
+                return True
+        for addr in _EMAIL_RE.findall(low):
+            if guard.is_excluded(addr):
+                return True
+    except Exception:  # noqa: BLE001 - fail closed on guard / unresolved-address error
+        return True
+    return False
+
+
+def _pg_subtx(pg: Any) -> Any:
+    """Wrap best-effort optional probes in a savepoint on transactional connections so a
+    privilege error never poisons the outer transaction with ``InFailedSqlTransaction``."""
+    tx_fn = getattr(pg, "transaction", None)
+    if callable(tx_fn) and not getattr(pg, "autocommit", False):
+        return tx_fn()
+    return contextlib.nullcontext()
+
+
+def _excluded_name_pattern(
+    pg: Any,
+    guard: Any,
+    excluded_names: Optional[Sequence[str]] = None,
+    *,
+    held: Optional[dict[str, Any]] = None,
+) -> Optional[re.Pattern[str]]:
+    """Build a word-boundary case-insensitive regex matching excluded people's names from
+    explicit ``excluded_names``, ``guard.names``, and ``biz.staff`` rows matching excluded OIDs."""
+    names: set[str] = set()
+    for n in (excluded_names or ()):
+        s = str(n or "").strip()
+        if len(s) >= 2:
+            names.add(s)
+    guard_names = getattr(guard, "names", None)
+    if isinstance(guard_names, re.Pattern):
+        if not names:
+            return guard_names
+    elif isinstance(guard_names, (list, tuple, set, frozenset)):
+        for n in guard_names:
+            s = str(n or "").strip()
+            if len(s) >= 2:
+                names.add(s)
+    staff_key = "_excluded_staff_names"
+    if held is not None and staff_key in held:
+        staff_names = held[staff_key]
+    else:
+        staff_names = set()
+        if pg is not None:
+            try:
+                with _pg_subtx(pg):
+                    reg = pg.execute("SELECT to_regclass('biz.staff')").fetchone()
+                    if reg and reg[0] is not None:
+                        for pid, sname, email in pg.execute(
+                            "SELECT person_id, COALESCE(to_jsonb(s)->>'name', ''), "
+                            "COALESCE(email, '') FROM biz.staff s WHERE person_id IS NOT NULL"
+                        ).fetchall():
+                            if _guard_excludes_token(guard, pid) or _guard_excludes_token(guard, email):
+                                full = str(sname or "").strip()
+                                if len(full) >= 2:
+                                    staff_names.add(full)
+                                    for part in full.split():
+                                        if len(part) >= 3:
+                                            staff_names.add(part)
+                                em = str(email or "").strip()
+                                if em:
+                                    staff_names.add(em)
+            except Exception:  # noqa: BLE001 - optional biz.staff in minimal test fixtures
+                staff_names = set()
+        if held is not None:
+            held[staff_key] = staff_names
+    names.update(staff_names)
+    if not names:
+        return guard_names if isinstance(guard_names, re.Pattern) else None
+    ordered = sorted(names, key=len, reverse=True)
+    return re.compile(r"(?i)(?<![A-Za-z0-9])(?:" + "|".join(re.escape(n) for n in ordered) + r")(?![A-Za-z0-9])")
+
+
+def _row_mentions_excluded(
+    guard: Any,
+    name_pat: Optional[re.Pattern[str]],
+    *,
+    reader: Any,
+    people: Any,
+    subject: Any,
+    text: Any,
+) -> bool:
+    for tok in str(reader or "").split(","):
+        if _guard_excludes_token(guard, tok):
+            return True
+    if isinstance(people, (list, tuple, set, frozenset)):
+        for person in people:
+            if _guard_excludes_token(guard, person):
+                return True
+            if name_pat is not None and name_pat.search(str(person or "")):
+                return True
+    elif isinstance(people, str) and people.strip():
+        if _guard_excludes_token(guard, people):
+            return True
+        if name_pat is not None and name_pat.search(people):
+            return True
+    combined = f"{subject or ''} {text or ''}"
+    if name_pat is not None and name_pat.search(combined):
+        return True
+    if _guard_excludes_token(guard, combined):
+        return True
+    return False
+
+
+def _exclusion_required(
+    pg: Any,
+    *,
+    people_guard: Any,
+    state_dir: Optional[Path],
+    require_exclusion: bool,
+    held: Optional[dict[str, Any]],
+) -> bool:
+    """True whenever people exclusion is mandatory (explicit guard, ``require_exclusion``,
+    live ``state_dir``, or a database holding ``ontology.people_excluded_objects``)."""
+    if people_guard is not None or require_exclusion or state_dir is not None:
+        return True
+    if held is not None and "_pg_has_excl_table" in held:
+        return bool(held["_pg_has_excl_table"])
+    has_table = False
+    if pg is not None:
+        try:
+            with _pg_subtx(pg):
+                row = pg.execute("SELECT to_regclass('ontology.people_excluded_objects')").fetchone()
+            has_table = bool(row and row[0] is not None)
+        except Exception:  # noqa: BLE001 - fail closed if probe errors on real DB
+            has_table = True
+    if held is not None:
+        held["_pg_has_excl_table"] = has_table
+    return has_table
+
+
+def _query_pg_memory_items(
+    pg: Any,
+    owner_person: str,
+    domain: Optional[str],
+    *,
+    people_guard: Any = None,
+    excluded_names: Optional[Sequence[str]] = None,
+    state_dir: Optional[Path] = None,
+    held: Optional[dict[str, Any]] = None,
+    require_exclusion: bool = False,
+) -> list[dict[str, Any]]:
     """Read active user + role/domain + company-wide rows from ``memory.item`` in one fast
-    parameterized query. Never leaks another user's private rows."""
+    parameterized query. Never leaks another user's private rows, deprecated Ask fragment
+    facts, or any row touching an excluded person (fail-closed when exclusion is unavailable
+    and required)."""
     if pg is None:
+        return []
+    guard = _active_people_guard(people_guard, state_dir=state_dir, held=held)
+    if guard is None:
+        return []
+    unavail = getattr(guard, "unavailable", None)
+    if unavail:
+        if unavail != "excluded_people_oids_absent" or _exclusion_required(
+            pg,
+            people_guard=people_guard,
+            state_dir=state_dir,
+            require_exclusion=require_exclusion,
+            held=held,
+        ):
+            return []
+        guard = None
+    if guard is not None and _guard_excludes_token(guard, owner_person):
         return []
     reg = pg.execute("SELECT to_regclass('memory.item')").fetchone()
     if not reg or reg[0] is None:
@@ -522,17 +741,32 @@ def _query_pg_memory_items(pg: Any, owner_person: str, domain: Optional[str]) ->
     # comma-delimited tokens so another user's key is never matched by substring.
     owner_list = sorted(owner_tokens)
     rows = pg.execute(
-        "SELECT id, reader, kind, source, at, subject, text, importance, confidence "
+        "SELECT id, reader, kind, source, at, subject, text, importance, confidence, people "
         "FROM memory.item "
         "WHERE superseded_by IS NULL AND deleted_at IS NULL "
         "  AND kind IN ('instruction', 'preference', 'commitment', 'fact') "
+        "  AND NOT (kind = 'fact' AND source = 'ask') "
         "  AND (lower(reader) = ANY(%s) "
         "       OR string_to_array(lower(reader), ',') && %s) "
         "ORDER BY importance DESC, at DESC, id DESC LIMIT 1000",
         (sorted(exact_readers), owner_list),
     ).fetchall()
+    name_pat = _excluded_name_pattern(pg, guard, excluded_names, held=held) if guard is not None else None
     out: list[dict[str, Any]] = []
-    for rid, reader, kind, source, at, subject, text, importance, confidence in rows:
+    for row in rows:
+        rid, reader, kind, source, at, subject, text, importance, confidence = row[:9]
+        people = row[9] if len(row) >= 10 else ()
+        if str(kind or "").strip().lower() == "fact" and str(source or "").strip().lower() == "ask":
+            continue
+        if guard is not None and _row_mentions_excluded(
+            guard,
+            name_pat,
+            reader=reader,
+            people=people,
+            subject=subject,
+            text=text,
+        ):
+            continue
         out.append({
             "id": rid,
             "reader": reader,
@@ -543,6 +777,7 @@ def _query_pg_memory_items(pg: Any, owner_person: str, domain: Optional[str]) ->
             "text": text,
             "importance": importance,
             "confidence": confidence,
+            "people": list(people) if isinstance(people, (list, tuple)) else [],
         })
     return out
 
@@ -571,6 +806,8 @@ def resolve_memory_entries(
     event: Optional[Mapping[str, Any]] = None,
     work: Optional[Mapping[str, Any]] = None,
     now: Optional[dt.datetime] = None,
+    people_guard: Any = None,
+    excluded_names: Optional[Sequence[str]] = None,
 ) -> list[dict[str, Any]]:
     """Retrieve, filter, rank, and deduplicate active persistent memory entries for
     ``owner_person`` across user, role/domain, and company-wide scopes.
@@ -594,7 +831,15 @@ def resolve_memory_entries(
 
     raw_pool: list[Mapping[str, Any]] = []
     if pg is not None and not in_replay:
-        raw_pool.extend(_query_pg_memory_items(pg, owner_person, wanted_domain or None))
+        raw_pool.extend(_query_pg_memory_items(
+            pg,
+            owner_person,
+            wanted_domain or None,
+            people_guard=people_guard,
+            excluded_names=excluded_names,
+            state_dir=state_dir,
+            held=held,
+        ))
     if entries:
         raw_pool.extend(entries)
     if company_entries:
@@ -706,6 +951,8 @@ def memory_context_for_reader(
     event: Optional[Mapping[str, Any]] = None,
     work: Optional[Mapping[str, Any]] = None,
     now: Optional[dt.datetime] = None,
+    people_guard: Any = None,
+    excluded_names: Optional[Sequence[str]] = None,
 ) -> str:
     """Shared persistent-memory context block for BOTH Assist planning and Ask context.
 
@@ -726,6 +973,8 @@ def memory_context_for_reader(
         event=event,
         work=work,
         now=now,
+        people_guard=people_guard,
+        excluded_names=excluded_names,
     )
     if not resolved:
         return ""

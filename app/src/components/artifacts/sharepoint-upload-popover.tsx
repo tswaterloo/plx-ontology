@@ -11,7 +11,7 @@ import {
   X,
 } from "@/lib/icons";
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
 import {
@@ -21,6 +21,7 @@ import {
 } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
+import { safeHref } from "@/lib/format";
 import type { ArtifactBadgeType, GalleryArtifact } from "./artifacts-studio";
 
 const UPLOAD_FORMATS = [
@@ -46,6 +47,67 @@ function defaultFormatForType(type: ArtifactBadgeType): string {
   }
 }
 
+const SYSTEM_FOLDER_SEGMENTS = new Set([
+  "system volume information",
+  "__macosx",
+  "node_modules",
+  "thumbs.db",
+  "desktop.ini",
+  "_vti_cnf",
+  "_vti_pvt",
+  "_cts",
+  "_catalogs",
+  "_private",
+  "_layouts",
+]);
+
+const LIBRARY_ROOT_NAMES = new Set(["shared documents", "documents"]);
+
+/** True when a SharePoint folder path contains a hidden/system segment (e.g. $RECYCLE.BIN, .BIN, .claude, .git, library-root Forms). */
+export function isSystemSharePointFolder(folderPath: string): boolean {
+  const segments = (folderPath || "")
+    .split(/[/\\]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (segments.length === 0) return true;
+  if (segments.length === 1 && segments[0].toLowerCase() === "forms") return true;
+  if (
+    segments.length === 2 &&
+    LIBRARY_ROOT_NAMES.has(segments[0].toLowerCase()) &&
+    segments[1].toLowerCase() === "forms"
+  ) {
+    return true;
+  }
+  return segments.some((seg) => {
+    if (seg.startsWith(".") || seg.startsWith("$")) return true;
+    return SYSTEM_FOLDER_SEGMENTS.has(seg.toLowerCase());
+  });
+}
+
+const DEPRIORITIZED_SHAREPOINT_FOLDER_RE =
+  /(?:^|[/\\])(?:bruker|opus|meas|pictures?|screenshots?|backups?|archive|archived|old|temp|tmp|data)(?:[/\\]|$)|\b(?:bruker|opus|screenshots?|backups?|archive|archived)\b/i;
+
+const PRIORITY_BUSINESS_FOLDER_RE =
+  /\b(?:0[1-9]_[A-Za-z0-9_-]*|clients?|projects?|operations?|finance|quotes?|purchasing|sales|quality)\b/i;
+
+function sharePointFolderRank(folderPath: string): number {
+  const normalized = (folderPath || "").trim();
+  if (DEPRIORITIZED_SHAREPOINT_FOLDER_RE.test(normalized)) return 2;
+  if (PRIORITY_BUSINESS_FOLDER_RE.test(normalized)) return 0;
+  return 1;
+}
+
+/** Return real business SharePoint folders, excluding hidden/OS/system paths and ranking active business folders ahead of bulk/archive/instrument directories. */
+export function filterBusinessSharePointFolders(
+  folders: readonly SharePointFolderInfo[],
+): SharePointFolderInfo[] {
+  return folders
+    .filter((f) => !isSystemSharePointFolder(f.path))
+    .map((folder, index) => ({ folder, index, rank: sharePointFolderRank(folder.path) }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .map((entry) => entry.folder);
+}
+
 export function SharePointUploadPopover({
   artifact,
   folders,
@@ -57,18 +119,26 @@ export function SharePointUploadPopover({
   defaultFormat?: string;
   onClose: () => void;
 }) {
+  const businessFolders = useMemo(() => filterBusinessSharePointFolders(folders), [folders]);
+
   const defaultFolder = useMemo(() => {
     if (artifact.domain) {
-      const match = folders.find((f) =>
+      const match = businessFolders.find((f) =>
         f.path.toLowerCase().includes(artifact.domain!.toLowerCase()),
       );
       if (match) return match.path;
       return `Shared Documents/${artifact.domain}`;
     }
-    return folders[0]?.path || "Shared Documents/Operations";
-  }, [artifact.domain, folders]);
+    return businessFolders[0]?.path || "Shared Documents/Operations";
+  }, [artifact.domain, businessFolders]);
 
   const [folderPath, setFolderPath] = useState(defaultFolder);
+  const folderEditedRef = useRef(false);
+  useEffect(() => {
+    if (!folderEditedRef.current) {
+      setFolderPath(defaultFolder);
+    }
+  }, [defaultFolder]);
   const [format, setFormat] = useState(() => defaultFormat || defaultFormatForType(artifact.type));
   const [createIfMissing, setCreateIfMissing] = useState(true);
   const [mounted, setMounted] = useState(false);
@@ -87,11 +157,11 @@ export function SharePointUploadPopover({
 
   const visibleFolders = useMemo(() => {
     const q = folderPath.trim().toLowerCase();
-    const sorted = folders.slice(0, 14);
-    if (!q) return sorted.slice(0, 8);
-    const matching = folders.filter((f) => f.path.toLowerCase().includes(q));
+    const sorted = businessFolders.slice(0, 14);
+    if (!q || businessFolders.some((f) => f.path.toLowerCase() === q)) return sorted.slice(0, 8);
+    const matching = businessFolders.filter((f) => f.path.toLowerCase().includes(q));
     return (matching.length > 0 ? matching : sorted).slice(0, 8);
-  }, [folderPath, folders]);
+  }, [folderPath, businessFolders]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -205,9 +275,9 @@ export function SharePointUploadPopover({
 
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
-                {result.download_url && (
+                {safeHref(result.download_url) && (
                   <a
-                    href={result.download_url}
+                    href={safeHref(result.download_url)!}
                     download={result.filename}
                     data-testid="sp-upload-download"
                     className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border-strong bg-bg px-3 text-[12.5px] font-medium text-fg transition-colors hover:bg-hover"
@@ -216,9 +286,9 @@ export function SharePointUploadPopover({
                     <span>Download file</span>
                   </a>
                 )}
-                {result.status === "uploaded" && result.web_url ? (
+                {result.status === "uploaded" && safeHref(result.web_url) ? (
                   <a
-                    href={result.web_url}
+                    href={safeHref(result.web_url)!}
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex h-8 items-center gap-1.5 rounded-md bg-accent px-3 text-[12.5px] font-medium text-accent-fg transition-colors hover:opacity-90"
@@ -228,7 +298,7 @@ export function SharePointUploadPopover({
                   </a>
                 ) : (
                   <Link
-                    href={result.assist_url || "/assist"}
+                    href={safeHref(result.assist_url) ?? "/assist"}
                     data-testid="sp-upload-approve-assist"
                     className="inline-flex h-8 items-center gap-1.5 rounded-md bg-accent px-3 text-[12.5px] font-medium text-accent-fg transition-colors hover:opacity-90"
                   >
@@ -252,7 +322,10 @@ export function SharePointUploadPopover({
                 id="sp-upload-folder-input"
                 type="text"
                 value={folderPath}
-                onChange={(e) => setFolderPath(e.target.value)}
+                onChange={(e) => {
+                  folderEditedRef.current = true;
+                  setFolderPath(e.target.value);
+                }}
                 placeholder="Shared Documents/Operations"
                 data-testid="sp-upload-folder-input"
                 className="h-9 w-full rounded-md border border-border-strong bg-bg px-3 text-[13px] text-fg placeholder:text-faint focus:border-accent/60 focus:outline-none"
@@ -265,7 +338,10 @@ export function SharePointUploadPopover({
                       <button
                         key={f.path}
                         type="button"
-                        onClick={() => setFolderPath(f.path)}
+                        onClick={() => {
+                          folderEditedRef.current = true;
+                          setFolderPath(f.path);
+                        }}
                         className={cn(
                           "flex w-full cursor-pointer items-center justify-between gap-2 rounded px-2 py-1 text-left text-[12px] transition-colors",
                           selected

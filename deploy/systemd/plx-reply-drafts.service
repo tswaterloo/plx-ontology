@@ -60,8 +60,10 @@ ExecStart=/data/venv/bin/python3 -m operator_api.autopilot_context assist-drafts
 # Measured 2026-11-13 on Postgres (loaded box), peak 0.27 GB: a cycle after the store changed
 # reads the 72 h window again, 7-9 min (its handling stops at the 240 s budget, the rest
 # waits); a cycle over an unchanged store handles what waits, 2 min.
+Slice=plx-bg.slice
 Nice=10
 CPUWeight=20
+IOWeight=15
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
 MemoryHigh=4G

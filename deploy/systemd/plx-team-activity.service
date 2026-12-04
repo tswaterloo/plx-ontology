@@ -23,8 +23,10 @@ ExecStart=/data/venv/bin/python3 -m operating.team_activity \
   --state-dir /data/plx-state \
   --out /data/plx-state/team-activity.json \
   --system-activity /data/plx-state/system-activity.json
+Slice=plx-bg.slice
 Nice=10
 CPUWeight=20
+IOWeight=15
 CPUQuota=400%
 IOSchedulingClass=idle
 MemoryHigh=3G

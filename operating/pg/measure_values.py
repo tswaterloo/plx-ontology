@@ -63,6 +63,8 @@ def parse_value(expr: str) -> tuple[str, bool, str]:
 def servable(m: Mapping[str, Any], door: str) -> str | None:
     """None when the measure's values add up per class and period; else why it is read by
     its statement (module doc). ``door``: ``class`` or ``unit`` (``door_of``)."""
+    if m.get("point_in_time"):
+        return "a point-in-time snapshot does not add up across days"
     if door != "class":
         return "its view is read through the comms door (units, owner-only rows)"
     for expr in (m["value"], m.get("rate_value") or m["value"]):

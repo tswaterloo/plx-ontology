@@ -15,7 +15,7 @@ import { StyledSelect } from "@/components/ui/controls";
 import { useProblem, useProblemSlot } from "@/components/ui/notice";
 import { getAutopilotColleagues, handAutopilotItem, setFollowing, takeAutopilotItem, type PreparedItem } from "@/lib/api";
 import { plainError } from "@/lib/errors";
-import { countedWords, formatDateTime, objectHref } from "@/lib/format";
+import { countedWords, formatDateTime, objectHref, safeHref } from "@/lib/format";
 import { cn } from "@/lib/cn";
 
 /** Ensure any `/object/...` link carries its explicit `<Type>` segment (`/object/<Type>/<id>`). */
@@ -31,6 +31,11 @@ export function canonicalObjectHref(href: string): string {
   const sep = decoded.indexOf(":");
   if (sep <= 0) return href;
   return `${objectHref(decoded.slice(0, sep), decoded)}${m[2] ?? ""}`;
+}
+
+function safeAlertHref(raw: string | null | undefined): string | null {
+  const checked = safeHref(raw);
+  return checked ? safeHref(canonicalObjectHref(checked)) : null;
 }
 
 /** Extract the raw `object_id` from `/object/<Type>/<id>` or legacy `/object/<id>` for Follow. */
@@ -153,6 +158,10 @@ export function AlertCard({
   const [summary, extra, noteText] = saidOnce([countedWords(item.summary ?? ""), item.message ?? "", parsedNote.text]);
   const mc = item.alert_kind === "mc_approval_pending";
   const qc = extractQcFacts(item, summary, extra);
+  const safeLinks = (item.links ?? []).flatMap((l) => {
+    const href = safeAlertHref(l.href);
+    return href ? [{ ...l, href }] : [];
+  });
 
   if (detail) {
     const headline = cleanHeadline(item.subject || summary || "Alert");
@@ -231,16 +240,15 @@ export function AlertCard({
               )}
             </section>
 
-            {(item.links ?? []).length > 0 && (
+            {safeLinks.length > 0 && (
               <div className="flex flex-wrap gap-3 border-t border-border pt-4 text-[13px]">
-                {(item.links ?? []).map((l) => {
-                  const href = canonicalObjectHref(l.href);
-                  const followId = objectIdFromHref(href);
+                {safeLinks.map((l) => {
+                  const followId = objectIdFromHref(l.href);
                   return (
                     <span key={l.href} className="inline-flex items-baseline gap-2">
                       <a
-                        href={href}
-                        {...(href.startsWith("/") ? {} : { target: "_blank", rel: "noopener noreferrer" })}
+                        href={l.href}
+                        {...(l.href.startsWith("/") ? {} : { target: "_blank", rel: "noopener noreferrer" })}
                         className="inline-flex h-8 items-center rounded-md border border-border-strong bg-surface px-3 text-[12.5px] font-medium text-fg transition-colors hover:bg-surface-2"
                       >
                         {l.label}
@@ -326,14 +334,13 @@ export function AlertCard({
           {noteText && <p className="text-[12px] text-muted" data-testid="prepared-note">{countedWords(noteText)}</p>}
         </>
       )}
-      {(item.links ?? []).length > 0 && (
+      {safeLinks.length > 0 && (
         <div className="flex flex-wrap gap-3 text-[13px]">
-          {(item.links ?? []).map((l) => {
-            const href = canonicalObjectHref(l.href);
-            const followId = objectIdFromHref(href);
+          {safeLinks.map((l) => {
+            const followId = objectIdFromHref(l.href);
             return (
               <span key={l.href} className="inline-flex items-baseline gap-2">
-                <a href={href} {...(href.startsWith("/") ? {} : { target: "_blank", rel: "noopener noreferrer" })} className="inline-flex h-7 items-center rounded-md border border-border bg-surface px-2.5 text-[12.5px] font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2">
+                <a href={l.href} {...(l.href.startsWith("/") ? {} : { target: "_blank", rel: "noopener noreferrer" })} className="inline-flex h-7 items-center rounded-md border border-border bg-surface px-2.5 text-[12.5px] font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2">
                   {l.label}
                 </a>
                 {followId && <Follow objectId={followId} label={l.label} />}

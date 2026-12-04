@@ -84,10 +84,17 @@ _PLAIN = {
 
 
 # The follower's connections give up on a server that does not answer, and its
-# statements and lock waits end in time: a hung connection or a load that never releases
-# its lock fails this cycle (the next one tries again) instead of holding the follower.
-FOLLOW_LIMITS = {"connect_timeout": 10,
-                 "options": "-c statement_timeout=1800000 -c lock_timeout=600000"}
+# statements, lock waits, and idle-in-transaction windows end in time: a hung connection,
+# stalled snapshot, or a load that never releases its lock fails this cycle (the next one
+# tries again) instead of holding a 25-min snapshot blocking REINDEX CONCURRENTLY / autovacuum.
+FOLLOW_LIMITS = {
+    "connect_timeout": 10,
+    "options": (
+        "-c statement_timeout=900000 "
+        "-c lock_timeout=60000 "
+        "-c idle_in_transaction_session_timeout=180000"
+    ),
+}
 
 
 # Tables whose rows are keyed by their content or their object, so a layer can hold a row
@@ -411,6 +418,159 @@ def note_reads(dsn: str, reads: Mapping[str, Any], layers: Sequence[str]) -> dic
         return {"noted": _note_reads(cur, reads, settled), "settled": settled}
 
 
+class _StagedRows:
+    """Bounded-RAM spooled row buffer built from SQLite BEFORE opening the Postgres
+    write transaction, so slow SQLite scans and Python hashing never hold a PG snapshot."""
+
+    _SPOOL_BYTES = 16 * 1024 * 1024
+
+    def __init__(self, rows: Any) -> None:
+        import tempfile
+        self._buf = tempfile.SpooledTemporaryFile(max_size=self._SPOOL_BYTES, mode="w+b")
+        try:
+            for row in rows:
+                line = json.dumps([_clean(v) for v in row], separators=(",", ":")).encode("utf-8")
+                self._buf.write(line + b"\n")
+            self._buf.flush()
+            self._buf.seek(0)
+        except BaseException:
+            self.close()
+            raise
+
+    def __iter__(self) -> Any:
+        self._buf.seek(0)
+        for line in self._buf:
+            yield tuple(json.loads(line))
+
+    def close(self) -> None:
+        try:
+            self._buf.close()
+        except OSError:
+            pass
+
+
+class _PreStagedLayer:
+    """SQLite layer data pre-read and hashed outside any Postgres transaction."""
+
+    def __init__(self, owned: tuple[str, ...], keyed: dict[str, _StagedRows],
+                 context: dict[str, Any], diff_lv: _StagedRows, diff_ls: _StagedRows,
+                 text: list[tuple], chunks: dict[int, list[tuple]],
+                 diff_lt: _StagedRows) -> None:
+        self.owned = owned
+        self.keyed = keyed
+        self.context = context
+        self.diff_lv = diff_lv
+        self.diff_ls = diff_ls
+        self.text = text
+        self.chunks = chunks
+        self.diff_lt = diff_lt
+
+    def close(self) -> None:
+        for buf in (*self.keyed.values(), self.diff_lv, self.diff_ls, self.diff_lt):
+            buf.close()
+
+
+def _prestage_layer(conn: sqlite3.Connection, path: str, owned: Sequence[str]) -> _PreStagedLayer:
+    """Read and hash the SQLite layer's diff inputs with ZERO Postgres transaction open."""
+    import hashlib
+    ids = json.dumps(list(owned))
+    keyed: dict[str, _StagedRows] = {}
+    diff_lv: _StagedRows | None = None
+    diff_ls: _StagedRows | None = None
+    diff_lt: _StagedRows | None = None
+    try:
+        for table in ("objects", "object_removals", "identifiers", "events", "event_objects"):
+            spec = TABLES[table]
+            numbered = spec.columns[0] == "row_no"
+            select = spec.select.replace("SELECT rowid, ", "SELECT ", 1) if numbered \
+                else spec.select
+            rows = conn.execute(f"SELECT * FROM ({select}) WHERE {_PLAIN[table]}", {"ids": ids})
+            keyed[table] = _StagedRows(rows)
+        context = _context(path)
+        diff_lv = _StagedRows(_layer_version_rows(conn, ids, context))
+        diff_ls = _StagedRows(conn.execute(
+            "SELECT src, ver, binding_id, digest, lineage, recorded_at, superseded_at "
+            "FROM value_sources WHERE ver IN (SELECT rowid FROM object_versions WHERE "
+            f"object_id IN {_OWNED})", {"ids": ids}))
+        columns = _TEXT_COLUMNS
+        try:
+            text = conn.execute(
+                f"SELECT field_id, {', '.join(columns)} FROM text_fields WHERE object_id IN "
+                f"{_OWNED}", {"ids": ids}).fetchall()
+        except sqlite3.OperationalError:   # a layer without the text index
+            text = []
+        chunks: dict[int, list[tuple]] = {}
+        if text:
+            for c in conn.execute(
+                    "SELECT field_id, start, body FROM text_chunks WHERE field_id IN "
+                    "(SELECT value FROM json_each(:f)) ORDER BY field_id, start",
+                    {"f": json.dumps([t[0] for t in text])}):
+                chunks.setdefault(c[0], []).append((c[1], c[2]))
+
+        def _lt_rows() -> Any:
+            for t in text:
+                sig = _md5("|".join(f"{start}:{hashlib.sha256(bytes(body)).hexdigest()}"
+                                    for start, body in chunks.get(t[0], ())))
+                yield (*t, sig)
+
+        diff_lt = _StagedRows(_lt_rows())
+        return _PreStagedLayer(tuple(owned), keyed, context, diff_lv, diff_ls,
+                               text, chunks, diff_lt)
+    except BaseException:
+        for buf in (*keyed.values(), diff_lv, diff_ls, diff_lt):
+            if buf is not None:
+                buf.close()
+        raise
+
+
+def _preflight_layer(cur: Any, conn: sqlite3.Connection, layer: Path, digest: str,
+                     owned: Sequence[str], report: Mapping[str, Any]
+                     ) -> tuple[dict[str, Any] | None, list[str], dict[str, Any] | None]:
+    """Check whether ``layer`` can apply against Postgres right now and compute its
+    filtered ``owned`` list under ``ontology_migrate`` scopes. Returns ``(early_report,
+    owned_kept, held_out)``; when ``early_report`` is not None, the layer cannot apply."""
+    cur.execute("SELECT value FROM ontology.load_state WHERE name = 'generation'")
+    row = cur.fetchone()
+    loaded = (row[0] or {}).get("content_digest") if row else None
+    if loaded != digest:
+        return {**report, "applied": False, "reason": "other_generation"}, [], None
+    from operating.pg.ontology_load import OPTIONAL, ORDER
+    cur.execute("SELECT substr(name, 7) FROM ontology.load_state "
+                "WHERE name LIKE 'table:%%'")
+    done = {r[0] for r in cur.fetchall()}
+    needed = set(ORDER) - set(OPTIONAL) - set((row[0] or {}).get("deferred") or ())
+    if not needed <= done:
+        return {**report, "applied": False, "reason": "generation_loading"}, [], None
+    cur.execute("SELECT 1 FROM ontology.load_state WHERE name = %s",
+                (f"delta:{layer.name}",))
+    if cur.fetchone() is not None:
+        return {**report, "applied": False, "reason": "already_applied"}, [], None
+    # a layer applies only under the schema Postgres serves; one of a schema a
+    # migration moved from applies without the objects the migration rewrote
+    # (those are projected again: ``ontology.reproject``)
+    from operating.pg import ontology_migrate
+    held_out = ontology_migrate.layer_scope(cur, _meta(conn, "schema_digest"))
+    if held_out is None:
+        return ({**report, "applied": False, "reason": "other_schema",
+                 "layer_digest": _meta(conn, "schema_digest"),
+                 "served": ontology_migrate.served_schema(cur)}, [], None)
+    # likewise a layer of build-step code a step migration moved from
+    steps_out = ontology_migrate.steps_scope(cur, _meta(conn, "steps_digest"))
+    if steps_out is None:
+        return ({**report, "applied": False, "reason": "other_steps",
+                 "layer_digest": _meta(conn, "steps_digest"),
+                 "served": ontology_migrate.served_steps(cur)}, [], None)
+    if steps_out:
+        held_out = {"id": held_out.get("id") or steps_out["id"],
+                    "scope": sorted(set(held_out.get("scope") or ())
+                                    | set(steps_out["scope"]))}
+    if held_out:
+        kept = [oid for oid in owned
+                if not any(oid.startswith(p) for p in held_out["scope"])]
+        return None, kept, held_out
+    return None, list(owned), held_out
+
+
 def apply_layer(layer: str | Path, dsn: str, *, newer: Sequence[str | Path] = (),
                 settled: bool = True) -> dict[str, Any]:
     """Replace the layer's owned objects' rows in ``ontology.*`` (module docstring).
@@ -421,6 +581,7 @@ def apply_layer(layer: str | Path, dsn: str, *, newer: Sequence[str | Path] = ()
 
     layer = Path(layer)
     conn = sqlite3.connect(f"file:{layer}?mode=ro", uri=True)
+    staged: _PreStagedLayer | None = None
     try:
         digest = conn.execute("SELECT value FROM store_meta WHERE key = 'content_digest'"
                               ).fetchone()[0]
@@ -428,61 +589,40 @@ def apply_layer(layer: str | Path, dsn: str, *, newer: Sequence[str | Path] = ()
         for path in newer:
             with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as top:
                 above.update(r[0] for r in top.execute("SELECT object_id FROM delta_owned"))
-        owned = [r[0] for r in conn.execute("SELECT object_id FROM delta_owned ORDER BY 1")
-                 if r[0] not in above]
-        ids = json.dumps(owned)
-        report: dict[str, Any] = {"layer": layer.name, "owned": len(owned)}
+        raw_owned = [r[0] for r in conn.execute("SELECT object_id FROM delta_owned ORDER BY 1")
+                     if r[0] not in above]
+        report: dict[str, Any] = {"layer": layer.name, "owned": len(raw_owned)}
+        # 1. Fast read-only preflight (closes immediately — ZERO snapshot held while staging!)
+        with psycopg.connect(dsn, **FOLLOW_LIMITS) as pg_pre:
+            pg_pre.read_only = True
+            with pg_pre.cursor() as cur_pre:
+                early, preflight_owned, _ = _preflight_layer(
+                    cur_pre, conn, layer, digest, raw_owned, report)
+            pg_pre.rollback()
+        if early is not None:
+            return early
+        # 2. Pre-read & hash SQLite layer inputs with ZERO Postgres transaction open so
+        #    REINDEX CONCURRENTLY and autovacuum are never blocked by a long apply snapshot.
+        staged = _prestage_layer(conn, str(layer), preflight_owned)
+        # 3. Short atomic Postgres write transaction using the pre-staged rows.
         with psycopg.connect(dsn, **FOLLOW_LIMITS) as pg, pg.cursor() as cur:
             comms.attach(pg)   # comms switch not off: this session opens sealed text
             # one layer at a time (a cycle and the fold may finish together); the
             # generation is read under the lock: a load emptying the tables waits for
             # this transaction, and a load in progress refuses the layer
             cur.execute("SELECT pg_advisory_xact_lock(hashtext('ontology_delta'))")
-            cur.execute("SELECT value FROM ontology.load_state WHERE name = 'generation'")
-            row = cur.fetchone()
-            loaded = (row[0] or {}).get("content_digest") if row else None
-            if loaded != digest:
-                return {**report, "applied": False, "reason": "other_generation"}
-            from operating.pg.ontology_load import OPTIONAL, ORDER
-            cur.execute("SELECT substr(name, 7) FROM ontology.load_state "
-                        "WHERE name LIKE 'table:%%'")
-            done = {r[0] for r in cur.fetchall()}
-            needed = set(ORDER) - set(OPTIONAL) - set((row[0] or {}).get("deferred") or ())
-            if not needed <= done:
-                return {**report, "applied": False, "reason": "generation_loading"}
+            early, owned, held_out = _preflight_layer(
+                cur, conn, layer, digest, raw_owned, report)
+            if early is not None:
+                return early
             cur.execute("SELECT ontology.sq_data_version()")
             before = cur.fetchone()[0]   # the version this layer's kept facts fold over
-            cur.execute("SELECT 1 FROM ontology.load_state WHERE name = %s",
-                        (f"delta:{layer.name}",))
-            if cur.fetchone() is not None:
-                return {**report, "applied": False, "reason": "already_applied"}
-            # a layer applies only under the schema Postgres serves; one of a schema a
-            # migration moved from applies without the objects the migration rewrote
-            # (those are projected again: ``ontology.reproject``)
             from operating.pg import ontology_migrate
-            held_out = ontology_migrate.layer_scope(cur, _meta(conn, "schema_digest"))
-            if held_out is None:
-                return {**report, "applied": False, "reason": "other_schema",
-                        "layer_digest": _meta(conn, "schema_digest"),
-                        "served": ontology_migrate.served_schema(cur)}
-            # likewise a layer of build-step code a step migration moved from
-            steps_out = ontology_migrate.steps_scope(cur, _meta(conn, "steps_digest"))
-            if steps_out is None:
-                return {**report, "applied": False, "reason": "other_steps",
-                        "layer_digest": _meta(conn, "steps_digest"),
-                        "served": ontology_migrate.served_steps(cur)}
-            if steps_out:
-                held_out = {"id": held_out.get("id") or steps_out["id"],
-                            "scope": sorted(set(held_out.get("scope") or ())
-                                            | set(steps_out["scope"]))}
             if held_out:
-                kept = [oid for oid in owned
-                        if not any(oid.startswith(p) for p in held_out["scope"])]
-                ontology_migrate.reproject(cur, sorted(set(owned) - set(kept)),
+                ontology_migrate.reproject(cur, sorted(set(raw_owned) - set(owned)),
                                            held_out["id"])
-                report["held_out"] = len(owned) - len(kept)
-                owned = kept
-                ids = json.dumps(owned)
+                report["held_out"] = len(raw_owned) - len(owned)
+            ids = json.dumps(owned)
             cur.execute("CREATE TEMP TABLE owned (object_id text PRIMARY KEY) ON COMMIT DROP")
             with cur.copy("COPY owned (object_id) FROM STDIN") as copy:
                 for oid in owned:
@@ -500,7 +640,8 @@ def apply_layer(layer: str | Path, dsn: str, *, newer: Sequence[str | Path] = ()
             # a build under way beside the layers counts this one in (its catch-up)
             marks_start = link_marks.layer_start(cur)
             feed = change_feed.snapshot(cur)
-            report.update(_replace(conn, str(layer), cur, ids, dsn))
+            active_staged = staged if tuple(owned) == staged.owned else None
+            report.update(_replace(conn, str(layer), cur, ids, dsn, staged=active_staged))
             if feed:
                 report["feed"] = change_feed.record_delta(
                     cur, f"delta:{layer.name}", digest,
@@ -539,6 +680,8 @@ def apply_layer(layer: str | Path, dsn: str, *, newer: Sequence[str | Path] = ()
             dsn, layer, owned, before, (f"delta:{layer.name}", "delta_layers"))
         return {**report, "applied": True}
     finally:
+        if staged is not None:
+            staged.close()
         conn.close()
 
 
@@ -1036,24 +1179,27 @@ def _signed(cur: Any, dsn: str | None, owned: Sequence[str], query: str, stage: 
 
 
 def _diff_versions(conn: sqlite3.Connection, path: str, cur: Any, ids: str,
-                   dsn: str | None = None) -> dict[str, int]:
+                   dsn: str | None = None,
+                   staged: _PreStagedLayer | None = None) -> dict[str, int]:
     """Versions, value sources and cells of the owned objects by signature (see above)."""
-    context = _context(path)
+    context = staged.context if staged is not None else _context(path)
     report: dict[str, int] = {}
     cur.execute("CREATE TEMP TABLE diff_lv (lver bigint PRIMARY KEY, object_id text, "
                 "l1_handle text, digest text, lineage text, markings text, recorded_at text, "
                 "superseded_at text, sig text) ON COMMIT DROP")
+    lv_rows = staged.diff_lv if staged is not None else _layer_version_rows(conn, ids, context)
     with cur.copy("COPY diff_lv FROM STDIN") as copy:
-        for row in _layer_version_rows(conn, ids, context):
+        for row in lv_rows:
             copy.write_row(tuple(_clean(v) for v in row))
     cur.execute("CREATE TEMP TABLE diff_ls (lsrc bigint PRIMARY KEY, lver bigint, "
                 "binding_id text, digest text, lineage text, recorded_at text, "
                 "superseded_at text) ON COMMIT DROP")
+    ls_rows = (staged.diff_ls if staged is not None else conn.execute(
+        "SELECT src, ver, binding_id, digest, lineage, recorded_at, superseded_at "
+        "FROM value_sources WHERE ver IN (SELECT rowid FROM object_versions WHERE "
+        f"object_id IN {_OWNED})", {"ids": ids}))
     with cur.copy("COPY diff_ls FROM STDIN") as copy:
-        for row in conn.execute(
-                "SELECT src, ver, binding_id, digest, lineage, recorded_at, superseded_at "
-                "FROM value_sources WHERE ver IN (SELECT rowid FROM object_versions WHERE "
-                f"object_id IN {_OWNED})", {"ids": ids}):
+        for row in ls_rows:
             copy.write_row(tuple(_clean(v) for v in row))
     cur.execute("CREATE INDEX ON diff_ls (lver)")
     cur.execute("CREATE TEMP TABLE diff_pv ON COMMIT DROP AS SELECT ver, object_id, "
@@ -1192,32 +1338,40 @@ def _chunk_sealer(conn: sqlite3.Connection, objects: dict[Any, str]) -> Any:
         keys, str(n), scopes[audience.get(objects[f], "")], period, bytes(body))
 
 
-def _diff_text(conn: sqlite3.Connection, cur: Any, ids: str, dsn: str | None = None
-               ) -> dict[str, int]:
+def _diff_text(conn: sqlite3.Connection, cur: Any, ids: str, dsn: str | None = None,
+               staged: _PreStagedLayer | None = None) -> dict[str, int]:
     """Text fields, chunks and words of the owned objects by signature (see above)."""
     import hashlib
     report: dict[str, int] = {}
     columns = _TEXT_COLUMNS
-    try:
-        text = conn.execute(
-            f"SELECT field_id, {', '.join(columns)} FROM text_fields WHERE object_id IN "
-            f"{_OWNED}", {"ids": ids}).fetchall()
-    except sqlite3.OperationalError:   # a layer without the text index
-        text = []
-    chunks: dict[int, list[tuple]] = {}
-    if text:
-        for c in conn.execute(
-                "SELECT field_id, start, body FROM text_chunks WHERE field_id IN "
-                "(SELECT value FROM json_each(:f)) ORDER BY field_id, start",
-                {"f": json.dumps([t[0] for t in text])}):
-            chunks.setdefault(c[0], []).append((c[1], c[2]))
+    if staged is not None:
+        text = staged.text
+        chunks = {k: list(v) for k, v in staged.chunks.items()}
+    else:
+        try:
+            text = conn.execute(
+                f"SELECT field_id, {', '.join(columns)} FROM text_fields WHERE object_id IN "
+                f"{_OWNED}", {"ids": ids}).fetchall()
+        except sqlite3.OperationalError:   # a layer without the text index
+            text = []
+        chunks = {}
+        if text:
+            for c in conn.execute(
+                    "SELECT field_id, start, body FROM text_chunks WHERE field_id IN "
+                    "(SELECT value FROM json_each(:f)) ORDER BY field_id, start",
+                    {"f": json.dumps([t[0] for t in text])}):
+                chunks.setdefault(c[0], []).append((c[1], c[2]))
     cur.execute("CREATE TEMP TABLE diff_lt (lfield bigint PRIMARY KEY, "
                 + ", ".join(f"{c} text" for c in columns) + ", sig text) ON COMMIT DROP")
     with cur.copy("COPY diff_lt FROM STDIN") as copy:
-        for t in text:
-            sig = _md5("|".join(f"{start}:{hashlib.sha256(bytes(body)).hexdigest()}"
-                                for start, body in chunks.get(t[0], ())))
-            copy.write_row(tuple(_clean(v) for v in (*t, sig)))
+        if staged is not None:
+            for row in staged.diff_lt:
+                copy.write_row(tuple(_clean(v) for v in row))
+        else:
+            for t in text:
+                sig = _md5("|".join(f"{start}:{hashlib.sha256(bytes(body)).hexdigest()}"
+                                    for start, body in chunks.get(t[0], ())))
+                copy.write_row(tuple(_clean(v) for v in (*t, sig)))
     cur.execute("CREATE TEMP TABLE diff_pt ON COMMIT DROP AS SELECT field_id, "
                 + ", ".join(columns) + ", ''::text AS sig FROM ontology.text_fields WITH NO DATA")
     _signed(cur, dsn, json.loads(ids), _pg_text_signatures(), "diff_pt")
@@ -1270,7 +1424,8 @@ def _diff_text(conn: sqlite3.Connection, cur: Any, ids: str, dsn: str | None = N
 
 
 def _replace(conn: sqlite3.Connection, path: str, cur: Any, ids: str,
-             dsn: str | None = None) -> dict[str, int]:
+             dsn: str | None = None,
+             staged: _PreStagedLayer | None = None) -> dict[str, int]:
     """The owned objects' rows brought to the layer's by a diff (see above): every table
     ``_DELETE`` empties and ``_insert`` fills, in their order."""
     report: dict[str, int] = {}
@@ -1278,13 +1433,16 @@ def _replace(conn: sqlite3.Connection, path: str, cur: Any, ids: str,
     for table in ("objects", "object_removals", "identifiers", "events", "event_objects"):
         spec = TABLES[table]
         numbered = spec.columns[0] == "row_no"
-        select = spec.select.replace("SELECT rowid, ", "SELECT ", 1) if numbered \
-            else spec.select
-        rows = conn.execute(f"SELECT * FROM ({select}) WHERE {_PLAIN[table]}", {"ids": ids})
+        if staged is not None:
+            rows: Any = staged.keyed[table]
+        else:
+            select = spec.select.replace("SELECT rowid, ", "SELECT ", 1) if numbered \
+                else spec.select
+            rows = conn.execute(f"SELECT * FROM ({select}) WHERE {_PLAIN[table]}", {"ids": ids})
         report.update(_diff_keyed(cur, table, spec.columns[numbered:], rows, keys))
-    report.update(_diff_versions(conn, path, cur, ids, dsn))
+    report.update(_diff_versions(conn, path, cur, ids, dsn, staged=staged))
     report.update(_links_staged(conn, cur, ids, Path(path).name))
-    report.update(_diff_text(conn, cur, ids, dsn))
+    report.update(_diff_text(conn, cur, ids, dsn, staged=staged))
     return report
 
 
@@ -1531,9 +1689,27 @@ def _keep_facts(dsn: str, report: dict[str, Any], text_store: Path | None = None
     return kept
 
 
+def _upkeep_or_window_yield(state_dir: str | Path | None) -> str | None:
+    """Return a yield reason when a window hold blocks ``pg-follow`` or ``pg-upkeep``
+    (REINDEX CONCURRENTLY / bloat repack) is currently running; fail-open on lock errors."""
+    if state_dir is None:
+        return None
+    try:
+        from ontology import window_lock
+        why = window_lock.refusal("pg-follow", state_dir=state_dir)
+        if why:
+            return why
+        if window_lock.job_running("pg-upkeep", state_dir=state_dir):
+            return "pg-upkeep is running"
+    except Exception:  # noqa: BLE001 - a broken window lock never stops the job
+        return None
+    return None
+
+
 def apply_listed(stores: Sequence[str | Path], dsn: str, *, log: Any = None,
                  state_dir: str | Path | None = None,
-                 environ: Mapping[str, str] | None = None) -> dict[str, Any]:
+                 environ: Mapping[str, str] | None = None,
+                 yield_check: Any = None) -> dict[str, Any]:
     """Apply every layer of a delta pointer's list (``stores``, newest first) Postgres has
     not applied, oldest first, each with the layers above it as ``newer``. ``state_dir``:
     the capture's (the people directory's own run reads it; None: that run waits).
@@ -1546,7 +1722,13 @@ def apply_listed(stores: Sequence[str | Path], dsn: str, *, log: Any = None,
     bare_since = _feed_mark(dsn)
     results = []
     settled = True   # every layer below is in Postgres (one of another generation never is)
+    yielded: str | None = None
     for index in range(len(stores) - 1, -1, -1):
+        if callable(yield_check):
+            why = yield_check()
+            if why:
+                yielded = str(why)
+                break
         result = apply_layer(stores[index], dsn, newer=stores[:index], settled=settled)
         results.append(result)
         if not result.get("applied") and result.get("reason") not in (
@@ -1557,13 +1739,15 @@ def apply_listed(stores: Sequence[str | Path], dsn: str, *, log: Any = None,
         if result.get("applied"):
             _reclaim_memory()
     newly = [r for r in results if r.get("applied")]
-    out = {"applied": bool(newly), "layers": len(stores), "applied_now": len(newly),
-           "owned": sum(r.get("owned", 0) for r in newly),
-           "refused": sorted({r.get("reason") for r in results
-                              if not r.get("applied") and r.get("reason")
-                              != "already_applied"} - {None}),
-           "bare_since": bare_since,
-           "applied_layers": sorted({str(r.get("layer")) for r in newly})}
+    out: dict[str, Any] = {"applied": bool(newly), "layers": len(stores), "applied_now": len(newly),
+                           "owned": sum(r.get("owned", 0) for r in newly),
+                           "refused": sorted({r.get("reason") for r in results
+                                              if not r.get("applied") and r.get("reason")
+                                              != "already_applied"} - {None}),
+                           "bare_since": bare_since,
+                           "applied_layers": sorted({str(r.get("layer")) for r in newly})}
+    if yielded:
+        out["yielded"] = yielded
     out["whole_steps"] = recompute_whole_steps(dsn, log=log)
     if newly and isinstance(out["whole_steps"], dict) and out["whole_steps"] != {
             "pending": False} and "error" not in out["whole_steps"]:
@@ -1880,7 +2064,9 @@ def follow(state_dir: str | Path, dsn: str, *, reload: bool = True, workers: int
     if body.get("base_digest") != digest:
         return {**report, "state": "delta_of_another_generation"}
     stores = [item["store"] for item in body.get("layers") or []]   # newest first
-    report["layers"] = apply_listed(stores, dsn, log=log)
+    report["layers"] = apply_listed(
+        stores, dsn, log=log, yield_check=lambda: _upkeep_or_window_yield(state_dir),
+    )
     _keep_facts(dsn, report, projection / "ontology.sqlite", log,
                 layers=pointer.parent if pointer.parent.is_dir() else None)
     # after the facts: the bare mentions of the records the cycle changed (bounded)
@@ -1968,6 +2154,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:   # a broken window lock never stops the job
             from ontology import window_lock
             held = window_lock.skip_report("pg-follow", state_dir=args.follow)
+            if held is None and window_lock.job_running("pg-upkeep", state_dir=args.follow):
+                window_lock.unguard("pg-follow")
+                from datetime import datetime, timezone
+                held = {
+                    "started_at": datetime.now(timezone.utc).isoformat(),
+                    "skipped": "pg-upkeep",
+                    "job": "pg-follow",
+                    "held_by": "pg-upkeep",
+                    "refusal": "pg-upkeep is running",
+                }
         except Exception as exc:  # noqa: BLE001 - logged, the job runs
             print(f"window check failed, running anyway: {exc}", file=sys.stderr)
             held = None

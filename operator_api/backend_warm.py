@@ -125,6 +125,46 @@ def prewarm_shared_reads() -> None:
 # live check queued, asked at most once a minute per reader
 ACCESS_WARM_PRIORITY = 5
 ACCESS_WARM_SECONDS = 60.0
+PEOPLE_DIR_TTL = 300.0
+
+
+def _resolve_mail_capture_root(*candidates: Any) -> Optional[Path]:
+    """Return the state root containing ``mail-capture/capture.db`` from ``candidates``
+    (accepting either ``<state>`` or ``<state>/mail-capture``), else None."""
+    for raw in candidates:
+        if not raw:
+            continue
+        try:
+            p = Path(raw).expanduser()
+        except (TypeError, ValueError):
+            continue
+        if (p / "mail-capture" / "capture.db").is_file():
+            return p
+        if p.name == "mail-capture" and (p / "capture.db").is_file():
+            return p.parent
+    return None
+
+
+def bind_people_directory(guard: Any, *candidate_dirs: Any) -> Any:
+    """Attach the captured Entra directory/tenant listing (``people_exclusion.with_directory``)
+    to an unbound ``PeopleExclusion`` when a fresh ``mail-capture/capture.db`` exists under
+    ``candidate_dirs``. Preserves 100% fail-closed behavior when the guard is unavailable,
+    when the directory is absent/stale, or when a person is excluded."""
+    if guard is None or getattr(guard, "unavailable", False):
+        return guard
+    if getattr(guard, "bound", False) or getattr(guard, "directory_loaded", False):
+        return guard
+    state_root = _resolve_mail_capture_root(*candidate_dirs)
+    if state_root is None:
+        return guard
+    try:
+        from integrations import people_exclusion as pe
+        binder = getattr(pe, "with_state_directory", None) or getattr(pe, "with_directory", None)
+        if callable(binder):
+            return binder(guard, state_root)
+    except Exception:  # noqa: BLE001 - fail closed: keep original unbound guard
+        return guard
+    return guard
 
 
 class WarmMixin:
@@ -163,7 +203,8 @@ class WarmMixin:
         # binary); tests replace it
         self.general_call: Optional[Callable[..., Optional[str]]] = None
         # the people exclusion an attachment's text is cleaned with (tests replace it)
-        self.people_guard: Callable[[], Any] = _people_exclusion
+        self._people_dir_cache: Optional[tuple[Any, str, float, Any]] = None
+        self.people_guard: Callable[[], Any] = self._default_people_guard
         self._original_slots: dict[str, threading.BoundedSemaphore] = {}
         self._original_all = threading.BoundedSemaphore(ORIGINAL_READS)
         self._sessions = SessionSlots(agent_sessions)
@@ -264,6 +305,35 @@ class WarmMixin:
         # while a list: every Today read ``warm`` queues is noted in it (the warm-up
         # process's first pass waits for them: ``warm_process.first_pass``)
         self.warm_pending: Optional[list] = None
+
+    def _bind_people_guard(self, guard: Any) -> Any:
+        """Bind this backend's mail-capture Entra directory onto an unbound people guard,
+        cached for ``PEOPLE_DIR_TTL`` per ``(guard, state_root)``."""
+        if guard is None or getattr(guard, "unavailable", False):
+            return guard
+        if getattr(guard, "bound", False) or getattr(guard, "directory_loaded", False):
+            return guard
+        state_root = _resolve_mail_capture_root(
+            getattr(self, "mail_capture_dir", None),
+            getattr(self, "state_dir", None),
+            getattr(getattr(self, "agent_ask", None), "state_dir", None),
+        )
+        if state_root is None:
+            return guard
+        root_key = str(state_root)
+        now = time.monotonic()
+        cached = getattr(self, "_people_dir_cache", None)
+        if cached is not None and cached[0] is guard and cached[1] == root_key \
+                and now - cached[2] < PEOPLE_DIR_TTL:
+            return cached[3]
+        attached = bind_people_directory(guard, state_root)
+        self._people_dir_cache = (guard, root_key, now, attached)
+        return attached
+
+    def _default_people_guard(self) -> Any:
+        """Default ``people_guard``: loads the process people exclusion and binds this
+        backend's captured Entra directory so ``known_domains()`` is populated."""
+        return self._bind_people_guard(_people_exclusion())
 
     def add_read_worker(self, objects_for: Callable[[Any], Any]) -> Worker:
         """One more read worker on the read queue (its own runtime, built by the caller on

@@ -75,7 +75,8 @@ def check(m: Mapping[str, Any]) -> None:
             raise SourceError(f"measure {mid}: column {name!r} is not plain")
         if "link" in how:
             if not (_LINK.match(str(how["link"])) and _VIEW.match(str(how.get("to", "")))
-                    and _NAME.match(str(how.get("column", ""))) and how.get("as") in ("min", "max")):
+                    and _NAME.match(str(how.get("column", "")))
+                    and how.get("as") in ("min", "max", "bool_or")):
                 raise SourceError(f"measure {mid}: link column {name!r} is not plain")
             continue
         kind = how.get("kind")

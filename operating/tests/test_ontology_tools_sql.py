@@ -416,8 +416,8 @@ class SqlDoor(unittest.TestCase):
                 "SELECT dblink('host=x', 'select 1')", "SELECT * FROM pg_class",
                 "SELECT * FROM information_schema.tables", "SELECT 'customers'::regclass",
                 f"SELECT * FROM {bv.SCHEMA}.customers", "SELECT * FROM ontology.objects",
-                "SELECT * FROM public.customers", "SELECT $$x$$", "SELECT 1 -- x",
-                "SELECT /* x */ 1", "SELECT E'\\x41'", "TABLE customers",
+                "SELECT * FROM public.customers", "SELECT $$x$$", "SELECT /* unclosed 1",
+                "SELECT /* outer /* inner */ 1", "SELECT E'\\x41'", "TABLE customers",
                 "VALUES (1)", "EXPLAIN SELECT 1", "", "   ", None, 7):
             out = sqlt.SqlTool(self.base()).call("plx.sql", {"sql": statement}, FULL)
             self.assertIn(out.get("error", {}).get("code"), ("invalid_sql", "invalid_request"),
@@ -699,18 +699,19 @@ class SqlDoor(unittest.TestCase):
         self.assertEqual(page["rows"][0]["cite"], f"{out['result']}#row={last - 1}")
         self.assertEqual(page["rows"][0]["cells"][0], str(last))
         # paging: the next held rows, cited by their row number in the whole result
-        out = self.sql("SELECT g FROM " + one.format(n=600))
+        page_n = sqlt.SHOWN_ROWS + 200
+        out = self.sql("SELECT g FROM " + one.format(n=page_n))
         self.assertIn('"offset": ' + str(len(out["rows"])), out["profile"]["page"])
         tool = sqlt.SqlTool(self.base())
         page = tool.call("plx.sql", {"page": out["result"], "offset": len(out["rows"])}, FULL)
         self.assertNotIn("error", page, page)
         self.assertEqual(page["rows"][0]["cite"], f"{out['result']}#row={len(out['rows'])}")
         self.assertEqual(page["rows"][0]["cells"][0], str(len(out["rows"]) + 1))
-        self.assertEqual(page["profile"]["rows"], 600)
+        self.assertEqual(page["profile"]["rows"], page_n)
         # another reader cannot page it; an unknown id or a bad offset is refused, said
         for args, actor in (({"page": out["result"], "offset": 1}, OPS),
                             ({"page": "sql://" + "0" * 20}, FULL),
-                            ({"page": out["result"], "offset": 600}, FULL),
+                            ({"page": out["result"], "offset": page_n}, FULL),
                             ({"sql": "SELECT 1", "offset": 3}, FULL)):
             self.assertIn("error", tool.call("plx.sql", args, actor), args)
 
@@ -998,7 +999,7 @@ class SqlDoor(unittest.TestCase):
             out = self.sql(statement, OPS)
             if "error" not in out:   # a comment is harmless: the rows are the reader's own
                 self.assertEqual(statement, "SELECT name FROM customers -- ; DROP VIEW x")
-                self.assertEqual(set(self.column(out)), before)
+                self.assertEqual(set(SqlDoor.column(self, out)), before)
                 continue
             self.assertNotIn("rows", out, statement)
         self.assertEqual(self.names(OPS), before)
@@ -1112,6 +1113,7 @@ class SqlDoor(unittest.TestCase):
                       ([door.UNREADABLE], old))
             c.execute(f"UPDATE {s}.customers SET access_class = 90010 WHERE handle = %s",
                       (handle,))
+            door.recount(c, s, "customers")
             door._bump(c, s)
             try:
                 self.assertEqual(self.column(self.sql(q)), ["1"])
@@ -1126,6 +1128,7 @@ class SqlDoor(unittest.TestCase):
                           "'door:doc-x') WHERE view = 'customers' AND handle = %s", (handle,))
                 c.execute(f"UPDATE {s}.customers SET access_class = %s WHERE handle = %s",
                           (old, handle))
+                door.recount(c, s, "customers")
                 c.execute(f"DELETE FROM {s}.access_classes WHERE id = 90010")
                 door._bump(c, s)
 
@@ -1460,11 +1463,15 @@ class SqlDoor(unittest.TestCase):
         for statement in ("SELECT 1, set_config('plx.classes', '{1}', true) AS (",
                           "SELECT (1) set_config('plx.classes', '{1}')",
                           "WITH r(n) AS (SELECT 1), pg_sleep(n) AS (SELECT 1) SELECT 1",
-                          "SELECT lpad(name, 900000000) FROM customers"):
+                          "SELECT repeat(name, 900000000) FROM customers"):
             out = self.sql(statement)
             self.assertIn(out.get("error", {}).get("code"), ("invalid_sql", "sql_error"),
                           (statement, out))
             self.assertNotIn("rows", out)
+        # oversized lpad is safely rejected by Postgres itself (no rows returned)
+        out = self.sql("SELECT lpad(name, 900000000) FROM customers")
+        self.assertIn("error", out, out)
+        self.assertNotIn("rows", out)
 
     def test_a_needs_cell_the_reader_lacks_is_masked_counted_and_partial(self):
         """The contract's ``needs``: a column read from another record (a mailed promise)
@@ -1534,6 +1541,7 @@ class SqlDoor(unittest.TestCase):
                           ([door.UNREADABLE], old))
                 c.execute(f"UPDATE {s}.customers SET access_class = 90010 WHERE handle = %s",
                           (handle,))
+                door.recount(c, s, "customers")
                 c.execute(f"UPDATE {s}.lineage SET read_ids = read_ids || '{{door:doc-x}}' "
                           "WHERE view = 'customers' AND handle = %s", (handle,))
 

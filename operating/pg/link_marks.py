@@ -131,6 +131,9 @@ DROP FUNCTION IF EXISTS ontology.link_marks_stale(text);
 DROP FUNCTION IF EXISTS ontology.link_marks_counter();
 DROP FUNCTION IF EXISTS ontology.link_marks_generation();
 DROP FUNCTION IF EXISTS ontology.link_marks_leaf_set();
+DROP FUNCTION IF EXISTS ontology.link_marks_ensure_triggers();
+DROP FUNCTION IF EXISTS ontology.link_marks_bump() CASCADE;
+DROP TABLE IF EXISTS ontology.link_marks_write_slots;
 DROP TABLE IF EXISTS ontology.link_marks_state;
 DROP TABLE IF EXISTS ontology.link_marks;
 """
@@ -199,7 +202,10 @@ def _stage_range_sql(c: str) -> str:
         "FROM rows_u r CROSS JOIN LATERAL json_array_elements_text("
         "ontology.sq_l9_gated(%(schemes)s::text[], "
         "coalesce(r.evidence_handles, ontology.link_text(r.evidence_id, r.slots, 1, r.ek)))::json) h(handle) "
-        "WHERE (r.evidence_id IS NOT NULL OR r.evidence_handles IS NOT NULL) AND NOT r.plain_packed "
+        "WHERE (r.evidence_id IS NOT NULL OR (r.evidence_handles IS NOT NULL "
+        "AND (EXISTS (SELECT 1 FROM unnest(%(schemes)s::text[]) _sc(s) "
+        "WHERE strpos(r.evidence_handles, _sc.s || '://') > 0) "
+        "OR strpos(r.evidence_handles, chr(92)) > 0))) AND r.plain_packed IS NOT TRUE "
         "GROUP BY 1, 2, 3 "
         "UNION ALL "
         "SELECT r.name, r.markings, t.text, max(r.until COLLATE \"C\") "
@@ -218,6 +224,15 @@ def present(cur: Any) -> bool:
     """Whether the store has migration 0028 (an older schema keeps none)."""
     cur.execute("SELECT to_regclass('ontology.link_marks_state') IS NOT NULL "
                 "AND to_regprocedure('ontology.link_marks_vouched(text[])') IS NOT NULL")
+    return bool(cur.fetchone()[0])
+
+
+def _has_deterministic_counter(cur: Any) -> bool:
+    """Whether migration 0108's deterministic sharded statement-trigger counter is installed."""
+    cur.execute(
+        "SELECT to_regprocedure('ontology.link_marks_ensure_triggers()') IS NOT NULL "
+        "AND to_regclass('ontology.link_marks_write_slots') IS NOT NULL"
+    )
     return bool(cur.fetchone()[0])
 
 
@@ -509,6 +524,8 @@ def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
             _take_writers(cur)
             try:
                 with conn.transaction():
+                    if _has_deterministic_counter(cur):
+                        cur.execute("SELECT ontology.link_marks_ensure_triggers()")
                     cur.execute(f"UPDATE {BUILD} SET active = true, started_at = now(), "
                                 "counter = ontology.link_marks_counter(), "
                                 "data_version = ontology.sq_data_version(), "
@@ -659,7 +676,8 @@ def _swap(conn: Any, schemes: list[str], settle: float, began: float, say: Any) 
     try:
         caught = _catch_up(conn, schemes)
         with conn.cursor() as cur:
-            deadline = time.monotonic() + settle
+            deterministic = _has_deterministic_counter(cur)
+            deadline = time.monotonic() + (0.0 if deterministic else settle)
             while True:
                 cur.execute(f"SELECT broken, counter = ontology.link_marks_counter(), "
                             "data_version = ontology.sq_data_version(), "
@@ -670,7 +688,7 @@ def _swap(conn: Any, schemes: list[str], settle: float, began: float, say: Any) 
                     raise _Failed(why)
                 if same_counter and same_version and same_generation:
                     break
-                if time.monotonic() >= deadline:
+                if deterministic or time.monotonic() >= deadline:
                     raise _Failed(FAILED)
                 time.sleep(0.5)
         try:
@@ -703,12 +721,17 @@ def layer_start(cur: Any) -> dict[str, bool]:
     """In a delta layer's transaction (it holds the writers' lock), before it writes:
     whether the kept slice is current (``current``: ``fold_layer`` carries it) and whether
     a build under way may count this layer in its chain (``build``: the counter Postgres
-    has now is the one the build or the last layer left; else the build is broken)."""
+    has now is the one the build or the last layer left; else the build is broken).
+
+    With migration 0108's deterministic statement-trigger counter, both checks are
+    synchronous and MVCC-exact with zero pgstat flush/settle delay."""
     out = {"current": vouched_now(cur), "build": False}
     if not present(cur):
         return out
-    # this layer's counts shared as it commits, so the next layer (or the swap) finds them
-    cur.execute("SELECT pg_stat_force_next_flush()")
+    deterministic = _has_deterministic_counter(cur)
+    if not deterministic:
+        # legacy pre-0108 pgstat path: flush counts on commit
+        cur.execute("SELECT pg_stat_force_next_flush()")
     cur.execute(f"SELECT to_regclass('{BUILD}') IS NOT NULL")
     if not cur.fetchone()[0]:
         return out
@@ -720,7 +743,7 @@ def layer_start(cur: Any) -> dict[str, bool]:
     cur.execute(f"SELECT to_regclass('{CATCHUP}') IS NOT NULL")
     if not cur.fetchone()[0]:
         return out
-    deadline = time.monotonic() + LAYER_SETTLE_SECONDS
+    deadline = time.monotonic() + (0.0 if deterministic else LAYER_SETTLE_SECONDS)
     while True:
         cur.execute(
             f"SELECT (active OR (%s AND started_at >= now() - make_interval(secs => %s))) "
@@ -735,12 +758,13 @@ def layer_start(cur: Any) -> dict[str, bool]:
         if row[2]:
             out["build"] = True
             return out
-        if time.monotonic() >= deadline:   # a write outside the layers: the build is lost
+        if deterministic or time.monotonic() >= deadline:
+            # a write outside the layers: the build is lost
             cur.execute(f"UPDATE {BUILD} SET broken = %s", (BROKEN,))
             if not row[1]:
                 _drop_work(cur)
             return out
-        time.sleep(0.25)   # the last commit's counts on their way to the shared counters
+        time.sleep(0.25)   # legacy pgstat path: wait for prior commit's counts
 
 
 def vouched_now(cur: Any) -> bool:

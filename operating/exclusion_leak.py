@@ -78,18 +78,25 @@ def _schemas(cur: Any) -> list[str]:
 
 def business_unmarked(cur: Any) -> int:
     """Rows of the DOOR v2 schemas built from the set whose class is not the owner's."""
-    from operating.pg import door
     from operating.pg.access_classes import OWNER_KEY
     total = 0
     for schema in _schemas(cur):
         for view in _tables(cur, schema):
+            # Never materialize ontology.people_excluded_objects (~1.28M rows) into a
+            # text[] for ``&&``: Postgres joins t JOIN l first and evaluates ``&&`` as
+            # an O(rows * 1.28M) linear filter (>10 min timeout). Probe the hash index
+            # ``people_excluded_objects_by_object`` per unnested lineage object id.
             cur.execute(
                 f"SELECT count(*) FROM {schema}.{view} t JOIN {schema}.lineage l "
                 "ON l.view = %s AND l.handle = t.handle JOIN "
                 f"{schema}.access_classes a ON a.id = t.access_class "
-                "WHERE NOT (%s = ANY(a.audience_keys)) AND EXISTS (SELECT 1 FROM "
-                "unnest(l.object_ids || l.read_ids) o JOIN ontology.people_excluded_objects p "
-                "ON p.object_id = o)", (view, OWNER_KEY))
+                "WHERE NOT (%s = ANY(a.audience_keys)) "
+                "AND EXISTS ("
+                "SELECT 1 FROM unnest("
+                "coalesce(l.object_ids, '{}'::text[]) || coalesce(l.read_ids, '{}'::text[])"
+                ") AS o(id) JOIN ontology.people_excluded_objects p ON p.object_id = o.id"
+                ")",
+                (view, OWNER_KEY))
             total += int(cur.fetchone()[0])
     return total
 

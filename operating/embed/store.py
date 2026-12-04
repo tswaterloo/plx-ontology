@@ -403,45 +403,86 @@ def reuse_embeddings(conn: Any, model: str) -> int:
 
 # Chunks found by their words alone, never embedded: record codes and references.
 WORDS_ONLY_KINDS = ("record_words",)
-# Embedding priority (review 2026-10-29): curated documents first, mail last (newest first).
-PRIORITY = ("map_stage", "original", "sharepoint", "sheet_row", "teams", "mc_task",
-            "record_text", "list_item", "portal_text", "bc_text", "attachment", "mail")
+# Embedding priority (review 2026-10-29 + meeting inclusion): curated documents & meetings
+# first, mail last (newest first within each kind).
+PRIORITY = ("map_stage", "original", "sharepoint", "sheet_row", "meeting", "teams",
+            "mc_task", "record_text", "list_item", "portal_text", "bc_text",
+            "attachment", "mail")
 
 
 def pending(conn: Any, model: str, kinds: Sequence[str] | None = None,
             limit: int | None = None, order: str = "recent", recent_days: int = 90,
             recent_only: bool = False) -> list[str]:
-    """Content hashes still to embed with ``model``. ``recent``: newest first, system of
-    record and documents before chat at equal dates. ``priority``: by ``PRIORITY`` kind
-    (a hash shared by kinds takes its best), newest first within a kind. ``backfill``:
-    every text dated in the last ``recent_days`` and every undated record text first
-    (newest first, the undated after), then the rest, newest first; ``recent_only``: the
-    first part alone."""
+    """Content hashes still to embed with ``model``. ``recent``: round-robin interleaved
+    across every pending kind (in ``PRIORITY`` tie-break order, newest & highest-authority
+    first within each kind) so live ``mail`` influx cannot starve ``sharepoint``,
+    ``sheet_row``, ``meeting``, ``list_item``, or ``mc_task``. ``priority``: strictly by
+    ``PRIORITY`` kind (a hash shared by kinds takes its best), newest first within a kind.
+    ``backfill``: every text dated in the last ``recent_days`` and every undated record
+    text first (interleaved fairly across kinds, newest first within each kind), then the
+    older rest (also interleaved across kinds); ``recent_only``: the first part alone."""
     from operating.pg import chunk_vectors
     where = chunk_vectors.pending_predicate(conn) + " AND kind <> ALL(%s::text[])"
-    params: list[Any] = [model, list(WORDS_ONLY_KINDS)]
+    where_params: list[Any] = [model, list(WORDS_ONLY_KINDS)]
     if kinds:
         where += " AND kind = ANY(%s)"
-        params.append(list(kinds))
+        where_params.append(list(kinds))
     old = ("bool_and(occurred_at IS NOT NULL AND occurred_at < now() - "
            "make_interval(days => %s))")
     having = ""
+    having_params: list[Any] = []
     if recent_only:
         having = f" HAVING NOT {old}"
-        params.append(int(recent_days))
+        having_params.append(int(recent_days))
+    prio_list = list(PRIORITY)
     if order == "priority":
+        params = [*where_params, *having_params, prio_list]
         ranking = ("min(coalesce(array_position(%s::text[], kind), 99)), "
                    "max(occurred_at) DESC NULLS LAST, content_sha")
-        params.append(list(PRIORITY))
+        sql = (f"SELECT content_sha FROM search.chunks WHERE {where} "
+               f"GROUP BY content_sha{having} ORDER BY {ranking}")
     elif order == "recent":
-        ranking = "max(occurred_at) DESC NULLS LAST, max(authority) DESC, content_sha"
+        params = [prio_list, prio_list, *where_params, *having_params]
+        sql = (
+            "WITH grouped AS ("
+            "SELECT content_sha, "
+            "min(lpad(coalesce(array_position(%s::text[], kind), 99)::text, 2, '0') "
+            "|| ':' || kind) AS top_kind_key, "
+            "min(coalesce(array_position(%s::text[], kind), 99)) AS kind_rank, "
+            "max(occurred_at) AS newest_at, "
+            "max(authority) AS max_auth "
+            f"FROM search.chunks WHERE {where} GROUP BY content_sha{having}), "
+            "ranked AS ("
+            "SELECT content_sha, kind_rank, newest_at, max_auth, "
+            "row_number() OVER (PARTITION BY top_kind_key "
+            "ORDER BY newest_at DESC NULLS LAST, max_auth DESC, content_sha) AS kind_slot "
+            "FROM grouped) "
+            "SELECT content_sha FROM ranked "
+            "ORDER BY kind_slot, kind_rank, newest_at DESC NULLS LAST, max_auth DESC, content_sha"
+        )
     elif order == "backfill":
-        ranking = f"{old}, max(occurred_at) DESC NULLS LAST, max(authority) DESC, content_sha"
-        params.append(int(recent_days))
+        params = [prio_list, prio_list, int(recent_days), *where_params, *having_params]
+        sql = (
+            "WITH grouped AS ("
+            "SELECT content_sha, "
+            "min(lpad(coalesce(array_position(%s::text[], kind), 99)::text, 2, '0') "
+            "|| ':' || kind) AS top_kind_key, "
+            "min(coalesce(array_position(%s::text[], kind), 99)) AS kind_rank, "
+            "max(occurred_at) AS newest_at, "
+            "max(authority) AS max_auth, "
+            f"{old} AS is_old "
+            f"FROM search.chunks WHERE {where} GROUP BY content_sha{having}), "
+            "ranked AS ("
+            "SELECT content_sha, kind_rank, newest_at, max_auth, is_old, "
+            "row_number() OVER (PARTITION BY is_old, top_kind_key "
+            "ORDER BY newest_at DESC NULLS LAST, max_auth DESC, content_sha) AS kind_slot "
+            "FROM grouped) "
+            "SELECT content_sha FROM ranked "
+            "ORDER BY is_old, kind_slot, kind_rank, newest_at DESC NULLS LAST, "
+            "max_auth DESC, content_sha"
+        )
     else:
         raise ValueError(f"embed_order_unknown:{order}")
-    sql = f"SELECT content_sha FROM search.chunks WHERE {where} GROUP BY content_sha" \
-          f"{having} ORDER BY {ranking}"
     if limit is not None:
         sql += " LIMIT %s"
         params.append(limit)

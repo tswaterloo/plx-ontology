@@ -58,6 +58,8 @@ ROUTES: dict[str, Budget] = {
     "/api/teams/connection": Budget("local", 20, None, (8, 19)),
     "/api/ask/optionality": Budget("local", 20),
     "/api/assist/learning-health": Budget("local", 20),
+    "/api/templates/repo": Budget("local", 20),
+    "/api/brand-kit": Budget("local", 20),
     # one read through the door
     "/api/biz/page": Budget("door", 60, None, (38, 412)),
     "/api/projects": Budget("door", 60),
@@ -108,6 +110,8 @@ ROUTES: dict[str, Budget] = {
     "/api/work-log/autopilot-days": _c(5, (14, 53)),
     "/api/work-log/threads/{thread:path}": _c(5),
     "/api/ask/chats": _c(5, (10, 126)),
+    "/api/ask/chats/{conversation_id}/shares": _c(5),
+    "/api/ask/shared": _c(5),
     "/api/ask/runs/{conversation_id}/stream": _c(5),
     "/api/assist/jobs": _c(5),
     "/api/assist/workflows": _c(5),
@@ -173,6 +177,7 @@ ROUTES: dict[str, Budget] = {
     "/api/sharepoint/folders": _c(7),
     # bytes, not pages
     "/api/instruct/files/{file_id}": Budget("file", None),
+    "/api/instruct/files/{file_id}/preview": Budget("file", None),
     "/api/files/original": Budget("file", None),
     "/api/instruct/uploads/{upload_id}": Budget("file", None),
     # another system calls it

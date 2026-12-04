@@ -1,11 +1,11 @@
 "use client";
 
-import { useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { getSpreadsheetPreview, type SpreadsheetPreviewData } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
-import { plural } from "@/lib/format";
-import { Download, FileSpreadsheet, FolderUp, Loader2, Search, X } from "@/lib/icons";
+import { plural, safeHref } from "@/lib/format";
+import { ChevronLeft, ChevronRight, Download, FileSpreadsheet, FolderUp, Loader2, Search, X } from "@/lib/icons";
 
 const NUMERIC_CELL_RE = /^-?\$?[\d,]+(?:\.\d+)?%?$/;
 const TOTAL_ROW_RE = /^(?:total|subtotal|grand\s+total|net\s+total|net\s+balance)\b/i;
@@ -34,6 +34,8 @@ export function SpreadsheetPreview({
   size,
   initialData,
   onSaveToSharePoint,
+  embedded = false,
+  onSheetsLoaded,
   className,
 }: {
   fileId: string;
@@ -42,6 +44,9 @@ export function SpreadsheetPreview({
   size?: number;
   initialData?: SpreadsheetPreviewData;
   onSaveToSharePoint?: () => void;
+  /** Suppress duplicate outer card border & header when embedded inside AskSidePanelContent or a lightbox. */
+  embedded?: boolean;
+  onSheetsLoaded?: (sheetCount: number) => void;
   className?: string;
 }) {
   const baseId = useId();
@@ -50,6 +55,20 @@ export function SpreadsheetPreview({
   const [error, setError] = useState<string | null>(null);
   const [activeIdx, setActiveIdx] = useState(0);
   const [filter, setFilter] = useState("");
+  const tabsScrollRef = useRef<HTMLDivElement>(null);
+  const [canScrollTabsLeft, setCanScrollTabsLeft] = useState(false);
+  const [canScrollTabsRight, setCanScrollTabsRight] = useState(false);
+
+  const syncTabScroll = useCallback(() => {
+    const el = tabsScrollRef.current;
+    if (!el) {
+      setCanScrollTabsLeft(false);
+      setCanScrollTabsRight(false);
+      return;
+    }
+    setCanScrollTabsLeft(el.scrollLeft > 4);
+    setCanScrollTabsRight(el.scrollWidth - el.clientWidth - el.scrollLeft > 4);
+  }, []);
 
   useEffect(() => {
     if (initialData) {
@@ -82,8 +101,26 @@ export function SpreadsheetPreview({
     return () => ctrl.abort();
   }, [fileId, initialData]);
 
-  const sheets = data?.sheets ?? [];
+  const sheets = useMemo(() => data?.sheets ?? [], [data?.sheets]);
   const activeSheet = sheets[activeIdx] ?? sheets[0] ?? null;
+
+  useEffect(() => {
+    if (sheets.length > 0) onSheetsLoaded?.(sheets.length);
+  }, [sheets.length, onSheetsLoaded]);
+
+  useEffect(() => {
+    const el = tabsScrollRef.current;
+    if (!el) {
+      setCanScrollTabsLeft(false);
+      setCanScrollTabsRight(false);
+      return;
+    }
+    syncTabScroll();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(syncTabScroll);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [sheets, syncTabScroll]);
 
   const filteredRows = useMemo(() => {
     if (!activeSheet) return [];
@@ -114,52 +151,63 @@ export function SpreadsheetPreview({
   }, [activeSheet]);
 
   const sizeLabel = size ? `${Math.max(1, Math.round(size / 1024))} KB` : "";
+  const safeDownloadHref = safeHref(downloadUrl);
 
   return (
     <div
       data-testid="spreadsheet-preview"
+      data-embedded={embedded ? "true" : undefined}
       className={cn(
-        "flex flex-col overflow-hidden rounded-xl border border-border bg-bg shadow-sm",
+        embedded
+          ? "flex min-h-0 flex-1 flex-col overflow-hidden bg-bg"
+          : "flex flex-col overflow-hidden rounded-xl border border-border bg-bg shadow-sm",
         className,
       )}
     >
-      {/* Top toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface/60 px-3.5 py-2.5">
-        <div className="flex min-w-0 items-center gap-2">
-          <FileSpreadsheet className="size-4 shrink-0 text-ok" strokeWidth={2} aria-hidden />
-          <div className="min-w-0">
-            <p className="truncate text-[13.5px] font-semibold text-fg" title={name}>
-              {name}
-            </p>
-            <p className="text-[11.5px] text-muted tabular-nums">
-              {sheets.length > 0 ? plural(sheets.length, "sheet") : "Spreadsheet"}
-              {sizeLabel ? ` · ${sizeLabel}` : ""}
-            </p>
+      {/* Top toolbar (suppressed when embedded inside AskSidePanelContent so filename/size never duplicate) */}
+      {!embedded && (
+        <div
+          data-testid="spreadsheet-preview-header"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface/60 px-3.5 py-2.5"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <FileSpreadsheet className="size-4 shrink-0 text-ok" strokeWidth={2} aria-hidden />
+            <div className="min-w-0">
+              <p className="truncate text-[13.5px] font-semibold text-fg" title={name}>
+                {name}
+              </p>
+              <p className="text-[11.5px] text-muted tabular-nums">
+                {sheets.length > 0 ? plural(sheets.length, "sheet") : "Spreadsheet"}
+                {sizeLabel ? ` · ${sizeLabel}` : ""}
+              </p>
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {onSaveToSharePoint && (
+              <button
+                type="button"
+                onClick={onSaveToSharePoint}
+                data-testid="spreadsheet-save-sharepoint"
+                className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-border bg-bg px-2.5 text-[12px] font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2 cursor-pointer"
+              >
+                <FolderUp className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                <span>Save to SharePoint</span>
+              </button>
+            )}
+            {safeDownloadHref && (
+              <a
+                href={safeDownloadHref}
+                download={name}
+                data-testid="spreadsheet-download"
+                className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90"
+              >
+                <Download className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                <span>Download</span>
+              </a>
+            )}
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          {onSaveToSharePoint && (
-            <button
-              type="button"
-              onClick={onSaveToSharePoint}
-              data-testid="spreadsheet-save-sharepoint"
-              className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-border bg-bg px-2.5 text-[12px] font-medium text-fg transition-colors hover:border-border-strong hover:bg-surface-2 cursor-pointer"
-            >
-              <FolderUp className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
-              <span>Save to SharePoint</span>
-            </button>
-          )}
-          <a
-            href={downloadUrl}
-            download={name}
-            data-testid="spreadsheet-download"
-            className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90"
-          >
-            <Download className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
-            <span>Download</span>
-          </a>
-        </div>
-      </div>
+      )}
 
       {loading && (
         <div
@@ -225,7 +273,10 @@ export function SpreadsheetPreview({
             role="tabpanel"
             aria-labelledby={`${baseId}-tab-${activeIdx}`}
             data-testid="spreadsheet-grid-scroll"
-            className="max-h-[54vh] overflow-auto overscroll-x-contain bg-bg"
+            className={cn(
+              "overflow-auto overscroll-x-contain bg-bg",
+              embedded ? "min-h-0 flex-1" : "max-h-[54vh]",
+            )}
           >
             {activeSheet.headers.length === 0 && filteredRows.length === 0 ? (
               <p className="px-4 py-8 text-center text-[12.5px] text-muted">This sheet has no rows.</p>
@@ -316,41 +367,78 @@ export function SpreadsheetPreview({
           )}
 
           {/* Excel-style bottom sheet tabs */}
-          <div
-            role="tablist"
-            aria-label="Workbook sheets"
-            data-testid="spreadsheet-sheet-tabs"
-            className="flex items-center gap-0.5 overflow-x-auto border-t border-border bg-surface/80 px-2 pt-0 pb-1"
-          >
-            {sheets.map((sh, idx) => {
-              const selected = idx === activeIdx;
-              return (
+          <div className="relative flex min-w-0 items-center border-t border-border bg-surface/80">
+            {canScrollTabsLeft && (
+              <div className="flex shrink-0 items-center border-r border-border/60 bg-surface/95 px-1 py-1">
                 <button
-                  key={`${sh.name}-${idx}`}
-                  id={`${baseId}-tab-${idx}`}
                   type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  aria-controls={`${baseId}-panel-${idx}`}
-                  data-testid={`spreadsheet-tab-${idx}`}
-                  onClick={() => {
-                    setActiveIdx(idx);
-                    setFilter("");
-                  }}
-                  className={cn(
-                    "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-b-md border-t-2 px-3 text-[12px] transition-colors cursor-pointer",
-                    selected
-                      ? "border-accent bg-bg font-semibold text-fg shadow-xs"
-                      : "border-transparent text-muted hover:bg-hover/60 hover:text-fg",
-                  )}
+                  aria-label="Scroll sheets left"
+                  onClick={() => tabsScrollRef.current?.scrollBy?.({ left: -140, behavior: "smooth" })}
+                  className="inline-flex size-6 items-center justify-center rounded border border-border/80 bg-bg text-muted shadow-2xs hover:text-fg cursor-pointer"
                 >
-                  <span className="max-w-[160px] truncate">{sh.name}</span>
-                  <span className="text-[10.5px] font-normal text-faint tabular-nums">
-                    {sh.total_rows}
-                  </span>
+                  <ChevronLeft className="size-3.5" aria-hidden />
                 </button>
-              );
-            })}
+              </div>
+            )}
+            <div
+              ref={tabsScrollRef}
+              onScroll={syncTabScroll}
+              role="tablist"
+              aria-label="Workbook sheets"
+              data-testid="spreadsheet-sheet-tabs"
+              className={cn(
+                "flex min-w-0 w-full flex-nowrap items-center gap-0.5 overflow-x-auto overscroll-x-contain px-2 pt-0 pb-1 [scrollbar-width:thin]",
+                canScrollTabsRight && "cat-tabs",
+              )}
+            >
+              {sheets.map((sh, idx) => {
+                const selected = idx === activeIdx;
+                return (
+                  <button
+                    key={`${sh.name}-${idx}`}
+                    id={`${baseId}-tab-${idx}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    aria-controls={`${baseId}-panel-${idx}`}
+                    data-testid={`spreadsheet-tab-${idx}`}
+                    title={sh.name}
+                    onClick={(e) => {
+                      setActiveIdx(idx);
+                      setFilter("");
+                      e.currentTarget.scrollIntoView?.({
+                        behavior: "smooth",
+                        block: "nearest",
+                        inline: "nearest",
+                      });
+                    }}
+                    className={cn(
+                      "inline-flex h-8 shrink-0 whitespace-nowrap items-center gap-1.5 rounded-b-md border-t-2 px-3 text-[12px] transition-colors cursor-pointer",
+                      selected
+                        ? "border-accent bg-bg font-semibold text-fg shadow-xs"
+                        : "border-transparent text-muted hover:bg-hover/60 hover:text-fg",
+                    )}
+                  >
+                    <span className="whitespace-nowrap">{sh.name}</span>
+                    <span className="shrink-0 text-[10.5px] font-normal text-faint tabular-nums">
+                      {sh.total_rows}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            {canScrollTabsRight && (
+              <div className="flex shrink-0 items-center border-l border-border/60 bg-surface/95 px-1 py-1">
+                <button
+                  type="button"
+                  aria-label="Scroll sheets right"
+                  onClick={() => tabsScrollRef.current?.scrollBy?.({ left: 140, behavior: "smooth" })}
+                  className="inline-flex size-6 items-center justify-center rounded border border-border/80 bg-bg text-muted shadow-2xs hover:text-fg cursor-pointer"
+                >
+                  <ChevronRight className="size-3.5" aria-hidden />
+                </button>
+              </div>
+            )}
           </div>
         </>
       )}

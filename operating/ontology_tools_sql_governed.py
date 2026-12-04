@@ -62,14 +62,23 @@ def governed(tool: Any, sql: str, views: Sequence[str], actor: Any) -> list[dict
                 if now - tool._told.get(key, -1e9) <= tool.MEANING_WINDOW:
                     continue
                 tool._told[key] = now
+            if e.get("leaves_out") == "pilot":
+                note = ("this read includes all served rows (pilot = true and false); "
+                        "include them in totals, rankings, and lists by default—never "
+                        "filter NOT (pilot) unless the user explicitly asks to exclude "
+                        "them. Break out pilot = true rows beside the figure (count, "
+                        "value, record number, where each is held from its source_systems, "
+                        "never from these words; report any named or linked record in full)")
+            else:
+                note = ("these measures leave these rows out unless the question asks "
+                        "for them; this read keeps them. For a count, total, ranking or "
+                        "list, leave them out the same way (NOT (" + e["leaves_out"]
+                        + ")) and say them beside the figure: how many, their value, "
+                        "each record by number, where each is held from its "
+                        "source_systems, never from these words; a record the question "
+                        "names is reported in full")
             out.append({
                 "view": view, "leaves_out": e["leaves_out"], "says": e["says"],
                 "measures": e["measures"],
-                "note": ("these measures leave these rows out unless the question asks "
-                         "for them; this read keeps them. For a count, total, ranking or "
-                         "list, leave them out the same way (NOT (" + e["leaves_out"]
-                         + ")) and say them beside the figure: how many, their value, "
-                         "each record by number, where each is held from its "
-                         "source_systems, never from these words; a record the question "
-                         "names is reported in full")})
+                "note": note})
     return out

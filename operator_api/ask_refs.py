@@ -32,7 +32,76 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Iterable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
-from . import ask_patch  # noqa: F401  (patches)
+from operating import display_numbers
+
+_SENT_END = re.compile(
+    r"(?:(?<=[.!?])|(?<=[.!?]\*\*)|(?<=[.!?][\"')\]])|(?<=[.!?]\*\*[\"')\]]))\s+(?=[A-Z0-9*{\"'(\[])"
+)
+_LIST_PREFIX = re.compile(r"^([ \t]*(?:[-*+]|\d+[.)])\s+)")
+_ATX_HEADING = re.compile(r"^[ \t]*(#{1,6})[ \t]+\S")
+_BOLD_COLON_HEADING = re.compile(
+    r"^[ \t]*\*\*[^*\n]{1,120}?\*\*:[ \t]*$|^[ \t]*\*\*[^*\n]{1,120}?:\*\*[ \t]*$"
+)
+_PLAIN_COLON_HEADING = re.compile(r"^[ \t]*[A-Z][^|\n]{1,100}:[ \t]*$")
+
+
+@dataclass
+class Patch:
+    start: int
+    end: int
+    sentence: str
+    why: str
+    ask: str = ""
+    kinds: tuple[str, ...] = ()
+
+
+def sentence_spans(text: str) -> list[tuple[int, int]]:
+    """Sentence (start, end) spans in ``text``; fenced blocks are skipped and table rows
+    are kept whole."""
+    out: list[tuple[int, int]] = []
+    fenced = False
+    pos = 0
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        start = pos
+        pos += len(line)
+        if body.lstrip().startswith("```"):
+            fenced = not fenced
+            continue
+        if fenced or not body.strip():
+            continue
+        if body.lstrip().startswith("|"):
+            out.append((start, start + len(body)))
+            continue
+        last = 0
+        for m in _SENT_END.finditer(body):
+            if body[last:m.start()].strip():
+                out.append((start + last, start + m.start()))
+            last = m.end()
+        if body[last:].strip():
+            out.append((start + last, start + len(body)))
+    return out
+
+
+def _sentence_with(text: str, needle: str, after: int = 0) -> Optional[tuple[int, int]]:
+    at = text.find(needle, after)
+    if at < 0:
+        return None
+    return next(((a, b) for a, b in sentence_spans(text) if a <= at < b), None)
+
+
+def _heading_level(line: str) -> Optional[int]:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("|") or _LIST_PREFIX.match(line):
+        return None
+    m = _ATX_HEADING.match(line)
+    if m:
+        return len(m.group(1))
+    if _BOLD_COLON_HEADING.match(line):
+        return 7
+    if _PLAIN_COLON_HEADING.match(line) and ". " not in stripped[:-1]:
+        return 7
+    return None
 
 TZ = ZoneInfo("America/New_York")
 SQL_TOOL = "plx.sql"
@@ -183,11 +252,16 @@ class Result:
         if not isinstance(cols, list):
             raise RefError("this result has no profile")
         name = name[1:-1] if name.startswith('"') else name
-        got = next((c for c in cols if isinstance(c, Mapping) and c.get("column") == name), None)
+
+        def _col_text(c: Mapping[str, Any]) -> str:
+            raw = _plain(c.get("column"))
+            return "" if raw is None else str(raw)
+
+        got = next((c for c in cols if isinstance(c, Mapping) and _col_text(c) == name), None)
         if got is None:
             low = name.casefold()
             got = next((c for c in cols if isinstance(c, Mapping)
-                        and str(c.get("column") or "").casefold() == low), None)
+                        and _col_text(c).casefold() == low), None)
         if got is None:
             raise RefError(f"no column {name}")
         return got
@@ -303,6 +377,159 @@ def returned(events: Sequence[Mapping[str, Any]]) -> int:
 
 # ----------------------------------------------------------------------------- values
 
+_ISO_CURRENCY_CODES = frozenset({"CAD", "USD", "EUR", "GBP", "AUD", "CHF"})
+_COL_CCY_RX = re.compile(r"(?:^|[^A-Za-z])(CAD|USD|EUR|GBP|AUD|CHF)(?:$|[^A-Za-z])", re.I)
+_COL_PCT_RX = re.compile(r"(?:%|(?:^|[^A-Za-z])(?:pct|percent|percentage)(?:$|[^A-Za-z]))", re.I)
+_NON_MONEY_COL_NAMES = frozenset({
+    "count", "row_count", "rows", "unread_cells", "invoices", "orders", "customers",
+    "suppliers", "lines", "items", "qty", "quantity", "open_qty", "received_qty",
+    "ordered_qty", "days", "days_late", "days_overdue", "n", "parts",
+    "parts_for_half", "unknown_parts", "accounts", "messages", "emails", "units",
+})
+_NON_MONEY_COL_RX = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:"
+    r"count|cnt|qty|quantity|days|hours|hrs|weeks|months|years|"
+    r"kg|g|mg|lb|lbs|oz|ml|litres?|liters?|units|pcs?|pieces?|"
+    r"unread|num|number|rank|index|idx|age|lead[_ ]time|score|ratio|share|pct|percent|weight|volume|"
+    r"total[_ ]+(?:orders|invoices|lines|items|customers|suppliers|accounts|messages|emails|batches|lots|parts|rows|pos|shipments|receipts)"
+    r")(?:$|[^A-Za-z0-9])",
+    re.I,
+)
+_MONEY_LIKE_COL_RX = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:"
+    r"revenue|sales|total|subtotal|amount|value|price|cost|margin|"
+    r"profit|loss|balance|owed|due|overdue|payable|payables|receivable|receivables|"
+    r"spend|net|gross|freight|tax|discount|credit|debit|paid|unpaid|payment|"
+    r"fee|charge|est|budget|extended|v"
+    r")(?:$|[^A-Za-z0-9])",
+    re.I,
+)
+
+
+def _unquote_col(name: str) -> str:
+    s = str(name or "").strip()
+    return s[1:-1] if len(s) >= 2 and s[0] == '"' and s[-1] == '"' else s
+
+
+def _infer_col_currency(col_name: str) -> Optional[str]:
+    clean = _unquote_col(col_name)
+    found = {m.group(1).upper() for m in _COL_CCY_RX.finditer(clean)}
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def _infer_col_unit(col_name: str) -> Optional[str]:
+    clean = _unquote_col(col_name)
+    return "pct" if _COL_PCT_RX.search(clean) else None
+
+
+def _is_non_money_col(col_name: str) -> bool:
+    clean = _unquote_col(col_name).strip().lower()
+    if not clean:
+        return True
+    if _infer_col_unit(col_name) == "pct":
+        return True
+    return clean in _NON_MONEY_COL_NAMES or bool(_NON_MONEY_COL_RX.search(clean))
+
+
+def _is_money_col(res: Result, col_name: str) -> bool:
+    """True when ``col_name`` is explicitly typed ``money`` in the result profile, or has a
+    money-like name (excluding count/qty/duration/weight/pct columns)."""
+    clean = _unquote_col(col_name).strip()
+    try:
+        stat = res.stat(clean)
+    except RefError:
+        stat = None
+    if stat is not None and stat.get("kind") == "money":
+        return True
+    if _is_non_money_col(clean):
+        return False
+    return bool(_MONEY_LIKE_COL_RX.search(clean))
+
+
+def _single_ccy_from_profile_entry(c: Mapping[str, Any]) -> Optional[str]:
+    if (c.get("nulls") or 0) != 0:
+        return None
+    if c.get("distinct") != 1:
+        return None
+    vals = c.get("values")
+    if not (isinstance(vals, list) and len(vals) == 1 and isinstance(vals[0], Mapping)):
+        return None
+    code = str(_plain(vals[0].get("cell")) or "").strip().upper()
+    return code if code in _ISO_CURRENCY_CODES else None
+
+
+def _profile_single_currency(res: Result, col_name: str = "") -> Optional[str]:
+    """If the result's profile records an unambiguous single ISO currency for ``col_name``
+    (zero NULLs, ``distinct == 1``, and consistent across currency columns when generic),
+    return that code; return None for non-money columns or ambiguous/multi-currency profiles."""
+    cols = res.profile.get("columns")
+    if not isinstance(cols, list):
+        return None
+    clean = _unquote_col(col_name).strip() if col_name else ""
+    partner = f"{clean.lower()}_currency" if clean else ""
+    ccy_entries: list[tuple[str, Mapping[str, Any]]] = []
+    for c in cols:
+        if not isinstance(c, Mapping):
+            continue
+        raw_name = _plain(c.get("column"))
+        cname = ("" if raw_name is None else str(raw_name)).strip().lower()
+        if cname in ("currency", "ccy") or cname.endswith("_currency"):
+            ccy_entries.append((cname, c))
+    if not ccy_entries:
+        return None
+    if partner:
+        for cname, entry in ccy_entries:
+            if cname == partner:
+                return _single_ccy_from_profile_entry(entry)
+    if clean and not _is_money_col(res, clean):
+        return None
+    found: set[str] = set()
+    for _cname, entry in ccy_entries:
+        code = _single_ccy_from_profile_entry(entry)
+        if code is None:
+            return None
+        found.add(code)
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def _cell_currency(res: Result, row_idx: int, col_name: str) -> Optional[str]:
+    """Infer the ISO currency of ``res.rows[row_idx][col_name]`` from an explicit column
+    currency suffix (``revenue_cad``, ``Revenue (USD)``), an explicit partner column
+    (``<col>_currency``), or a single generic row currency column for money-typed/money-like
+    columns only (never inherited onto count/qty/duration/weight columns)."""
+    clean = _unquote_col(col_name)
+    named = _infer_col_currency(clean)
+    if named is not None:
+        return named
+    if _infer_col_unit(clean) == "pct":
+        return None
+    row = res.rows.get(row_idx)
+    if row is None:
+        return None
+    col_low = clean.lower()
+    # 1. Explicit partner column: <col>_currency (always authoritative for this column)
+    partner = f"{col_low}_currency"
+    for idx, c in enumerate(res.columns):
+        if c.lower() == partner and idx < len(row):
+            code = str(_plain(row[idx]) or "").strip().upper()
+            if code in _ISO_CURRENCY_CODES:
+                return code
+    # 2. General row currency column ONLY for money-typed or money-like columns
+    if not _is_money_col(res, clean):
+        return None
+    ccy_cols = [
+        idx for idx, c in enumerate(res.columns)
+        if c.lower() in ("currency", "ccy", "revenue_currency", "value_currency",
+                         "total_currency", "amount_currency")
+        or c.lower().endswith("_currency")
+    ]
+    if len(ccy_cols) == 1 and ccy_cols[0] < len(row):
+        code = str(_plain(row[ccy_cols[0]]) or "").strip().upper()
+        if code in _ISO_CURRENCY_CODES:
+            return code
+    return None
+
+
 @dataclass
 class Value:
     number: Optional[Decimal] = None
@@ -310,6 +537,9 @@ class Value:
     text: Optional[str] = None
     exact: bool = True    # read as stored (a cell, a count, a sum): printed at its own scale
     money: bool = False   # a column the views type money (profile ``kind``): 2 decimals
+    currency: Optional[str] = None  # ISO currency code when known (prevents CAD + USD mixing)
+    unit: Optional[str] = None      # unit tag when known (e.g. "pct")
+    literal: bool = False           # plain numeric literal in expression (e.g. 100)
 
 
 def _as_date(raw: Any) -> Optional[dt.date]:
@@ -416,7 +646,7 @@ class _Parser:
         if kind == "op" and m.group("op") == "-":
             self.i += 1
             v = self.unary()
-            return _arith(Value(number=Decimal(0)), v, "-")
+            return _arith(Value(number=Decimal(0), literal=True), v, "-")
         if kind == "op" and m.group("op") == "+":
             self.i += 1
             return self.unary()
@@ -425,23 +655,30 @@ class _Parser:
     def atom(self) -> Value:
         kind, m = self.take()
         if kind == "num":
-            return Value(number=Decimal(m.group("num")), exact=False)
+            return Value(number=Decimal(m.group("num")), exact=False, literal=True)
         if kind == "op" and m.group("op") == "(":
             v = self.expr()
             self.take(")")
-            return Value(number=v.number, date=v.date, text=v.text, exact=False)
+            return Value(number=v.number, date=v.date, text=v.text, exact=False,
+                         money=v.money, currency=v.currency, unit=v.unit, literal=v.literal)
         if kind == "cell":
             res = self.result(m.group("cell").split("#", 1)[0])
             row = int(m.group("row"))
             if row not in res.rows:
                 raise RefError(f"row {row} of {m.group('cell').split('#', 1)[0]} was not shown "
                                "to you (page it first)")
-            got = _cell_value(res.rows[row][res.col(m.group("ccol"))])
-            if got.number is not None and self._money(res, m.group("ccol"), got.number):
-                got = replace(got, money=True)
-            if got.number is not None and not res.numeric(m.group("ccol")):
+            ccol = m.group("ccol")
+            got = _cell_value(res.rows[row][res.col(ccol)])
+            if got.number is not None and not res.numeric(ccol):
                 # a number held in a text column (a PO or item number): printed as stored
-                return Value(text=_plain(res.rows[row][res.col(m.group("ccol"))]))
+                return Value(text=_plain(res.rows[row][res.col(ccol)]))
+            if got.number is not None:
+                got = replace(
+                    got,
+                    money=self._money(res, ccol, got.number),
+                    currency=_cell_currency(res, row, ccol),
+                    unit=_infer_col_unit(ccol),
+                )
             return got
         if kind == "name" and m.group("name") == "today":
             return Value(date=self.today)
@@ -458,7 +695,7 @@ class _Parser:
             self.take(")")
             if a.date is None or b.date is None:
                 raise RefError("days() takes two dates (date cells or today)")
-            return Value(number=Decimal((b.date - a.date).days))
+            return Value(number=Decimal((b.date - a.date).days), unit="days")
         kind, m = self.take()
         if name == "excluded":
             if kind != "rid":
@@ -472,7 +709,7 @@ class _Parser:
             # the number of records the parameter leaves out (S2: excluded n)
             if got is None or not isinstance(got.get("n"), int) or isinstance(got.get("n"), bool):
                 raise RefError("that result states no count for that exclusion")
-            return Value(number=Decimal(got["n"]))
+            return Value(number=Decimal(got["n"]), unit="count")
         if name == "count":
             if kind != "rid":
                 raise RefError("count() takes a result: count(sql://<id>)")
@@ -487,7 +724,7 @@ class _Parser:
             rows = res.profile.get("rows")
             if not isinstance(rows, int) or isinstance(rows, bool):
                 raise RefError("this result's exact row count is not known: count with a query")
-            return Value(number=Decimal(rows))
+            return Value(number=Decimal(rows), unit="count")
         if kind != "colref":
             raise RefError(f"{name}() takes a column: {name}(sql://<id>.<column>)")
         res = self.result(m.group("colref")[:len("sql://") + 20])
@@ -514,8 +751,10 @@ class _Parser:
             got = stat.get(name)
             if not isinstance(got, int) or isinstance(got, bool):
                 raise RefError(f"no {name} count for that column")
-            return Value(number=Decimal(got))
+            return Value(number=Decimal(got), unit="count")
         raw = stat.get(name)
+        col_name = m.group("col")
+        picked_ccy: Optional[str] = None
         if name == "sum":
             if raw is None:
                 raise RefError(str(_plain(stat.get("note")) or "that column is not summed"))
@@ -526,34 +765,102 @@ class _Parser:
                     if len(by) != 1:
                         raise RefError("that sum is per currency (" + ", ".join(sorted(by))
                                        + "): name one, sum(sql://<id>.<column>, CAD)")
-                    raw = next(iter(by.values()))
+                    picked_ccy = next(iter(by.keys()))
+                    raw = by[picked_ccy]
                 elif currency not in by:
                     raise RefError(f"no {currency} sum in that column")
                 else:
+                    picked_ccy = currency
                     raw = by[currency]
             elif currency is not None:
-                raise RefError("that sum is not per currency")
+                # Allow an explicit currency tag on a scalar sum ONLY when the column name
+                # or a single-currency profile column unambiguously declares that exact currency
+                # (e.g. ``sum(sql://id.change_usd, USD)`` from a USD-filtered query).
+                col_ccy = _infer_col_currency(col_name)
+                prof_ccy = _profile_single_currency(res, col_name)
+                if col_ccy == currency or (col_ccy is None and prof_ccy == currency):
+                    picked_ccy = currency
+                else:
+                    raise RefError("that sum is not per currency")
+            else:
+                picked_ccy = _infer_col_currency(col_name) or _profile_single_currency(res, col_name)
+        else:
+            picked_ccy = _infer_col_currency(col_name) or _profile_single_currency(res, col_name)
         if raw is None:
             raise RefError(f"no {name} for that column")
         cell = _cell_value(raw)
-        return replace(cell, money=True) if cell.number is not None \
-            and self._money(res, m.group("col"), cell.number) else cell
+        if cell.number is not None:
+            return replace(
+                cell,
+                money=self._money(res, col_name, cell.number),
+                currency=picked_ccy,
+                unit=_infer_col_unit(col_name),
+            )
+        return cell
+
+
+def _is_scalar_factor(v: Value) -> bool:
+    """True when ``v`` is a dimensionless scalar or count that can scale a currency figure
+    (e.g. ``qty * unit_price_cad`` or ``unit_price_cad / qty``)."""
+    return v.currency is None and v.unit in (None, "count")
 
 
 def _arith(a: Value, b: Value, op: str) -> Value:
     if a.number is None or b.number is None:
         raise RefError("arithmetic takes numbers")
-    if op == "+":
-        n = a.number + b.number
-    elif op == "-":
-        n = a.number - b.number
-    elif op == "*":
+    if not a.number.is_finite() or not b.number.is_finite():
+        raise RefError("arithmetic takes finite numbers")
+    if op in ("+", "-"):
+        # CRITICAL SAFETY GUARD: reject mixed currencies (e.g. CAD + USD) or mismatched units
+        if a.currency and b.currency and a.currency != b.currency:
+            raise RefError(f"cannot combine {a.currency} and {b.currency}")
+        if not a.literal and not b.literal:
+            if (a.currency is not None) != (b.currency is not None):
+                raise RefError("cannot combine figures with different currencies or units")
+            if (a.money and b.unit in ("count", "days", "pct")) or (b.money and a.unit in ("count", "days", "pct")):
+                raise RefError("cannot combine money and non-money units")
+            if a.unit != b.unit:
+                # Allow combining explicit count() with an untyped non-money cell (e.g. row count)
+                count_compat = (
+                    (a.unit == "count" and b.unit is None and not b.money)
+                    or (b.unit == "count" and a.unit is None and not a.money)
+                )
+                if not count_compat:
+                    raise RefError("cannot combine figures with different units")
+        n = a.number + b.number if op == "+" else a.number - b.number
+        return Value(
+            number=n,
+            exact=False,
+            money=(a.money or b.money),
+            currency=a.currency or b.currency,
+            unit=a.unit or b.unit,
+            literal=a.literal and b.literal,
+        )
+    if op == "*":
+        if a.currency and b.currency:
+            raise RefError(f"cannot multiply {a.currency} by {b.currency}")
         n = a.number * b.number
+        if a.currency and _is_scalar_factor(b):
+            ccy = a.currency
+        elif b.currency and _is_scalar_factor(a):
+            ccy = b.currency
+        else:
+            ccy = None
+        unit = a.unit if b.literal else (b.unit if a.literal else None)
+        return Value(number=n, exact=False, currency=ccy, unit=unit, literal=a.literal and b.literal)
+    if b.number == 0:
+        raise RefError("division by zero")
+    if a.currency and b.currency:
+        if a.currency != b.currency:
+            raise RefError(f"cannot divide {a.currency} by {b.currency}")
+        ccy = None   # ratio of two same-currency figures (e.g. overdue / net) is dimensionless
+    elif a.currency and _is_scalar_factor(b):
+        ccy = a.currency
     else:
-        if b.number == 0:
-            raise RefError("division by zero")
-        n = a.number / b.number
-    return Value(number=n, exact=False)
+        ccy = None
+    n = a.number / b.number
+    unit = a.unit if b.literal else None
+    return Value(number=n, exact=False, currency=ccy, unit=unit, literal=a.literal and b.literal)
 
 
 def _grouped(number: Decimal) -> str:
@@ -575,10 +882,14 @@ def show(value: Value, places: Optional[int]) -> str:
         elif value.money:
             n = n.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)   # money: 2 decimals
         elif value.exact:
-            # another stored number: no trailing zeros, no more than 4 decimals (a whole
-            # number stored at a scale, avg() = 26.0000000000000000, prints 26)
+            # another stored number: clean binary float artefacts (e.g. 116.25000000000001 -> 116.25)
+            # and print at most 4 decimals without trailing zeros (26.0000000000000000 -> 26)
             if n != n.to_integral_value():
-                n = n.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+                cleaned = display_numbers.display_number(n)
+                if cleaned is not None and cleaned != str(n):
+                    n = Decimal(cleaned)
+                else:
+                    n = n.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
             n = n.normalize() if n != n.to_integral_value() else n.to_integral_value()
         elif not value.exact and n != n.to_integral_value():
             n = n.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
@@ -587,16 +898,17 @@ def show(value: Value, places: Optional[int]) -> str:
         return _grouped(n)
     if value.date is not None:
         return f"{value.date.day} {MONTHS[value.date.month - 1]} {value.date.year}"
-    return str(value.text)
+    return display_numbers.display_text(str(value.text))
 
 
 # A source mark: the refs of the messages, chats, meetings, files or rows a statement comes
 # from, written by the session right after the statement ({{graph-mail://r.abcdefghij}},
 # {{<ref>, <ref>}}, {{sql://<id>#row=3}}). The host prints nothing for it; the answer's
 # evidence lists each one as the source of that statement (``ask_evidence``).
-_MARK_ONE = (r"(?:(?:%s)://[A-Za-z0-9_.:/@+=!,%%~-]{4,}?|%s#row=[0-9]{1,5})"
+_MARK_ONE = (r"(?:(?:%s)://[A-Za-z0-9_.:/@+=!,%%~#-]{4,}?|%s#row=[0-9]{1,5})"
              % ("|".join(("graph-mail", "teams-chat", "teams-channel", "calendar-event",
-                          "meeting-transcript", "sharepoint", "original", "planner-task")), _RID))
+                          "meeting-transcript", "sharepoint-list", "sharepoint", "original",
+                          "planner-task", "mission-control", "mc", "bc", "api", "portal")), _RID))
 _MARK = re.compile(rf"^\s*{_MARK_ONE}(?:\s*[,;]\s*{_MARK_ONE})*\s*$")
 _MARK_ITEM = re.compile(rf"{_MARK_ONE}(?=\s*(?:[,;]|$))")
 
@@ -658,12 +970,60 @@ _NUMBER = re.compile(r"(?<![\w./:#-])(?<![0-9],)-?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0
 _CODE = re.compile(r"(?<![\w/.:#@-])(?=(?:[\w./#-]*?[0-9]){3})(?=[\w./#-]*[A-Za-z])[A-Za-z0-9]"
                    r"[\w./#-]*[A-Za-z0-9](?![\w/@-])")
 _UNIT_NUMBER = re.compile(r"^([0-9]+(?:\.[0-9]+)?)([A-Za-z]{1,3})$")   # 20L, 5ml, 25kg
+# Unit-rate figures like "456.89/kg", "1,171.40/kg", "-999.99/kg" (must not be split by _CODE)
+_RATE_NUMBER = re.compile(
+    r"(?<![A-Za-z0-9_./#-])(-?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)"
+    r"\s*/\s*(?:kg|g|mg|lb|lbs|oz|l|ml|litre|liter|gal|ea|each|pc|pcs|unit|units|"
+    r"case|cases|carton|cartons|bag|bags|box|boxes|drum|drums|pail|pails|bottle|bottles|"
+    r"bar|bars|tube|tubes|jar|jars|pack|packs|pallet|pallets|roll|rolls|cap|caps|"
+    r"pump|pumps|label|labels|m|cm|mm|ft|in|mo|month|yr|year|wk|week|day|hr)\b",
+    re.I,
+)
+# Prefixed record identifiers ("PO#5529", "PO-371", "PO 5482", "PO100109") so formatting
+# punctuation (#, -, space, none) between the prefix and exact digits never causes false
+# untraced-code churn while fabricated digits remain 100% caught. English words "or"/"so"
+# require uppercase ("OR 600", "SO 600") or an explicit non-space joiner ("or-600", "so#600").
+_RECORD_PREFIX_CODE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"((?i:PO|INV|WO|MO|LOT|RFQ))(?:[#-]|\s+#?)?|"
+    r"(SO|OR)(?:[#-]|\s+#?)?|"
+    r"((?i:so|or))(?:#|-|(?=[0-9]))"
+    r")([0-9]{3,})(?![A-Za-z0-9])"
+)
 # Product/packaging dimensions like "2x2x55", "4×6", "12.5x8x4" (or spaced "2 x 2 x 55")
 _DIM_COMPACT = re.compile(
     r"(?<![A-Za-z0-9_./#-])([0-9]+(?:\.[0-9]+)?(?:[xX\u00d7][0-9]+(?:\.[0-9]+)?)+)(?![A-Za-z0-9_./#-])"
 )
 _DIM_SPACED = re.compile(
     r"(?<![A-Za-z0-9_./#-])([0-9]+(?:\.[0-9]+)?(?:\s+[xX\u00d7]\s+[0-9]+(?:\.[0-9]+)?)+)(?![A-Za-z0-9_./#-])"
+)
+# Attached currency code + number without whitespace (e.g. "USD12345.67", "CAD1234.50")
+_ATTACHED_CCY_NUM = re.compile(
+    r"(?<![A-Za-z])(?:CAD|USD|EUR|GBP|AUD|CHF)"
+    r"([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?)(?![A-Za-z0-9])",
+    re.I,
+)
+# Hash-prefixed document/invoice numbers ("#100009") and hyphen-joined ID lists ("#100001-100002-100003")
+_HASH_NUM = re.compile(r"(?<![A-Za-z0-9])#([0-9]{3,})(?![A-Za-z0-9])")
+_HYPHEN_ID_LIST = re.compile(r"(?<![A-Za-z0-9])#?([0-9]{4,}(?:-[0-9]{4,})+)(?![A-Za-z0-9])")
+# Evidence-only date formats (never used by typed() so prose fractions are never misparsed):
+_EV_DATE_DMY_DASH = re.compile(
+    r"(?<![\w-])(3[01]|[12][0-9]|0?[1-9])-"
+    r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*-"
+    r"((?:19|20)?[0-9]{2})(?![\w-])",
+    re.I,
+)
+_EV_DATE_COMPACT = re.compile(
+    r"(?<![0-9])((?:199|20[0-9])[0-9])(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])(?![0-9])"
+)
+_EV_DATE_SLASH3 = re.compile(
+    r"(?<![0-9/])([0-9]{1,4})/([0-9]{1,2})/([0-9]{2,4})(?![0-9/])"
+)
+_EV_DATE_MD_CUED = re.compile(
+    r"\b(?:on|by|due|deliver(?:y|ed)?|ship(?:s|ped|ping)?|etd|eta|sent|dated|"
+    r"expected(?:\s+to\s+deliver)?(?:\s+on)?|before|after|since|until|from)"
+    r"\s*[:=]?\s*(1[0-2]|0?[1-9])/(3[01]|[12][0-9]|0?[1-9])(?![0-9/])",
+    re.I,
 )
 _SKIP_BLOCKS = re.compile(r"```+.*?(?:```+|$)|`[^`\n]*`|\]\([^)]*\)|https?://\S+", re.S)
 _LIST_MARK = re.compile(r"(?m)^(\s*)[0-9]{1,3}[.)](?=\s)")
@@ -700,14 +1060,72 @@ def _dates_in(text: str) -> set[tuple[int, int, Optional[int]]]:
     return out
 
 
+def _valid_ymd(y: int, mo: int, d: int) -> bool:
+    if not (1900 <= y <= 2099 and 1 <= mo <= 12 and 1 <= d <= 31):
+        return False
+    try:
+        dt.date(y, mo, d)
+        return True
+    except ValueError:
+        return False
+
+
+def _dates_in_evidence(text: str) -> set[tuple[int, int, Optional[int]]]:
+    """Additional common date formats appearing in emails, logistics notices, and filenames
+    (``18-Aug-2026``, ``20260818``, ``12/07/2026``, ``26/12/09``, cued ``on 12/7``).
+    Called only by ``Backing.read`` — never by ``typed()``."""
+    out: set[tuple[int, int, Optional[int]]] = set()
+    for m in _EV_DATE_DMY_DASH.finditer(text):
+        d = int(m.group(1))
+        mo = _month(m.group(2))
+        yr = int(m.group(3))
+        y = (2000 + yr) if yr < 100 else yr
+        if _valid_ymd(y, mo, d):
+            out.add((mo, d, y))
+    for m in _EV_DATE_COMPACT.finditer(text):
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if _valid_ymd(y, mo, d):
+            out.add((mo, d, y))
+    for m in _EV_DATE_SLASH3.finditer(text):
+        a, b, c = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if a >= 1900 and _valid_ymd(a, b, c):
+            out.add((b, c, a))
+        elif c >= 1900:
+            if _valid_ymd(c, a, b):
+                out.add((a, b, c))
+            elif a > 12 and _valid_ymd(c, b, a):
+                out.add((b, a, c))
+        elif c < 100:
+            # YY/MM/DD (e.g. 26/12/09) vs MM/DD/YY (e.g. 12/07/26) vs DD/MM/YY (e.g. 18/08/26)
+            if 18 <= a <= 39 and 1 <= b <= 12 and _valid_ymd(2000 + a, b, c):
+                out.add((b, c, 2000 + a))
+            elif 1 <= a <= 12 and _valid_ymd(2000 + c, a, b):
+                out.add((a, b, 2000 + c))
+            elif a > 12 and 1 <= b <= 12 and _valid_ymd(2000 + c, b, a):
+                out.add((b, a, 2000 + c))
+    for m in _EV_DATE_MD_CUED.finditer(text):
+        mo, d = int(m.group(1)), int(m.group(2))
+        if _valid_ymd(2024, mo, d):
+            out.add((mo, d, None))
+    return out
+
+
 def _numbers_in(text: str) -> set[Decimal]:
     out: set[Decimal] = set()
     for m in _NUMBER.finditer(text):
+        raw = m.group(0).replace(",", "")
         try:
-            d = Decimal(m.group(0).replace(",", ""))
+            d = Decimal(raw)
         except InvalidOperation:
             continue
         out.update({d, abs(d)})
+        cleaned = display_numbers.display_number(raw)
+        if cleaned is not None and cleaned != raw:
+            try:
+                cd = Decimal(cleaned)
+                out.update({cd, abs(cd)})
+            except InvalidOperation:
+                pass
     return out
 
 
@@ -721,7 +1139,7 @@ class Backing:
 
     def read(self, text: str) -> None:
         self.numbers |= _numbers_in(text)
-        for (mo, d, y) in _dates_in(text):
+        for (mo, d, y) in _dates_in(text) | _dates_in_evidence(text):
             self.dates.add((mo, d, y))
             if y is not None:
                 self.numbers.add(Decimal(y))
@@ -731,6 +1149,37 @@ class Backing:
             u = _UNIT_NUMBER.match(code)
             if u:
                 self.numbers.add(Decimal(u.group(1)))
+        for m in _ATTACHED_CCY_NUM.finditer(text):
+            try:
+                d = Decimal(m.group(1).replace(",", ""))
+                self.numbers.update({d, abs(d)})
+            except InvalidOperation:
+                pass
+        for m in _HASH_NUM.finditer(text):
+            try:
+                self.numbers.add(Decimal(m.group(1)))
+            except InvalidOperation:
+                pass
+        for m in _HYPHEN_ID_LIST.finditer(text):
+            for seg in m.group(1).split("-"):
+                try:
+                    self.numbers.add(Decimal(seg))
+                except InvalidOperation:
+                    pass
+        for m in _RATE_NUMBER.finditer(text):
+            try:
+                d = Decimal(m.group(1).replace(",", ""))
+                self.numbers.update({d, abs(d)})
+            except InvalidOperation:
+                pass
+        for m in _RECORD_PREFIX_CODE.finditer(text):
+            pref = (m.group(1) or m.group(2) or m.group(3) or "").lower()
+            digits = m.group(4)
+            self.codes.update({f"{pref}{digits}", f"{pref}-{digits}", f"{pref}#{digits}"})
+            try:
+                self.numbers.add(Decimal(digits))
+            except InvalidOperation:
+                pass
         # Dimension strings: compact "2x2x55" backs component numbers {2, 55} in spaced
         # prose ("2 x 2 x 55"), and spaced "2 x 2 x 55" backs compact "2x2x55" in prose.
         for dim in _DIM_COMPACT.findall(text):
@@ -837,6 +1286,16 @@ def typed(text: str, back: Backing) -> list[str]:
             spans.append(m.span())
             if not back.holds_date(mo, d, y):
                 miss(m.group(0).strip())
+    for m in _RATE_NUMBER.finditer(plain):
+        if not free(*m.span()):
+            continue
+        try:
+            d = Decimal(m.group(1).replace(",", ""))
+        except InvalidOperation:
+            continue
+        if d not in back.numbers and abs(d) not in back.numbers:
+            miss(m.group(0))
+        spans.append(m.span())
     for m in _CODE.finditer(plain):
         if not free(*m.span()):
             continue
@@ -1102,7 +1561,7 @@ def overprecise_currency_amounts(text: str) -> list[str]:
 
 
 def _section_heading_level(line: str) -> Optional[int]:
-    lvl = ask_patch._heading_level(line)
+    lvl = _heading_level(line)
     if lvl is not None:
         return lvl
     if _BOLD_STANDALONE_HEADING.match(line):
@@ -1166,7 +1625,7 @@ def mixed_currency_bare_dollars(text: str) -> list[str]:
         i += 1
     body = "\n".join(kept_lines)
     out: list[str] = []
-    for a, b in ask_patch.spans(body):
+    for a, b in sentence_spans(body):
         sent = body[a:b]
         # Skip sentences that name exactly one currency code (e.g. "All CAD balances: $500.00").
         sent_currs = _named_currencies(sent)
@@ -1208,7 +1667,7 @@ def print_refs(text: str, events: Sequence[Mapping[str, Any]],
         for m in _REF.finditer(part):
             if results_only and not re.search(r"(?:sql|doc)://", m.group(1)):
                 continue
-            pieces.append(part[last:m.start()])
+            pieces.append(display_numbers.display_text(part[last:m.start()]))
             last = m.end()
             if source_mark(m.group(1)) is not None:
                 # nothing printed, and no space left before the punctuation that follows
@@ -1228,7 +1687,7 @@ def print_refs(text: str, events: Sequence[Mapping[str, Any]],
             except RefError as exc:
                 bad.append(f"{{{{{m.group(1).strip()}}}}}: {exc}")
                 pieces.append("[?]")
-        pieces.append(part[last:])
+        pieces.append(display_numbers.display_text(part[last:]))
     return "".join(pieces), bad
 
 
@@ -1282,13 +1741,10 @@ def repair_message(rendered: Rendered) -> Optional[str]:
 
 
 def patches(text: str, rendered: Rendered, events: Sequence[Mapping[str, Any]]
-            ) -> list["ask_patch.Patch"]:
+            ) -> list[Patch]:
     """The sentences of ``text`` (the answer as the session wrote it) that hold a reference
-    that does not resolve or a typed figure no result holds, one patch per sentence with
-    every reason for it (``ask_patch``: the session replaces those sentences, not the
-    whole answer). A problem whose sentence cannot be found is not lost: ``None`` is never
-    returned for it, the caller falls back to ``repair_message`` (``unplaced``)."""
-    from . import ask_patch
+    that does not resolve or a typed figure no result holds, one span per sentence with
+    every reason for it."""
     today = dt.datetime.now(TZ).date()
     found = results(events)
     reasons: dict[tuple[int, int], list[str]] = {}
@@ -1300,36 +1756,25 @@ def patches(text: str, rendered: Rendered, events: Sequence[Mapping[str, Any]]
             try:
                 evaluate(m.group(1), found, today)
             except RefError as exc:
-                at = ask_patch.sentence_with(text, m.group(0), max(base, 0))
+                at = _sentence_with(text, m.group(0), max(base, 0))
                 if at:
                     reasons.setdefault(at, []).append(
                         f"the reference {{{{{m.group(1).strip()}}}}} does not resolve: {exc}")
     outside = _REF.sub(" ", text)
     for fig in rendered.untraced:
-        at = ask_patch.sentence_with(text, fig)
+        at = _sentence_with(text, fig)
         if at is None:
-            at = ask_patch.sentence_with(outside, fig)
+            at = _sentence_with(outside, fig)
         if at:
             reasons.setdefault(at, []).append(
                 f"{fig} is typed and no result you got holds it exactly")
-    return [ask_patch.Patch(a, b, text[a:b], "; ".join(r)) for (a, b), r in sorted(reasons.items())]
+    return [Patch(a, b, text[a:b], "; ".join(r)) for (a, b), r in sorted(reasons.items())]
 
 
-def unplaced(text: str, rendered: Rendered, patched: Sequence["ask_patch.Patch"]) -> int:
+def unplaced(text: str, rendered: Rendered, patched: Sequence[Patch]) -> int:
     """How many of the rendering's problems no patch carries (a sentence not found)."""
     return max(0, len(rendered.bad) + len(rendered.untraced)
                - sum(p.why.count("; ") + 1 for p in patched))
-
-
-def patch_message(patched: Sequence["ask_patch.Patch"]) -> str:
-    from . import ask_patch
-    return ask_patch.message(
-        patched, "These sentences of your answer cannot be shown as written:",
-        "Give every count, total, share or difference as a reference to the result it comes "
-        "from ({{count(sql://<id>)}}, {{sum(sql://<id>.<column>, CAD)}}, {{a / b * 100 | 1}}, "
-        "{{sql://<id>#row=N.<column>}}); run plx.sql first if no result holds it. Quote a "
-        "figure from a message or document exactly as it is written there. Say 'drop' for a "
-        "sentence you cannot back.")
 
 
 UNTRACED = "Not traced to a record:"

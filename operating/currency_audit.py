@@ -1288,10 +1288,13 @@ def load_currency_audit_from_pg(
     }
     monthly_rows = _fetch_audit_dicts(pg, _MONTHLY_AUDIT_SQL.format(schema=schema), params)
     other_rows = _fetch_audit_dicts(pg, _OTHER_CURRENCY_SQL.format(schema=schema), params)
-    from operating import measures as _measures
+    from operating import governed_truth as _governed_truth
     margin_rows = _fetch_audit_dicts(
         pg,
-        _MARGIN_AUDIT_SQL.format(schema=schema, margin_where=_measures.where_sql("gross_margin")),
+        _MARGIN_AUDIT_SQL.format(
+            schema=schema,
+            margin_where=_governed_truth.governed_where("gross_margin", alias="l"),
+        ),
         params,
     )
     inv_rows = _fetch_audit_dicts(pg, _YTD_INVOICE_COUNT_SQL.format(schema=schema), params)

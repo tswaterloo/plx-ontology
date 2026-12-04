@@ -484,14 +484,11 @@ def _enrich_with_readings(tool: Any, conn: Any, scope: Any, actor: Any,
             summary_entry["needs_reply"] = bool(needs_act and r.get("act_class") == "reply")
         if thread_replied is not None:
             summary_entry["replied"] = thread_replied
-        for key, raw_val in (("actor", _mask_text(r.get("actor"))),
-                             ("act", _mask_text(r.get("act"))),
-                             ("act_class", r.get("act_class")),
-                             ("due", _iso(r.get("due"))),
-                             ("waiting_on", waiting_on),
-                             ("promise", promise),
-                             ("counterpart", _mask_text(r.get("counterpart"))),
-                             ("summary", _mask_text(r.get("summary")))):
+        # Keep compact thread-level state here; prose fields (summary, act, waiting_on,
+        # promise, actor, counterpart) live once on the corresponding card.newest reading
+        # so they are never duplicated between card.newest and card.thread_state.
+        for key, raw_val in (("act_class", r.get("act_class")),
+                             ("due", _iso(r.get("due")))):
             if raw_val:
                 summary_entry[key] = raw_val
         read_at_iso = _iso(r.get("read_at"))
@@ -571,6 +568,92 @@ def _merge_views(out: dict[str, Any], extra_views: Sequence[str]) -> None:
             kept["views"] = list(views)
 
 
+def _fits_card_response(out: Mapping[str, Any]) -> bool:
+    """Whether a ``plx.sql {"record": ...}`` card fits ``ASK_RESULT_BYTES`` and
+    ``CLIENT_SHOWN_CHARS`` both raw and post-firewall."""
+    import json
+    from operating import mcp_server, mcp_server_results as msr
+
+    d = dict(out)
+    if mcp_server._envelope_bytes(d) > mcp_server.ASK_RESULT_BYTES:
+        return False
+    if not mcp_server.value_shown_fits(d, "plx.sql"):
+        return False
+    fw = msr._firewall(d, "plx.sql")
+    text = json.dumps(fw, ensure_ascii=False, separators=(",", ":"))
+    if not mcp_server.shown_fits("plx.sql", text):
+        return False
+    env = json.dumps(
+        {"content": [{"type": "text", "text": text}], "structuredContent": fw, "isError": False},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return len(env) + msr.META_RESERVE_BYTES <= mcp_server.ASK_RESULT_BYTES
+
+
+def _fit_card(
+    out: dict[str, Any],
+    *,
+    msg_result: str | None,
+    msg_shown_total: int,
+    has_more_msgs: bool,
+) -> dict[str, Any]:
+    """Progressively trim a record card so it ALWAYS fits ``_fits_card_response``:
+    1. Shrink ``card.newest`` (10 -> 5 -> 3 -> 1 -> 0) while updating ``card.read_on``.
+    2. Shrink ``card.thread_state.threads`` if still over budget.
+    3. Binary-search ``out['rows']`` (hop-1 linked records, preserving hop-0 + pagination)
+       via ``fit_sql_rows``.
+    4. Trim any oversized list inside ``out['chain']`` as a final safety net."""
+    if _fits_card_response(out):
+        return out
+    mail = out.get("card")
+    if isinstance(mail, dict):
+        orig_newest = mail.get("newest")
+        if isinstance(orig_newest, list) and orig_newest:
+            for keep in (5, 3, 1, 0):
+                if len(orig_newest) <= keep:
+                    continue
+                mail["newest"] = orig_newest[:keep]
+                if msg_result and (msg_shown_total > keep or has_more_msgs):
+                    mail["read_on"] = '{"page": "%s", "offset": %d}' % (msg_result, keep)
+                if _fits_card_response(out):
+                    return out
+        ts = mail.get("thread_state")
+        if isinstance(ts, dict) and isinstance(ts.get("threads"), list) and ts["threads"]:
+            orig_threads = list(ts["threads"])
+            ts["threads"] = []
+            ts["truncated"] = True
+            if _fits_card_response(out):
+                lo, hi, best = 0, len(orig_threads) - 1, 0
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    ts["threads"] = orig_threads[:mid]
+                    if _fits_card_response(out):
+                        best = mid
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+                ts["threads"] = orig_threads[:best]
+                return out
+
+    from operating.ontology_tools_sql_rows import fit_sql_rows
+
+    fitted = fit_sql_rows(out, _fits_card_response)
+    if fitted is not None:
+        return fitted
+
+    # Final safety net: trim any list fields inside out['chain'] if still over budget
+    ch = out.get("chain")
+    if isinstance(ch, dict):
+        for k, v in list(ch.items()):
+            if isinstance(v, list) and v and not _fits_card_response(out):
+                ch[k] = []
+                fitted2 = fit_sql_rows(out, _fits_card_response)
+                if fitted2 is not None:
+                    return fitted2
+    return out
+
+
 def card(tool: Any, conn: Any, scope: Any, actor: Any, args: Mapping[str, Any]
          ) -> dict[str, Any]:
     """The ``record`` read ``args`` asks as ``actor`` (see the module doc)."""
@@ -585,6 +668,9 @@ def card(tool: Any, conn: Any, scope: Any, actor: Any, args: Mapping[str, Any]
                    "records, card.newest the latest mail and Teams that name it (the rest "
                    "by page), and card.thread_state their stored reply / who-owes-whom "
                    "readings when available.").strip()
+    msg_result: str | None = None
+    msg_shown_total = 0
+    has_more_msgs = False
     if handles:
         from operating.call_phases import phase
         try:
@@ -594,9 +680,12 @@ def card(tool: Any, conn: Any, scope: Any, actor: Any, args: Mapping[str, Any]
             # said in the card, never an empty list that reads as "no messages"
             mail["messages_unavailable"] = f"{exc.code}: {exc}"
             out["card"] = mail
-            return out
+            return _fit_card(out, msg_result=None, msg_shown_total=0, has_more_msgs=False)
         shown = got.get("rows") or []
         cols = got.get("columns") or []
+        msg_result = got.get("result")
+        msg_shown_total = len(shown)
+        has_more_msgs = bool(got.get("continue"))
         # guard-ok: SHOWN messages inside the card; the rest are paged via card.read_on
         newest_rows = shown[:SHOWN]
         with phase("card.readings"):
@@ -617,4 +706,9 @@ def card(tool: Any, conn: Any, scope: Any, actor: Any, args: Mapping[str, Any]
         mail["note"] = ("no single record was walked, so no messages were looked up: pick "
                         "one by handle, type or party")
     out["card"] = mail
-    return out
+    return _fit_card(
+        out,
+        msg_result=msg_result,
+        msg_shown_total=msg_shown_total,
+        has_more_msgs=has_more_msgs,
+    )

@@ -28,7 +28,7 @@ const now = () => at(new Date().toISOString());
 // an API failure is said in words (never its code); any other error keeps its own message
 export const say = (e: unknown) => (e instanceof ApiError ? userMessage(e) : plain(e instanceof Error ? e.message : String(e)));
 
-export type TellFn = (t: { text: string; undo?: () => void; action?: { label: string; href: string } }) => void;
+export type TellFn = (t: { text: string; undo?: () => void | Promise<void>; action?: { label: string; href: string } }) => void;
 
 export type PieceDraftEdits = {
   body?: string;
@@ -209,7 +209,14 @@ export function usePiece(
     reprepareWithEdits: (edits: PieceDraftEdits) =>
       run("Update", async () => {
         if (prepared && prepared.state === "prepared") {
-          await preparedStep(prepared.prepared_id, "dismiss").catch(() => undefined);
+          try {
+            await preparedStep(prepared.prepared_id, "dismiss");
+          } catch (e) {
+            if (!(e instanceof ApiError && e.status === 404)) {
+              console.warn("Failed to dismiss previous prepared change before re-preparing:", prepared.prepared_id, e);
+              throw e;
+            }
+          }
         }
         const { job: j } = await submitDecisionWithEdits(edits);
         onJob(j);
@@ -266,7 +273,14 @@ export function usePiece(
     dismiss: () =>
       run("Dismiss", async () => {
         if (prepared && prepared.state === "prepared") {
-          await preparedStep(prepared.prepared_id, "dismiss").catch(() => undefined);
+          try {
+            await preparedStep(prepared.prepared_id, "dismiss");
+          } catch (e) {
+            if (!(e instanceof ApiError && e.status === 404)) {
+              console.warn("Failed to dismiss prepared change:", prepared.prepared_id, e);
+              throw e;
+            }
+          }
         }
         const j = await decideAssistPiece(job.job_id, piece.n, { decision: "dismissed" });
         setPrepared(null);

@@ -26,6 +26,7 @@ the lightest go first, so space they free lets the bigger ones in.
 from __future__ import annotations
 
 from datetime import datetime
+import json
 import os
 import shutil
 import subprocess
@@ -33,7 +34,7 @@ from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from operating import disk_budget
-from operating.pg.chunked import Job, Slice, block_ranges, ctid_where, window_free
+from operating.pg.chunked import DeferResumable, Job, Slice, block_ranges, ctid_where, window_free
 from operating.pg import wal_budget
 
 REPACK_TABLES = ("ontology.event_objects", "ontology.value_sources", "ontology.events",
@@ -73,7 +74,7 @@ BLOAT_REPACK_MIN_GIB = 5.0
 BLOAT_REPACK_MIN_HEAP_GIB = 2.0
 BLOAT_REPACK_MIN_RECLAIM_GIB = 1.0
 BLOAT_REPACK_MIN_PCT = 35.0
-BLOAT_REPACK_MAX_LOAD = 12.0
+BLOAT_REPACK_MAX_LOAD = 24.0
 BLOAT_REPACK_LOAD_WAIT_S = 3600.0
 
 
@@ -173,7 +174,7 @@ REINDEX_MIN_MB = 256          # smaller indexes are not worth a rebuild's WAL
 REINDEX_SHORTLIST_RATIO = 2.0  # size over the estimate from its rows (pg_stats widths)
 REINDEX_MAX_DENSITY = 50.0    # measured used share (%) under which it is rebuilt; fresh ~90
 REINDEX_LOCK_WAIT_S = 120     # each lock or older-transaction wait; the runner retries 3x
-REINDEX_MAX_LOAD = 12.0       # the box's background-load line (zzz-box-protect ExecCondition)
+REINDEX_MAX_LOAD = 24.0       # off-peak load line on the 16-core host (~1.5x cores)
 REINDEX_LOAD_WAIT_S = 3600
 
 # btree indexes on plain columns (no expression, no predicate: the estimate holds), with the
@@ -284,8 +285,8 @@ def _reindex_one(conn: Any, index: str, max_density: float, lock_wait_s: int,
     waited = 0.0
     while load() >= max_load:
         if waited >= load_wait_s:
-            raise RuntimeError(f"reindex_load_high: load {load():.1f} >= {max_load:g} for "
-                               f"{waited:.0f} s")
+            raise DeferResumable(
+                f"reindex_load_high: load {load():.1f} >= {max_load:g} for {waited:.0f} s")
         sleep(60)
         waited += 60
     wal_budget.Budget.for_conn(conn, job=f"reindex {index}").wait(
@@ -679,7 +680,7 @@ def _repack_bloated_one(
         waited = 0.0
         while load() >= max_load:
             if waited >= load_wait_s:
-                raise RuntimeError(
+                raise DeferResumable(
                     f"bloat_repack_load_high: load {load():.1f} >= {max_load:g} for {waited:.0f} s")
             sleep(60)
             waited += 60
@@ -738,5 +739,361 @@ def bloat_repack(
                   disk_gb=item["total_bytes"] / 1024 ** 3,
                   transactional=False, statement_seconds=0)
             for item in candidates
+        ],
+    )
+
+
+# --- ontology.applied_owned cursor-aware retention pruning -------------------------------
+# ontology.applied_owned logs every object replaced by each applied delta layer (+0.9 GB/day,
+# 4.8 GB / 11M rows live) and previously had no retention pruning. Active consumers advance
+# integer ``{"through": <seq>}`` cursors in ``ontology.store_meta`` (whole_steps,
+# whole_steps:with_people, whole_steps:people_directory, whole_steps:sender_parties) and
+# ``catch_up_pg_facts`` reads recent delta layers from ``ontology.load_state``. We prune ONLY
+# rows strictly below MIN(active cursors) minus a generous safety margin AND strictly older
+# than the retention window, in small batched transactions so nothing unconsumed is ever
+# deleted and locks/WAL stay minimal.
+
+APPLIED_OWNED_SAFETY_MARGIN_ROWS = 500_000
+APPLIED_OWNED_RETENTION_HOURS = 48.0
+APPLIED_OWNED_BATCH_SIZE = 25_000
+APPLIED_OWNED_MAX_DELETE_ROWS = 2_000_000
+APPLIED_OWNED_LOCK_TIMEOUT_MS = 5000
+APPLIED_OWNED_STATEMENT_TIMEOUT_MS = 30_000
+APPLIED_OWNED_CORE_CURSORS: tuple[str, ...] = ("whole_steps",)
+
+
+def _assert_batch_ready(conn: Any) -> None:
+    """Require autocommit or an IDLE transaction so batched deletes commit independently
+    instead of collapsing into one giant uncommitted SAVEPOINT transaction."""
+    if getattr(conn, "autocommit", False):
+        return
+    info = getattr(conn, "info", None)
+    tx_status = getattr(info, "transaction_status", None) if info is not None else None
+    # psycopg pq.TransactionStatus.IDLE == 0
+    if tx_status is None or int(tx_status) != 0:
+        raise RuntimeError(
+            "applied_owned_prune_open_tx: prune_applied_owned requires autocommit=True "
+            "or an idle connection so each batch commits independently"
+        )
+
+
+def applied_owned_cursors(conn: Any) -> tuple[dict[str, int], list[str]]:
+    """Discover all ``applied_owned`` seq cursors recorded in ``ontology.store_meta``.
+
+    Filters in SQL so multi-megabyte non-cursor rows (such as ``source_condition_unmet``)
+    are never fetched or JSON-parsed. Every ``whole_steps`` / ``whole_steps:*`` entry MUST
+    carry a valid non-negative integer ``through`` watermark; any other small JSON object
+    entry carrying a ``through`` key is also discovered so future consumers are automatically
+    respected. Returns ``(cursors, invalid)``; a non-empty ``invalid`` list causes pruning to
+    fail closed.
+    """
+    rows = conn.execute(
+        "SELECT key, value FROM ontology.store_meta "
+        "WHERE key = 'whole_steps' "
+        "   OR key LIKE 'whole_steps:%' "
+        "   OR (length(value) <= 65536 AND left(ltrim(value), 1) = '{') "
+        "ORDER BY key"
+    ).fetchall()
+    cursors: dict[str, int] = {}
+    invalid: list[str] = []
+    for key, raw in rows:
+        is_step_key = key == "whole_steps" or key.startswith("whole_steps:")
+        if not is_step_key and not (isinstance(raw, str) and raw.lstrip().startswith("{")):
+            continue
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            if is_step_key:
+                invalid.append(str(key))
+            continue
+        if not isinstance(parsed, dict):
+            if is_step_key:
+                invalid.append(str(key))
+            continue
+        if "through" not in parsed:
+            if is_step_key:
+                invalid.append(str(key))
+            continue
+        through = parsed["through"]
+        if isinstance(through, bool) or not isinstance(through, int) or through < 0:
+            invalid.append(str(key))
+            continue
+        cursors[str(key)] = int(through)
+    return cursors, invalid
+
+
+def applied_owned_cutoff(
+    conn: Any,
+    *,
+    safety_margin_rows: int = APPLIED_OWNED_SAFETY_MARGIN_ROWS,
+    retention_hours: float = APPLIED_OWNED_RETENTION_HOURS,
+    lock_timeout_ms: int = APPLIED_OWNED_LOCK_TIMEOUT_MS,
+    statement_timeout_ms: int = APPLIED_OWNED_STATEMENT_TIMEOUT_MS,
+) -> dict[str, Any]:
+    """Compute the strict fail-closed pruning cutoff for ``ontology.applied_owned``.
+
+    Fails closed when:
+      * ``ontology.applied_owned`` or ``ontology.store_meta`` is missing;
+      * ``ontology.store_meta`` holds ``migration_in_progress``;
+      * any cursor is malformed or missing, or core cursor ``whole_steps`` is absent;
+      * ``retention_hours > 0`` and ``ontology.load_state`` is missing.
+
+    Never returns a cutoff at or above any active cursor, at or above ``max(seq)`` (preserving
+    ``max(seq)`` watermarks for ``migrate_chunks`` / ``ontology_migrate``), or inside the
+    ``retention_hours`` window of recent ``delta:*`` layers in ``ontology.load_state``.
+    """
+    if isinstance(safety_margin_rows, bool) or int(safety_margin_rows) < 0:
+        raise ValueError(f"applied_owned_bad_margin: {safety_margin_rows!r}")
+    if isinstance(retention_hours, bool) or float(retention_hours) < 0:
+        raise ValueError(f"applied_owned_bad_retention_hours: {retention_hours!r}")
+
+    with conn.transaction():
+        conn.execute(f"SET LOCAL lock_timeout = '{max(0, int(lock_timeout_ms))}ms'")
+        conn.execute(f"SET LOCAL statement_timeout = '{max(0, int(statement_timeout_ms))}ms'")
+        has_tables = conn.execute(
+            "SELECT to_regclass('ontology.applied_owned') IS NOT NULL "
+            "AND to_regclass('ontology.store_meta') IS NOT NULL"
+        ).fetchone()[0]
+        if not has_tables:
+            return {"status": "missing", "cutoff_seq": 0}
+
+        in_progress = conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM ontology.store_meta WHERE key = 'migration_in_progress')"
+        ).fetchone()[0]
+        if in_progress:
+            return {"status": "migration_in_progress", "cutoff_seq": 0}
+
+        cursors, invalid = applied_owned_cursors(conn)
+        if invalid:
+            return {
+                "status": "invalid_cursor",
+                "invalid_cursors": invalid,
+                "cursors": cursors,
+                "cutoff_seq": 0,
+            }
+        if not cursors:
+            return {"status": "no_cursors", "cursors": {}, "cutoff_seq": 0}
+        missing_core = [k for k in APPLIED_OWNED_CORE_CURSORS if k not in cursors]
+        if missing_core:
+            return {
+                "status": "missing_core_cursors",
+                "missing_core_cursors": missing_core,
+                "cursors": cursors,
+                "cutoff_seq": 0,
+            }
+
+        min_seq, max_seq = conn.execute(
+            "SELECT min(seq), max(seq) FROM ontology.applied_owned"
+        ).fetchone()
+        if min_seq is None or max_seq is None:
+            return {
+                "status": "empty",
+                "cursors": cursors,
+                "min_cursor_seq": min(cursors.values()),
+                "cutoff_seq": 0,
+            }
+        min_seq, max_seq = int(min_seq), int(max_seq)
+        min_cursor_seq = min(cursors.values())
+
+        recent_min_seq: int | None = None
+        if float(retention_hours) > 0:
+            has_load_state = conn.execute(
+                "SELECT to_regclass('ontology.load_state') IS NOT NULL"
+            ).fetchone()[0]
+            if not has_load_state:
+                return {
+                    "status": "missing_load_state",
+                    "cursors": cursors,
+                    "min_cursor_seq": min_cursor_seq,
+                    "cutoff_seq": 0,
+                }
+            row = conn.execute(
+                "WITH recent AS ("
+                "  SELECT substr(name, 7) AS layer FROM ontology.load_state "
+                "  WHERE name LIKE 'delta:%%' "
+                "    AND updated_at >= now() - make_interval(secs => %s)"
+                ") "
+                "SELECT min(a.seq) FROM ontology.applied_owned a "
+                "JOIN recent r ON r.layer = a.layer",
+                (float(retention_hours) * 3600.0,),
+            ).fetchone()
+            if row and row[0] is not None:
+                recent_min_seq = int(row[0])
+
+    # Always keep at least 1 row below min_cursor_seq and max_seq even when safety_margin_rows=0
+    margin = max(1, int(safety_margin_rows))
+    bounds = [min_cursor_seq - margin, max_seq - margin]
+    if recent_min_seq is not None:
+        bounds.append(recent_min_seq - 1)
+    cutoff_seq = min(bounds)
+
+    base = {
+        "cursors": cursors,
+        "min_cursor_seq": min_cursor_seq,
+        "min_seq": min_seq,
+        "max_seq": max_seq,
+        "recent_min_seq": recent_min_seq,
+        "safety_margin_rows": int(safety_margin_rows),
+        "retention_hours": float(retention_hours),
+        "cutoff_seq": max(0, cutoff_seq),
+    }
+    if cutoff_seq <= 0 or cutoff_seq < min_seq:
+        return {**base, "status": "nothing_to_prune"}
+    return {**base, "status": "ready"}
+
+
+def prune_applied_owned(
+    conn: Any,
+    *,
+    safety_margin_rows: int = APPLIED_OWNED_SAFETY_MARGIN_ROWS,
+    retention_hours: float = APPLIED_OWNED_RETENTION_HOURS,
+    batch_size: int = APPLIED_OWNED_BATCH_SIZE,
+    max_delete_rows: int = APPLIED_OWNED_MAX_DELETE_ROWS,
+    lock_timeout_ms: int = APPLIED_OWNED_LOCK_TIMEOUT_MS,
+    statement_timeout_ms: int = APPLIED_OWNED_STATEMENT_TIMEOUT_MS,
+    dry_run: bool = False,
+    check_wal_budget: bool = True,
+    vacuum: bool = False,
+) -> dict[str, Any]:
+    """Delete safely-consumed rows from ``ontology.applied_owned`` in small independently
+    committed batched transactions. Never deletes any row at or above
+    ``MIN(active_cursor_seq)``, never deletes ``max(seq)``, and preserves all delta layers
+    applied within ``retention_hours``."""
+    batch = int(batch_size)
+    cap = int(max_delete_rows)
+    if batch < 1:
+        raise ValueError(f"applied_owned_bad_batch_size: {batch_size!r}")
+    if cap < 1:
+        raise ValueError(f"applied_owned_bad_max_delete: {max_delete_rows!r}")
+
+    if not dry_run:
+        _assert_batch_ready(conn)
+
+    plan = applied_owned_cutoff(
+        conn,
+        safety_margin_rows=safety_margin_rows,
+        retention_hours=retention_hours,
+        lock_timeout_ms=lock_timeout_ms,
+        statement_timeout_ms=statement_timeout_ms,
+    )
+    if plan["status"] != "ready":
+        return {**plan, "dry_run": bool(dry_run), "deleted": 0, "batches": 0, "capped": False}
+
+    cutoff = int(plan["cutoff_seq"])
+    if dry_run:
+        with conn.transaction():
+            conn.execute(f"SET LOCAL lock_timeout = '{max(0, int(lock_timeout_ms))}ms'")
+            conn.execute(f"SET LOCAL statement_timeout = '{max(0, int(statement_timeout_ms))}ms'")
+            eligible = int(conn.execute(
+                "SELECT count(*) FROM ontology.applied_owned WHERE seq <= %s", (cutoff,)
+            ).fetchone()[0])
+        return {
+            **plan,
+            "status": "dry_run",
+            "dry_run": True,
+            "eligible": eligible,
+            "deleted": 0,
+            "batches": 0,
+            "capped": eligible > cap,
+        }
+
+    deleted = 0
+    batches = 0
+    capped = False
+    while deleted < cap:
+        _assert_batch_ready(conn)
+        take = min(batch, cap - deleted)
+        if check_wal_budget:
+            wal_budget.Budget.for_conn(conn, job="prune applied_owned").wait(
+                max_seconds=wal_budget.max_wait_seconds()
+            )
+        with conn.transaction():
+            conn.execute(f"SET LOCAL lock_timeout = '{max(0, int(lock_timeout_ms))}ms'")
+            conn.execute(f"SET LOCAL statement_timeout = '{max(0, int(statement_timeout_ms))}ms'")
+            cur = conn.execute(
+                "DELETE FROM ontology.applied_owned "
+                "WHERE seq IN ("
+                "  SELECT seq FROM ontology.applied_owned "
+                "  WHERE seq <= %s ORDER BY seq ASC LIMIT %s"
+                ")",
+                (cutoff, take),
+            )
+            n = int(cur.rowcount or 0)
+        deleted += n
+        if n > 0:
+            batches += 1
+        if n < take:
+            break
+    else:
+        with conn.transaction():
+            conn.execute(f"SET LOCAL lock_timeout = '{max(0, int(lock_timeout_ms))}ms'")
+            conn.execute(f"SET LOCAL statement_timeout = '{max(0, int(statement_timeout_ms))}ms'")
+            still_left = conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM ontology.applied_owned WHERE seq <= %s)",
+                (cutoff,),
+            ).fetchone()[0]
+        capped = bool(still_left)
+
+    vacuumed = False
+    if vacuum and deleted > 0 and getattr(conn, "autocommit", False):
+        conn.execute("VACUUM (ANALYZE) ontology.applied_owned")
+        vacuumed = True
+
+    return {
+        **plan,
+        "status": "pruned" if deleted > 0 else "nothing_to_prune",
+        "dry_run": False,
+        "deleted": deleted,
+        "batches": batches,
+        "capped": capped,
+        "vacuumed": vacuumed,
+    }
+
+
+def applied_owned_prune(
+    conn: Any,
+    run: str | None = None,
+    safety_margin_rows: str = str(APPLIED_OWNED_SAFETY_MARGIN_ROWS),
+    retention_hours: str = str(APPLIED_OWNED_RETENTION_HOURS),
+    batch_size: str = str(APPLIED_OWNED_BATCH_SIZE),
+    max_delete_rows: str = str(APPLIED_OWNED_MAX_DELETE_ROWS),
+    dry_run: str = "0",
+    vacuum: str = "0",
+) -> Job:
+    """Chunked job: safe batched cursor-aware retention pruning for ``ontology.applied_owned``."""
+    is_dry = dry_run not in ("0", "", "false", "False")
+    do_vac = vacuum not in ("0", "", "false", "False")
+    args = (
+        int(safety_margin_rows),
+        float(retention_hours),
+        int(batch_size),
+        int(max_delete_rows),
+        is_dry,
+        do_vac,
+    )
+
+    def _run_prune(c: Any, margin: int, hours: float, bsize: int, cap: int,
+                   dry: bool, vac: bool) -> dict[str, Any]:
+        return prune_applied_owned(
+            c,
+            safety_margin_rows=margin,
+            retention_hours=hours,
+            batch_size=bsize,
+            max_delete_rows=cap,
+            dry_run=dry,
+            vacuum=vac,
+        )
+
+    return Job(
+        name=f"applied-owned-prune-{_run_name(run)}",
+        slices=[
+            Slice(
+                key="ontology.applied_owned",
+                part="ontology",
+                fn=_run_prune,
+                args=args,
+                transactional=False,
+                statement_seconds=30,
+            )
         ],
     )

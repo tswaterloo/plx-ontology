@@ -1856,6 +1856,39 @@ def _prepare_fold_payload(held_pops: dict[str, Any], payload: Mapping[str, Any]
     return results, gaps, summary, scope, held, moved, held_pops
 
 
+_INBOX_EPOCH_KEY = "inbox_epoch"
+
+
+def _read_inbox_epoch_conn(conn: sqlite3.Connection) -> int:
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (_INBOX_EPOCH_KEY,)).fetchone()
+    except sqlite3.Error:
+        return 0
+    if not row or row[0] is None:
+        return 0
+    try:
+        val = json.loads(row[0])
+        return int(val) if isinstance(val, (int, float, str)) and not isinstance(val, bool) else 0
+    except (ValueError, TypeError):
+        return 0
+
+
+def inbox_epoch(inbox: Any) -> int:
+    """Monotonic write epoch stored in ``gap-inbox.sqlite`` ``meta['inbox_epoch']``;
+    incremented atomically on every ``write_fold_payload`` commit so a stale asynchronous
+    fold cannot overwrite a newer pass."""
+    if isinstance(inbox, sqlite3.Connection):
+        return _read_inbox_epoch_conn(inbox)
+    path = Path(inbox)
+    if not path.is_file():
+        return 0
+    try:
+        with closing(sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True, timeout=30)) as conn:
+            return _read_inbox_epoch_conn(conn)
+    except sqlite3.Error:
+        return 0
+
+
 def _read_populations_ro(inbox: Path) -> dict[str, Any]:
     if not inbox.is_file():
         return {}
@@ -1917,6 +1950,9 @@ def write_fold_payload(inbox: Any, payload: Mapping[str, Any], *,
             if payload.get("checkpoint_key") is not None:
                 _write_pass(conn, payload["checkpoint_key"], payload["checkpoint_record"],
                             payload["checkpoint_ran"])
+            next_epoch = _read_inbox_epoch_conn(conn) + 1
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                         (_INBOX_EPOCH_KEY, json.dumps(next_epoch)))
             if export is not None:
                 exported = {**payload, "results": results, "gaps": gaps,
                             "summary": summary, "population_moved": moved}

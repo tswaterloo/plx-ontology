@@ -1,0 +1,199 @@
+"""Wave 23B tests: per-source plx.search timeout tuning (20s mail / 10s sharepoint+original),
+per-source comms PG statement_timeout (16000ms mail / 8000ms non-mail), and hard interactive
+SqlTool._read() statement_timeout (25000ms default, PLX_SQL_READ_TIMEOUT_MS override)."""
+from __future__ import annotations
+
+import threading
+import time
+import unittest
+from unittest import mock
+
+from operating import ontology_tools_search as ots
+from operating import ontology_tools_sql as sqlt
+from operating.ontology_tools_identity import ToolError
+
+
+class PerSourceSearchTimeoutTests(unittest.TestCase):
+    def test_default_budgets_give_mail_20s_and_sharepoint_original_10s(self) -> None:
+        self.assertEqual(ots.SOURCE_TIMEOUT_SECONDS, 10.0)
+        self.assertEqual(ots.MAIL_SOURCE_TIMEOUT_SECONDS, 20.0)
+        self.assertEqual(ots._leg_timeout_seconds(["graph_mail"]), 20.0)
+        self.assertEqual(ots._leg_timeout_seconds(["graph_mail", "teams"]), 20.0)
+        self.assertEqual(ots._leg_timeout_seconds(["sharepoint"]), 10.0)
+        self.assertEqual(ots._leg_timeout_seconds(["sharepoint", "original"]), 10.0)
+        self.assertEqual(ots._leg_timeout_seconds(["records"]), 10.0)
+        self.assertEqual(ots._leg_timeout_seconds(["graph_mail", "sharepoint"], allow_mail=False), 10.0)
+
+    def test_slow_mail_succeeds_while_hung_sharepoint_times_out_at_shorter_budget(self) -> None:
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_mail_comms(arguments):
+            time.sleep(0.25)
+            return {
+                "documents": [{"citation": "graph-mail://m/42", "kind": "email", "date": "2026-11-20"}],
+                "searched": {"sources": ["graph_mail"]},
+                "completeness": {"complete": True, "truncated": False},
+            }
+
+        def hung_docs(arguments):
+            release.wait(30)
+            return {
+                "documents": [],
+                "searched": {"sources": list(arguments.get("sources") or ())},
+                "completeness": {"complete": True, "truncated": False},
+            }
+
+        with mock.patch.object(ots, "SOURCE_TIMEOUT_SECONDS", 0.12), \
+                mock.patch.object(ots, "MAIL_SOURCE_TIMEOUT_SECONDS", 1.0):
+            t0 = time.monotonic()
+            got = ots.run(
+                hung_docs,
+                {"query": "shipment update", "sources": ["graph_mail", "sharepoint", "original"]},
+                call_comms=slow_mail_comms,
+            )
+            elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.5)
+        self.assertEqual([d["citation"] for d in got["documents"]], ["graph-mail://m/42"])
+        self.assertEqual(got.get("timed_out_sources"), ["sharepoint", "original"])
+        self.assertTrue(any(g.get("reason") == "timeout" for g in got.get("gaps") or ()))
+
+    def test_p1_5_parse_timeout_seconds_validates_bad_nan_inf_negative_and_clamps(self) -> None:
+        for bad in ("bad", "nan", "NaN", "0", "-5", "inf", "-inf", "", None):
+            self.assertEqual(ots._parse_timeout_seconds(bad, 10.0), 10.0, repr(bad))
+        self.assertEqual(ots._parse_timeout_seconds("1e300", 10.0), ots.SOURCE_TIMEOUT_MAX_SECONDS)
+        self.assertEqual(ots._parse_timeout_seconds("0.001", 10.0), ots.SOURCE_TIMEOUT_MIN_SECONDS)
+        self.assertEqual(ots._parse_timeout_seconds("15.5", 10.0), 15.5)
+
+    def test_p1_6_default_all_sources_isolates_sharepoint_on_10s_budget_from_mail_20s_budget(self) -> None:
+        """Full-reader default search (sources=None): SharePoint runs in its own isolated
+        10s/8000ms comms leg so a stalled SharePoint scan times out cleanly without cancelling
+        or stalling a slow graph_mail search on the 20s/16000ms budget."""
+        release = threading.Event()
+        self.addCleanup(release.set)
+        seen_comms_sources: list[list[str]] = []
+
+        def comms(arguments):
+            srcs = list(arguments.get("sources") or ())
+            seen_comms_sources.append(srcs)
+            if srcs == ["sharepoint"]:
+                # SharePoint stalls past the 10s (0.12s patched) budget
+                release.wait(30)
+                return {"documents": [], "searched": {"sources": ["sharepoint"]},
+                        "completeness": {"complete": True, "truncated": False}}
+            # Mail/Teams takes 0.25s (> 0.12s SP budget, < 1.0s mail budget) and succeeds!
+            time.sleep(0.25)
+            return {
+                "documents": [{"citation": "graph-mail://m/99", "kind": "email", "date": "2026-11-22"}],
+                "searched": {
+                    "sources": ["graph_mail", "teams"],
+                    "words": ["batch", "release"],
+                    "since": "2026-11-01",
+                    "data_as_of": {"read_from": "standby", "as_of": "2026-12-03T12:00:00Z"},
+                },
+                "completeness": {"complete": True, "truncated": False},
+            }
+
+        def fast_docs(arguments):
+            return {"documents": [], "searched": {"sources": list(arguments.get("sources") or ())},
+                    "completeness": {"complete": True, "truncated": False}}
+
+        with mock.patch.object(ots, "SOURCE_TIMEOUT_SECONDS", 0.12), \
+                mock.patch.object(ots, "MAIL_SOURCE_TIMEOUT_SECONDS", 1.0):
+            t0 = time.monotonic()
+            got = ots.run(fast_docs, {"query": "batch release"}, call_comms=comms)
+            elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.5)
+        self.assertEqual(sorted(seen_comms_sources), [["graph_mail", "teams"], ["sharepoint"]])
+        self.assertEqual([d["citation"] for d in got["documents"]], ["graph-mail://m/99"])
+        self.assertEqual(got.get("timed_out_sources"), ["sharepoint"])
+        self.assertTrue(any(g.get("reason") == "timeout" for g in got.get("gaps") or ()))
+        # SharePoint timeout stub must NOT drop comms_leg's searched metadata!
+        self.assertEqual(got["searched"].get("words"), ["batch", "release"])
+        self.assertEqual(got["searched"].get("since"), "2026-11-01")
+        self.assertEqual(got["searched"].get("data_as_of"), {"read_from": "standby", "as_of": "2026-12-03T12:00:00Z"})
+        # Matching PG budgets: 16000ms for graph_mail+teams leg, 8000ms for isolated sharepoint leg
+        self.assertEqual(sqlt._comms_pg_timeout_ms("graph_mail" in ["graph_mail", "teams"], {}), 16000)
+        self.assertEqual(sqlt._comms_pg_timeout_ms("graph_mail" in ["sharepoint"], {}), 8000)
+
+    def test_comms_pg_timeout_is_16000ms_for_mail_and_8000ms_for_non_mail(self) -> None:
+        self.assertEqual(sqlt._comms_pg_timeout_ms(True, {}), 16000)
+        self.assertEqual(sqlt._comms_pg_timeout_ms(False, {}), 8000)
+        self.assertEqual(sqlt._comms_pg_timeout_ms(True, {"PLX_SEARCH_MAIL_PG_TIMEOUT_MS": "18000"}), 18000)
+        self.assertEqual(sqlt._comms_pg_timeout_ms(False, {"PLX_SEARCH_PG_TIMEOUT_MS": "7500"}), 7500)
+
+
+class InteractiveSqlReadTimeoutTests(unittest.TestCase):
+    def test_sql_read_timeout_ms_default_override_and_bounds(self) -> None:
+        self.assertEqual(sqlt._sql_read_timeout_ms({}), 25000)
+        self.assertEqual(sqlt._sql_read_timeout_ms({"PLX_SQL_READ_TIMEOUT_MS": "12000"}), 12000)
+        self.assertEqual(sqlt._sql_read_timeout_ms({"PLX_SQL_READ_TIMEOUT_MS": "0"}), 0)
+        self.assertEqual(sqlt._sql_read_timeout_ms({"PLX_SQL_READ_TIMEOUT_MS": "-500"}), 25000)
+        self.assertEqual(sqlt._sql_read_timeout_ms({"PLX_SQL_READ_TIMEOUT_MS": "20"}), 100)
+        self.assertEqual(sqlt._sql_read_timeout_ms({"PLX_SQL_READ_TIMEOUT_MS": "bad"}), 25000)
+        # Existing _seconds() contract stays 0.0 for non-interactive callers/tests
+        tool = sqlt.SqlTool(None)
+        self.assertEqual((tool._seconds(True), tool._seconds()), (0.0, 0.0))
+
+    def test_sql_read_passes_bounded_seconds_to_scoped(self) -> None:
+        tool = sqlt.SqlTool(None)
+        seen_seconds: list[float] = []
+
+        def fake_scoped(conn, door, work, *, role=True, extra=None, after=None, full=False, seconds=None):
+            seen_seconds.append(seconds)
+            return (["n"], [[1]], False, None, {}, {"rows": 1, "exact": True}, {"read_from": "primary"}), []
+
+        with mock.patch.dict("os.environ", {"PLX_SQL_READ_TIMEOUT_MS": "25000"}), \
+                mock.patch.object(tool, "_full", return_value=True), \
+                mock.patch.object(sqlt, "reader_grant", return_value=object()), \
+                mock.patch.object(sqlt, "Door", side_effect=lambda g: mock.MagicMock(decided={"withheld": {}})), \
+                mock.patch.object(tool, "_scoped", side_effect=fake_scoped):
+            tool._read(conn=object(), scope=object(), sql="SELECT 1 AS n", actor=object())
+        self.assertEqual(seen_seconds, [25.0])
+
+        seen_seconds.clear()
+        with mock.patch.dict("os.environ", {"PLX_SQL_READ_TIMEOUT_MS": "15000"}), \
+                mock.patch.object(tool, "_full", return_value=True), \
+                mock.patch.object(sqlt, "reader_grant", return_value=object()), \
+                mock.patch.object(sqlt, "Door", side_effect=lambda g: mock.MagicMock(decided={"withheld": {}})), \
+                mock.patch.object(tool, "_scoped", side_effect=fake_scoped):
+            tool._read(conn=object(), scope=object(), sql="SELECT 1 AS n", actor=object())
+        self.assertEqual(seen_seconds, [15.0])
+
+    def test_scoped_read_query_canceled_returns_actionable_timeout_error(self) -> None:
+        import psycopg
+
+        class _Tx:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        class _FakePg:
+            isolation_level = None
+            read_only = False
+            closed = False
+            info = type("Info", (), {"transaction_status": 0})()
+
+            def transaction(self):
+                return _Tx()
+
+            def execute(self, sql, params=None):
+                return type("Cur", (), {"fetchone": lambda self: (None,)})()
+
+        def cancel_work(_pg):
+            raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
+
+        with mock.patch("operating.crypto.comms.keys_needed", return_value=False), \
+                mock.patch("operating.pg.rls.active", return_value=False):
+            with self.assertRaises(ToolError) as ctx:
+                sqlt.scoped_read(_FakePg(), None, cancel_work, 25.0, as_role=True)
+        self.assertEqual(ctx.exception.code, "timeout")
+        self.assertIn("25 s", ctx.exception.message)
+        self.assertIn("plx.search", ctx.exception.hint)
+        self.assertIn("date", ctx.exception.hint)
+
+
+if __name__ == "__main__":
+    unittest.main()

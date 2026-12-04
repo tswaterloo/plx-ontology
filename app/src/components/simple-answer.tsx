@@ -5,21 +5,21 @@ import { ArrowRight, BarChart3, Bookmark, Brain, Check, ChevronRight, Code2, Cop
 import { pinToHome } from "@/lib/home-pins";
 import { tableToMarkdown } from "@/lib/ask-port";
 import { CopyMarkdownButton, PortToChartsButton, PortToSwitchButton, ReadAloudButton, ShareAnswerButton } from "./ask-answer-actions";
-import { AskDisplaySwitcher } from "./ask-display-switcher";
+import { AskDisplaySwitcher, extractAllTables } from "./ask-display-switcher";
 import { deduplicateEvidence, summarizeEvidenceGroups } from "./evidence-list";
 import { parseStructuredOptions, StructuredOptionsCards } from "./answer-parts";
 import type { AskDisplayFormatId } from "@/lib/ask-commands";
 import { amountColumns, groupAmountCell, colLabel, formatCellValue, groupWorking, isIdColumn, isMonthStartColumn, isRecordNumber, Proof, RecordCell } from "@/components/answer-format";
 import Link from "next/link";
 import { Fragment, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { formatDate, plural } from "@/lib/format";
+import { formatDate, plural, safeHref } from "@/lib/format";
 import { useReveal } from "@/lib/reveal";
 import { parseMarkdown } from "@/lib/markdown";
 import { savedUser, toggleSaved, useSaved } from "@/lib/saved";
 import type { ActionResult, Answer, CardActionOffer, EmailDraftPrepared, StatementRead } from "@/lib/types";
 import { ASSIST_JOB_CONFIRM, getSharePointFolders, prepareEmailDraft, readStatement, requestAssistJob, saveInsight, saveInsightAnswer, saveMemory, type InsightAnswerSaveItem, type SharePointFolderInfo } from "@/lib/api";
 import { plainError } from "@/lib/errors";
-import { saveCsv } from "@/components/charts/export";
+import { fileName, saveCsv, toCsv } from "@/components/charts/export";
 import { ShowWork } from "./query-work";
 import { ActionDialog } from "./card-actions";
 import { ExcelExportButton } from "./excel-export-button";
@@ -115,20 +115,43 @@ function Table({ head: rawHead, rows: rawRows, caption, written = false, exportT
     }
   };
   const compact = head.length >= 6;
-  const cellPad = compact ? "px-2 py-1.5" : "px-3 py-2";
-  const headPad = compact ? "px-2 py-2 text-[11.5px] leading-tight whitespace-normal align-bottom" : "px-3 py-2 text-[12px] whitespace-nowrap";
+  const cellPad = compact ? "px-2.5 py-2" : "px-3 py-2.5";
+  const headPad = compact
+    ? "px-2.5 py-2 text-[12px] leading-tight whitespace-normal align-bottom"
+    : "px-3 py-2.5 text-[12px] whitespace-nowrap";
+  const hasFooterRow = rows.length > FIRST_ROWS || !written;
   return (
-    <div className="ask-table-card min-w-0 max-w-full overflow-hidden rounded-xl border border-border/80 bg-bg">
+    <div className="ask-table-editorial group/table relative my-4 min-w-0 max-w-full">
+      {rows.length > 0 && (
+        <button
+          type="button"
+          onClick={() => void copyTable()}
+          data-testid="table-copy-md-btn"
+          aria-label={copiedTable ? "Copied table" : "Copy table"}
+          title={copiedTable ? "Copied" : "Copy table"}
+          className="absolute top-1.5 right-1 z-10 inline-flex h-7 items-center gap-1 rounded-md border border-border/70 bg-bg/95 px-2 text-[11.5px] font-medium text-muted opacity-0 shadow-2xs transition-opacity duration-150 hover:border-border-strong hover:text-fg focus-visible:opacity-100 group-hover/table:opacity-100 group-focus-within/table:opacity-100 cursor-pointer"
+        >
+          {copiedTable ? (
+            <Check className="size-3.5 shrink-0 text-ok" strokeWidth={2.2} aria-hidden />
+          ) : (
+            <Copy className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+          )}
+          <span className="sr-only sm:not-sr-only">{copiedTable ? "Copied" : "Copy"}</span>
+        </button>
+      )}
       <div className="table-scroll max-w-full overflow-x-auto">
         <table
           data-dense={compact ? "true" : undefined}
-          className={`answer-table w-full border-collapse [overflow-wrap:normal] ${compact ? "text-[12.5px] leading-[1.35]" : "text-[13.5px]"}`}
+          className={`answer-table w-full border-collapse [overflow-wrap:normal] ${compact ? "text-[13px] leading-[1.45]" : "text-[14px] leading-[1.55]"}`}
         >
-          {caption && <caption className="px-3 pt-2.5 pb-1.5 text-left text-[12.5px] text-muted">{caption}</caption>}
+          {caption && <caption className="pb-2 text-left text-[12.5px] text-muted">{caption}</caption>}
           <thead>
-            <tr className="border-b border-border bg-surface/60">
+            <tr className="border-b border-border">
               {head.map((h, i) => (
-                <th key={i} className={`${headPad} font-medium text-muted ${right[i] ? "text-right" : "text-left"}`}>
+                <th
+                  key={i}
+                  className={`${headPad} first:pl-0 last:pr-0 font-medium text-muted ${right[i] ? "text-right" : "text-left"}`}
+                >
                   {written ? <Inlines xs={inlines(h)} /> : labels[i]}
                 </th>
               ))}
@@ -136,17 +159,20 @@ function Table({ head: rawHead, rows: rawRows, caption, written = false, exportT
           </thead>
           <tbody>
             {shown.map((r, i) => (
-              <tr key={i} className="border-b border-border/70 last:border-0 even:bg-surface/25 hover:bg-hover/50">
+              <tr key={i} className="border-b border-border/55 transition-colors last:border-0 hover:bg-hover/40">
                 {head.map((_, j) => {
                   const raw = (r[j] ?? "").replace(/\*\*/g, "").trim();
                   const nowrap = right[j] || NOWRAP_CELL.test(raw);
                   const flow = nowrap
                     ? " whitespace-nowrap"
                     : compact
-                      ? " min-w-[80px] max-w-[190px] whitespace-normal break-words [overflow-wrap:anywhere]"
-                      : " min-w-0";
+                      ? " min-w-[140px] max-w-[260px] whitespace-normal break-words"
+                      : " min-w-[180px] whitespace-normal";
                   return (
-                    <td key={j} className={`${cellPad} align-top tabular-nums${right[j] ? " text-right" : ""}${flow}`}>
+                    <td
+                      key={j}
+                      className={`${cellPad} first:pl-0 last:pr-0 align-top tabular-nums${right[j] ? " text-right" : ""}${flow}`}
+                    >
                       {cell(r[j] ?? "", j)}
                     </td>
                   );
@@ -156,27 +182,18 @@ function Table({ head: rawHead, rows: rawRows, caption, written = false, exportT
           </tbody>
         </table>
       </div>
-      {rows.length > 0 && (
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-border/70 bg-surface/30 px-3 py-1.5">
+      {rows.length > 0 && hasFooterRow && (
+        <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1">
           {rows.length > FIRST_ROWS && (
-            <button type="button" className="mr-1 cursor-pointer text-[12px] font-medium text-fg underline decoration-border-strong underline-offset-4 hover:decoration-fg" aria-expanded={all} onClick={() => setAll((a) => !a)}>
+            <button
+              type="button"
+              className="mr-1 cursor-pointer text-[12px] font-medium text-muted underline decoration-border-strong underline-offset-4 hover:text-fg hover:decoration-fg"
+              aria-expanded={all}
+              onClick={() => setAll((a) => !a)}
+            >
               {all ? "Show fewer rows" : `Show all ${rows.length.toLocaleString("en-US")} rows`}
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => void copyTable()}
-            className={UTIL_BTN}
-            data-testid="table-copy-md-btn"
-            title="Copy table as Markdown"
-          >
-            {copiedTable ? (
-              <Check className="size-3.5 shrink-0 text-ok" strokeWidth={2.2} aria-hidden />
-            ) : (
-              <Copy className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
-            )}
-            <span>{copiedTable ? "Copied" : "Copy"}</span>
-          </button>
           {!written && (
             <>
               <button
@@ -368,6 +385,8 @@ export function checkLine(c: NonNullable<Answer["check"]>): string {
 
 const CHART_TOKEN = /\[\[chart:(\d+)\]\]/g;
 
+const PROSE_CLASS = "ask-prose space-y-3.5 text-[15.5px] leading-[1.7] text-fg";
+
 function renderRichOrOptions(
   text: string,
   key: string,
@@ -381,18 +400,18 @@ function renderRichOrOptions(
         blocks={parseMarkdown(text)}
         rawText={text}
         linkRecords
-        className="space-y-2 text-[15px] leading-relaxed"
+        className={PROSE_CLASS}
       />
     );
   }
   return (
-    <div key={key} className="min-w-0 space-y-3">
+    <div key={key} className="min-w-0 space-y-3.5">
       {parsed.before && (
         <RichText
           blocks={parseMarkdown(parsed.before)}
           rawText={parsed.before}
           linkRecords
-          className="space-y-2 text-[15px] leading-relaxed"
+          className={PROSE_CLASS}
         />
       )}
       <StructuredOptionsCards parsed={parsed} onChooseOption={onChooseOption} />
@@ -401,7 +420,7 @@ function renderRichOrOptions(
           blocks={parseMarkdown(parsed.after)}
           rawText={parsed.after}
           linkRecords
-          className="space-y-2 text-[15px] leading-relaxed"
+          className={PROSE_CLASS}
         />
       )}
     </div>
@@ -581,7 +600,7 @@ export function AnswerText({
     const blocks = parseMarkdown(s.text);
     if (!inserted && chartBlock) {
       if (blocks.length > 0 && blocks[0].kind === "p") {
-        nodes.push(<RichText key={`seg-${i}-lead`} blocks={[blocks[0]]} linkRecords className="space-y-2 text-[15px] leading-relaxed" />);
+        nodes.push(<RichText key={`seg-${i}-lead`} blocks={[blocks[0]]} linkRecords className={PROSE_CLASS} />);
         nodes.push(chartBlock);
         inserted = true;
         if (blocks.length > 1) {
@@ -596,7 +615,7 @@ export function AnswerText({
                 key={`seg-${i}-rest-inline`}
                 blocks={firstChunkBlocks.slice(1)}
                 linkRecords
-                className="space-y-2 text-[15px] leading-relaxed"
+                className={PROSE_CLASS}
               />,
             );
             nodes.push(renderRichOrOptions(restRaw, `seg-${i}-rest`, onChooseOption));
@@ -606,7 +625,7 @@ export function AnswerText({
                 key={`seg-${i}-rest`}
                 blocks={blocks.slice(1)}
                 linkRecords
-                className="space-y-2 text-[15px] leading-relaxed"
+                className={PROSE_CLASS}
               />,
             );
           }
@@ -1118,8 +1137,18 @@ export function SimpleAnswer({
   const [emailDraft, setEmailDraft] = useState<EmailDraftPrepared | null>(null);
   const [emailNote, setEmailNote] = useState<string | null>(null);
   const [emailError, setEmailError] = useState<string | null>(null);
+  const [copiedCsvMenu, setCopiedCsvMenu] = useState(false);
   const moreRef = useRef<HTMLDivElement>(null);
   const moreButtonRef = useRef<HTMLButtonElement>(null);
+  const copyCsvCloseTimerRef = useRef<number | null>(null);
+  const copyCsvResetTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyCsvCloseTimerRef.current !== null) window.clearTimeout(copyCsvCloseTimerRef.current);
+      if (copyCsvResetTimerRef.current !== null) window.clearTimeout(copyCsvResetTimerRef.current);
+    };
+  }, []);
 
   const toggleMore = () => {
     if (!moreOpen) {
@@ -1191,6 +1220,47 @@ export function SimpleAnswer({
     () => Boolean(!busy && answer?.direct_answer && parseStructuredOptions(answer.direct_answer)),
     [busy, answer?.direct_answer],
   );
+  const primaryTable = useMemo(() => {
+    if (busy || !answer || answer.clarify || answer.assistant_unavailable) return null;
+    return extractAllTables(answer, answerQuestion || undefined, undefined, undefined)[0] ?? null;
+  }, [answer, answerQuestion, busy]);
+
+  const handleCopyMenuCsv = async () => {
+    if (!primaryTable) return;
+    const csv = toCsv(primaryTable.columns, primaryTable.rows);
+    try {
+      await navigator.clipboard?.writeText(csv);
+      setCopiedCsvMenu(true);
+      if (copyCsvCloseTimerRef.current !== null) window.clearTimeout(copyCsvCloseTimerRef.current);
+      if (copyCsvResetTimerRef.current !== null) window.clearTimeout(copyCsvResetTimerRef.current);
+      copyCsvCloseTimerRef.current = window.setTimeout(() => {
+        setMoreOpen(false);
+        copyCsvCloseTimerRef.current = null;
+      }, 600);
+      copyCsvResetTimerRef.current = window.setTimeout(() => {
+        setCopiedCsvMenu(false);
+        copyCsvResetTimerRef.current = null;
+      }, 1800);
+    } catch {
+      setMoreOpen(false);
+    }
+  };
+
+  const handleDownloadMenuCsv = () => {
+    if (!primaryTable) return;
+    const csv = toCsv(primaryTable.columns, primaryTable.rows);
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = fileName(primaryTable.title || answerQuestion || "table", "csv");
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setMoreOpen(false);
+  };
+
   const hasStructured =
     !busy &&
     !!answer &&
@@ -1326,7 +1396,7 @@ export function SimpleAnswer({
       {answer && <DefinitionLines definitions={answer.definitions ?? []} testId="simple-definitions" />}
       {answer && dedupedEvidence.length > 0 && (
         <section
-          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-surface/45 px-3.5 py-2 text-[12.5px]"
+          className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-2.5 text-[12.5px]"
           aria-label="Chain of custody"
           data-testid="chain-of-custody"
         >
@@ -1472,38 +1542,70 @@ export function SimpleAnswer({
       )}
       {answer && (answer.drafts ?? []).length > 0 && <AskDrafts drafts={answer.drafts ?? []} record={null} />}
       {answer && (answer.proposals ?? []).length > 0 && <ProposalCards proposals={answer.proposals} />}
-      {answer && (answer.documents ?? []).length > 0 && (
-        <ul className="space-y-1 text-[13px]" data-testid="simple-documents">
-          {(answer.documents ?? []).map((d) => (
-            <li key={d.download_url}>
-              <div className="flex flex-wrap items-center gap-2">
-                <a className="font-medium text-fg underline decoration-border-strong underline-offset-4 transition-colors hover:decoration-fg" href={d.download_url} download={d.name}>
-                  {d.name}
-                </a>
-                <span className="text-muted">{Math.max(1, Math.round(d.size / 1024))} KB</span>
-                <AskDocumentSharePointButton name={d.name} downloadUrl={d.download_url} />
-              </div>
-              {(d.changes ?? []).length > 0 && (
-                <div className="mt-1 border-l border-border pl-3" data-testid="document-changes">
-                  <p className="text-muted">
-                    {(d.changes ?? []).length === 1 ? "1 change" : `${(d.changes ?? []).length} changes`} from the original
-                  </p>
-                  <ol className="space-y-1">
-                    {(d.changes ?? []).map((c, i) => (
-                      <li key={i}>
-                        <span className="text-muted">{c.field}: </span>
-                        {c.before && <del className="text-late">{c.before}</del>}
-                        {c.before && c.after && " "}
-                        {c.after && <ins className="text-ok no-underline">{c.after}</ins>}
-                      </li>
-                    ))}
-                  </ol>
-                </div>
-              )}
-            </li>
-          ))}
-        </ul>
-      )}
+      {answer && (answer.documents ?? []).length > 0 && (() => {
+        const answerDocs = answer.documents ?? [];
+        const singleDocInCard = Boolean(onOpenArtifact && streamArtifacts.length > 0 && answerDocs.length === 1);
+        if (singleDocInCard) {
+          const singleChanges = answerDocs[0]?.changes ?? [];
+          if (singleChanges.length === 0) return null;
+          return (
+            <div className="mt-1 border-l border-border pl-3 text-[13px]" data-testid="document-changes">
+              <p className="text-muted">
+                {singleChanges.length === 1 ? "1 change" : `${singleChanges.length} changes`} from the original
+              </p>
+              <ol className="space-y-1">
+                {singleChanges.map((c, i) => (
+                  <li key={i}>
+                    <span className="text-muted">{c.field}: </span>
+                    {c.before && <del className="text-late">{c.before}</del>}
+                    {c.before && c.after && " "}
+                    {c.after && <ins className="text-ok no-underline">{c.after}</ins>}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          );
+        }
+        return (
+          <ul className="space-y-1 text-[13px]" data-testid="simple-documents">
+            {answerDocs.map((d) => {
+              const safeDocHref = safeHref(d.download_url);
+              return (
+                <li key={d.download_url}>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {safeDocHref ? (
+                      <a className="font-medium text-fg underline decoration-border-strong underline-offset-4 transition-colors hover:decoration-fg" href={safeDocHref} download={d.name}>
+                        {d.name}
+                      </a>
+                    ) : (
+                      <span className="font-medium text-fg">{d.name}</span>
+                    )}
+                    <span className="text-muted">{Math.max(1, Math.round(d.size / 1024))} KB</span>
+                    <AskDocumentSharePointButton name={d.name} downloadUrl={d.download_url} />
+                  </div>
+                  {(d.changes ?? []).length > 0 && (
+                    <div className="mt-1 border-l border-border pl-3" data-testid="document-changes">
+                      <p className="text-muted">
+                        {(d.changes ?? []).length === 1 ? "1 change" : `${(d.changes ?? []).length} changes`} from the original
+                      </p>
+                      <ol className="space-y-1">
+                        {(d.changes ?? []).map((c, i) => (
+                          <li key={i}>
+                            <span className="text-muted">{c.field}: </span>
+                            {c.before && <del className="text-late">{c.before}</del>}
+                            {c.before && c.after && " "}
+                            {c.after && <ins className="text-ok no-underline">{c.after}</ins>}
+                          </li>
+                        ))}
+                      </ol>
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        );
+      })()}
       {answer && (answer.prepared ?? []).length > 0 && <PreparedChanges ids={answer.prepared ?? []} />}
       {answer && !answer.clarify && !answer.assistant_unavailable && followUps.length > 0 && (
         <section className="space-y-2" aria-label="Ask next" data-testid="simple-follow-ups">
@@ -1608,6 +1710,32 @@ export function SimpleAnswer({
                     testId="answer-copy-md-menu"
                     className={MENU_ITEM_BTN}
                   />
+                  {primaryTable && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyMenuCsv()}
+                        data-testid="answer-copy-csv-menu"
+                        className={MENU_ITEM_BTN}
+                      >
+                        {copiedCsvMenu ? (
+                          <Check className="size-3.5 shrink-0 text-ok" strokeWidth={2.2} aria-hidden />
+                        ) : (
+                          <Copy className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                        )}
+                        <span>{copiedCsvMenu ? "Copied CSV" : "Copy CSV"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDownloadMenuCsv}
+                        data-testid="answer-download-csv-menu"
+                        className={MENU_ITEM_BTN}
+                      >
+                        <Download className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                        <span>Download CSV</span>
+                      </button>
+                    </>
+                  )}
                   {canExport && (
                     <ExcelExportButton
                       title={answer.question || "Workbench answer"}

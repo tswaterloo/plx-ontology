@@ -1309,6 +1309,47 @@ def workflows_of(pg: Any, person_ids: Sequence[str], *, include_deleted: bool = 
     return folded if include_deleted else [w for w in folded if not w.get("deleted")]
 
 
+def _active_workflow_ids(pg: Any) -> list[str]:
+    """Workflow IDs whose latest lifecycle event leaves them ``active`` (has a ``created``
+    row, has never been ``stopped``, and latest lifecycle state is ``created`` or ``resumed``)."""
+    rows = pg.execute(
+        f"WITH latest AS ("
+        f"  SELECT DISTINCT ON (workflow_id) workflow_id, what "
+        f"  FROM {TABLE} "
+        f"  WHERE what IN ('created', 'paused', 'auto_paused', 'resumed', 'stopped') "
+        f"  ORDER BY workflow_id, seq DESC"
+        f") "
+        f"SELECT l.workflow_id FROM latest l "
+        f"WHERE l.what IN ('created', 'resumed') "
+        f"  AND EXISTS (SELECT 1 FROM {TABLE} c WHERE c.workflow_id = l.workflow_id AND c.what = 'created') "
+        f"  AND NOT EXISTS (SELECT 1 FROM {TABLE} s WHERE s.workflow_id = l.workflow_id AND s.what = 'stopped') "
+        f"ORDER BY l.workflow_id"
+    ).fetchall()
+    return [str(r[0]) for r in rows]
+
+
+def active_workflows(pg: Any) -> list[dict[str, Any]]:
+    """Load and fold ONLY currently active workflows (never touches stopped/paused/deleted
+    workflows when evaluating ``tick()``)."""
+    ids = _active_workflow_ids(pg)
+    if not ids:
+        return []
+    cur = pg.execute(
+        f"SELECT seq, workflow_id, person, at, what, detail FROM {TABLE} "
+        f"WHERE workflow_id = ANY(%s) ORDER BY seq",
+        (ids,),
+    )
+    by: dict[str, list[dict[str, Any]]] = {i: [] for i in ids}
+    for r in cur.fetchall():
+        by[str(r[1])].append(dict(zip(("seq", "workflow_id", "person", "at", "what", "detail"), r)))
+    return [
+        wf for i in ids
+        if by[i] and any(x["what"] == "created" for x in by[i])
+        for wf in (fold(by[i]),)
+        if wf["status"] == "active"
+    ]
+
+
 def all_workflows(pg: Any) -> list[dict[str, Any]]:
     cur = pg.execute(f"SELECT seq, workflow_id, person, at, what, detail FROM {TABLE} ORDER BY seq")
     by: dict[str, list[dict[str, Any]]] = {}
@@ -2433,11 +2474,16 @@ def tick(
     now_utc = _as_utc(now or dt.datetime.now(dt.timezone.utc))
     counts = {"checked": 0, "fired": 0, "skipped_backoff": 0, "skipped_running": 0, "auto_paused": 0,
               "held_by_access": 0}
-    workflows = all_workflows(pg)
+    # Short-circuit immediately when there are 0 active workflows: avoid loading/folding
+    # stopped/deleted workflows, querying assist.job_log, or opening teams-capture/capture.db.
+    workflows = active_workflows(pg)
+    if not workflows:
+        return counts
     all_jids = [r["job_id"] for wf in workflows for r in wf["runs"]]
-    states = _job_states(pg, all_jids)
+    states = _job_states(pg, all_jids) if all_jids else {}
     has_teams = any(
-        wf["status"] == "active" and wf["trigger_kind"] == "event" and wf["trigger"].get("event") == "teams_from"
+        wf["status"] == "active" and wf.get("autonomy_mode") != "off"
+        and wf["trigger_kind"] == "event" and wf["trigger"].get("event") == "teams_from"
         for wf in workflows
     )
     chat_acls = _load_teams_chat_acls(state_dir) if has_teams else None
@@ -2575,6 +2621,10 @@ def dry_run_workflow(
     }
 
 
+MAIN_STATEMENT_TIMEOUT_MS = 30000
+MAIN_LOCK_TIMEOUT_MS = 5000
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(prog="assist-workflows")
     p.add_argument("command", choices=("tick",))
@@ -2584,6 +2634,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     from operating.pg import config
     logging.basicConfig(level=logging.INFO)
     with psycopg.connect(config.dsn(), autocommit=True) as pg:
+        pg.execute(f"SET statement_timeout = {MAIN_STATEMENT_TIMEOUT_MS}")
+        pg.execute(f"SET lock_timeout = {MAIN_LOCK_TIMEOUT_MS}")
         print(json.dumps(tick(pg, state_dir=args.state_dir), sort_keys=True))
     return 0
 

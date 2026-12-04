@@ -43,6 +43,28 @@ describe("a filled template", () => {
     expect(rows[1].textContent).toContain("Check");
     expect(rows[1].textContent).toContain("no record read holds it");
   });
+
+  it("strips unsafe javascript: or data: hrefs on record and citation links", () => {
+    const unsafe: TemplateFilled = {
+      ...filled,
+      record: { object_id: "SalesOrder:1", type: "SalesOrder", label: "SO-5512", open_url: "javascript:alert(1)" },
+      fields: [
+        {
+          ...(filled.fields ?? [])[0],
+          citation: {
+            record: "Customer:9",
+            field: "name",
+            source: "api://c/9",
+            open_url: "data:text/html,<script>alert(1)</script>",
+          },
+        },
+      ],
+    };
+    const { container } = render(<TemplateFilledView filled={unsafe} />);
+    expect(container.querySelectorAll("a").length).toBe(0);
+    expect(container.textContent).toContain("SO-5512");
+    expect(container.textContent).toContain("Customer:9 · name");
+  });
 });
 
 describe("copying a filled template", () => {

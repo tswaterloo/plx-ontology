@@ -1725,7 +1725,7 @@ def _apply_structured_refinement(item_id: str, body: AssistRefineRequest) -> Ass
 
 
 def _verify_refine_access(backend: Any, reader: Reader, item_id: str) -> None:
-    """Enforce ACLs & read-only view-as protection on in-place draft refinement."""
+    """Enforce ACLs & read-only view-as protection on in-place draft refinement (fail closed)."""
     if bool(getattr(getattr(reader, "session", None), "view_as", False)):
         raise UserFacing("action_refused", "Cannot refine drafts while viewing as someone else.", 403)
     pool = _pool(backend)
@@ -1743,6 +1743,8 @@ def _verify_refine_access(backend: Any, reader: Reader, item_id: str) -> None:
             found = find_fn(reader, item_id)
             if found is None or not found.get("mine"):
                 raise UserFacing("not_found", "That item is not on your list.", 404)
+            return
+    raise UserFacing("not_found", "That item is not on your list.", 404)
 
 
 def refine_assist_item(

@@ -409,7 +409,7 @@ class Form(unittest.TestCase):
         self.assertEqual(got.text, "| CAD sales | +13.2% | 29.6% |")
 
     def test_fenced_svg_org_chart_coordinates_produce_zero_false_untraced_figures(self):
-        from operator_api import ask_inspect, ask_patch, ask_refs
+        from operator_api import ask_inspect, ask_refs
         ev = sql(B, ["dept", "headcount"], [["Operations", 24], ["Sales", 11]],
                  {"rows": 2, "exact": True, "columns": [
                      {"column": "headcount", "nulls": 0, "distinct": 2, "sum": "35"},
@@ -444,8 +444,8 @@ class Form(unittest.TestCase):
         self.assertIn("The organization spans 35 staff across Operations (24) and Sales (11).", got.text)
         self.assertEqual(ask_refs.overprecise_currency_amounts(got.text), [])
         self.assertEqual(ask_refs.mixed_currency_bare_dollars(got.text), [])
-        # ask_patch.spans must ignore all lines inside the fenced SVG block
-        sent_texts = [got.text[a:b] for a, b in ask_patch.spans(got.text)]
+        # ask_refs.sentence_spans must ignore all lines inside the fenced SVG block
+        sent_texts = [got.text[a:b] for a, b in ask_refs.sentence_spans(got.text)]
         self.assertFalse(any("<rect" in s or "viewBox" in s for s in sent_texts))
 
 

@@ -12,15 +12,15 @@
     "billings"
    ],
    "owner": "Finance",
-   "version": "vf6ccff47",
-   "defined_on": "2026-11-23",
+   "version": "v2841cb1e",
+   "defined_on": "2026-12-04",
    "unit": "money",
    "definition": "Net line revenue on posted sales invoices (item and miscellaneous lines, before tax), by invoice date.",
    "view": "sales_invoice_lines",
    "value": "sum(revenue)",
    "per": "revenue_currency",
    "date": "invoice_date",
-   "where": "",
+   "where": "coalesce(to_jsonb(sales_invoice_lines) ->> 'is_test', 'false') <> 'true'",
    "dimensions": [
     "customer",
     "customer_party",
@@ -74,15 +74,15 @@
     "GP"
    ],
    "owner": "Finance",
-   "version": "v731f2777",
-   "defined_on": "2026-11-23",
+   "version": "v84211070",
+   "defined_on": "2026-12-04",
    "unit": "money",
    "definition": "Line revenue less line cost on posted sales invoices, by invoice date. Lines without a cost are not counted, nor lines whose cost looks wrong (cost more than 5 times the line's revenue: see cost_looks_wrong). A line whose margin the reader may not read counts in unread_cells.",
    "view": "sales_invoice_lines",
    "value": "sum(margin)",
    "per": "margin_currency",
    "date": "invoice_date",
-   "where": "margin_basis IS DISTINCT FROM 'cost_unknown' AND coalesce(NOT (revenue > 0 AND margin < -4 * revenue), true)",
+   "where": "margin_basis IS DISTINCT FROM 'cost_unknown' AND coalesce(NOT (revenue > 0 AND margin < -4 * revenue), true) AND coalesce(to_jsonb(sales_invoice_lines) ->> 'is_test', 'false') <> 'true'",
    "dimensions": [
     "customer",
     "customer_party",
@@ -126,15 +126,15 @@
     "quantity sold"
    ],
    "owner": "Sales",
-   "version": "v95509cf7",
-   "defined_on": "2026-11-23",
+   "version": "v0eabec76",
+   "defined_on": "2026-12-04",
    "unit": "quantity",
    "definition": "Quantity on item lines of posted sales invoices, by invoice date, per unit of measure.",
    "view": "sales_invoice_lines",
    "value": "sum(quantity)",
    "per": "quantity_unit",
    "date": "invoice_date",
-   "where": "line_type = 'item'",
+   "where": "line_type = 'item' AND coalesce(to_jsonb(sales_invoice_lines) ->> 'is_test', 'false') <> 'true'",
    "dimensions": [
     "customer",
     "customer_party",
@@ -177,15 +177,15 @@
     "number of invoices"
    ],
    "owner": "Finance",
-   "version": "v8b83589b",
-   "defined_on": "2026-11-23",
+   "version": "vb63865b9",
+   "defined_on": "2026-12-04",
    "unit": "count",
    "definition": "Sales invoices by invoice date, one per invoice record.",
    "view": "sales_invoices",
    "value": "count(DISTINCT handle)",
    "per": "",
    "date": "invoice_date",
-   "where": "",
+   "where": "coalesce(to_jsonb(sales_invoices) ->> 'is_test', 'false') <> 'true'",
    "dimensions": [
     "customer",
     "customer_party",
@@ -232,15 +232,15 @@
     "customer POs"
    ],
    "owner": "Sales",
-   "version": "v5f68854d",
-   "defined_on": "2026-12-02",
+   "version": "vdd436ad4",
+   "defined_on": "2026-12-04",
    "unit": "count",
    "definition": "Distinct sales orders by order date, every status, quotes left out (quotes_issued counts them), one per order record.",
    "view": "sales_orders",
    "value": "count(DISTINCT handle)",
    "per": "",
    "date": "order_date",
-   "where": "order_type IS DISTINCT FROM 'quote'",
+   "where": "order_type IS DISTINCT FROM 'quote' AND coalesce(to_jsonb(sales_orders) ->> 'is_test', 'false') <> 'true'",
    "dimensions": [
     "customer",
     "customer_party",
@@ -253,16 +253,16 @@
    "ask": "How many orders did each salesperson book last month against the month before?",
    "parameters": [
     {
-     "id": "not_in_sage",
-     "default": false,
-     "excludes_where": "of_record IS NOT TRUE",
-     "says": "orders held only in FileMaker, the Portal or Business Central (no Sage order)"
-    },
-    {
      "id": "order_entry_forms",
      "default": false,
      "excludes_where": "coalesce(source_systems, '') = 'filemaker'",
      "says": "FileMaker order-entry forms (a customer PO as it was taken in: no order number, date or value; the order is its Sage order)"
+    },
+    {
+     "id": "not_in_sage",
+     "default": false,
+     "excludes_where": "of_record IS NOT TRUE",
+     "says": "orders held only in FileMaker, the Portal or Business Central (no Sage order)"
     }
    ],
    "grain": "handle",
@@ -285,15 +285,15 @@
     "value of orders booked"
    ],
    "owner": "Sales",
-   "version": "v1022b38e",
-   "defined_on": "2026-11-23",
+   "version": "ve6eb8099",
+   "defined_on": "2026-12-04",
    "unit": "money",
    "definition": "Value of sales orders (not quotes) by order date.",
    "view": "sales_orders",
    "value": "sum(value)",
    "per": "value_currency",
    "date": "order_date",
-   "where": "order_type IS DISTINCT FROM 'quote'",
+   "where": "order_type IS DISTINCT FROM 'quote' AND coalesce(to_jsonb(sales_orders) ->> 'is_test', 'false') <> 'true'",
    "dimensions": [
     "customer",
     "customer_party",
@@ -336,15 +336,15 @@
     "order book"
    ],
    "owner": "Customer Service",
-   "version": "v93c1fbdc",
-   "defined_on": "2026-12-02",
+   "version": "vd7e75a5f",
+   "defined_on": "2026-12-04",
    "unit": "count",
    "definition": "Sales orders open now and live, not quotes; open on the books but not live is said beside, never counted. Orders held only in the Portal or BC count like any other; a FileMaker order-entry form is a customer PO taken in, not an order.",
    "view": "sales_orders",
    "value": "count(DISTINCT handle)",
    "per": "",
    "date": "",
-   "where": "status = 'open' AND order_type IS DISTINCT FROM 'quote' AND of_record IS NOT NULL",
+   "where": "status = 'open' AND order_type IS DISTINCT FROM 'quote' AND of_record IS NOT NULL AND coalesce(to_jsonb(sales_orders) ->> 'is_test', 'false') <> 'true'",
    "dimensions": [
     "customer",
     "customer_party",
@@ -362,12 +362,6 @@
    ],
    "parameters": [
     {
-     "id": "not_live",
-     "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'open_state', 'live') <> 'live'",
-     "says": "inactive open orders on the books (nothing left to deliver, or no order or invoice activity past typical close time)"
-    },
-    {
      "id": "copy_of_record",
      "default": false,
      "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'open_state', '') = 'copy_of_record'",
@@ -378,6 +372,12 @@
      "default": false,
      "excludes_where": "coalesce(source_systems, '') = 'filemaker'",
      "says": "FileMaker order-entry forms (a customer PO as it was taken in: no order number, date or value; the order is its Sage order)"
+    },
+    {
+     "id": "not_live",
+     "default": false,
+     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'open_state', 'live') <> 'live'",
+     "says": "inactive open orders on the books (nothing left to deliver, or no order or invoice activity past typical close time)"
     }
    ]
   },
@@ -390,15 +390,15 @@
     "late customer orders"
    ],
    "owner": "Customer Service",
-   "version": "v81327353",
-   "defined_on": "2026-12-02",
+   "version": "v4d1dcc6c",
+   "defined_on": "2026-12-04",
    "unit": "count",
    "definition": "Open sales orders past their required date now, not quotes. Orders held only in the Portal or BC count like any other; a FileMaker order-entry form is a customer PO taken in, not an order.",
    "view": "sales_orders",
    "value": "count(DISTINCT handle)",
    "per": "",
    "date": "",
-   "where": "status = 'open' AND days_late > 0 AND order_type IS DISTINCT FROM 'quote' AND of_record IS NOT NULL",
+   "where": "status = 'open' AND days_late > 0 AND order_type IS DISTINCT FROM 'quote' AND of_record IS NOT NULL AND coalesce(to_jsonb(sales_orders) ->> 'is_test', 'false') <> 'true'",
    "dimensions": [
     "customer",
     "customer_party",
@@ -416,16 +416,16 @@
    ],
    "parameters": [
     {
-     "id": "not_live",
-     "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'open_state', 'live') <> 'live'",
-     "says": "inactive open orders on the books (nothing left to deliver, or no order or invoice activity past typical close time)"
-    },
-    {
      "id": "order_entry_forms",
      "default": false,
      "excludes_where": "coalesce(source_systems, '') = 'filemaker'",
      "says": "FileMaker order-entry forms (a customer PO as it was taken in: no order number, date or value; the order is its Sage order)"
+    },
+    {
+     "id": "not_live",
+     "default": false,
+     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'open_state', 'live') <> 'live'",
+     "says": "inactive open orders on the books (nothing left to deliver, or no order or invoice activity past typical close time)"
     }
    ]
   },
@@ -1772,7 +1772,7 @@
    "name": "Purchases by category",
    "owner": "Purchasing",
    "unit": "money",
-   "definition": "Purchase order line amounts, by the category of the item the line is for, by the line's declared date.",
+   "definition": "Purchase order line amounts, by the category of the item the line is for, by the line's declared date, drafts and Business Central pilot purchase orders left out unless asked for.",
    "source": {
     "type": "PurchaseOrderLine",
     "columns": {
@@ -1792,13 +1792,33 @@
       "to": "products",
       "column": "category",
       "as": "min"
+     },
+     "po_status": {
+      "link": "PurchaseOrderLine.line_of",
+      "to": "purchase_orders",
+      "column": "status",
+      "as": "min"
+     },
+     "pilot": {
+      "link": "PurchaseOrderLine.line_of",
+      "to": "purchase_orders",
+      "column": "pilot",
+      "as": "bool_or"
      }
     }
    },
    "value": "sum(amount)",
    "per": "currency",
    "date": "line_date",
-   "where": "",
+   "where": "po_status IS DISTINCT FROM 'draft'",
+   "parameters": [
+    {
+     "id": "bc_pilot",
+     "default": false,
+     "excludes_where": "coalesce(pilot, false)",
+     "says": "Business Central pilot purchase orders (BC issued them and no other system did; where each is held is its source_systems, a Portal copy possible)"
+    }
+   ],
    "dimensions": [
     "category"
    ],
@@ -1819,8 +1839,8 @@
      "min_fill": 0.5
     }
    ],
-   "version": "v477711c6",
-   "defined_on": "2026-11-24"
+   "version": "v5dce10ba",
+   "defined_on": "2026-12-03"
   },
   {
    "id": "awaiting_reply_by_person",
@@ -1926,8 +1946,8 @@
    "id": "ar_trend",
    "name": "Receivables open over time",
    "owner": "Finance",
-   "version": "v7c1aad23",
-   "defined_on": "2026-12-02",
+   "version": "v9d725783",
+   "defined_on": "2026-12-03",
    "unit": "money",
    "definition": "Daily snapshot of net open receivables (from customer_balances), per currency, by snapshot_date, aging_bucket and document_type. Credits, receipts and prepayments are negative. Each snapshot_date is a point-in-time balance: sum across buckets/types for one day, never across multiple days.",
    "view": "ar_daily_snapshots",
@@ -1941,6 +1961,8 @@
    ],
    "ask": "How has open accounts receivable trended over time by currency and aging bucket?",
    "grain": "row",
+   "tile_by": "day",
+   "point_in_time": true,
    "requires": [
     {
      "column": "snapshot_date",

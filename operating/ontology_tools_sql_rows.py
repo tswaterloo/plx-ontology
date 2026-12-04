@@ -7,17 +7,19 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import math
 import re
 import threading
 from collections import OrderedDict
 from decimal import Decimal
 from typing import Any, Mapping, Optional, Sequence
 
+from operating import display_numbers
 from operating import result_profile
 from operating.pg import business_views as bv
 
 MAX_BYTES = 40_000
-SHOWN_ROWS = 200   # rows one result shows (the contract's rows maxItems); the rest page
+SHOWN_ROWS = 1000   # rows one result shows (bounded by MAX_BYTES); the rest page
 # one cell's text shown in a result's page (the contract's untrusted_text length): a longer
 # cell is shown by its first CELL_PAGE characters, says ``chars`` (its whole length), and the
 # rest is read in pieces with {"page": id, "offset": row, "column": n, "from": char}. Nothing
@@ -91,7 +93,10 @@ def _cell(value: Any) -> tuple[Any, bool]:
     if isinstance(value, (int, Decimal)):
         return format(Decimal(value), "f"), False
     if isinstance(value, float):
-        return format(Decimal(repr(value)), "f"), False
+        if not math.isfinite(value):
+            return str(value), False
+        fixed = format(Decimal(repr(value)), "f")
+        return (display_numbers.display_number(fixed) or fixed), False
     if isinstance(value, (dt.date, dt.datetime)):
         return value.isoformat(), False
     if isinstance(value, (list, tuple)):
@@ -119,7 +124,10 @@ def _plain(value: Any) -> Any:
     if isinstance(value, (Decimal, int)) and not isinstance(value, bool):
         return format(Decimal(value), "f")
     if isinstance(value, float):
-        return format(Decimal(repr(value)), "f")
+        if not math.isfinite(value):
+            return str(value)
+        fixed = format(Decimal(repr(value)), "f")
+        return display_numbers.display_number(fixed) or fixed
     if isinstance(value, (dt.date, dt.datetime)):
         return value.isoformat()
     return value
@@ -208,6 +216,178 @@ def _narrowed(entry: dict[str, Any], most: int) -> dict[str, Any]:
             return got
         keep //= 2
     return cut_row(entry, 0)
+
+
+_ROW_CITE_RE = re.compile(r"#row=(\d+)$")
+
+
+def fit_sql_rows(
+    out: Mapping[str, Any],
+    fits: Any,
+) -> dict[str, Any] | None:
+    """Binary-search ``out['rows']`` down to ``k`` rows so ``fits(candidate)`` returns True.
+
+    Keeps the full result intact in ``RESULTS`` (marking ``complete = False`` when trimmed)
+    and updates ``shown_rows``, ``row_count``, ``total_rows``, ``rows_found``, ``truncated``,
+    ``profile``, ``continue.next.offset``, and ``note`` so pagination continues cleanly from
+    row ``start_offset + k``. Returns a fitted copy, or ``None`` if trimming ``rows`` cannot
+    bring the payload within budget.
+    """
+    if fits(out):
+        return dict(out)
+    orig_rows = out.get("rows")
+    if not isinstance(orig_rows, list) or not orig_rows:
+        return None
+    result_id = str(out.get("result") or "")
+    rid = result_id.split("//", 1)[-1] if "//" in result_id else ""
+    kept = RESULTS.get(rid) if rid else None
+
+    start_offset = 0
+    cont_in = out.get("continue")
+    if isinstance(cont_in, Mapping) and isinstance(cont_in.get("from"), int):
+        start_offset = int(cont_in["from"])
+    elif isinstance(orig_rows[0], Mapping):
+        m = _ROW_CITE_RE.search(str(orig_rows[0].get("cite") or ""))
+        if m:
+            start_offset = int(m.group(1))
+
+    held_total = (
+        len(kept["rows"])
+        if kept is not None and kept.get("rows") is not None
+        else (start_offset + len(orig_rows))
+    )
+    prof_in = out.get("profile") if isinstance(out.get("profile"), Mapping) else None
+    found_val: Any = out.get("total_rows")
+    if not isinstance(found_val, int):
+        found_val = out.get("rows_found")
+    if not isinstance(found_val, int) and prof_in is not None:
+        found_val = prof_in.get("rows")
+    if not isinstance(found_val, int):
+        found_val = held_total
+    found = max(int(found_val), held_total)
+
+    def _build(
+        rows_slice: list[Any],
+        *,
+        drop_meanings: bool = False,
+        narrowed_cell: bool = False,
+    ) -> dict[str, Any]:
+        k = len(rows_slice)
+        rows_were_trimmed = k < len(orig_rows) or narrowed_cell
+        cand: dict[str, Any] = dict(out)
+        if drop_meanings:
+            cand.pop("meanings", None)
+        if not rows_were_trimmed:
+            # All original rows fit cleanly after dropping non-essential meanings: preserve
+            # original truncated/pagination/complete state without a false truncation warning.
+            return cand
+        nxt = start_offset + k
+        cand["rows"] = rows_slice
+        cand["row_count"] = k
+        cand["shown_rows"] = k
+        cand["total_rows"] = found
+        cand["rows_found"] = found
+        cand["truncated"] = True
+        if k == 0:
+            # Never emit a self-looping continue cursor pointing back at start_offset.
+            cand.pop("continue", None)
+            if prof_in is not None:
+                prof = dict(prof_in)
+                prof["shown"] = 0
+                if result_id and start_offset < held_total:
+                    prof["page"] = (
+                        f"row {start_offset} could not fit with response metadata: narrow the query "
+                        f"or read individual cells with "
+                        f'{{"page": "{result_id}", "offset": {start_offset}, "column": 0, "from": 0}}'
+                    )
+                else:
+                    prof.pop("page", None)
+                cand["profile"] = prof
+            if "card" not in cand and "chain" not in cand:
+                cell_hint = (
+                    f' read individual cells with {{"page": "{result_id}", '
+                    f'"offset": {start_offset}, "column": 0, "from": 0}} or'
+                    if result_id and start_offset < held_total else ""
+                )
+                cand["note"] = (
+                    f"WARNING: TRUNCATED RESULT — 0 of {found} rows could fit within the "
+                    f"response size limit;{cell_hint} narrow your WHERE / SELECT / LIMIT."
+                )
+            return cand
+
+        if prof_in is not None:
+            prof = dict(prof_in)
+            prof["shown"] = k
+            if result_id and nxt < held_total:
+                prof["page"] = (
+                    f"rows {nxt} to {held_total - 1} are held: read them "
+                    f'with {{"page": "{result_id}", "offset": {nxt}}}'
+                )
+            cand["profile"] = prof
+        if result_id and nxt < held_total:
+            cont: dict[str, Any] = {
+                "shown": k,
+                "rows_found": found,
+                "next": {"page": result_id, "offset": nxt},
+            }
+            if start_offset:
+                cont["from"] = start_offset
+            cand["continue"] = cont
+        if "card" not in cand and "chain" not in cand:
+            omitted = found - k
+            omitted_str = f" ({omitted} rows omitted)" if omitted > 0 else ""
+            cand["note"] = (
+                f"WARNING: TRUNCATED RESULT — only the first {k} of {found} rows "
+                f"are shown{omitted_str}. Do NOT present this list or ranking as complete "
+                f"without paging (profile.page) or narrowing your WHERE / ORDER BY / LIMIT; "
+                f"the profile's counts and sums cover the whole result."
+            )
+        return cand
+
+    def _search_rows(drop_meanings: bool) -> dict[str, Any] | None:
+        max_k = len(orig_rows) if drop_meanings else len(orig_rows) - 1
+        if max_k >= 1 and fits(_build(orig_rows[:1], drop_meanings=drop_meanings)):
+            lo, hi, best = 1, max_k, 1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if fits(_build(orig_rows[:mid], drop_meanings=drop_meanings)):
+                    best = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            return _build(orig_rows[:best], drop_meanings=drop_meanings)
+        return None
+
+    def _search_narrowed(drop_meanings: bool) -> dict[str, Any] | None:
+        first = orig_rows[0]
+        if isinstance(first, dict) and isinstance(first.get("cells"), list):
+            for keep in (4000, 1000, 250, 64, 0):
+                cand = _build([cut_row(first, keep)], drop_meanings=drop_meanings, narrowed_cell=True)
+                if fits(cand):
+                    return cand
+        return None
+
+    has_meanings = "meanings" in out
+    # Priority order: (1) >=1 full rows with meanings, (2) up to all rows without meanings,
+    # (3) narrowed row 0 (with then without meanings), (4) 0 rows (without self-loop cursor).
+    fitted = _search_rows(drop_meanings=False)
+    if fitted is None and has_meanings:
+        fitted = _search_rows(drop_meanings=True)
+    if fitted is None:
+        fitted = _search_narrowed(drop_meanings=False)
+    if fitted is None and has_meanings:
+        fitted = _search_narrowed(drop_meanings=True)
+    if fitted is None:
+        empty_cand = _build([], drop_meanings=False)
+        if fits(empty_cand):
+            fitted = empty_cand
+        elif has_meanings:
+            empty_no_m = _build([], drop_meanings=True)
+            if fits(empty_no_m):
+                fitted = empty_no_m
+    if fitted is not None and kept is not None and fitted.get("truncated"):
+        kept["complete"] = False
+    return fitted
 
 
 def _why(exc: Exception) -> str:

@@ -468,6 +468,33 @@ def _side_pieces(view: str, biz: str, when: str, ops: Sequence[tuple[str, str]],
     return match, own
 
 
+# Plain (no-query) email floor sizing: evaluate canonical-copy dedup only on the newest
+# ``GREATEST(k_own * PLAIN_FLOOR_MULT, PLAIN_FLOOR_MIN)`` raw rows first, with a one-time
+# gated fallback below the floor if fewer than ``k_own`` visible canonical emails were found.
+PLAIN_FLOOR_MULT = 20
+PLAIN_FLOOR_MIN = 2000
+
+
+def _email_dedup_key(alias: str = "e") -> str:
+    """SQL expression for an email's deduplication key (evaluated AFTER Door/ACL filtering):
+    exact indexed ``message_id`` when present (matching ``emails_ship_message_id_mailbox_idx``
+    and ``emails_message_key_idx``), else normalized ``(lower(sender), lower(subject),
+    date_trunc('minute', received_at))`` when sender or subject is non-empty, else the row's
+    own handle so blank messages never collapse into each other."""
+    return (
+        f"CASE "
+        f"WHEN {alias}.message_id IS NOT NULL AND {alias}.message_id <> '' "
+        f"THEN 'mid:' || {alias}.message_id "
+        f"WHEN nullif(btrim({alias}.sender), '') IS NOT NULL "
+        f"OR nullif(btrim({alias}.subject), '') IS NOT NULL "
+        f"THEN 'sig:' || coalesce(lower(btrim({alias}.sender)), '') || '|' "
+        f"|| coalesce(lower(btrim({alias}.subject)), '') || '|' "
+        f"|| coalesce(to_char(date_trunc('minute', {alias}.received_at AT TIME ZONE 'UTC'), "
+        f"'YYYY-MM-DD\"T\"HH24:MI'), '') "
+        f"ELSE 'h:' || {alias}.handle END"
+    )
+
+
 def count_sql(views: Sequence[str], *, guarded: str, biz: str, since: bool,
               until: bool, side: frozenset[str] = frozenset(),
               query: bool = True, party_kind: str | None = None,
@@ -495,8 +522,10 @@ def count_sql(views: Sequence[str], *, guarded: str, biz: str, since: bool,
             (since, ">=", "since"), (until, "<", "until")) if on)
         party_clause = f" AND {_PARTY[party_kind]}" if party_kind is not None else ""
         where, join = bc._where(bv.VIEWS[view], biz, guarded, ai=ai, a="e")
+        count_expr = (f"count(DISTINCT {_email_dedup_key('e')})"
+                      if view == "emails" else "count(*)")
         if not query:
-            parts.append(f"(SELECT count(*) FROM {biz}.{view} e{join} WHERE e.{when} IS NOT NULL"
+            parts.append(f"(SELECT {count_expr} FROM {biz}.{view} e{join} WHERE e.{when} IS NOT NULL"
                          f"{dates}{party_clause} AND " + " AND ".join(where) + ")")
             continue
         window = "".join(f" AND b.{when} {op} %({name})s" for on, op, name in (
@@ -512,7 +541,7 @@ def count_sql(views: Sequence[str], *, guarded: str, biz: str, since: bool,
             text = _side_pieces(view, biz, when, [(op, name) for on, op, name in (
                 (since, ">=", "since"), (until, "<", "until")) if on], "",
                 words_from="ontology.chunk_words w")[0]
-        parts.append(f"(SELECT count(*) FROM {biz}.{view} e{join} WHERE e.{when} IS NOT NULL"
+        parts.append(f"(SELECT {count_expr} FROM {biz}.{view} e{join} WHERE e.{when} IS NOT NULL"
                      f"{dates}{party_clause} AND " + " AND ".join(where) +
                      f" AND e.handle = ANY(ARRAY({header} UNION {text})))")
     return ("SELECT " + " + ".join(parts)) if parts else ""
@@ -547,12 +576,13 @@ def search_sql(views: Sequence[str], *, guarded: str, biz: str, query: bool,
     stage (``direct_reads``, by the message-level estimate); the rest walk as ``walk`` says.
     The same rows either way."""
     parts, ctes = [], []
+    email_own_text: str | None = None
     for at, view in enumerate(views):
         kind, when, _ = VIEWS[view]
         mail = view == "emails"
         # its rows: ``k`` for the files (room for those the item gate refuses), ``k_own``
-        # for mail and Teams (never refused: the page and its "more" are decided within
-        # their first ``k_own``; reading ``k`` of them walked twice as deep for nothing)
+        # for mail and Teams (emails deduplicate inline via canonical-copy NOT EXISTS
+        # before LIMIT so even 59-copy fan-outs return a full page of distinct messages).
         kk = "%(k)s" if view in SEARCH_ONLY else "%(k_own)s"
         # a files row's text only once a build or refresh read it for Freightcom
         # (``ai_ok``; a row admitted on its cells alone matches by name and folder)
@@ -568,7 +598,7 @@ def search_sql(views: Sequence[str], *, guarded: str, biz: str, query: bool,
             [f"e.{when} < %(until)s"] if until else []) + [f"e.{when} IS NOT NULL"]
         conds += dates
         after = f"(e.{when} < %(c_at)s OR (e.{when} = %(c_at)s AND e.handle < %(c_h)s))"
-        cols = _cols(view, teams_members=teams_members)
+        cols = _cols(view, teams_members=teams_members, with_dedup=True)
         newest = f"ORDER BY e.{when} DESC, e.handle DESC"
 
         def part(tier: int, where: Sequence[str], source: str = f"{guarded}.{view} e",
@@ -577,8 +607,62 @@ def search_sql(views: Sequence[str], *, guarded: str, biz: str, query: bool,
                     + " AND ".join(where) + f" {newest} LIMIT {kk})")
         if not query:
             # no query words: every row is tier 0 (a cursor's tier is 0 then too)
-            parts.append(part(0, conds + ([after if cursor_tier == 0 else "true"]
-                                          if cursor else [])))
+            plain_scope = conds + ([after if cursor_tier == 0 else "true"] if cursor else [])
+            if not mail:
+                parts.append(part(0, plain_scope))
+                continue
+            dedup_plain = [_canonical_email_where(
+                guarded=guarded, biz=biz, query=False, tier=0,
+                party_kind=party_kind, since=since, until=until)]
+            gate: list[str] = []
+            if party_kind is not None:
+                # Mirror the party-first path (PARTY_ROWS): look up a party's handles via
+                # the GIN index on biz.<view> so handle = ANY(...) pushes cleanly through
+                # security_barrier instead of scanning 3.3M rows when the party has < 2,000 hits.
+                mine_of = f"party_{at}"
+                on_b = [_PARTY[party_kind].replace("e.", "b.")] + (
+                    [f"b.{when} >= %(since)s"] if since else []) + (
+                    [f"b.{when} < %(until)s"] if until else []) + [f"b.{when} IS NOT NULL"] + (
+                    [after.replace("e.", "b.")] if cursor and cursor_tier == 0 else [])
+                ctes.append(f"{mine_of} AS MATERIALIZED (SELECT b.handle FROM {biz}.{view} b "
+                            "WHERE " + " AND ".join(on_b) + f" ORDER BY b.{when} DESC, b.handle "
+                            f"DESC LIMIT {PARTY_ROWS})")
+                held = f"(SELECT count(*) FROM {mine_of})"
+                parts.append(part(0, [f"{held} < {PARTY_ROWS}", *plain_scope,
+                                      f"e.handle = ANY(ARRAY(SELECT handle FROM {mine_of}))",
+                                      *dedup_plain]))
+                gate = [f"{held} >= {PARTY_ROWS}"]
+            # Floor-bounded plain email scan (B5): bound the initial dedup scan to the newest
+            # GREATEST(k_own * PLAIN_FLOOR_MULT, PLAIN_FLOOR_MIN) rows via ``floor_from``
+            # (RLS-safe) so wide date windows (e.g. 1 year) never run dedup over 1M+ rows
+            # before Sort + LIMIT; a one-time-filtered fallback reads below the floor only if
+            # the top slice held fewer than ``k_own`` visible canonical emails.
+            pfloor, pfound = f"pfloor_{at}", f"pfound_{at}"
+            fscope = dates + ([after, f"e.{when} <= %(c_at)s"] if cursor and cursor_tier == 0 else [])
+            floor_rel = (floor_from or {}).get(view) or f"{biz}.{view}"
+            ctes.append(
+                f"{pfloor} AS MATERIALIZED (SELECT coalesce(x.at, '-infinity') AS at, "
+                "coalesce(x.handle, '') AS handle, x.handle IS NOT NULL AS more "
+                f"FROM (SELECT 1) o LEFT JOIN LATERAL ("
+                f"SELECT e.{when} AS at, e.handle FROM {floor_rel} e WHERE "
+                + " AND ".join([*gate, *fscope])
+                + f" {newest} OFFSET GREATEST({kk} * {PLAIN_FLOOR_MULT}, {PLAIN_FLOOR_MIN}) - 1 "
+                "LIMIT 1) x ON true)"
+            )
+            f_at, f_h = f"(SELECT f.at FROM {pfloor} f)", f"(SELECT f.handle FROM {pfloor} f)"
+            ctes.append(
+                f"{pfound} AS MATERIALIZED (SELECT e.handle FROM {guarded}.{view} e WHERE "
+                + " AND ".join([*gate, *plain_scope, f"e.{when} >= {f_at}",
+                                f"(e.{when}, e.handle) >= ({f_at}, {f_h})", *dedup_plain])
+                + f" {newest} LIMIT {kk})"
+            )
+            parts.append(part(0, [*gate, *plain_scope,
+                                  f"e.handle = ANY(ARRAY(SELECT handle FROM {pfound}))"]))
+            short = f"(SELECT count(*) FROM {pfound}) < {kk} AND (SELECT f.more FROM {pfloor} f)"
+            parts.append(part(0, [*gate, short, *plain_scope,
+                                  f"e.{when} <= {f_at}",
+                                  f"(e.{when}, e.handle) < ({f_at}, {f_h})",
+                                  *dedup_plain]))
             continue
         # the dates bound the word match too (the outer read keeps its own bounds): a
         # common word over all time matched 150,908 mails (13.2 s) where the 3 days
@@ -604,6 +688,20 @@ def search_sql(views: Sequence[str], *, guarded: str, biz: str, query: bool,
             side_match, own_text = _side_pieces(view, biz, when, [
                 (op, name) for on, op, name in ((since, ">=", "since"), (until, "<", "until"),
                                                 (dated, "<=", "c_at")) if on], checked)
+        if mail:
+            email_own_text = own_text
+        dedup_t1 = (_canonical_email_where(
+            guarded=guarded, biz=biz, query=True, tier=1, party_kind=party_kind,
+            since=since, until=until, own_text=own_text) if mail else None)
+        dedup_t0 = (_canonical_email_where(
+            guarded=guarded, biz=biz, query=True, tier=0, party_kind=party_kind,
+            since=since, until=until, own_text=own_text) if mail else None)
+        dedup_t1_walk = (_canonical_email_where(
+            guarded=guarded, biz=biz, query=True, tier=1, party_kind=party_kind,
+            since=since, until=until, own_text=own_text, at_col="e.at") if mail else None)
+        dedup_t0_walk = (_canonical_email_where(
+            guarded=guarded, biz=biz, query=True, tier=0, party_kind=party_kind,
+            since=since, until=until, own_text=own_text, at_col="e.at") if mail else None)
         if party_kind is not None and not cursor:
             # the party's own rows first (``PARTY_ROWS``): from its table by the party's
             # index in the dates (handles only, never a row shown), then each through the
@@ -621,15 +719,18 @@ def search_sql(views: Sequence[str], *, guarded: str, biz: str, query: bool,
             held = f"(SELECT count(*) FROM {mine_of})"
             by_party = [f"{held} < {PARTY_ROWS}", *conds,
                         f"e.handle = ANY(ARRAY(SELECT handle FROM {mine_of}))"]
-            parts.append(part(1, by_party + [f"{own_header} IS NOT NULL"]))
+            parts.append(part(1, by_party + [f"{own_header} IS NOT NULL"]
+                              + ([dedup_t1] if dedup_t1 else [])))
             parts.append(part(0, by_party + [f"{own_header} IS NULL",
-                                             f"{own_text} IS NOT NULL"]))
+                                             f"{own_text} IS NOT NULL"]
+                              + ([dedup_t0] if dedup_t0 else [])))
             conds = [f"{held} >= {PARTY_ROWS}", *conds]
         # tier 1 (header rows) and tier 0 (text rows whose header lacks a word): a cursor
         # of tier 0 is past every header row; one of tier 1 has every text row still to come
         tiers = [] if cursor and cursor_tier == 0 else [
-            (1, conds + ([after] if cursor else []), f"{own_header} IS NOT NULL",
-             f"{header}", [])]
+            (1, conds + ([after] if cursor else []),
+             f"{own_header} IS NOT NULL" + (f" AND {dedup_t1_walk}" if dedup_t1_walk else ""),
+             f"{header}", [dedup_t1] if dedup_t1 else [])]
         # the text rows' match past the walk: the word index's (``match``), or, for a
         # common word in a table of short texts (``OWN_TEXT_VIEWS``), the table's own rows
         # each checked by its text (``own``)
@@ -646,9 +747,10 @@ def search_sql(views: Sequence[str], *, guarded: str, biz: str, query: bool,
                   f"{biz}.{view} b ON b.handle = fd.version_handle AND b.object_ids[1] = "
                   f"fd.object_id WHERE fd.markings = '[]'{checked}")
         tiers.append((0, conds + ([after] if dated else []),
-                      f"{own_header} IS NULL AND {own_text} IS NOT NULL",
+                      f"{own_header} IS NULL AND {own_text} IS NOT NULL"
+                      + (f" AND {dedup_t0_walk}" if dedup_t0_walk else ""),
                       side_match if use_side else f"SELECT b.handle {shared}{window}",
-                      [f"{own_header} IS NULL"]))
+                      [f"{own_header} IS NULL"] + ([dedup_t0] if dedup_t0 else [])))
         # the walk's floors: the ``walk``-th newest row of the table itself in the dates
         # (the index on the date column read in order, ``walk`` rows), then (``STAGES``)
         # the ``walk * DEEPER``-th: each stage walks the reader's rows between its floor and
@@ -679,7 +781,8 @@ def search_sql(views: Sequence[str], *, guarded: str, biz: str, query: bool,
                     rows += [f"e.{when} <= {t_at}", f"(e.{when}, e.handle) < ({t_at}, {t_h})"]
                 # each walked row checked in date order until ``k`` are found (a subquery's
                 # order carries through: no sort, no row checked past)
-                walk = (f"(SELECT e.handle, e.{when} AS at FROM {guarded}.{view} e WHERE "
+                walk_extra = ", e.message_id, e.sender, e.subject" if mail else ""
+                walk = (f"(SELECT e.handle, e.{when} AS at{walk_extra} FROM {guarded}.{view} e WHERE "
                         + " AND ".join(rows) + f" {newest})")
                 ctes.append(f"{found} AS MATERIALIZED (SELECT e.handle FROM {walk} e WHERE "
                             f"{check} ORDER BY e.at DESC, e.handle DESC LIMIT {kk})")
@@ -705,7 +808,9 @@ def search_sql(views: Sequence[str], *, guarded: str, biz: str, query: bool,
         ctes.insert(0, "wm AS MATERIALIZED (SELECT w.chunk_id FROM ontology.chunk_words w "
                        "WHERE w.words @@ %(q)s::tsquery)")
     return (("WITH " + ", ".join(ctes) + " " if ctes else "")
-            + _quoted(" UNION ALL ".join(parts), views, biz, query=query))
+            + _quoted(" UNION ALL ".join(parts), views, biz, query=query,
+                      guarded=guarded, party_kind=party_kind,
+                      since=since, until=until, email_own_text=email_own_text))
 
 
 # a full reader's first page with query words also lists the mail whose attachment's own
@@ -896,12 +1001,14 @@ def meaning_sql(views: Sequence[str], *, guarded: str, biz: str, party_kind: str
                  f"{biz}.{view} b ON b.handle = fd.version_handle AND b.object_ids[1] = "
                  "fd.object_id WHERE b.handle = e.handle AND w.words @@ %(q_all)s::tsquery "
                  f"AND fd.markings = '[]'{ok}))")
-        parts.append(f"(SELECT {_cols(view, teams_members=teams_members)}, 0 AS tier, {every} AS every, {oid} AS oid FROM "
+        parts.append(f"(SELECT {_cols(view, teams_members=teams_members, with_dedup=True)}, "
+                     f"0 AS tier, {every} AS every, {oid} AS oid FROM "
                      f"{guarded}.{view} e WHERE "
                      + " AND ".join(conds) + ")")
     if not parts:
         return ""
-    return _quoted(" UNION ALL ".join(parts), views, biz, query=True, meaning=True)
+    return _quoted(" UNION ALL ".join(parts), views, biz, query=True, meaning=True,
+                   guarded=guarded, party_kind=party_kind, since=since, until=until)
 
 
 _PARTY = {"address": "e.addresses @> ARRAY[%(party)s]::text[]",
@@ -909,7 +1016,7 @@ _PARTY = {"address": "e.addresses @> ARRAY[%(party)s]::text[]",
           "record": "(e.customers && %(party)s::text[] OR e.suppliers && %(party)s::text[])"}
 
 
-def _cols(view: str, *, teams_members: bool = False) -> str:
+def _cols(view: str, *, teams_members: bool = False, with_dedup: bool = False) -> str:
     """A search row's columns of the guarded view's row ``e``."""
     when = VIEWS[view][1]
     if view == "emails":
@@ -921,24 +1028,158 @@ def _cols(view: str, *, teams_members: bool = False) -> str:
     title = ("coalesce(nullif(btrim(e.subject), ''), e.chat_topic)"
              if teams_members and view == "teams_messages"
              else _TITLE.get(view, "e.subject"))
-    return (f"'{view}'::text AS view, e.handle, {title} AS "
+    base = (f"'{view}'::text AS view, e.handle, {title} AS "
             f"title, {_SENDER.get(view, 'e.sender')} AS sender, e.{when} AS at, {addresses}")
+    if not with_dedup:
+        return base
+    if view == "emails":
+        return (f"{base}, {_email_dedup_key('e')} AS dedup_key, "
+                "nullif(e.message_id, '') AS msg_id")
+    return f"{base}, ('h:' || e.handle) AS dedup_key, NULL::text AS msg_id"
+
+
+def _canonical_email_where(*, guarded: str, biz: str, query: bool, tier: int,
+                           party_kind: str | None, since: bool, until: bool,
+                           own_text: str | None = None,
+                           at_col: str = "e.received_at") -> str:
+    """True iff email row ``e`` is the canonical highest-ranked visible copy of its
+    message (no other visible matching copy ``dup`` outranks ``e``). Split into TWO
+    separate ``NOT EXISTS`` predicates (never an ``OR`` inside one subquery) so Postgres
+    pushes ``dup.message_id = e.message_id`` through ``security_barrier`` straight into
+    ``emails_ship_message_id_mailbox_idx``. Evaluated BEFORE ``LIMIT %(k_own)s`` so even
+    high fan-out threads (15-59 copies) return a full page of distinct emails and never
+    repeat copies on continuation pages."""
+    dup_dates = (
+        (" AND dup.received_at >= %(since)s" if since else "")
+        + (" AND dup.received_at < %(until)s" if until else "")
+    )
+    dup_party = (f" AND {_PARTY[party_kind].replace('e.', 'dup.')}"
+                 if party_kind is not None else "")
+    newer = f"(dup.received_at > {at_col} OR (dup.received_at = {at_col} AND dup.handle > e.handle))"
+    if not query:
+        outranks = newer
+    else:
+        in_tier1 = (f"EXISTS (SELECT 1 FROM {biz}.emails bdup "
+                    "WHERE bdup.handle = dup.handle AND bdup.words @@ %(q)s::tsquery)")
+        if tier:
+            outranks = f"({newer} AND {in_tier1})"
+        else:
+            dup_text = (own_text.replace("e.handle", "dup.handle") + " IS NOT NULL"
+                        if own_text else "true")
+            outranks = f"({in_tier1} OR ({newer} AND {dup_text}))"
+    mid_check = (
+        "(e.message_id IS NULL OR e.message_id = '' OR NOT EXISTS ("
+        f"SELECT 1 FROM {guarded}.emails dup "
+        "WHERE dup.message_id = e.message_id "
+        "AND dup.handle <> e.handle "
+        "AND dup.received_at IS NOT NULL "
+        f"{dup_dates}{dup_party} AND {outranks}))"
+    )
+    sig_check = (
+        "((e.message_id IS NOT NULL AND e.message_id <> '') "
+        "OR (nullif(btrim(e.sender), '') IS NULL AND nullif(btrim(e.subject), '') IS NULL) "
+        "OR NOT EXISTS ("
+        f"SELECT 1 FROM {guarded}.emails dup "
+        "WHERE (dup.message_id IS NULL OR dup.message_id = '') "
+        "AND dup.handle <> e.handle "
+        f"AND dup.received_at >= (date_trunc('minute', {at_col} AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') "
+        f"AND dup.received_at < (date_trunc('minute', {at_col} AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') + interval '1 minute' "
+        "AND coalesce(lower(btrim(dup.sender)), '') = coalesce(lower(btrim(e.sender)), '') "
+        "AND coalesce(lower(btrim(dup.subject)), '') = coalesce(lower(btrim(e.subject)), '') "
+        f"{dup_dates}{dup_party} AND {outranks}))"
+    )
+    return f"({mid_check} AND {sig_check})"
+
+
+def _email_copies_expr(*, guarded: str, biz: str, query: bool,
+                       party_kind: str | None, since: bool, until: bool,
+                       own_text: str | None = None) -> str:
+    """Count of visible matching mailbox copies for one winning row ``y`` (evaluated only
+    on the final ``<= k`` rows via ``emails_ship_message_id_mailbox_idx``)."""
+    dup_dates = (
+        (" AND dup.received_at >= %(since)s" if since else "")
+        + (" AND dup.received_at < %(until)s" if until else "")
+    )
+    dup_party = (f" AND {_PARTY[party_kind].replace('e.', 'dup.')}"
+                 if party_kind is not None else "")
+    dup_q = ""
+    if query:
+        in_tier1 = (f"EXISTS (SELECT 1 FROM {biz}.emails bdup "
+                    "WHERE bdup.handle = dup.handle AND bdup.words @@ %(q)s::tsquery)")
+        if own_text:
+            dup_text = own_text.replace("e.handle", "dup.handle") + " IS NOT NULL"
+            dup_q = f" AND ({in_tier1} OR {dup_text})"
+        else:
+            dup_q = f" AND {in_tier1}"
+    return (
+        "CASE "
+        "WHEN y.view <> 'emails' THEN 1 "
+        "WHEN y.msg_id IS NOT NULL THEN ("
+        f"SELECT count(*)::int FROM {guarded}.emails dup "
+        "WHERE dup.message_id = y.msg_id AND dup.received_at IS NOT NULL"
+        f"{dup_dates}{dup_party}{dup_q}) "
+        "WHEN nullif(btrim(y.sender), '') IS NOT NULL OR nullif(btrim(y.title), '') IS NOT NULL THEN ("
+        f"SELECT count(*)::int FROM {guarded}.emails dup "
+        "WHERE (dup.message_id IS NULL OR dup.message_id = '') "
+        "AND dup.received_at >= (date_trunc('minute', y.at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') "
+        "AND dup.received_at < (date_trunc('minute', y.at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') + interval '1 minute' "
+        "AND coalesce(lower(btrim(dup.sender)), '') = coalesce(lower(btrim(y.sender)), '') "
+        "AND coalesce(lower(btrim(dup.subject)), '') = coalesce(lower(btrim(y.title)), '')"
+        f"{dup_dates}{dup_party}{dup_q}) "
+        "ELSE 1 END"
+    )
 
 
 def _quoted(union: str, views: Sequence[str], biz: str, *, query: bool,
-            meaning: bool = False) -> str:
+            meaning: bool = False, guarded: str = "",
+            party_kind: str | None = None, since: bool = False,
+            until: bool = False, email_own_text: str | None = None) -> str:
     """The rows of ``union`` (tier, date, handle descending; the first ``k``, or every
-    one with its object id last for ``meaning``), each with its quoted chunk: one holding
-    the query words (q) first."""
+    one with its object id last for ``meaning``), preserving ``copies`` count across
+    visible multi-mailbox copies, each with its quoted chunk: one holding the query words
+    (q) first."""
     best = ("ORDER BY (w.words @@ %(q)s::tsquery) DESC, fd.field_id, c.start"
             if query else "ORDER BY fd.field_id, c.start")
+    if meaning:
+        # Meaning queries read a bounded candidate pool (%(ids)s): collapse copies here,
+        # ranking by semantic rank (array_position) first so a lower-ranked copy never
+        # bumps a rank-1 hit out of ``held``, and joining text_fields via biz.emails
+        # object_ids[1] (indexed on text_fields_by_object, zero Seq Scan).
+        inner = (
+            "SELECT d.* FROM ("
+            "SELECT g.*, row_number() OVER ("
+            "PARTITION BY g.view, g.dedup_key "
+            "ORDER BY array_position(%(ids)s::text[], g.oid) ASC NULLS LAST, "
+            "(CASE WHEN g.copies > 1 AND g.view = 'emails' THEN "
+            f"EXISTS (SELECT 1 FROM {biz}.emails bf "
+            "JOIN ontology.text_fields fd "
+            "ON fd.object_id = bf.object_ids[1] AND fd.version_handle = bf.handle "
+            "WHERE bf.handle = g.handle AND fd.markings = '[]') "
+            "ELSE true END) DESC, "
+            "g.at DESC, g.handle DESC"
+            ") AS _rn FROM ("
+            "SELECT x.*, count(*) OVER (PARTITION BY x.view, x.dedup_key)::int AS copies, "
+            "bool_or(x.every) OVER (PARTITION BY x.view, x.dedup_key) AS _any_every "
+            f"FROM ({union}) x"
+            ") g) d WHERE d._rn = 1 "
+            "ORDER BY d.tier DESC, d.at DESC, d.handle DESC"
+        )
+        copies_out = "y.copies"
+        meaning_out = ", y._any_every AS every, y.oid"
+    else:
+        inner = (
+            f"SELECT * FROM ({union}) x "
+            "ORDER BY x.tier DESC, x.at DESC, x.handle DESC LIMIT %(k)s"
+        )
+        copies_out = (
+            f"{_email_copies_expr(guarded=guarded, biz=biz, query=query, party_kind=party_kind, since=since, until=until, own_text=email_own_text)} AS copies"
+            if guarded and "emails" in views else "1::int AS copies"
+        )
+        meaning_out = ""
     return (
         "SELECT y.view, y.handle, y.title, y.sender, y.at, y.sender_domain, y.addresses, "
-        "s.body, s.start, s.sender_class, y.tier" + (", y.every, y.oid" if meaning else "")
-        + " FROM (SELECT * FROM ("
-        + union
-        + ") x ORDER BY x.tier DESC, x.at DESC, x.handle DESC"
-        + ("" if meaning else " LIMIT %(k)s") + ") y LEFT JOIN LATERAL ("
+        f"s.body, s.start, s.sender_class, y.tier, {copies_out}{meaning_out} "
+        f"FROM ({inner}) y LEFT JOIN LATERAL ("
         f"SELECT {_body('c.body', 'c.chunk_id')}, c.start, fd.sender_class FROM "
         "ontology.text_fields fd JOIN "
         "ontology.text_chunks c ON c.field_id = fd.field_id LEFT JOIN ontology.chunk_words w "
@@ -1084,10 +1325,16 @@ def hits(rows: Sequence[Sequence[Any]], *, words: Sequence[str], party_: Party |
     """The statement's rows as ``plx.search`` hits."""
     out = []
     for view, handle, title, sender, at, sender_domain, addresses, body, _start, sclass, \
-            *_tier in rows:
+            *rest in rows:
+        copies = (rest[1] if len(rest) >= 2
+                  and isinstance(rest[0], int) and not isinstance(rest[0], bool)
+                  and isinstance(rest[1], int) and not isinstance(rest[1], bool)
+                  else 1)
         hit: dict[str, Any] = {"citation": handle, "kind": VIEWS[view][0],
                                "title": _text(title, handle, 500) if title else None,
                                "date": _iso(at)}
+        if copies > 1:
+            hit["copies"] = copies
         cls = sclass if sclass in ("internal", "external") else "unknown"
         hit["sender"] = ({"address": _text(sender, handle, 300), "sender_class": cls}
                          if sender else {"sender_class": cls})

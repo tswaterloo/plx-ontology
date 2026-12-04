@@ -1,7 +1,7 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { ArrowRight, ArrowUpRight, Bookmark, Check, ChevronRight, CornerDownRight, ListChecks, Loader2, RotateCw } from "@/lib/icons";
+import { ArrowRight, ArrowUpRight, Bookmark, Check, ChevronRight, CornerDownRight, Loader2, RotateCw } from "@/lib/icons";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { cn } from "@/lib/cn";
@@ -342,7 +342,7 @@ function Progress({ turn }: { turn: Turn }) {
   );
 }
 
-/** Persistent collapsible Thought process shown after an answer completes: steps ran, tables/objects consulted, and governed measures used (zero shimmer/dots). */
+/** Quiet collapsible thinking disclosure shown above a completed answer: calm muted summary line (e.g. "Checked 6 sources · 18s"), expandable for full steps, tables, measures, and SQL. */
 function ThoughtProcess({ turn }: { turn: Turn }) {
   const a = turn.answer;
   if (!a || a.clarify || a.assistant_unavailable) return null;
@@ -353,6 +353,8 @@ function ThoughtProcess({ turn }: { turn: Turn }) {
 
   const tableSet = new Set<string>();
   const derivedSteps: string[] = [];
+  const sqlList: { label: string; sql: string }[] = [];
+  const seenSql = new Set<string>();
   for (const t of a.cited ?? []) {
     const views = (t.work?.views ?? []).length > 0 ? t.work!.views : (t.profile?.views ?? []);
     if (views.length > 0) {
@@ -363,6 +365,10 @@ function ThoughtProcess({ turn }: { turn: Turn }) {
     if (rawSteps.length === 0 && t.about) {
       derivedSteps.push(t.records > 0 ? `Read ${t.about} (${plural(t.records, "row")})` : `Read ${t.about}`);
     }
+    if (t.query && !seenSql.has(t.query)) {
+      seenSql.add(t.query);
+      sqlList.push({ label: t.about || "Query", sql: t.query });
+    }
   }
   const objectLabels = [
     ...new Set(
@@ -372,42 +378,39 @@ function ThoughtProcess({ turn }: { turn: Turn }) {
   const measures = a.definitions ?? [];
   const stepLines = rawSteps.length > 0 ? rawSteps : derivedSteps;
   const tables = [...tableSet];
+  const evidenceCount = (a.evidence ?? []).length;
 
-  if (stepLines.length === 0 && tables.length === 0 && objectLabels.length === 0 && measures.length === 0) {
+  if (stepLines.length === 0 && tables.length === 0 && objectLabels.length === 0 && measures.length === 0 && evidenceCount === 0) {
     return null;
   }
 
-  const metaParts = [
-    stepLines.length > 0 ? plural(stepLines.length, "step") : null,
-    tables.length > 0 ? plural(tables.length, "table") : null,
-    objectLabels.length > 0 ? plural(objectLabels.length, "object") : null,
-    measures.length > 0 ? plural(measures.length, "measure") : null,
-  ].filter(Boolean);
+  const sourceTotal = evidenceCount > 0 ? evidenceCount : tables.length + objectLabels.length;
+  const leadText =
+    sourceTotal > 0
+      ? `Checked ${plural(sourceTotal, "source")}`
+      : stepLines.length > 0
+        ? `Reviewed ${plural(stepLines.length, "step")}`
+        : `Used ${plural(measures.length, "measure")}`;
   const seconds = a.latency_ms && a.latency_ms >= 1000 ? `${Math.round(a.latency_ms / 1000)}s` : null;
+  const summaryLine = [leadText, seconds].filter(Boolean).join(" · ");
 
   return (
     <details
-      className="group rounded-xl border border-transparent transition-colors open:border-border/80 open:bg-surface/40 open:px-3.5 open:pt-1.5 open:pb-3.5"
+      className="group rounded-xl border border-transparent transition-colors open:border-border/70 open:bg-surface/35 open:px-3.5 open:pt-1.5 open:pb-3.5"
       data-testid="thought-process"
     >
       <summary
         data-testid="thought-process-summary"
-        className="inline-flex h-8 max-w-full cursor-pointer list-none items-center gap-2 rounded-lg px-2 text-[13.5px] select-none transition-colors hover:bg-hover [&::-webkit-details-marker]:hidden"
+        className="inline-flex h-7 max-w-full cursor-pointer list-none items-center gap-1.5 rounded-md px-1 text-[12.5px] text-muted select-none transition-colors hover:text-fg [&::-webkit-details-marker]:hidden"
       >
-        <ListChecks className="size-4 shrink-0 text-ok" strokeWidth={2.2} aria-hidden />
-        <span className="font-medium text-fg">Thought process</span>
-        {(metaParts.length > 0 || seconds) && (
-          <span className="min-w-0 truncate text-muted tabular-nums">
-            {[seconds ? `worked ${seconds}` : null, ...metaParts].filter(Boolean).join(" · ")}
-          </span>
-        )}
+        <span className="min-w-0 truncate tabular-nums">{summaryLine}</span>
         <ChevronRight
-          className="size-4 shrink-0 text-muted transition-transform duration-150 group-open:rotate-90"
-          strokeWidth={2}
+          className="size-3.5 shrink-0 text-faint transition-transform duration-150 group-open:rotate-90"
+          strokeWidth={1.9}
           aria-hidden
         />
       </summary>
-      <div className="thought-body space-y-3.5">
+      <div className="thought-body mt-2 space-y-3.5 text-[12.5px]">
         {stepLines.length > 0 && (
           <ol className="space-y-1.5 border-l border-border pl-3 leading-5" data-testid="thought-process-steps">
             {stepLines.map((line, i) => (
@@ -420,12 +423,12 @@ function ThoughtProcess({ turn }: { turn: Turn }) {
         )}
         {(tables.length > 0 || objectLabels.length > 0) && (
           <div className="space-y-1.5" data-testid="thought-process-sources">
-            <p className="proof-label">Tables and records read</p>
+            <p className="proof-label">Sources consulted</p>
             <div className="flex flex-wrap gap-1.5">
               {tables.map((name) => (
                 <span
                   key={`tbl-${name}`}
-                  className="inline-flex items-center rounded-md bg-surface-2 px-2 py-0.5 text-[13px] font-medium text-fg"
+                  className="inline-flex items-center rounded-md bg-surface-2/80 px-2 py-0.5 text-[12px] text-fg"
                 >
                   {name}
                 </span>
@@ -433,7 +436,7 @@ function ThoughtProcess({ turn }: { turn: Turn }) {
               {objectLabels.map((label) => (
                 <span
                   key={`obj-${label}`}
-                  className="inline-flex items-center rounded-md bg-surface-2 px-2 py-0.5 text-[13px] font-medium text-fg"
+                  className="inline-flex items-center rounded-md bg-surface-2/80 px-2 py-0.5 text-[12px] text-fg"
                 >
                   {label}
                 </span>
@@ -454,6 +457,23 @@ function ThoughtProcess({ turn }: { turn: Turn }) {
               ))}
             </ul>
           </div>
+        )}
+        {sqlList.length > 0 && (
+          <details className="text-[12px]" data-testid="thought-process-sql">
+            <summary className="cursor-pointer font-medium text-muted hover:text-fg">
+              SQL ({sqlList.length})
+            </summary>
+            <div className="mt-1.5 space-y-2">
+              {sqlList.map((item, idx) => (
+                <div key={idx} className="space-y-0.5">
+                  {sqlList.length > 1 && <p className="text-[11px] text-muted">{item.label}</p>}
+                  <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg border border-border/70 bg-bg p-2.5 font-mono text-[11.5px] leading-5 text-fg">
+                    {item.sql}
+                  </pre>
+                </div>
+              ))}
+            </div>
+          </details>
         )}
       </div>
     </details>

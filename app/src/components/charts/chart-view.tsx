@@ -166,7 +166,10 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
   const left = series.filter((s) => s.axis !== "right");
   const right = series.filter((s) => s.axis === "right");
   const refLine = resolveReference(chart, left, stacked, reference, threshold);
-  const steps = kind === "waterfall" ? waterfall(left[0]?.values ?? []) : null;
+  const waterfallValues = kind === "waterfall"
+    ? labels.map((_, i) => left[0]?.values[i] ?? null)
+    : null;
+  const steps = waterfallValues ? waterfall(waterfallValues) : null;
   const names = steps ? [...labels, "Total"] : labels;
   const n = Math.max(1, names.length);
   const [rawLo, rawHi] = range ?? (steps ? [Math.min(0, ...steps.map((s) => Math.min(s.from, s.to))), Math.max(0, ...steps.map((s) => Math.max(s.from, s.to)))] : extent(left, stacked || (kind === "area" && stacked)));
@@ -480,11 +483,32 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
     const pos0 = new Array(names.length).fill(0);
     const neg0 = new Array(names.length).fill(0);
     const useSemantic = Boolean(refLine?.semantic && !stacked && left.length === 1);
+    const usePeakHighlight = !useSemantic && !stacked && left.length === 1 && kind !== "histogram";
+    const peakColor = theme === "dark" ? "#5c9ce6" : "#0a62c9";
+    const baseBarColor = theme === "dark" ? "#43566e" : "#b7c9df";
+    let peakMag = -1;
+    let hasDistinctVals = false;
+    if (usePeakHighlight) {
+      const nums = (left[0]?.values ?? [])
+        .slice(0, names.length)
+        .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+      if (nums.length >= 2) {
+        const mags = nums.map((v) => Math.abs(v));
+        peakMag = Math.max(...mags);
+        hasDistinctVals = Math.min(...mags) < peakMag;
+      }
+    }
     left.forEach((s, si) => {
       const seriesColor = colour(si, theme);
       s.values.slice(0, names.length).forEach((v, i) => {
         if (typeof v !== "number" || !Number.isFinite(v)) return;
-        const c = useSemantic && refLine ? thresholdColour(v, refLine.value, theme) : seriesColor;
+        const c = useSemantic && refLine
+          ? thresholdColour(v, refLine.value, theme)
+          : usePeakHighlight
+            ? !hasDistinctVals || Math.abs(v) === peakMag
+              ? peakColor
+              : baseBarColor
+            : seriesColor;
         if (stacked) {
           const base = v >= 0 ? pos0 : neg0;
           marks.push(rect(i, base[i], base[i] + v, c, 0, 1, `b${si}-${i}`));
@@ -623,9 +647,14 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
   }
 
   const hover = (i: number) => (e: React.MouseEvent) => {
+    const step = steps?.[i];
     const rows = steps
-      ? [{ colour: undefined, name: steps[i].total ? "Total" : "Change", value: full(steps[i].total ? steps[i].to : steps[i].to - steps[i].from, chart.currency) },
-         ...(steps[i].total ? [] : [{ colour: undefined, name: "Running total", value: full(steps[i].to, chart.currency) }])]
+      ? step
+        ? [
+            { colour: undefined, name: step.total ? "Total" : "Change", value: full(step.total ? step.to : step.to - step.from, chart.currency) },
+            ...(step.total ? [] : [{ colour: undefined, name: "Running total", value: full(step.to, chart.currency) }]),
+          ]
+        : []
       : series.map((s) => ({
           colour: refLine?.semantic && !stacked && left.length === 1 && s.values[i] !== null && s.values[i] !== undefined
             ? thresholdColour(s.values[i] as number, refLine.value, theme)
@@ -633,15 +662,16 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
           name: human(s.name),
           value: formatTooltipValue(s.values[i], s.name, chart.currency),
         }));
-    onTip.show(e, names[i], rows);
+    onTip.show(e, names[i] ?? "", rows);
   };
 
   const handleBandClick = (i: number) => {
     if (!onPointClick) return;
     const primary = left[0] ?? series[0];
-    const val = steps ? (steps[i].total ? steps[i].to : steps[i].to - steps[i].from) : primary?.values[i];
+    const step = steps?.[i];
+    const val = steps ? (step ? (step.total ? step.to : step.to - step.from) : null) : primary?.values[i];
     onPointClick({
-      label: names[i],
+      label: names[i] ?? "",
       value: val ?? null,
       formatted: formatTooltipValue(val, primary?.name, chart.currency),
       series: primary ? human(primary.name) : undefined,
@@ -870,7 +900,8 @@ function Pie({ chart, theme, onTip, fit = 0, onPointClick }: { chart: AskChart; 
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const ink = INK[theme];
   const values = (chart.series[0]?.values ?? []).map((v) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0));
-  const total = values.reduce((a, b) => a + b, 0) || 1;
+  const rawTotal = values.reduce((a, b) => a + b, 0);
+  const total = rawTotal > 0 ? rawTotal : 1;
   const hasFractionalPct = values.some((v) => Math.round((v / total) * 1000) % 10 !== 0);
   const fmtPct = (v: number) => {
     const pct = Math.round((v / total) * 1000) / 10;
@@ -953,7 +984,7 @@ function Pie({ chart, theme, onTip, fit = 0, onPointClick }: { chart: AskChart; 
       {hole > 0 && (
         <>
           <text x={cx} y={cy + 2} textAnchor="middle" fontSize={stackedLayout ? 18 : 20} fontWeight={600} fill={ink.text} className="chart-value tabular-nums">
-            {activeV !== null ? short(activeV) : short(total)}
+            {activeV !== null ? short(activeV) : short(rawTotal)}
           </text>
           <text x={cx} y={cy + 20} textAnchor="middle" fontSize={11} fill={ink.muted} className="chart-value tabular-nums">
             {hoverIdx !== null
@@ -1461,7 +1492,7 @@ function Multiples({ chart, theme, onTip, fit = 0, onPointClick }: { chart: AskC
   );
   // one shared scale: a waterfall's is of its running totals, not of its steps
   const range: [number, number] = chart.kind === "waterfall"
-    ? panels.flatMap((p) => waterfall(p.series[0]?.values ?? [])).reduce<[number, number]>(
+    ? panels.flatMap((p) => waterfall(p.labels.map((_, i) => p.series[0]?.values[i] ?? null))).reduce<[number, number]>(
         ([lo, hi], s) => [Math.min(lo, s.from, s.to), Math.max(hi, s.from, s.to)], [0, 0])
     : extent(panels.flatMap((p) => p.series));
   // panels by currency are never on one axis (400,000 USD would flatten 40,000 CAD); a
@@ -1634,20 +1665,28 @@ export function ChartView({
         <span className="mt-1 text-[12.5px] text-muted">No non-zero events recorded ({spanText}).</span>
       </div>
     );
-  } else body = (
-    <Cartesian
-      chart={chart}
-      labels={chart.labels}
-      series={chart.series}
-      theme={theme}
-      onTip={tip}
-      onPointClick={onPointClick}
-      reference={reference}
-      threshold={threshold}
-      width={narrow || W}
-      height={chart.spec?.horizontal && chart.labels.length > 8 ? Math.min(520, Math.max(H, 40 + chart.labels.length * 28)) : H}
-    />
-  );
+  } else {
+    const isHorizontalCartesian =
+      !!chart.spec?.horizontal &&
+      chart.kind !== "line" &&
+      chart.kind !== "area" &&
+      chart.kind !== "combo" &&
+      chart.kind !== "waterfall";
+    body = (
+      <Cartesian
+        chart={chart}
+        labels={chart.labels}
+        series={chart.series}
+        theme={theme}
+        onTip={tip}
+        onPointClick={onPointClick}
+        reference={reference}
+        threshold={threshold}
+        width={narrow || W}
+        height={isHorizontalCartesian && chart.labels.length > 8 ? Math.min(520, Math.max(H, 40 + chart.labels.length * 28)) : H}
+      />
+    );
+  }
   const notes = chartNotes(chart, { includeAggregation: false });
   return (
     <div className="min-w-0 space-y-1.5" data-chart-kind={chart.kind} data-draw={first ? "in" : undefined}>

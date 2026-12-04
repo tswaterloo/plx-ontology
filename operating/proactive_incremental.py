@@ -90,6 +90,119 @@ LOCK_WAIT_SECONDS = 0.0
 PRINT_FORMAT = 2
 PRINT_ROWS = 100_000   # link rows a fingerprint read takes at once (``_link_reads``)
 
+# Spark ``--state copy`` capture freshness guard: prevents capture-dependent detectors
+# running against a hours-stale Spark state copy from missing unseen messages while
+# advancing ``prints``/``layers``/``change_feed`` watermarks past them.
+CAPTURE_FILES: tuple[str, ...] = (
+    "mail-capture/capture.db",
+    "teams-capture/capture.db",
+    "bc-capture/capture.db",
+    "sharepoint-capture/capture.db",
+)
+MAX_CAPTURE_LAG_ENV = "PLX_PROACTIVE_INC_MAX_CAPTURE_LAG_S"
+DEFAULT_MAX_CAPTURE_LAG_SECONDS = 3600.0
+CAPTURE_DEPENDENT_DETECTORS: frozenset[str] = frozenset({
+    "payment_chase",
+    "return_requests",
+    "commitments",
+    "needs_reply",
+    "inbox_triage",
+    "recurring_task_missed",
+    "cash_application",
+    "statement_reconciliation",
+    "expiring_lot_stock",
+    "reorder_soon",
+    "stale_captures",
+})
+
+
+def _state_dir_of(store: Path) -> Path:
+    parent = store.parent
+    return parent.parent.parent.parent if parent.parent.name == "generations" else parent.parent
+
+
+def capture_file_mtimes(state_dir: Path) -> dict[str, float]:
+    """Return ``{rel_path: mtime_epoch}`` for each live capture DB present under ``state_dir``,
+    taking ``max(db_mtime, wal_mtime)`` when a non-empty SQLite ``-wal`` sidecar exists."""
+    out: dict[str, float] = {}
+    for rel in CAPTURE_FILES:
+        path = state_dir / rel
+        try:
+            if path.is_file():
+                mtime = float(path.stat().st_mtime)
+                wal_path = Path(f"{path}-wal")
+                try:
+                    if wal_path.is_file():
+                        wal_stat = wal_path.stat()
+                        if wal_stat.st_size > 0:
+                            mtime = max(mtime, float(wal_stat.st_mtime))
+                except OSError:
+                    pass
+                out[rel] = mtime
+        except OSError:
+            continue
+    return out
+
+
+def _configured_max_capture_lag(explicit: float | None, *, has_box_mtimes: bool) -> float | None:
+    if explicit is not None:
+        return None if explicit <= 0 else float(explicit)
+    raw = os.environ.get(MAX_CAPTURE_LAG_ENV)
+    if raw is not None and str(raw).strip():
+        try:
+            val = float(str(raw).strip())
+            return None if val <= 0 else val
+        except ValueError:
+            pass
+    return DEFAULT_MAX_CAPTURE_LAG_SECONDS if has_box_mtimes else None
+
+
+def capture_copy_freshness(
+    state_dir: Path,
+    *,
+    box_mtimes: Mapping[str, float] | None = None,
+    prepared_at: float | None = None,
+    now: float | None = None,
+    max_lag_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Check whether ``state_dir``'s capture DB copies lag behind the box's live captures
+    (``box_mtimes`` recorded by ``prepare``) or wall clock beyond ``max_lag_seconds``."""
+    has_box = isinstance(box_mtimes, Mapping) and bool(box_mtimes)
+    limit = _configured_max_capture_lag(max_lag_seconds, has_box_mtimes=has_box)
+    copy_mtimes = capture_file_mtimes(state_dir)
+    stale_stores: dict[str, float | None] = {}
+    if limit is not None:
+        if has_box:
+            assert box_mtimes is not None
+            for rel, box_mt in box_mtimes.items():
+                if rel not in copy_mtimes:
+                    stale_stores[str(rel)] = None
+                    continue
+                lag = max(0.0, float(box_mt) - copy_mtimes[rel])
+                if lag > limit:
+                    stale_stores[str(rel)] = round(lag, 1)
+        elif copy_mtimes:
+            ref = float(prepared_at) if prepared_at is not None else (
+                float(now) if now is not None else time.time()
+            )
+            for rel, copy_mt in copy_mtimes.items():
+                lag = ref - copy_mt
+                if lag > limit:
+                    stale_stores[rel] = round(lag, 1)
+    copy_wm = min(copy_mtimes.values()) if copy_mtimes else None
+    copy_wm_iso = (
+        datetime.fromtimestamp(copy_wm, tz=timezone.utc).isoformat()
+        if copy_wm is not None else None
+    )
+    return {
+        "fresh": not stale_stores,
+        "stale_stores": stale_stores,
+        "copy_mtimes": copy_mtimes,
+        "copy_watermark_epoch": copy_wm,
+        "copy_watermark_iso": copy_wm_iso,
+        "max_lag_seconds": limit,
+    }
+
 
 @dataclass(frozen=True)
 class Inputs:
@@ -273,16 +386,25 @@ def _link_reads(st: pe._Store, ids: list[str]) -> Iterator[tuple[str, list[Any]]
                 stack.extend((part[half:], part[:half]))
             else:
                 del rows
-                offset = 0
+                last_key: tuple[Any, Any] | None = None
                 while True:
-                    page = st.conn.execute(
-                        _LINKS_AT.format(end=end, other=other) + f"l.{end} = ? "
-                        "ORDER BY l.link_id, l.link_type LIMIT ? OFFSET ?",
-                        (part[0], PRINT_ROWS, offset)).fetchall()
+                    if last_key is None:
+                        page = st.conn.execute(
+                            _LINKS_AT.format(end=end, other=other) + f"l.{end} = ? "
+                            "ORDER BY l.link_id, l.link_type LIMIT ?",
+                            (part[0], PRINT_ROWS)).fetchall()
+                    else:
+                        page = st.conn.execute(
+                            _LINKS_AT.format(end=end, other=other) + f"l.{end} = ? "
+                            "AND (l.link_id, l.link_type) > (?, ?) "
+                            "ORDER BY l.link_id, l.link_type LIMIT ?",
+                            (part[0], last_key[0], last_key[1], PRINT_ROWS)).fetchall()
+                    if not page:
+                        break
                     yield end, page
                     if len(page) < PRINT_ROWS:
                         break
-                    offset += len(page)
+                    last_key = (page[-1][2], page[-1][3])
 
 
 def _pointer(store: Path, pointer_file: Path | None = None) -> tuple[str | None, list[str]]:
@@ -630,6 +752,74 @@ def _audience_keys(st: pe._Store, ch: sqlite3.Connection, digest: str | None,
 
 # --------------------------------------------------------------------------- one pass
 
+_SERIALIZATION_RETRIES = 2
+
+
+def _is_serialization_failure(exc: BaseException) -> bool:
+    """True for Postgres ``SerializationFailure`` (SQLSTATE ``40001``) or any exception
+    chaining/wrapping one (e.g. standby recovery conflict during incremental reads)."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if getattr(cur, "sqlstate", None) == "40001":
+            return True
+        if any("SerializationFailure" in cls.__name__ for cls in type(cur).__mro__):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    try:
+        causes = pe._failure_cause(exc)
+        if any("SerializationFailure" in str(c) for c in causes):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _failed_detectors_in(detectors: Any) -> list[str]:
+    if not isinstance(detectors, Mapping):
+        return []
+    failed: list[str] = []
+    for name, info in detectors.items():
+        status = info.get("status") if isinstance(info, Mapping) else info
+        if status == "failed":
+            failed.append(str(name))
+    return sorted(failed)
+
+
+def _has_failed_detectors(inc: Mapping[str, Any],
+                          folds: Sequence[tuple[Path, Mapping[str, Any]]] = ()) -> list[str]:
+    failed: set[str] = set()
+    for val in (inc.get("failed_detectors") or ()):
+        if val:
+            failed.add(str(val))
+    summary = inc.get("summary")
+    if isinstance(summary, Mapping):
+        for val in (summary.get("failed_detectors") or ()):
+            if val:
+                failed.add(str(val))
+        for section in ("scoped", "whole"):
+            part = summary.get(section)
+            if isinstance(part, Mapping):
+                failed.update(_failed_detectors_in(part.get("detectors")))
+    for _fpath, payload in folds:
+        results = payload.get("results")
+        if isinstance(results, Mapping):
+            failed.update(_failed_detectors_in(results))
+    return sorted(failed)
+
+
+def _checkpoint_inbox_wal(inbox: Path) -> None:
+    """Truncate ``gap-inbox.sqlite`` WAL cleanly after a pass/apply to avoid unbounded WAL growth."""
+    if not inbox.is_file():
+        return
+    try:
+        with closing(sqlite3.connect(inbox, timeout=10.0)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.Error:
+        pass
+
+
 def _rss_mb() -> float:
     return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
 
@@ -729,42 +919,47 @@ def _write_json_atomic(folder: Path, prefix: str, count: int,
 
 
 def _apply_changes_state(ch: sqlite3.Connection, state: Mapping[str, Any],
-                         summary: Mapping[str, Any]) -> None:
+                         summary: Mapping[str, Any], *,
+                         advance_state: bool = True) -> None:
     """Apply fingerprints, taken layers, day/audience watermarks and pass summary to
-    ``changes.sqlite`` in one ``BEGIN IMMEDIATE`` transaction; watermarks never regress."""
+    ``changes.sqlite`` in one ``BEGIN IMMEDIATE`` transaction; watermarks never regress.
+    When ``advance_state`` is False (a detector failed in this pass), only the ``passes``
+    audit row is recorded so ``prints``/``layers`` stay unadvanced and the next pass sees
+    the moved objects and re-judges them."""
     digest = state["generation"]
     reader = state["reader"]
     moment_iso = state["moment"]
     as_of_iso = state["as_of"]
     ch.execute("BEGIN IMMEDIATE")
     try:
-        keep_prints, keep_layers, _ = _baseline_flags(ch, digest, reader)
-        if not keep_layers:
-            ch.execute("DELETE FROM layers")
-        if not keep_prints:
-            ch.execute("DELETE FROM prints")
-        _set_meta(ch, "digest", digest)
-        _set_meta(ch, "print_format", PRINT_FORMAT)
-        _set_meta(ch, "reader", reader)
-        ch.executemany("INSERT OR REPLACE INTO prints VALUES (?, ?, ?)", [
-            (oid, fp, json.dumps(n)) for oid, (fp, n) in state["prints"].items()])
-        ch.executemany("INSERT OR IGNORE INTO layers VALUES (?, ?, ?)", [
-            (layer, digest, moment_iso) for layer in state["taken"]])
-        held_aud = state.get("audience_keys_held")
-        if isinstance(held_aud, dict):
-            existing_aud = _meta(ch, "audience_keys")
-            if isinstance(existing_aud, dict) and generation_digest(
-                    existing_aud.get("digest")) == generation_digest(held_aud.get("digest")):
-                merged_keys = sorted(set(existing_aud.get("keys") or ())
-                                     | set(held_aud.get("keys") or ()))
-                _set_meta(ch, "audience_keys", {"digest": held_aud.get("digest"),
-                                                "keys": merged_keys})
-            else:
-                _set_meta(ch, "audience_keys", held_aud)
-        if state.get("day_completed"):
-            prev_day = _meta(ch, "day")
-            if prev_day is None or as_of_iso > prev_day:
-                _set_meta(ch, "day", as_of_iso)
+        if advance_state:
+            keep_prints, keep_layers, _ = _baseline_flags(ch, digest, reader)
+            if not keep_layers:
+                ch.execute("DELETE FROM layers")
+            if not keep_prints:
+                ch.execute("DELETE FROM prints")
+            _set_meta(ch, "digest", digest)
+            _set_meta(ch, "print_format", PRINT_FORMAT)
+            _set_meta(ch, "reader", reader)
+            ch.executemany("INSERT OR REPLACE INTO prints VALUES (?, ?, ?)", [
+                (oid, fp, json.dumps(n)) for oid, (fp, n) in state["prints"].items()])
+            ch.executemany("INSERT OR IGNORE INTO layers VALUES (?, ?, ?)", [
+                (layer, digest, moment_iso) for layer in state["taken"]])
+            held_aud = state.get("audience_keys_held")
+            if isinstance(held_aud, dict):
+                existing_aud = _meta(ch, "audience_keys")
+                if isinstance(existing_aud, dict) and generation_digest(
+                        existing_aud.get("digest")) == generation_digest(held_aud.get("digest")):
+                    merged_keys = sorted(set(existing_aud.get("keys") or ())
+                                         | set(held_aud.get("keys") or ()))
+                    _set_meta(ch, "audience_keys", {"digest": held_aud.get("digest"),
+                                                    "keys": merged_keys})
+                else:
+                    _set_meta(ch, "audience_keys", held_aud)
+            if state.get("day_completed"):
+                prev_day = _meta(ch, "day")
+                if prev_day is None or as_of_iso > prev_day:
+                    _set_meta(ch, "day", as_of_iso)
         ch.execute("INSERT INTO passes (at, summary) VALUES (?, ?)",
                    (moment_iso, json.dumps(summary, sort_keys=True)))
         ch.execute("DELETE FROM passes WHERE pass_id NOT IN (SELECT pass_id FROM passes "
@@ -788,7 +983,8 @@ def _compute_core(store: Path, inbox: Path, ch: sqlite3.Connection | None, *,
                   require_writable_feed: bool = True,
                   run_watch: bool = True,
                   fold_export: Callable[[Mapping[str, Any]], None] | None = None,
-                  write_inbox: bool = True) -> tuple[dict[str, Any], dict[str, Any], Any]:
+                  write_inbox: bool = True,
+                  capture_freshness: Mapping[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any], Any]:
     """Plan and run one incremental pass; returns ``(summary, state_payload, feed_batch)``."""
     started = time.monotonic()
     moment = clock()
@@ -877,25 +1073,62 @@ def _compute_core(store: Path, inbox: Path, ch: sqlite3.Connection | None, *,
     out["planned_seconds"] = round(time.monotonic() - started, 2)
     ran: dict[str, Any] = {}
     busy = {rule: s for rule, s in subjects.items() if s}
+    failed_detectors: set[str] = set()
+    stale_capture_copy = (
+        capture_freshness is not None and not capture_freshness.get("fresh", True)
+    )
+    skipped_stale_capture: set[str] = set()
+    if stale_capture_copy:
+        for rule in list(busy):
+            if rule in CAPTURE_DEPENDENT_DETECTORS:
+                skipped_stale_capture.add(rule)
+                busy.pop(rule, None)
     if busy:
         found = pe.run(store, inbox, day, clock=clock, people=people,
                        scope=proactive_engine_inbox.Scope(busy, frozenset(read), keys),
                        locked=True, fold_export=fold_export, write_inbox=write_inbox)
+        scoped_detectors = found.get("detectors") or {}
+        failed_detectors.update(_failed_detectors_in(scoped_detectors))
         ran["scoped"] = {"subjects": {r: len(s) for r, s in sorted(busy.items())},
                          "read": len(read), "gaps_found": found.get("gaps_found"),
+                         "detectors": scoped_detectors,
                          "seconds": round(time.monotonic() - started, 2)}
         # a rule whose population moved is judged whole (below)
         whole = sorted(set(whole) | set(found.get("population_moved") or ()))
         if found.get("populations_moved"):
             ran["populations_moved"] = found["populations_moved"]
     whole = [r for r in STORE_ONLY if r in whole]
+    if stale_capture_copy:
+        kept_whole = []
+        for r in whole:
+            if r in CAPTURE_DEPENDENT_DETECTORS:
+                skipped_stale_capture.add(r)
+            else:
+                kept_whole.append(r)
+        whole = kept_whole
     if whole:
         ran["whole"] = _judge_whole(store, inbox, day, whole, clock=clock,
                                     people=people, fold_export=fold_export,
                                     write_inbox=write_inbox)
-    day_completed = bool(new_day and set(DATED) & set(STORE_ONLY) <= set(whole))
+        failed_detectors.update(_failed_detectors_in(ran["whole"].get("detectors")))
+    failed_list = sorted(failed_detectors)
+    skipped_stale_list = sorted(skipped_stale_capture)
+    watermark_held = bool(skipped_stale_list)
+    day_completed = bool(
+        new_day and set(DATED) & set(STORE_ONLY) <= set(whole)
+        and not failed_list and not watermark_held
+    )
     out.update(state="ran", waiting_for_postgres=waiting, **ran,
                seconds=round(time.monotonic() - started, 2), max_rss_mb=_rss_mb())
+    if failed_list:
+        out["failed_detectors"] = failed_list
+    if stale_capture_copy:
+        out["capture_copy_stale"] = True
+        out["stale_capture_stores"] = dict((capture_freshness or {}).get("stale_stores") or {})
+        out["copy_watermark_iso"] = (capture_freshness or {}).get("copy_watermark_iso")
+    if watermark_held:
+        out["watermark_held"] = True
+        out["skipped_stale_capture_detectors"] = skipped_stale_list
     state_payload = {
         "inc_transport": 1,
         "generation": digest,
@@ -910,6 +1143,11 @@ def _compute_core(store: Path, inbox: Path, ch: sqlite3.Connection | None, *,
         "watch_moved": sorted(watch_moved),
         "audience_keys_held": aud_meta,
         "day_completed": day_completed,
+        "failed_detectors": failed_list,
+        "capture_copy_stale": stale_capture_copy,
+        "watermark_held": watermark_held,
+        "skipped_stale_capture_detectors": skipped_stale_list,
+        "capture_freshness": dict(capture_freshness) if capture_freshness is not None else None,
         "feed": _feed_payload(feed),
         "summary": out,
     }
@@ -941,17 +1179,48 @@ def run_pass(store_path: Any, *, as_of: date | None = None,
         if not held:
             return {"as_of": day.isoformat(), "state": "busy"}
         with closing(_open(changes_path(inbox))) as ch:
-            out, state_payload, feed = _compute_core(
-                store, inbox, ch, as_of=day, clock=lambda: moment, changed=changed,
-                base=base, people=people, read_cap=read_cap, holds_layers=holds_layers,
-                require_writable_feed=True, run_watch=True, write_inbox=True)
-            _apply_changes_state(ch, state_payload, out)
+            attempt = 0
+            while True:
+                try:
+                    out, state_payload, feed = _compute_core(
+                        store, inbox, ch, as_of=day, clock=lambda: moment, changed=changed,
+                        base=base, people=people, read_cap=read_cap, holds_layers=holds_layers,
+                        require_writable_feed=True, run_watch=True, write_inbox=True)
+                    break
+                except Exception as exc:  # noqa: BLE001 - retry transient 40001 with fresh snapshot
+                    if attempt < _SERIALIZATION_RETRIES and _is_serialization_failure(exc):
+                        attempt += 1
+                        time.sleep(0.5 * attempt)
+                        continue
+                    raise
+            failed = _has_failed_detectors(state_payload)
+            held_stale = bool(state_payload.get("watermark_held"))
+            _apply_changes_state(
+                ch, state_payload, out, advance_state=not failed and not held_stale
+            )
             if feed is not None:
-                # what was judged is kept: the feed's cursor moves past it (a failed write
-                # reads the same rows again; their prints say they are unchanged)
-                from operating.pg import change_feed, ontology_reader
-                out["feed"] = {**feed.summary(),
-                               "committed": change_feed.commit_to(ontology_reader.dsn(), feed)}
+                if failed:
+                    # Never advance the change_feed watermark when a detector failed:
+                    # leave the cursor behind so the next pass re-judges these signals.
+                    out["feed"] = {**feed.summary(), "committed": False,
+                                   "skipped_reason": "detector_failed",
+                                   "failed_detectors": failed}
+                elif held_stale:
+                    out["feed"] = {
+                        **feed.summary(),
+                        "committed": False,
+                        "skipped_reason": "capture_copy_stale",
+                        "skipped_stale_capture_detectors": state_payload.get(
+                            "skipped_stale_capture_detectors"
+                        ) or [],
+                    }
+                else:
+                    # what was judged is kept: the feed's cursor moves past it (a failed write
+                    # reads the same rows again; their prints say they are unchanged)
+                    from operating.pg import change_feed, ontology_reader
+                    out["feed"] = {**feed.summary(),
+                                   "committed": change_feed.commit_to(ontology_reader.dsn(), feed)}
+        _checkpoint_inbox_wal(inbox)
     return out
 
 
@@ -960,7 +1229,8 @@ def compute(store_path: Any, export_dir: Any, *, as_of: date | None = None,
             changed: Iterable[str] | None = None, base: Any = None,
             people: Any = None, read_cap: int = READ_CAP,
             holds_layers: bool | None = None,
-            context_dir: Any = None) -> dict[str, Any]:
+            context_dir: Any = None,
+            max_capture_lag_seconds: float | None = None) -> dict[str, Any]:
     """Read-only Spark compute half of the incremental pass.
 
     Reads the store (against the Spark's hot standby when ``PLX_ONTOLOGY_PG=only``),
@@ -975,6 +1245,29 @@ def compute(store_path: Any, export_dir: Any, *, as_of: date | None = None,
     moment = clock()
     day = po_status.business_today(moment) if as_of is None else as_of
     ctx = Path(context_dir) if context_dir is not None else None
+    ctx_meta: dict[str, Any] = {}
+    if ctx is not None and (ctx / "context.json").is_file():
+        try:
+            loaded = json.loads((ctx / "context.json").read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                ctx_meta = loaded
+        except (OSError, ValueError):
+            ctx_meta = {}
+    box_mtimes = ctx_meta.get("capture_mtimes")
+    prepared_at = ctx_meta.get("prepared_at_epoch")
+    freshness: dict[str, Any] | None = None
+    if (
+        isinstance(box_mtimes, Mapping) and box_mtimes
+        or max_capture_lag_seconds is not None
+        or MAX_CAPTURE_LAG_ENV in os.environ
+    ):
+        freshness = capture_copy_freshness(
+            _state_dir_of(store),
+            box_mtimes=box_mtimes if isinstance(box_mtimes, Mapping) else None,
+            prepared_at=prepared_at if isinstance(prepared_at, (int, float)) else None,
+            now=moment.timestamp(),
+            max_lag_seconds=max_capture_lag_seconds,
+        )
     inbox = (ctx / "inbox.sqlite") if ctx is not None else pe.inbox_path(store)
     if not inbox.is_file():
         return {"as_of": day.isoformat(), "state": "no_inbox"}
@@ -988,25 +1281,46 @@ def compute(store_path: Any, export_dir: Any, *, as_of: date | None = None,
             owned_cache = json.load(fh)
     ch = _open_ro(ch_path)
     fb = _open_ro(fallback_path) if fallback_path is not None else None
+    base_epoch = pe.inbox_epoch(inbox)
     fold_count = [0]
     fold_files: list[str] = []
 
     def export_fold(payload: Mapping[str, Any]) -> None:
         fold_count[0] += 1
-        fold_files.append(_write_json_atomic(export, "fold", fold_count[0], payload))
+        tagged = {**payload, "inbox_epoch": base_epoch}
+        fold_files.append(_write_json_atomic(export, "fold", fold_count[0], tagged))
 
     try:
-        out, state_payload, _feed = _compute_core(
-            store, inbox, ch, fallback_ch=fb, pointer_file=pointer_file,
-            owned_cache=owned_cache, as_of=day, clock=lambda: moment,
-            changed=changed, base=base, people=people, read_cap=read_cap,
-            holds_layers=holds_layers, require_writable_feed=False,
-            run_watch=False, fold_export=export_fold, write_inbox=False)
+        attempt = 0
+        while True:
+            try:
+                out, state_payload, _feed = _compute_core(
+                    store, inbox, ch, fallback_ch=fb, pointer_file=pointer_file,
+                    owned_cache=owned_cache, as_of=day, clock=lambda: moment,
+                    changed=changed, base=base, people=people, read_cap=read_cap,
+                    holds_layers=holds_layers, require_writable_feed=False,
+                    run_watch=False, fold_export=export_fold, write_inbox=False,
+                    capture_freshness=freshness)
+                break
+            except Exception as exc:  # noqa: BLE001 - retry transient 40001 with fresh snapshot
+                if attempt < _SERIALIZATION_RETRIES and _is_serialization_failure(exc):
+                    for fname in fold_files:
+                        try:
+                            (export / fname).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    fold_files.clear()
+                    fold_count[0] = 0
+                    attempt += 1
+                    time.sleep(0.5 * attempt)
+                    continue
+                raise
     finally:
         if ch is not None:
             ch.close()
         if fb is not None:
             fb.close()
+    state_payload["inbox_epoch"] = base_epoch
     state_payload["fold_files"] = fold_files
     _write_json_atomic(export, "inc", 1, state_payload)
     return out
@@ -1144,6 +1458,8 @@ def prepare(state_dir: Any, out_dir: Any, *,
             "has_changes": ch_src.is_file(),
             "has_pointer": has_pointer,
             "has_layer_owned": has_layer_owned,
+            "capture_mtimes": capture_file_mtimes(Path(state_dir)),
+            "prepared_at_epoch": time.time(),
         }, sort_keys=True), encoding="utf-8")
         os.chmod(ctx_path, 0o600)
     return {"state": "prepared", "out": str(out)}
@@ -1250,6 +1566,18 @@ def apply_fold_payloads(store_path: Any, export_dir: Any, *,
                         status, _ = _validate_fold_file(fpath, generation)
                         out["stale" if status == "stale" else "bad"] += 1
                 continue
+            inc_epoch = inc.get("inbox_epoch")
+            live_epoch = pe.inbox_epoch(inbox)
+            if isinstance(inc_epoch, int) and not isinstance(inc_epoch, bool) and live_epoch > inc_epoch:
+                # A newer pass (proactive-whole or proactive-inc) already committed to the inbox:
+                # reject this older fold bundle as stale rather than overwriting newer gaps.
+                out["stale"] += 1
+                for fname in fold_names:
+                    fpath = export / fname
+                    if fpath.is_file() and fpath not in handled_folds:
+                        handled_folds.add(fpath)
+                        out["stale"] += 1
+                continue
             validated_folds: list[tuple[Path, dict[str, Any]]] = []
             fold_issue: str | None = None
             for fname in fold_names:
@@ -1272,15 +1600,38 @@ def apply_fold_payloads(store_path: Any, export_dir: Any, *,
                     pe.write_fold_payload(inbox, payload)
                 watch_out = _apply_watchlists(store, set(inc.get("watch_moved") or ()), clock)
                 summary = {**inc["summary"], "watchlists": watch_out}
+                failed = _has_failed_detectors(inc, validated_folds)
+                held_stale = bool(inc.get("watermark_held"))
                 with closing(_open(changes_path(inbox))) as ch:
-                    _apply_changes_state(ch, inc, summary)
+                    _apply_changes_state(
+                        ch, inc, summary, advance_state=not failed and not held_stale
+                    )
                 feed_batch = _feed_from_payload(inc.get("feed"))
                 if feed_batch is not None:
-                    from operating.pg import change_feed, ontology_reader
-                    summary["feed"] = {
-                        **feed_batch.summary(),
-                        "committed": change_feed.commit_to(ontology_reader.dsn(), feed_batch),
-                    }
+                    if failed:
+                        summary["feed"] = {
+                            **feed_batch.summary(),
+                            "committed": False,
+                            "skipped_reason": "detector_failed",
+                            "failed_detectors": failed,
+                        }
+                    elif held_stale:
+                        summary["feed"] = {
+                            **feed_batch.summary(),
+                            "committed": False,
+                            "skipped_reason": "capture_copy_stale",
+                            "skipped_stale_capture_detectors": inc.get(
+                                "skipped_stale_capture_detectors"
+                            ) or [],
+                        }
+                    else:
+                        from operating.pg import change_feed, ontology_reader
+                        summary["feed"] = {
+                            **feed_batch.summary(),
+                            "committed": change_feed.commit_to(ontology_reader.dsn(), feed_batch),
+                        }
+                if held_stale:
+                    out["watermark_held"] = out.get("watermark_held", 0) + 1
             except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
                 out["bad"] += 1 + len(validated_folds)
                 continue
@@ -1296,6 +1647,10 @@ def apply_fold_payloads(store_path: Any, export_dir: Any, *,
             if status != "ok" or payload is None:
                 out[status] += 1
                 continue
+            f_epoch = payload.get("inbox_epoch")
+            if isinstance(f_epoch, int) and not isinstance(f_epoch, bool) and pe.inbox_epoch(inbox) > f_epoch:
+                out["stale"] += 1
+                continue
             try:
                 pe.write_fold_payload(inbox, payload)
             except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
@@ -1303,6 +1658,8 @@ def apply_fold_payloads(store_path: Any, export_dir: Any, *,
                 continue
             fpath.unlink()
             out["applied"] += 1
+        if out["applied"] > 0:
+            _checkpoint_inbox_wal(inbox)
     out["left"] = len(list(export.glob("fold-*.json"))) + len(list(export.glob("inc-*.json")))
     return out
 

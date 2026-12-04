@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { plainError } from "@/lib/errors";
 
 /** A real read with its four states: loading, error, empty (decided by the page), full.
  *  When `initial` provides a synchronous cached value (e.g. `peekFresh`), paints on frame 0
@@ -22,7 +23,7 @@ export function useLoad<T>(read: (signal: AbortSignal) => Promise<T>, deps: unkn
     }
     read(c.signal).then(
       (data) => !c.signal.aborted && setState({ data, error: null, loading: false }),
-      (e) => !c.signal.aborted && setState({ data: null, error: e instanceof Error ? e.message : String(e), loading: false }),
+      (e) => !c.signal.aborted && setState({ data: null, error: plainError(e), loading: false }),
     );
     return () => c.abort();
   }, [round, ...deps]); // eslint-disable-line react-hooks/exhaustive-deps

@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LiquidGlidePill, useGlass, useLiquidGlide } from "@/app/(w)/glass";
 import { ASK_SKILLS, type AskSkill } from "@/components/ask-box";
-import { cleanChatTitle, compactAge } from "@/lib/chat-format";
+import { compactAge, sentenceChatTitle } from "@/lib/chat-format";
 import { getAskChats, peekFresh, peekSessionFresh } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import type { AskChat, HomeResponse } from "@/lib/types";
@@ -339,7 +339,7 @@ export function AskStart({
     if (!q.startsWith("/")) {
       const seenTitles = new Set<string>();
       for (const c of recentChats) {
-        const title = cleanChatTitle(c.title, c.named);
+        const title = sentenceChatTitle(c.title, c.named);
         const key = title.toLowerCase();
         if (seenTitles.has(key) || !key.includes(q)) continue;
         seenTitles.add(key);

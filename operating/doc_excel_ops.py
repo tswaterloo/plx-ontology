@@ -29,7 +29,7 @@ from html import unescape
 import io
 import posixpath
 import re
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 import zipfile
@@ -58,7 +58,13 @@ _MONEY_RE = re.compile(
 _PERCENT_RE = re.compile(r"^(-?\d+(?:\.\d+)?)\s*%$")
 _ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 _SHEET_BAD_CHARS = re.compile(r"[\\/?*\[\]:]+")
+_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _AGG_FUNCS = frozenset({"SUM", "AVERAGE", "AVG", "COUNT", "MIN", "MAX"})
+
+
+def _clean_xml_text(raw: Any) -> str:
+    """Strip XML 1.0 illegal control characters while preserving tabs and line breaks."""
+    return _XML_CTRL_RE.sub("", str(raw if raw is not None else ""))
 
 # Executive neutral palette for newly added studio tabs.
 _INK = "1F2937"
@@ -123,13 +129,16 @@ def _parse_cell_ref(ref: str) -> tuple[int, int]:
 
 
 def sanitize_sheet_name(raw: Any) -> str:
-    """Return a valid Excel worksheet tab name (1..31 chars, no illegal chars)."""
-    text = str(raw or "").replace("\u2014", " - ").replace("\u2013", "-")
+    """Return a valid Excel worksheet tab name (1..31 chars, no illegal chars or reserved 'History')."""
+    text = _clean_xml_text(raw).replace("\u2014", " - ").replace("\u2013", "-")
     text = _SHEET_BAD_CHARS.sub(" ", text)
     text = re.sub(r"\s+", " ", text).strip(" '")
     if not text:
         return "Sheet"
-    return text[:31].rstrip(" '") or "Sheet"  # guard-ok: OOXML enforces a 31-character worksheet tab limit
+    out = text[:31].rstrip(" '") or "Sheet"  # guard-ok: OOXML enforces a 31-character worksheet tab limit
+    if out.lower() == "history":
+        return "History Log"
+    return out
 
 
 def _norm_header(raw: Any) -> str:
@@ -319,6 +328,8 @@ def _detect_header_row(grid: Mapping[int, Mapping[int, Mapping[str, Any]]]) -> t
 def _classify_value(
     raw: Any,
     explicit_fmt: Optional[str] = None,
+    *,
+    allow_raw_formulas: bool = True,
 ) -> tuple[str, str, str]:
     """Convert a Python cell value to (kind, wire_value, style_key).
 
@@ -346,11 +357,11 @@ def _classify_value(
             return "number", num_str, explicit_fmt
         return "number", num_str, "int" if raw.is_integer() else "dec2"
 
-    text = str(raw).strip()
+    text = _clean_xml_text(raw).strip()
     if not text:
         return "empty", "", "text"
 
-    if text.startswith("=") and len(text) > 1:
+    if allow_raw_formulas and text.startswith("=") and len(text) > 1:
         return "formula", text[1:].strip(), explicit_fmt or "dec2"
 
     if explicit_fmt == "text":
@@ -692,13 +703,14 @@ def _normalize_row_values(
 
 def _cell_xml(ref: str, kind: str, wire: str, style_idx: Optional[int]) -> str:
     s_attr = f' s="{style_idx}"' if style_idx is not None else ""
+    safe_wire = _clean_xml_text(wire)
     if kind == "empty":
         return f'<c r="{ref}"{s_attr}/>'
     if kind == "formula":
-        return f'<c r="{ref}"{s_attr}><f>{escape(wire)}</f></c>'
+        return f'<c r="{ref}"{s_attr}><f>{escape(safe_wire)}</f></c>'
     if kind in ("number", "date"):
-        return f'<c r="{ref}"{s_attr}><v>{escape(wire)}</v></c>'
-    return f'<c r="{ref}"{s_attr} t="inlineStr"><is><t xml:space="preserve">{escape(wire)}</t></is></c>'
+        return f'<c r="{ref}"{s_attr}><v>{escape(safe_wire)}</v></c>'
+    return f'<c r="{ref}"{s_attr} t="inlineStr"><is><t xml:space="preserve">{escape(safe_wire)}</t></is></c>'
 
 
 def _build_styled_worksheet_xml(
@@ -709,8 +721,10 @@ def _build_styled_worksheet_xml(
     *,
     title: Optional[str] = None,
     formulas: Optional[Mapping[Any, str] | Sequence[tuple[str, str]]] = None,
+    allow_raw_formulas: bool = True,
+    formula_validator: Optional[Callable[[str, Any], None]] = None,
 ) -> str:
-    clean_headers = [str(h or "").strip() for h in headers]
+    clean_headers = [_clean_xml_text(h).strip() for h in headers]
     ncol = max(len(clean_headers), 1)
     widths: dict[int, int] = {c: max(len(clean_headers[c]) if c < len(clean_headers) else 8, 8) for c in range(ncol)}
 
@@ -719,8 +733,8 @@ def _build_styled_worksheet_xml(
     cur_row = 1
 
     merges: list[str] = []
-    if title and str(title).strip():
-        t_text = str(title).replace("\u2014", " - ").strip()
+    if title and _clean_xml_text(title).strip():
+        t_text = _clean_xml_text(title).replace("\u2014", " - ").strip()
         row_entries[cur_row] = {0: _cell_xml(f"A{cur_row}", "text", t_text, style_map["title"])}
         row_heights[cur_row] = 26.0
         if ncol > 1:
@@ -737,7 +751,9 @@ def _build_styled_worksheet_xml(
         row_cls: list[tuple[str, str, str]] = []
         for c in range(max(ncol, len(r_vals))):
             val = r_vals[c] if c < len(r_vals) else ""
-            kind, wire, fmt_key = _classify_value(val, col_fmts.get(c))
+            kind, wire, fmt_key = _classify_value(
+                val, col_fmts.get(c), allow_raw_formulas=allow_raw_formulas
+            )
             row_cls.append((kind, wire, fmt_key))
             if kind == "number":
                 col_numeric_hits[c] = col_numeric_hits.get(c, 0) + 1
@@ -801,6 +817,8 @@ def _build_styled_worksheet_xml(
             if isinstance(key, str) and _CELL_REF_RE.fullmatch(key.strip()):
                 c_idx, r_num = _parse_cell_ref(key.strip())
                 formula_body = expr[1:].strip() if expr.startswith("=") else expr
+                if formula_validator is not None:
+                    formula_validator(formula_body, key)
                 col_fmt = col_fmts.get(c_idx) or col_inferred_fmt.get(c_idx) or "dec2"
                 s_idx = (
                     style_map.get(f"total_{col_fmt}", style_map["total_dec2"])
@@ -838,7 +856,13 @@ def _build_styled_worksheet_xml(
                 formula_body = f"{fn}({col_l}{data_start}:{col_l}{data_end})" if data_end >= data_start else "0"
             else:
                 body = expr[1:].strip() if expr.startswith("=") else expr
-                formula_body = body.format(col=col_l, first=data_start, last=max(data_end, data_start))
+                formula_body = (
+                    body.replace("{col}", col_l)
+                    .replace("{first}", str(data_start))
+                    .replace("{last}", str(max(data_end, data_start)))
+                )
+            if formula_validator is not None:
+                formula_validator(formula_body, key)
 
             col_fmt = col_fmts.get(c_idx_opt) or col_inferred_fmt.get(c_idx_opt) or "dec2"
             s_idx = style_map.get(f"total_{col_fmt}", style_map["total_dec2"])
@@ -946,6 +970,8 @@ def add_sheet_to_workbook(
     formulas: Optional[Mapping[Any, str] | Sequence[tuple[str, str]]] = None,
     number_formats: Optional[Mapping[Any, str]] = None,
     if_exists: str = "error",
+    allow_raw_formulas: bool = True,
+    formula_validator: Optional[Callable[[str, Any], None]] = None,
 ) -> bytes:
     """Add a styled worksheet tab to an existing ``.xlsx`` workbook without breaking existing tabs.
 
@@ -1009,6 +1035,8 @@ def add_sheet_to_workbook(
             col_fmts,
             title=title,
             formulas=formulas,
+            allow_raw_formulas=allow_raw_formulas,
+            formula_validator=formula_validator,
         )
 
         updates: dict[str, bytes] = {"xl/styles.xml": new_styles_xml.encode("utf-8")}
@@ -1029,9 +1057,8 @@ def add_sheet_to_workbook(
             used_rids = {int(n) for n in re.findall(r'Id="rId(\d+)"', rels_xml)}
             next_rid = f"rId{max(used_rids | {0}) + 1}"
 
-            sheet_tag = (
-                f'<sheet name="{escape(final_name)}" sheetId="{next_sid}" r:id="{next_rid}"/>'
-            )
+            safe_name = escape(final_name, {'"': "&quot;"})
+            sheet_tag = f'<sheet name="{safe_name}" sheetId="{next_sid}" r:id="{next_rid}"/>'
             if "</sheets>" not in book_xml:
                 raise ExcelOpError("Workbook XML is missing a </sheets> element.")
             book_xml = book_xml.replace("</sheets>", sheet_tag + "</sheets>", 1)
@@ -1121,6 +1148,7 @@ def append_rows_to_sheet(
     create_if_missing: bool = True,
     headers: Optional[Sequence[Any]] = None,
     number_formats: Optional[Mapping[Any, str]] = None,
+    allow_raw_formulas: bool = True,
 ) -> bytes:
     """Append data rows to an existing worksheet (or create it if missing).
 
@@ -1161,6 +1189,7 @@ def append_rows_to_sheet(
                 inferred_headers,
                 rows,
                 number_formats=number_formats,
+                allow_raw_formulas=allow_raw_formulas,
             )
 
         part = target_sheet["target"]
@@ -1183,7 +1212,8 @@ def append_rows_to_sheet(
 
         col_fmts, custom_codes = _resolve_col_formats(active_headers, number_formats)
         classified_new = [
-            [_classify_value(val, col_fmts.get(c_idx)) for c_idx, val in enumerate(
+            [_classify_value(val, col_fmts.get(c_idx), allow_raw_formulas=allow_raw_formulas)
+             for c_idx, val in enumerate(
                 _normalize_row_values(raw_row, active_headers, match_headers=match_headers)
             )]
             for raw_row in rows
@@ -1274,6 +1304,7 @@ def _insert_or_replace_cell_in_sheet(
     new_value: Any,
     *,
     allow_formula_overwrite: bool = False,
+    allow_raw_formulas: bool = True,
 ) -> tuple[str, bool]:
     """Update a single cell in ``sheet_xml``, preserving its style and all other cells.
 
@@ -1281,7 +1312,7 @@ def _insert_or_replace_cell_in_sheet(
     """
     col_idx, row_num = _parse_cell_ref(cell_ref)
     clean_ref = f"{_col_letter(col_idx)}{row_num}"
-    kind, wire, _fmt = _classify_value(new_value)
+    kind, wire, _fmt = _classify_value(new_value, allow_raw_formulas=allow_raw_formulas)
 
     cell_re = re.compile(rf'<c\s[^>]*\br="{clean_ref}"[^>]*?(?:/>|>.*?</c>)', re.S)
     m_cell = cell_re.search(sheet_xml)
@@ -1350,6 +1381,7 @@ def update_named_cells(
     *,
     sheet_name: Optional[str] = None,
     allow_formula_overwrite: bool = False,
+    allow_raw_formulas: bool = True,
 ) -> bytes:
     """Update workbook named cells (``<definedNames>``) or ``Sheet!A1`` / ``A1`` references.
 
@@ -1408,6 +1440,7 @@ def update_named_cells(
                 cell_ref,
                 value,
                 allow_formula_overwrite=allow_formula_overwrite,
+                allow_raw_formulas=allow_raw_formulas,
             )
             wrote_formula = wrote_formula or is_f
 

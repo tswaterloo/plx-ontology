@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any, Callable, Mapping
 
 from ontology.core import Actor
@@ -389,9 +390,19 @@ class CallsMixin:
                         (arguments or {}).get("cursor") or "").startswith(search_whole.PREFIX):
                     # one per host (``dict.setdefault`` is atomic: calls answer at once)
                     held = self.__dict__.setdefault("_gathered", search_whole.Gathered())
-                    got = (search_whole.answer(read, arguments, held, fits)
-                           if search_whole.whole(arguments) else
-                           search_whole.continued(arguments, held, fits))
+                    if search_whole.whole(arguments):
+                        own_deadline = (time.monotonic()
+                                        + ontology_tools_search.OUTER_TIMEOUT_SECONDS)
+                        parent_deadline = ontology_tools_search._PAGED_DEADLINE.get()
+                        deadline = (min(own_deadline, parent_deadline)
+                                    if parent_deadline is not None else own_deadline)
+                        token = ontology_tools_search._PAGED_DEADLINE.set(deadline)
+                        try:
+                            got = search_whole.answer(read, arguments, held, fits)
+                        finally:
+                            ontology_tools_search._PAGED_DEADLINE.reset(token)
+                    else:
+                        got = search_whole.continued(arguments, held, fits)
                     return self._refs().search(ontology_tools_search.with_coverage(
                         got, arguments))
                 return self._refs().search(ontology_tools_search.paged(once, arguments, fits))

@@ -426,12 +426,20 @@ def condition_words(text: str) -> str:
     from operating import sql_work
     toks = list(sql_work.tokens(text) or [])
     neg = False
-    while toks:   # outer brackets and NOTs, in any nesting: (NOT (pilot))
+    while toks:   # outer brackets, NOTs, and trailing IS [NOT] TRUE/FALSE: ((pilot) IS NOT TRUE)
         if len(toks) >= 2 and toks[0].text == "(" and toks[-1].text == ")" and \
                 _balanced(toks[1:-1]):
             toks = toks[1:-1]
         elif toks[0].kind == "word" and toks[0].text.lower() == "not":
             neg, toks = not neg, toks[1:]
+        elif len(toks) >= 4 and [t.text.lower() for t in toks[-3:] if t.kind == "word"] == ["is", "not", "true"]:
+            neg, toks = not neg, toks[:-3]
+        elif len(toks) >= 4 and [t.text.lower() for t in toks[-3:] if t.kind == "word"] == ["is", "not", "false"]:
+            toks = toks[:-3]
+        elif len(toks) >= 3 and [t.text.lower() for t in toks[-2:] if t.kind == "word"] == ["is", "false"]:
+            neg, toks = not neg, toks[:-2]
+        elif len(toks) >= 3 and [t.text.lower() for t in toks[-2:] if t.kind == "word"] == ["is", "true"]:
+            toks = toks[:-2]
         else:
             break
     low = [t.text.lower() if t.kind == "word" else t.text for t in toks]
@@ -861,6 +869,14 @@ def _flag(text: str) -> Optional[tuple[str, bool]]:
             toks = toks[1:-1]
         elif toks[0].kind == "word" and toks[0].text.lower() == "not":
             want, toks = not want, toks[1:]
+        elif len(toks) >= 4 and [t.text.lower() for t in toks[-3:] if t.kind == "word"] == ["is", "not", "true"]:
+            want, toks = not want, toks[:-3]
+        elif len(toks) >= 4 and [t.text.lower() for t in toks[-3:] if t.kind == "word"] == ["is", "not", "false"]:
+            toks = toks[:-3]
+        elif len(toks) >= 3 and [t.text.lower() for t in toks[-2:] if t.kind == "word"] == ["is", "false"]:
+            want, toks = not want, toks[:-2]
+        elif len(toks) >= 3 and [t.text.lower() for t in toks[-2:] if t.kind == "word"] == ["is", "true"]:
+            toks = toks[:-2]
         else:
             break
     parts = [t for t in toks if not (t.kind == "punct" and t.text == ".")]
