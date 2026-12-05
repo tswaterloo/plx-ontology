@@ -143,9 +143,11 @@ def staff_rows(org: Mapping[str, Mapping[str, Any]],
         "disabled (someone who has left, or a mailbox nobody signs in to). Count current "
         "staff WHERE active"),
        ("email", "text", "work address (user principal name), lower-case"),
-       ("person_id", "text", "their directory id: their own mailbox and calendar rows have "
-        "emails.mailbox / meetings.mailbox = person_id, and their Teams messages carry it as "
-        "the sender's \"id\""),
+       ("person_id", "text", "their directory id: their mail and meetings are "
+        "email_copies / meeting_copies WHERE mailbox = person_id (one row per message or "
+        "meeting their mailbox holds; in emails / meetings they are among mailboxes), "
+        "whether their mail and calendar are captured mail_coverage.mailbox = person_id; "
+        "their Teams messages carry it as the sender's \"id\""),
        ("manager", "text", "the manager's display name (empty: none or not known)"),
        ("manager_email", "text", "the manager's work address"),
        ("manager_state", "text", "listed (manager named), none (the directory names no "

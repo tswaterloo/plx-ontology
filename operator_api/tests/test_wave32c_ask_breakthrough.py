@@ -1,7 +1,6 @@
 """Wave 32C regression tests: Ask breakthrough architecture fixes.
 
 Covers:
-1. Numeric grounding gate & standalone prompt (`operator_api/ask_inspect.py`)
 2. Batch & single `plx.open` post-firewall trimming safety net (`operating/mcp_server.py`,
    `operating/ontology_tools_search.py`)
 3. Measure & package ergonomics (`operating/result_profile.py`, `operating/measures.json`,
@@ -18,7 +17,6 @@ import hashlib
 import io
 import json
 import tempfile
-import time
 import unittest
 import zipfile
 from decimal import Decimal
@@ -32,31 +30,9 @@ from operating import mcp_server, measures, ontology_tools_packages as pkg
 from operating import ontology_tools_search as ots, result_profile
 from operating.case_tools_host_gates import _GatesMixin
 from operating.session_identity import CHANNEL_CONSOLE, fixture_session
-from operator_api import ask_inspect, doc_read_tool
+from operator_api import doc_read_tool
 from operator_api.auth import Reader
 from operator_api.mock import MockBackend
-
-
-def _sql_event(
-    rows: list[list],
-    *,
-    columns: tuple[str, ...] = ("item", "total"),
-    sql: str = "SELECT item, total FROM sales_invoice_lines",
-    rid: str = "sql://0123456789abcdef0123",
-) -> dict:
-    payload = {
-        "result": rid,
-        "columns": list(columns),
-        "rows": [{"cite": f"{rid}#row={i}", "cells": r} for i, r in enumerate(rows)],
-        "row_count": len(rows),
-    }
-    return {
-        "type": "tool_call",
-        "name": "plx.sql",
-        "is_error": False,
-        "arguments": {"sql": sql},
-        "result": json.dumps(payload),
-    }
 
 
 def _docx_bytes(text: str) -> bytes:
@@ -89,137 +65,13 @@ def _docx_bytes(text: str) -> bytes:
     return buf.getvalue()
 
 
-class TestWave32cNumericGrounding(unittest.TestCase):
-    def test_prompt_demands_standalone_answer_without_meta_commentary(self) -> None:
-        prompt = ask_inspect.numeric_grounding_prompt(["untraced figure(s): 999"])
-        self.assertIn("Before finalizing: verify these figure(s) directly in plx.sql", prompt)
-        self.assertIn("standalone final answer directly for the user", prompt)
-        self.assertIn("NEVER mention checking, re-checking, verifying, prior answers, or which figures were flagged", prompt)
-
-    def test_derived_arithmetic_suppressed_while_fabrications_still_flagged(self) -> None:
-        ev = _sql_event(
-            [
-                ["Bucket A", "112", "134"],
-                ["Bucket B", "51", "31"],
-                ["Bucket C", "15", "25"],
-                ["Bucket D", "56", "20"],
-                ["Bucket E", "4", "7"],
-                ["Bucket F", "70000.00", "75200.00"],
-            ],
-            columns=("label", "a", "b"),
-        )
-        clean_answer = (
-            "112 of 134 is 84%. Of 51 total, 31 are active and 20 are inactive "
-            "(with 36 remaining after 15 completed). 25 of 56 is 44.6%. "
-            "Difference of 20 and 4 is 16 (variance -16). Ratio 15/7 is 2.14. "
-            "Combined sum of 70,000.00 and 75,200.00 is 145,200.00."
-        )
-        t0 = time.monotonic()
-        self.assertEqual(ask_inspect.numeric_grounding_issues(clean_answer, [ev]), [])
-        self.assertLess((time.monotonic() - t0) * 1000.0, 50.0)
-
-        # Fabricated/wrong mental arithmetic MUST still be caught
-        bad_sum = ask_inspect.numeric_grounding_issues(
-            "Combined total is $145,230.50 CAD.", [ev]
-        )
-        self.assertEqual(len(bad_sum), 1)
-        self.assertIn("145,230.50", bad_sum[0])
-
-        # Precision mismatch (84.0% != 83.6%) MUST still be caught
-        bad_pct = ask_inspect.numeric_grounding_issues(
-            "Completion rate is 84.0%.", [ev]
-        )
-        self.assertEqual(len(bad_pct), 1)
-        self.assertIn("84.0", bad_pct[0])
-
-    def test_no_self_division_100_bypass_and_pct_ratio_requires_pct_context(self) -> None:
-        ev = _sql_event([["Alpha", "500"], ["Beta", "1200"]], columns=("item", "amount"))
-        # P1-3: self-division 100 * x / x == 100 must NEVER suppress fabricated 100
-        for bad_ans in ("Total fee is $100 CAD.", "There are 100 open orders."):
-            with self.subTest(bad_ans=bad_ans):
-                issues = ask_inspect.numeric_grounding_issues(bad_ans, [ev])
-                self.assertTrue(any("100" in i for i in issues), issues)
-
-        # P1-3: 100 * 500 / 1200 = 41.67 must NOT suppress a non-percentage dollar figure
-        non_pct_issues = ask_inspect.numeric_grounding_issues(
-            "Unit freight cost is $41.67 CAD.", [ev]
-        )
-        self.assertTrue(any("41.67" in i for i in non_pct_issues), non_pct_issues)
-
-        # In explicit percentage context, 41.67% IS legitimately derived and suppressed
-        self.assertEqual(
-            ask_inspect.numeric_grounding_issues("Alpha accounts for 41.67% of Beta.", [ev]),
-            [],
-        )
-
-    def test_in_user_texts_never_matches_interior_substrings(self) -> None:
-        ev = _sql_event([["Alpha", "500.00"]])
-        user_q = "Please verify invoice total $45,678.90 for Alpha."
-        # Whole number from user prompt is allowed
-        self.assertEqual(
-            ask_inspect.numeric_grounding_issues(
-                "Invoice total $45,678.90 compared to 500.00.", [ev], question=user_q
-            ),
-            [],
-        )
-        # P1-4: interior comma/decimal/sign substrings MUST still be flagged
-        for sub in ("45", "678", "90", "45,678"):
-            with self.subTest(sub=sub):
-                issues = ask_inspect.numeric_grounding_issues(
-                    f"Fabricated count is {sub} units.", [ev], question=user_q
-                )
-                self.assertTrue(any(sub in i for i in issues), (sub, issues))
-
-    def test_large_backing_pool_stays_fast_under_bound(self) -> None:
-        rows = [[f"Row {i}", str(1000 + i * 7), str(2000 + i * 11)] for i in range(250)]
-        ev = _sql_event(rows, columns=("label", "a", "b"))
-        t0 = time.monotonic()
-        issues = ask_inspect.numeric_grounding_issues("Total is 987,654.32 CAD.", [ev])
-        elapsed_ms = (time.monotonic() - t0) * 1000.0
-        self.assertEqual(len(issues), 1)
-        self.assertIn("987,654.32", issues[0])
-        self.assertLess(elapsed_ms, 50.0)
-
-    def test_user_prompt_and_attached_file_numbers_not_flagged(self) -> None:
-        ev = _sql_event([["Alpha", "500.00"]])
-        answer = (
-            "Comparing your target of $42,500 (budget 1.8M) and attached invoice #88123 "
-            "for $9,876.54 against actual 500.00."
-        )
-        issues = ask_inspect.numeric_grounding_issues(
-            answer,
-            [ev],
-            question="Compare against my target of $42,500 and budget 1.8M.",
-            attached_text="Attached invoice #88123 total $9,876.54.",
-        )
-        self.assertEqual(issues, [])
-
-        # Also works via legacy asked= and files= kwargs
-        issues_legacy = ask_inspect.numeric_grounding_issues(
-            answer,
-            [ev],
-            asked=("Compare against my target of $42,500 and budget 1.8M.",),
-            files=("Attached invoice #88123 total $9,876.54.",),
-        )
-        self.assertEqual(issues_legacy, [])
-
-    def test_unresolved_inline_ref_rendered_bad_is_flagged(self) -> None:
-        ev = _sql_event([["Alpha", "500.00"]], columns=("item", "total"))
-        bad_ref_answer = (
-            "Alpha total is {{sql://0123456789abcdef0123#row=0.total}} and age is "
-            "{{days(sql://0123456789abcdef0123#row=0.missing_col, today)}} days."
-        )
-        issues = ask_inspect.numeric_grounding_issues(bad_ref_answer, [ev])
-        self.assertTrue(
-            any("unresolved inline reference" in issue for issue in issues),
-            issues,
-        )
-
-
 class TestWave32cBatchOpenTrimming(unittest.TestCase):
     def test_five_citation_oversized_plx_open_trims_instead_of_result_too_large(self) -> None:
         # Build a realistic 5-citation batch plx.open result whose post-firewall JSON
-        # blows past MCP's 48 KB response bound if untrimmed.
+        # blows past the client's result window if untrimmed (run at the small window: the
+        # real one, 400,000 characters since 12-04, holds these five whole).
+        from operating.tests import result_window
+        result_window.small(self)
         citations = [f"graph-mail://mbx-1/msg-{i}@ck{i}" for i in range(5)]
         big_body = ("Quoted email body line with \"quotes\" and\nnewlines. " * 260)  # ~13KB each
         built_batch = {
@@ -377,7 +229,10 @@ class TestWave32cMeasureAndPackageErgonomics(unittest.TestCase):
         self.assertIn("open_state='live'", base["open_orders"]["definition"])
         self.assertIn("Realized", base["batches_on_hold"]["definition"])
         self.assertIn("365", base["batches_on_hold"]["definition"])
-        self.assertIn("NOT pilot", base["purchases_ordered"]["definition"])
+        # 12-04 convention: a BC pilot order is a real order, counted in and flagged; the
+        # definition says how to leave them out
+        self.assertIn("bc_pilot=false", base["purchases_ordered"]["definition"])
+        self.assertNotIn("NOT pilot", base["purchases_ordered"]["definition"])
 
         # order_value_booked by customer_handle builds valid SQL
         sql, meta = measures.statement("order_value_booked", by="customer_handle", unchecked=True)

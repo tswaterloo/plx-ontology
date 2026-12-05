@@ -111,8 +111,9 @@ class CommittedSkeletonTests(unittest.TestCase):
         # One bound Portal type per relation of the pinned catalog: the 248 the live API
         # served on 2026-10-26, the six production/QC relations bound since 2026-12-04 and
         # step B1's eight FileMaker relations (formula family, batch lines, requisitions, INCI,
-        # supplier documents).
-        self.assertEqual(len([t for t in compiled.object_types.values() if t["bindings"]]), 262)
+        # supplier documents) and step B2a's eight (projects, price tiers, selling prices,
+        # warehouse bins, movements and bin stock, crew layouts and their steps).
+        self.assertEqual(len([t for t in compiled.object_types.values() if t["bindings"]]), 270)
         self.assertEqual({t["availability"]["state"] for t in compiled.object_types.values()
                           if not t["bindings"]}, {"not_served"})
         self.assertGreater(len(compiled.link_types), 0)
@@ -122,9 +123,9 @@ class CommittedSkeletonTests(unittest.TestCase):
     def test_every_served_relation_is_bound_or_explicitly_excluded(self):
         compiled = compile_docs(_docs())
         served = set(_CATALOG.served())
-        # The 104 relations of the manifest at Portal 52c9116 plus the 158 more the live
+        # The 104 relations of the manifest at Portal 52c9116 plus the 166 more the live
         # GET /v1/relations reads served (live_added records its count and digest).
-        self.assertEqual(len(_CATALOG.relations), 262)
+        self.assertEqual(len(_CATALOG.relations), 270)
         bound = set(compiled.portal_bindings())
         self.assertEqual(served - bound - set(compiled.excluded_relations), set())
         self.assertEqual(set(_COVERAGE["relations"]), set(_CATALOG.relations))
@@ -266,9 +267,11 @@ class CommittedSkeletonTests(unittest.TestCase):
         self.assertEqual(price["sources"][0]["per_unit_from"], "uom")
         self.assertIn("currency_unknown",
                       prop("RelPublicAppPurchaseRequisition", "total_amount")["sources"][0])
+        # a requisition line's cost estimate is a supply cost:
+        # never unmarked, and purchasing_prices in place of finance (scoped_markings)
         estimated = prop("RelPublicAppPrLineItem", "estimated_cost")
         self.assertEqual((estimated["value_type"], estimated["markings"]),
-                         ("decimal", ["finance"]))
+                         ("decimal", ["purchasing_prices"]))
         # Every other raw column whose name reads as money is finance-marked too, except a
         # column markings.json scoped_markings declares: it carries that marking instead.
         scoped = {key: rule.marking for rule in gen.OVERRIDES.scoped_markings
@@ -917,7 +920,7 @@ class LiveProbeInjectedTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(report["ok"])
         self.assertEqual(report["unbound_relation_count"], 0)
-        self.assertEqual(report["served_relations"], 262)   # step B1: +8 FileMaker relations
+        self.assertEqual(report["served_relations"], 270)   # steps B1 and B2a: +8 each
         self.assertEqual(report["catalog_evidence_mode"], "live-read")
 
     def test_probe_reports_degraded_and_unbound(self):
@@ -947,10 +950,10 @@ class LiveProbeInjectedTests(unittest.TestCase):
                                                            "columns are missing or not granted")
         code, report = self._run(rels)
         self.assertEqual(code, 0)
-        # The digest of this read: the 262-relation catalog pinned from the 2026-12-04 live
-        # read (phase A and step B1 of the newly served relations) with the eight sage
+        # The digest of this read: the 270-relation catalog pinned from the 2026-12-04 live
+        # read (phase A and steps B1 and B2a of the newly served relations) with the eight sage
         # relations above marked unavailable.
-        self.assertEqual(report["catalog_digest_prefix"], "sha256:d2f966ca1ad805e3")
+        self.assertEqual(report["catalog_digest_prefix"], "sha256:cb7634a14ae2d128")
         self.assertEqual((report["missing_relation_count"], report["missing_unexplained_count"]),
                          (8, 0))
         parts = live_verify.blocked_parts(report)

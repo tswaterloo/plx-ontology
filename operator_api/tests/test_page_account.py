@@ -765,8 +765,9 @@ class Pages(unittest.TestCase):
             "WHERE supplier_handle = %s GROUP BY 1", (h,))}
         self.assertEqual({k: v[0] for k, v in self.owed(page).items()}, truth)
         n_open, n_late = self.truth(
+            # 12-04: a BC pilot order is a real order, counted open and late (flagged)
             "SELECT count(*), count(*) FILTER (WHERE verdict = 'late') FROM "
-            "{biz}.purchase_orders WHERE status = 'open' AND NOT pilot AND supplier_handle = %s",
+            "{biz}.purchase_orders WHERE status = 'open' AND supplier_handle = %s",
             (h,))[0]
         sec = self.section(page, "open_orders")
         self.assertEqual(sec.total, n_open)
@@ -779,14 +780,18 @@ class Pages(unittest.TestCase):
                                                              "params": {"handle": h}}]}, actor)
             block = got["reads"]["supplier_po_count"]
             return dict(zip(block["columns"], block["rows"][0]))
-        pilot = "coalesce(pilot, false)"   # the measure's stated exclusion, counted beside
+        # 12-04: a BC pilot order is a real order, counted placed and flagged (said beside,
+        # inside the placed count); drafts apart
+        pilot = "coalesce(pilot, false)"
         placed, drafts, pilots, every = self.truth(
-            f"SELECT count(*) FILTER (WHERE status IS DISTINCT FROM 'draft' AND NOT {pilot}), "
-            f"count(*) FILTER (WHERE status = 'draft' AND NOT {pilot}), count(*) FILTER "
-            f"(WHERE {pilot}), count(*) FROM {{biz}}.purchase_orders WHERE supplier_handle = %s",
+            "SELECT count(*) FILTER (WHERE status IS DISTINCT FROM 'draft'), "
+            "count(*) FILTER (WHERE status = 'draft'), count(*) FILTER "
+            f"(WHERE status IS DISTINCT FROM 'draft' AND {pilot}), count(*) "
+            "FROM {biz}.purchase_orders WHERE supplier_handle = %s",
             (h,))[0]
         self.assertTrue(placed)
-        self.assertEqual(placed + drafts + pilots, every)   # no PO lost or counted twice
+        self.assertEqual(placed + drafts, every)   # no PO lost or counted twice
+        self.assertLessEqual(pilots, placed)
         self.assertEqual((po_count(FULL)["placed"], po_count(FULL)["drafts"],
                           po_count(FULL)["pilot"]), (placed, drafts, pilots))
         self.assertEqual(po_count(OPS)["orders"], int(self.sql(
@@ -794,7 +799,7 @@ class Pages(unittest.TestCase):
         ops = self.page("supplier", OPS, handle=h)
         self.assertNotIn("PO-FIN", ops.model_dump_json())
         self.assertEqual(self.section(ops, "open_orders").total, int(self.sql(
-            "SELECT count(*) FROM purchase_orders WHERE status = 'open' AND NOT pilot AND "
+            "SELECT count(*) FROM purchase_orders WHERE status = 'open' AND "
             f"supplier_handle = '{h}'", OPS)[0][0]))
 
     def test_a_supplier_page_lists_other_accounts_by_its_name_never_merged(self):
@@ -808,7 +813,7 @@ class Pages(unittest.TestCase):
         self.assertIn("Payment vendor (EFT)", page.subtitle or "")
         same = self.section(page, "same_name")
         open_pos = self.truth("SELECT count(*) FROM {biz}.purchase_orders WHERE status = "
-                              "'open' AND NOT pilot AND supplier_handle = %s", (croda,))[0][0]
+                              "'open' AND supplier_handle = %s", (croda,))[0][0]
         self.assertGreater(open_pos, 0)
         self.assertEqual([(r[0].text, r[2].number) for r in same.rows],
                          [("Croda Canada", str(open_pos))])

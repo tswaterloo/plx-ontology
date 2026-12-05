@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 from operating import open_refs, session_prefetch
 from operating.agent_session import AgentRun, HostGate, HostPool, LocalTool, PrereadJob
-from operator_api import ask_legs, ask_preread, ask_refs, record_state_tools, simple_ask as sa
+from operator_api import ask_legs, ask_preread, ask_refs, simple_ask as sa
 
 
 CARD_RES = {
@@ -315,23 +315,18 @@ class HostGateRunReadsTest(unittest.TestCase):
 
 class EntityBundleAndSecurityTest(unittest.TestCase):
     def test_bundle_for_entity_codes_names_and_non_entity_questions(self):
-        # PO question with po_lifecycle enabled -> record card + po_lifecycle + search
-        po_bundle = ask_preread.bundle_for(
-            "What's the status of PO5482?", allow_po_lifecycle=True)
+        # PO question -> record card + search
+        po_bundle = ask_preread.bundle_for("What's the status of PO5482?")
         self.assertEqual(po_bundle, [
             ("plx.sql", {"record": "PO5482"}),
-            ("plx.po_lifecycle", {"po": "PO5482"}),
             ("plx.search", {"query": "PO5482"}),
         ])
-        # Batch code -> record card + search (no po_lifecycle)
-        batch_bundle = ask_preread.bundle_for(
-            "Batch BC-26329A status", allow_po_lifecycle=True)
+        # Batch code -> record card + search
+        batch_bundle = ask_preread.bundle_for("Batch BC-26329A status")
         self.assertIn(("plx.sql", {"record": "BC-26329A"}), batch_bundle)
         self.assertIn(("plx.search", {"query": "BC-26329A"}), batch_bundle)
-        self.assertNotIn("plx.po_lifecycle", [t for t, _ in batch_bundle])
         # Sales order code -> record card + search
-        so_bundle = ask_preread.bundle_for(
-            "Where is OR1000154584?", allow_po_lifecycle=True)
+        so_bundle = ask_preread.bundle_for("Where is OR1000154584?")
         self.assertEqual(so_bundle, [
             ("plx.sql", {"record": "OR1000154584"}),
             ("plx.search", {"query": "OR1000154584"}),
@@ -347,36 +342,31 @@ class EntityBundleAndSecurityTest(unittest.TestCase):
         ])
         # Context record (PO vs opaque UUID)
         ctx_po = ask_preread.bundle_for(
-            "is this late?", context_record="PurchaseOrder:bc:PO9911",
-            allow_po_lifecycle=True)
+            "is this late?", context_record="PurchaseOrder:bc:PO9911")
         self.assertEqual(ctx_po, [
             ("plx.sql", {"record": "PO9911", "type": "PurchaseOrder"}),
-            ("plx.po_lifecycle", {"po": "PO9911"}),
             ("plx.search", {"query": "PO9911"}),
         ])
         opaque = 'PurchaseOrder:bc.purchase_orders:{"id":"a3b3038e-336f-f111-8070-002248ae586a"}'
-        ctx_opaque = ask_preread.bundle_for(
-            "is this late?", context_record=opaque, allow_po_lifecycle=True)
+        ctx_opaque = ask_preread.bundle_for("is this late?", context_record=opaque)
         self.assertEqual([t for t, _ in ctx_opaque], ["plx.sql"])
         # Non-entity questions -> 0 pre-fetch calls
         self.assertEqual(ask_preread.bundle_for(
-            "How many late purchase orders are open right now?", allow_po_lifecycle=True), [])
-        self.assertEqual(ask_preread.bundle_for("   ", allow_po_lifecycle=True), [])
+            "How many late purchase orders are open right now?"), [])
+        self.assertEqual(ask_preread.bundle_for("   "), [])
         # Source scoping respected
         self.assertEqual(
             ask_preread.bundle_for("What's the status of PO5482?",
-                                   allow_records=False, allow_search=True,
-                                   allow_po_lifecycle=False),
+                                   allow_records=False, allow_search=True),
             [("plx.search", {"query": "PO5482"})],
         )
         self.assertEqual(
             ask_preread.bundle_for("What's the status of PO5482?",
-                                   allow_records=True, allow_search=False,
-                                   allow_po_lifecycle=False),
+                                   allow_records=True, allow_search=False),
             [("plx.sql", {"record": "PO5482"})],
         )
 
-    def test_valid_events_and_compaction_for_search_and_po_lifecycle_fail_closed(self):
+    def test_valid_events_and_compaction_for_search_fail_closed(self):
         long_handle = "graph-mail://box-synthetic-01/" + ("m" * 60)
         ref = open_refs.short(long_handle)
         search_res = {
@@ -391,17 +381,6 @@ class EntityBundleAndSecurityTest(unittest.TestCase):
             "coverage": {"matched": 1},
             "completeness": {"complete": True, "truncated": False},
         }
-        po_res = {
-            "ok": True, "po": "PO5482", "found": 1, "as_of": "2026-12-03T12:00:00+00:00",
-            "pos": [{"po_number": "PO5482", "supplier": "Northwind Supply",
-                     "status": "open", "stage": "confirmed",
-                     "steps": [{"step": "acknowledged", "state": "found",
-                                "sources": [{"handle": long_handle, "ref": ref}]}],
-                     "updates": []}],
-            "columns": ["po_number", "supplier", "status"],
-            "rows": [{"cite": "api://po/5482", "cells": ["PO5482", "Northwind Supply", "open"]}],
-            "row_count": 1,
-        }
         # Restricted / withheld errors are strictly filtered out (fail-closed)
         denied_sql = {"type": "tool_call", "name": "plx.sql", "arguments": {"record": "PO5482"},
                       "result": {"error": {"code": "not_readable", "message": "denied"}},
@@ -409,21 +388,18 @@ class EntityBundleAndSecurityTest(unittest.TestCase):
         denied_search = {"type": "tool_call", "name": "plx.search", "arguments": {"query": "PO5482"},
                          "result": {"error": {"code": "egress_withheld", "message": "withheld"}},
                          "is_error": False, "prefetched": True}
-        denied_po = {"type": "tool_call", "name": "plx.po_lifecycle", "arguments": {"po": "PO5482"},
-                     "result": {"ok": False, "error": "not_readable", "detail": "denied"},
-                     "is_error": False, "prefetched": True}
-        self.assertEqual(ask_preread.valid_events([denied_sql, denied_search, denied_po]), [])
-        for bad in (denied_sql, denied_search, denied_po):
+        self.assertEqual(ask_preread.valid_events([denied_sql, denied_search]), [])
+        for bad in (denied_sql, denied_search):
             self.assertIsNotNone(ask_preread.error_reason(bad))
 
         ok_search = {"type": "tool_call", "name": "plx.search", "arguments": {"query": "PO5482"},
                      "result": search_res, "is_error": False, "prefetched": True}
+        # a read of a tool the Ask no longer has is never a usable pre-read
         ok_po = {"type": "tool_call", "name": "plx.po_lifecycle", "arguments": {"po": "PO5482"},
-                 "result": po_res, "is_error": False, "prefetched": True}
-        self.assertEqual(len(ask_preread.valid_events([ok_search, ok_po])), 2)
-        sec = ask_preread.prompt_section([ok_search, ok_po], max_chars=2000)
+                 "result": {"ok": True, "pos": []}, "is_error": False, "prefetched": True}
+        self.assertEqual(ask_preread.valid_events([ok_search, ok_po]), [ok_search])
+        sec = ask_preread.prompt_section([ok_search], max_chars=2000)
         self.assertIn(ref, sec)
-        self.assertIn("Northwind Supply", sec)
         # Original stored event snippet is never mutated by prompt compaction
         self.assertEqual(len(ok_search["result"]["documents"][0]["snippet"]["untrusted_text"]),
                          len("word " * 140))
@@ -480,7 +456,12 @@ class EntityBundleAndSecurityTest(unittest.TestCase):
                 "row_count": 1,
             }
 
-        local_tool = LocalTool(spec=record_state_tools.PO_SPEC, call=fake_po)
+        # a synthetic local (in-process) read tool: the pre-read mechanism is the host's,
+        # whatever local tool the session binds
+        spec = {"name": "plx.local_read", "description": "synthetic local read",
+                "inputSchema": {"type": "object", "properties": {"po": {"type": "string"}}},
+                "annotations": {"readOnlyHint": True}}
+        local_tool = LocalTool(spec=spec, call=fake_po)
         with tempfile.TemporaryDirectory() as tmp:
             stub = Path(tmp) / "stub.py"
             stub.write_text(script, encoding="utf-8")
@@ -493,13 +474,13 @@ class EntityBundleAndSecurityTest(unittest.TestCase):
             pool = HostPool(start=start_helper, pooled=frozenset({"plx.sql", "plx.search"}),
                             key="k", most=2, rss_cap_mb=None)
             gate = HostGate(
-                ["plx.sql", "plx.search", "plx.po_lifecycle"],
+                ["plx.sql", "plx.search", "plx.local_read"],
                 {"command": sys.executable, "args": [str(stub)]},
                 Path(tmp),
                 log=Path(tmp) / "refused.jsonl",
                 pool=pool,
                 ready=True,
-                local={"plx.po_lifecycle": local_tool},
+                local={"plx.local_read": local_tool},
             )
             client_in = client_out = None
             try:
@@ -520,7 +501,7 @@ class EntityBundleAndSecurityTest(unittest.TestCase):
                 job = gate.start_reads([
                     ("plx.sql", {"record": "PO5482"}),
                     ("plx.search", {"query": "PO5482"}),
-                    ("plx.po_lifecycle", {"po": "PO5482"}),
+                    ("plx.local_read", {"po": "PO5482"}),
                 ])
                 self.assertTrue(job.wait(5.0))
                 elapsed = time.monotonic() - t0
@@ -530,14 +511,14 @@ class EntityBundleAndSecurityTest(unittest.TestCase):
                 self.assertEqual(failed, [])
                 self.assertEqual(skipped, [])
                 self.assertEqual({e["name"] for e in events},
-                                 {"plx.sql", "plx.search", "plx.po_lifecycle"})
-                # Short refs from BOTH plx.search and local plx.po_lifecycle were learned
+                                 {"plx.sql", "plx.search", "plx.local_read"})
+                # Short refs from BOTH plx.search and the local read were learned
                 self.assertEqual(gate.refs.get(mail_ref), long_mail)
                 self.assertEqual(gate.refs.get(po_ref), long_po_mail)
-                # Subsequent model call to plx.po_lifecycle joins the completed preread (no 2nd call)
+                # Subsequent model call to the local read joins the completed preread (no 2nd call)
                 client_out.write(json.dumps({
                     "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                    "params": {"name": "plx.po_lifecycle", "arguments": {"po": "PO5482"}}}) + "\n")
+                    "params": {"name": "plx.local_read", "arguments": {"po": "PO5482"}}}) + "\n")
                 client_out.flush()
                 joined_reply = json.loads(client_in.readline())
                 self.assertFalse(joined_reply["result"]["isError"])
@@ -589,7 +570,7 @@ class EntityBundleAndSecurityTest(unittest.TestCase):
         self.assertEqual(ran.text, "There are no open issues.")
 
 
-    def test_entity_bundle_end_to_end_citations_state_cards_and_restricted_reader_fail_closed(self):
+    def test_entity_bundle_end_to_end_citations_and_restricted_reader_fail_closed(self):
         long_mail = "graph-mail://box-synthetic-02/" + ("z" * 60)
         mail_ref = open_refs.short(long_mail)
         po_sql = {
@@ -602,17 +583,6 @@ class EntityBundleAndSecurityTest(unittest.TestCase):
             "row_count": 1, "profile": {"rows": 1, "shown": 1},
             "views": ["records", "record_links"], "as_of": "2026-12-03T12:00:00+00:00",
         }
-        po_life = {
-            "ok": True, "po": "PO5482", "found": 1, "as_of": "2026-12-03T12:00:00+00:00",
-            "pos": [{"po_number": "PO5482", "supplier": "Northwind Supply",
-                     "status": "open", "stage": "shipped", "handle": "api://po/5482",
-                     "steps": [{"step": "shipped", "state": "found", "date": "2026-12-02",
-                                "sources": [{"handle": long_mail, "ref": mail_ref}]}],
-                     "updates": []}],
-            "columns": ["po_number", "supplier", "status", "stage"],
-            "rows": [{"cite": "api://po/5482", "cells": ["PO5482", "Northwind Supply", "open", "shipped"]}],
-            "row_count": 1,
-        }
         po_search = {
             "documents": [{"citation": long_mail, "ref": mail_ref, "title": "PO5482 shipped",
                            "snippet": {"untrusted_text": "PO5482 shipped via carrier 9912."}}],
@@ -620,9 +590,7 @@ class EntityBundleAndSecurityTest(unittest.TestCase):
             "coverage": {"matched": 1},
             "completeness": {"complete": True, "truncated": False},
         }
-        po_tool = LocalTool(spec=record_state_tools.PO_SPEC, call=lambda a: po_life)
-
-        # 1. Authorized reader gets all 3 pre-fetched results, valid citations & state card
+        # 1. Authorized reader gets both pre-fetched results and valid citations
         seen = {}
 
         class AuthSession:
@@ -634,10 +602,7 @@ class EntityBundleAndSecurityTest(unittest.TestCase):
                     {"seq": 0, "type": "tool_call", "name": "plx.sql",
                      "arguments": {"record": "PO5482"}, "result": po_sql,
                      "is_error": False, "prefetched": True},
-                    {"seq": 1, "type": "tool_call", "name": "plx.po_lifecycle",
-                     "arguments": {"po": "PO5482"}, "result": po_life,
-                     "is_error": False, "prefetched": True},
-                    {"seq": 2, "type": "tool_call", "name": "plx.search",
+                    {"seq": 1, "type": "tool_call", "name": "plx.search",
                      "arguments": {"query": "PO5482"}, "result": po_search,
                      "is_error": False, "prefetched": True},
                 ]
@@ -656,7 +621,7 @@ class EntityBundleAndSecurityTest(unittest.TestCase):
             def close(self):
                 pass
 
-        # 2. Restricted reader: ACL gate denies all 3 -> zero leaked facts, zero cited/state_cards
+        # 2. Restricted reader: ACL gate denies both -> zero leaked facts, zero cited
         denied_seen = {}
 
         class RestrictedSession:
@@ -669,11 +634,7 @@ class EntityBundleAndSecurityTest(unittest.TestCase):
                      "arguments": {"record": "PO5482"},
                      "result": {"error": {"code": "not_found", "message": "not readable"}},
                      "is_error": False, "prefetched": True},
-                    {"seq": 1, "type": "tool_call", "name": "plx.po_lifecycle",
-                     "arguments": {"po": "PO5482"},
-                     "result": {"ok": False, "error": "not_readable", "detail": "denied"},
-                     "is_error": False, "prefetched": True},
-                    {"seq": 2, "type": "tool_call", "name": "plx.search",
+                    {"seq": 1, "type": "tool_call", "name": "plx.search",
                      "arguments": {"query": "PO5482"},
                      "result": {"error": {"code": "egress_withheld", "message": "withheld"}},
                      "is_error": False, "prefetched": True},
@@ -697,7 +658,7 @@ class EntityBundleAndSecurityTest(unittest.TestCase):
                 _agent_for=lambda on: SimpleNamespace(open_session=lambda h, prestart=False: AuthSession()),
             )
             auth_ran = sa.run(auth_asker, object(), "What's the status of PO5482?",
-                              conversation="conv-auth", tools=[po_tool])
+                              conversation="conv-auth")
             auth_payload = sa.answer_payload(auth_ran, "What's the status of PO5482?",
                                              "conv-auth", 120, "ans-auth")
 
@@ -707,7 +668,7 @@ class EntityBundleAndSecurityTest(unittest.TestCase):
                 _agent_for=lambda on: SimpleNamespace(open_session=lambda h, prestart=False: RestrictedSession()),
             )
             denied_ran = sa.run(denied_asker, object(), "What's the status of PO5482?",
-                                conversation="conv-denied", tools=[po_tool])
+                                conversation="conv-denied")
             denied_payload = sa.answer_payload(denied_ran, "What's the status of PO5482?",
                                                "conv-denied", 80, "ans-denied")
         finally:
@@ -716,19 +677,16 @@ class EntityBundleAndSecurityTest(unittest.TestCase):
 
         self.assertEqual(seen["reads"], [
             ("plx.sql", {"record": "PO5482"}),
-            ("plx.po_lifecycle", {"po": "PO5482"}),
             ("plx.search", {"query": "PO5482"}),
         ])
         self.assertEqual(auth_ran.unverified, [])
         self.assertIn("1 open record", auth_ran.text)
         self.assertIn("carrier 9912", auth_ran.text)
-        self.assertEqual([(c.kind, c.ref) for c in auth_payload.state_cards],
-                         [("po_lifecycle", "PO5482")])
         self.assertTrue(len(auth_payload.cited) >= 2)
         self.assertTrue(any(e.handle == long_mail for e in auth_payload.evidence))
 
         # Restricted reader saw ZERO leaked facts or evidence
-        self.assertNotIn("Northwind Supply", denied_seen["prompt"])
+        self.assertNotIn("PO5482 shipped", denied_seen["prompt"])
         self.assertNotIn("9912", denied_seen["prompt"])
         self.assertNotIn(ask_preread.HEADING, denied_seen["prompt"])
         self.assertEqual(denied_payload.cited, [])

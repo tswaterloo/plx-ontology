@@ -3,7 +3,7 @@
    _fit_budget secondary-noise-first trimming, and supplier-scoped PO joins (no cross-supplier
    PO-number collisions).
 2. plx.party_relationship_brief: explicit open_sales_orders basis and breakdown
-   (live_count, inactive_count, non_of_record_count, total_open_count).
+   (open_orders' count, and counted_as: each bucket it leaves out with its count).
 3. plx.shipment_cost_package: order/po/shipment-only mention_queries + sales_orders resolution
    + Wave 27C sales_invoices lookup by order_handle/shipment_handle (with 42703 fallback).
 4. plx.sql post-firewall row trimming (fit_sql_rows + MCPServer.handle) preventing
@@ -40,6 +40,7 @@ from operating import (
 )
 from operating.ontology_tools_identity import ToolError
 from operating.pg import business_views as bv
+from operating.pg import comms_identity
 from operating.pg import comms_search as cs
 from operating.pg import door
 from operating.tests import pg_testdb
@@ -65,7 +66,17 @@ def _setup_guarded_views(
         conn.execute(f"DROP VIEW IF EXISTS biz_sql.{name} CASCADE")
         conn.execute(f"DROP TABLE IF EXISTS biz.{name} CASCADE")
         conn.execute(f"CREATE TABLE biz.{name} ({cols_ddl})")
-        conn.execute(door.view_ddl(conn, v, "biz", "biz_sql"))
+        ddl = door.view_ddl(conn, v, "biz", "biz_sql")
+        if name not in comms_identity.COPIES:
+            conn.execute(ddl)
+            continue
+        # the Ask's names: the per-copy door view and the identity view made over it
+        copies = comms_identity.COPIES[name]
+        conn.execute(f"DROP VIEW IF EXISTS biz_sql.{copies} CASCADE")
+        conn.execute(ddl.replace(f"CREATE VIEW biz_sql.{name} ", f"CREATE VIEW biz_sql.{copies} ",
+                                 1))
+        conn.execute(comms_identity.view_ddl(name, "biz_sql", [c.name for c in v.cols],
+                                             tail=("withheld",)))
 
 
 def _set_door_classes(conn: psycopg.Connection, classes: set[int]) -> None:
@@ -201,20 +212,39 @@ class Wave29BUnitTests(unittest.TestCase):
             "withheld_columns": [],
             "partial": False,
         }
-        final = pkg._finalize_package(payload, pkg.PO_PACKAGE)
+        # 12-04: the Ask's result window holds this package whole (nothing drained to fit)
+        import copy
+        whole = pkg._finalize_package(copy.deepcopy(payload), pkg.PO_PACKAGE)
+        self.assertFalse(whole.get("truncated"))
+        self.assertEqual(len(whole["emails"]), len(noisy_emails))
+        # past its budget (the small window), noise goes first and the cut is said
+        from operating.tests import result_window
+        final = result_window.finalize_small(payload, pkg.PO_PACKAGE)
         fw = msr._firewall(final, pkg.PO_PACKAGE)
         encoded = json.dumps(fw, ensure_ascii=False, separators=(",", ":"))
-        self.assertTrue(mcp_server.shown_fits(pkg.PO_PACKAGE, encoded), f"len={len(encoded)}")
+        self.assertLess(len(encoded), result_window.SMALL_CHARS, f"len={len(encoded)}")
         self.assertTrue(final.get("truncated"))
         # Primary purchase_orders and lines MUST remain completely intact!
         self.assertEqual(len(final["purchase_orders"]), 12)
         self.assertEqual(len(final["lines"]), 18)
         self.assertEqual(len(final["summary"]["draft_purchase_orders"]), 8)
-        # Secondary noise was drained first
-        self.assertEqual(final["freight_and_customs"]["linked_chain_records"], [])
-        self.assertEqual(final["po_events"], [])
+        # Secondary noise alone was cut, to one row ceiling, each section named with its counts
+        noise = {"linked_chain_records": final["freight_and_customs"]["linked_chain_records"],
+                 "po_events": final["po_events"], "emails": final["emails"],
+                 "attachments": final["attachments"], "receipt_lines": final["receipt_lines"]}
+        totals = {"linked_chain_records": 40, "po_events": 30, "emails": 30, "attachments": 30,
+                  "receipt_lines": 35}
+        self.assertEqual(len({len(rows) for rows in noise.values()}), 1)
+        for name, rows in noise.items():
+            self.assertLess(len(rows), totals[name], name)
+            self.assertIn(name, final["truncated_sections"])
+            self.assertEqual(final["truncation_counts"][name], {"shown": len(rows), "total": totals[name]})
+        self.assertNotIn("lines", final["truncation_counts"])
+        self.assertNotIn("purchase_orders", final["truncation_counts"])
 
     def test_fit_sql_rows_and_mcp_server_post_firewall_prevent_result_too_large(self):
+        from operating.tests import result_window
+        result_window.small(self)
         rid = "11112222333344445555"
         result_id = f"sql://{rid}"
         raw_rows = [(f"Customer {i:03d} International Packaging Corp", Decimal(1000 + i), Decimal(900 + i), f"CAD") for i in range(220)]
@@ -242,7 +272,7 @@ class Wave29BUnitTests(unittest.TestCase):
             }
             for i in range(220)
         ]
-        # Simulate a wide compare:true measure payload whose post-firewall JSON blows CLIENT_SHOWN_CHARS (48,000)
+        # Simulate a wide compare:true measure payload whose post-firewall JSON blows the small window (CLIENT_SHOWN_CHARS)
         oversized = {
             "result": result_id,
             "scope": "sales_invoice_lines: 220 rows shown",
@@ -334,6 +364,8 @@ class Wave29BUnitTests(unittest.TestCase):
         self.assertEqual(next_page, result_id)
 
     def test_card_deduplicates_readings_and_bounds_oversized_card_with_read_on(self):
+        from operating.tests import result_window
+        result_window.small(self)
         # 1) Build an oversized chain + 10 verbose messages that together exceed CLIENT_SHOWN_CHARS
         rid = "aaaaaaaaaaaaaaaaaaaa"
         chain_rows = [
@@ -867,14 +899,14 @@ class Wave29BRealPGTests(unittest.TestCase):
         out = tool.call(pkg.PARTY_BRIEF, {"party": "Crestline", "include_contact": False}, actor=None)
         self.assertTrue(out["ok"], out)
         oso = out["customers"][0]["open_sales_orders"]
+        # the count is open_orders' (live, not quotes, not copies), the rest said beside it
         self.assertEqual(oso["count"], 9)
-        self.assertEqual(oso["live_count"], 9)
-        self.assertEqual(oso["inactive_count"], 2)
-        self.assertEqual(oso["non_of_record_count"], 2)
-        self.assertEqual(oso["total_open_count"], 13)
-        self.assertIn("open_state='live'", oso["basis"])
+        said = oso["counted_as"]["count"]
+        self.assertEqual(said["measure"], "open_orders")
+        self.assertEqual({x["parameter"]: x["count"] for x in said["left_out"]},
+                         {"copy_of_record": 2, "order_entry_forms": 0, "not_live": 2,
+                          "test_records": 0})
         self.assertEqual(oso["total_by_currency"], {"CAD": "900.00"})
-        self.assertEqual(oso["total_open_by_currency"], {"CAD": "1400.00"})
         self.assertEqual(len(oso["orders"]), 9)
 
     def test_shipment_cost_package_order_only_emails_and_sales_invoices_with_42703_fallback(self):
@@ -886,11 +918,12 @@ class Wave29BRealPGTests(unittest.TestCase):
         em_h = "graph-mail://box-1/" + ("C" * 52) + "@ck1"
         with psycopg.connect(self.dsn, autocommit=True) as conn:
             _setup_guarded_views(conn, views)
-            # Lightweight mentions() stub over biz_sql.emails matching words.py tokenization
+            # Lightweight mentions() stub over the per-copy mail view (copy handles, as
+            # ``sql_narrow``'s) matching words.py tokenization
             conn.execute(
                 "CREATE OR REPLACE FUNCTION biz_sql.mentions(tbl text, q tsquery) RETURNS text[] "
                 "LANGUAGE sql STABLE AS $$ "
-                "SELECT coalesce(array_agg(handle), ARRAY[]::text[]) FROM biz_sql.emails "
+                "SELECT coalesce(array_agg(handle), ARRAY[]::text[]) FROM biz_sql.email_copies "
                 "WHERE to_tsvector('simple', regexp_replace("
                 "coalesce(subject, '') || ' ' || coalesce(said, ''), '[^A-Za-z0-9]+', ' ', 'g'"
                 ")) @@ q "

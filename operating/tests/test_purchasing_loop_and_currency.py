@@ -416,14 +416,17 @@ class PurchasingLoopTests(unittest.TestCase):
             self.assertNotIn(" biz.", sql)
             self.assertNotIn("ontology.", sql)
 
-        # no row cap drops the right receipt or invoice; a pilot (BC sandbox) PO is never listed;
+        # no row cap drops the right receipt or invoice; a BC pilot order is a real order,
+        # listed and flagged (12-04), never filtered out;
         # mail reaches a card only as the steps its readings state (no subject-number match)
         self.assertEqual([q for q in fake_pg.queries if ".emails" in q[0] or ".attachments" in q[0]], [])
         for sql, _params in fake_pg.queries:
             if ".receipts" in sql or ".supplier_invoices" in sql:
                 self.assertNotIn("LIMIT", sql)
             if ".purchase_orders" in sql:
-                self.assertIn("pilot IS NOT TRUE", sql)
+                self.assertNotIn("pilot IS NOT TRUE", sql)
+        self.assertTrue(any(".purchase_orders" in sql and "source_systems, pilot" in sql
+                            for sql, _params in fake_pg.queries))
 
     def test_a_card_holds_only_its_own_records_and_each_file_once(self) -> None:
         """Quality watch 12-02: a number shared with a BC sandbox test PO, another supplier's

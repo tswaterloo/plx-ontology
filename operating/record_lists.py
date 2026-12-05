@@ -39,7 +39,10 @@ _HIDDEN = frozenset({"handle", "access_class", "col_class", "ai_ok", "source_sys
                      # the BC pilot flag is a bookkeeping flag (every order's page says its own
                      # source); lines_total repeats total except where they disagree, which the
                      # order's page says
-                     "pilot", "lines_total"})
+                     "pilot", "lines_total",
+                     # the one record class (``test_records``): bookkeeping too, read through
+                     # the measures (a test record is left out of them, said beside)
+                     "record_class", "is_test"})
 # Left out of one view's list by curation (live 11-23): the purchase orders' requested date is
 # filled on 62 of 11,695 orders (2 of the 109 open ones) and the promised date on 1, so both
 # columns read blank everywhere; the order's page still shows them where on record. The gap is
@@ -47,7 +50,7 @@ _HIDDEN = frozenset({"handle", "access_class", "col_class", "ai_ok", "source_sys
 _OMIT = {"purchase_orders": frozenset({"requested_date", "promised_date"}),
          # the order's liveness is read through the late measures and its page, never as
          # list columns (they do not exist in a table built before they were added)
-         "sales_orders": frozenset({"open_state", "settle_days", "last_activity"})}
+         "sales_orders": frozenset({"open_state", "settle_days", "last_activity", "undated"})}
 KEEP = {"text": 4, "date": 2, "money": 2, "number": 2, "boolean": 1}
 # Curated default sorts where the first date column surfaces future placeholders or 2099
 # sentinel expiry dates instead of live operational records:

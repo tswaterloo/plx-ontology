@@ -38,7 +38,9 @@ class _FakePG:
         so_non_live_leaks: int = 0,
         stale_po_chase: bool = False,
         unactionable_promise: bool = False,
+        pilot_flagged: int = 0,
     ) -> None:
+        self.pilot_flagged = pilot_flagged
         self.late_pos = late_pos
         self.po_late_alerts = po_late_alerts
         self.po_pilot_leaks = po_pilot_leaks
@@ -55,8 +57,10 @@ class _FakePG:
             return _FakeCursor([(self.late_pos,)])
         if "SELECT count(DISTINCT handle) FROM biz.alerts WHERE rule = 'po_late'" in s:
             return _FakeCursor([(self.po_late_alerts,)])
-        if "WHERE a.rule = 'po_late' AND a.state = 'open' AND coalesce(p.pilot, false)" in s:
+        if "WHERE a.rule = 'po_late' AND a.state = 'open' AND NOT (" in s:
             return _FakeCursor([(self.po_pilot_leaks,)])
+        if "WHERE a.rule = 'po_late' AND a.state = 'open'" in s and "coalesce(p.pilot, false)" in s:
+            return _FakeCursor([(self.pilot_flagged,)])
         if "SELECT p.handle, p.po_number, p.supplier, p.source_systems" in s:
             return _FakeCursor([
                 ("bc://production/c1/purchaseOrders/u1@v1", "PO1001", "Alpha Ltd", "bc"),
@@ -67,8 +71,10 @@ class _FakePG:
             if "po_late" in rules:
                 return _FakeCursor([(self.po_late_alerts,)])
             return _FakeCursor([(self.so_alerts_open,)])
-        if "JOIN biz.purchase_orders p ON p.handle = a.handle" in s and "coalesce(p.pilot, false)" in s:
+        if "JOIN biz.purchase_orders p ON p.handle = a.handle" in s and "AND NOT (" in s:
             return _FakeCursor([(self.po_pilot_leaks,)])
+        if "JOIN biz.purchase_orders p ON p.handle = a.handle" in s and "coalesce(p.pilot, false)" in s:
+            return _FakeCursor([(self.pilot_flagged,)])
         if "JOIN biz.sales_orders s ON s.handle = a.handle" in s:
             return _FakeCursor([(self.so_non_live_leaks,)])
         if "SELECT person_id, name FROM biz.staff WHERE lower(email) = %s LIMIT 1" in s:
@@ -138,6 +144,16 @@ class _FakePG:
 
 
 class SurfaceTruthTests(unittest.TestCase):
+    def test_a_pilot_po_alert_is_counted_and_flagged_never_a_leak(self) -> None:
+        # 12-04: a BC pilot purchase order is a real order; an alert on one the measures count
+        # passes and is said as flagged, and every PO alert rule reads its measure's rows
+        report = st.run(_FakePG(pilot_flagged=1), pilots=("vince@petrasoap.com",))
+        self.assertTrue(report["overall"]["all_ok"], report["below_bar"])
+        home, alerts = report["surfaces"]["home"], report["surfaces"]["alerts"]
+        self.assertEqual(home["details"]["home_po_late_pilot_flagged"], 1)
+        self.assertEqual(alerts["details"]["po_alerts_pilot_flagged"], 1)
+        self.assertEqual(alerts["issues"], [])
+
     def test_clean_run_passes_all_seven_surfaces_and_formats_score_row(self) -> None:
         pg = _FakePG()
         report = st.run(pg, pilots=("vince@petrasoap.com", "ross@petrasoap.com"))

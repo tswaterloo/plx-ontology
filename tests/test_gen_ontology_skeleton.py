@@ -323,10 +323,20 @@ class CommittedCoverageTests(unittest.TestCase):
             availability = compiled.object_types[item["object_type"]]["availability"]
             self.assertEqual((availability["state"], availability["upstream_ask"]),
                              ("not_served", skel.UPSTREAM_ASK), item["relation"])
-        # The curated not_served ids are the generated declarations of their tables, and a
-        # curated access decision (QualityRecord's marking) survives the fold.
-        for tid in ("PickList", "Formulation", "BillOfMaterials", "QualityRecord"):
+        # Every curated not_served id names.json holds is the generated not_served declaration
+        # of its table, and a curated access decision (QualityRecord's marking) survives the fold.
+        names = skel.OVERRIDES.names["portal_api"]
+        curated = {entry["object_type"] for entry in names.values()}
+        self.assertLessEqual({"PickList", "BillOfMaterials", "QualityRecord"}, curated)
+        for tid in sorted(curated):
             self.assertEqual(compiled.origin_of_type[tid], "generated", tid)
+            self.assertEqual(compiled.object_types[tid]["availability"]["state"], "not_served", tid)
+        # A served relation holds no name: step B1 serves public.formula as RelPublicFormula,
+        # so the reserved Formulation id left names.json and is no type.
+        self.assertNotIn("public.formula", names)
+        self.assertEqual(compiled.origin_of_type["RelPublicFormula"], "generated")
+        self.assertEqual(compiled.object_types["RelPublicFormula"]["availability"]["state"], "served")
+        self.assertNotIn("Formulation", compiled.object_types)
         self.assertEqual(compiled.object_types["QualityRecord"]["markings"], ["quality_controlled"])
         self.assertTrue(compiled.object_types["PickList"]["anchor"])
 

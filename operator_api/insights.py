@@ -1262,9 +1262,11 @@ def work_of(sql: str) -> Optional[m.QueryWork]:
     """What a statement reads and filters on (``sql_work``), its views among the business
     views and the views made over them."""
     from operating.pg import business_views as bv
+    from operating.pg.comms_identity import TABLE_OF
     from . import insights_fast as fast
     from operating.sql_work import work
-    got = work(sql, (*bv.VIEWS, *fast.DERIVED, "records", "record_links", "ar_daily_snapshots"))
+    got = work(sql, (*bv.VIEWS, *fast.DERIVED, *TABLE_OF, "records", "record_links",
+                     "ar_daily_snapshots"))
     return m.QueryWork(**got) if got else None
 
 
@@ -1472,11 +1474,6 @@ class InsightsMixin:
         def gone_or_shared(oid: str) -> bool:
             return gone(oid) or oid in shared
         return everyone, me, gone_or_shared, known
-
-    def insight_tools(self, reader: Any) -> list:
-        """The Ask's ``plx.insight`` bound to ``reader`` (``insight_tool``); none while off."""
-        from .insight_tool import tools
-        return tools(self, reader)
 
     def _builtin_for(self, reader: Any, everyone: bool) -> list[Spec]:
         """The built-ins ``reader`` is shown: the scope's own, less the views over the

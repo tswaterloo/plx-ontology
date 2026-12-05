@@ -83,5 +83,61 @@ class SystemLinks(unittest.TestCase):
         self.assertTrue(got.served)
 
 
+class Named(View):
+    """A view whose records answer ``plx.object`` for one property, as a reader may read it."""
+
+    def __init__(self, records, names, fail=()):
+        super().__init__(records)
+        self.names, self.fail, self.calls = names, set(fail), []
+
+    def _call(self, tool, args):
+        self.calls.append((tool, args["object_id"], tuple(args.get("properties") or ())))
+        if args["object_id"] in self.fail:
+            raise TimeoutError("workbench_busy")
+        name = self.names.get(args["object_id"])
+        if name is None:   # not this reader's: the tool refuses, nothing named
+            return {"error": {"code": "not_found"}}
+        return {"values": [{"property": args["properties"][0], "value": name}]}
+
+
+class GeneratedBcRecords(unittest.TestCase):
+    """12-05 walk: a BC product's links read "Rel bc item categories" and "Rel bc units of
+    measure" (the generated table's code as both kind and name)."""
+
+    CAT = "RelBcItemCategories:gen.bc.item_categories:{\"id\":\"c1\"}"
+    UOM = "RelBcUnitsOfMeasure:gen.bc.units_of_measure:{\"id\":\"u1\"}"
+    PROD = "Product:bc.items:{\"id\":\"p1\"}"
+
+    def rows(self):
+        return [item(self.PROD, "Product", "R-1455", how="from", link=None),
+                item(self.CAT, "RelBcItemCategories", None, link="product_item_category"),
+                item(self.UOM, "RelBcUnitsOfMeasure", None, link="product_unit_of_measure")]
+
+    def test_a_generated_bc_record_reads_as_its_entity_and_its_own_name(self):
+        view = Named(self.rows(), {self.CAT: "Raw Material", self.UOM: "Kilo"})
+        out = pp.source_records(view, "bc://production/co/items/p1@v1").records
+        got = {r.record.type: (r.record.label, r.type_label) for r in out}
+        self.assertEqual(got["RelBcItemCategories"], ("Raw Material", "Item category"))
+        self.assertEqual(got["RelBcUnitsOfMeasure"], ("Kilo", "Unit of measure"))
+        # only the records with no display are read again, each for its one naming property
+        self.assertEqual(sorted(c[1] for c in view.calls), sorted([self.CAT, self.UOM]))
+        self.assertTrue(all(c[2] == ("display_name",) for c in view.calls))
+
+    def test_a_name_the_reader_may_not_read_or_a_failed_read_leaves_the_kind(self):
+        view = Named(self.rows(), {self.UOM: "Kilo"}, fail=[self.UOM])
+        with self.assertLogs("operator_api.page_parts", "INFO"):
+            out = pp.source_records(view, "bc://production/co/items/p1@v1").records
+        labels = {r.record.type: r.record.label for r in out}
+        self.assertEqual((labels["RelBcItemCategories"], labels["RelBcUnitsOfMeasure"]),
+                         ("Item category", "Unit of measure"))
+        for kind in ("RelBcItemCategories", "RelBcUnitsOfMeasure"):
+            self.assertNotIn("Rel bc", next(r.type_label for r in out if r.record.type == kind))
+
+    def test_bc_type_label_names_only_generated_bc_types(self):
+        self.assertEqual(pp.bc_type_label("RelBcItemCategories"), "Item category")
+        for other in ("Product", "RelSageArIbh", "Nope", ""):
+            self.assertIsNone(pp.bc_type_label(other))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,7 +9,7 @@ from operating import agent_session as ags
 from operating import ontology_tools_search as ots
 from operating import open_refs
 from operating.pg import comms_search as cs
-from operator_api import doc_read_tool, simple_ask
+from operator_api import doc_read_tool
 
 
 class ExcelVisionErpTruthTests(unittest.TestCase):
@@ -112,16 +112,9 @@ class ExcelVisionErpTruthTests(unittest.TestCase):
             ],
         )
 
-    def test_doc_read_spec_and_ask_method_enforce_erp_precedence_and_image_ocr(self):
+    def test_doc_read_spec_reads_short_refs_and_images(self):
         self.assertIn("short ref", doc_read_tool.SPEC["description"])
         self.assertIn("local OCR", doc_read_tool.SPEC["description"])
-        # 12-02: which system is live is read from the data (Sage 300 live, BC idle/test
-        # per PILOT-1202), never fixed in the prompt; FX from the session's own reads
-        self.assertNotIn("canonical active ERP", simple_ask.METHOD)
-        self.assertIn("source_systems", simple_ask.METHOD)
-        self.assertIn("Check newest", simple_ask.METHOD)
-        self.assertIn("FX", simple_ask.METHOD)
-        self.assertIn("plx.read_document", simple_ask.METHOD)
 
 
 if __name__ == "__main__":

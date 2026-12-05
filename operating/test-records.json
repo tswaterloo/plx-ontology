@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "note": "The repository's named test-record list (operating/test_records.py, 'the named test-record lists'). Add a record's number here only when a source system itself marks it as a test, citing that evidence in the commit; never a record picked because it looks odd. Records the rules already mark (a test name, a test or UAT mark, the Portal's environment prefix, a BC go-live first) need no entry. A deployment's own list (PLX_APP_TEST_RECORDS or test-records.json in the app data dir) adds to this one. Changing this file changes test_records.list_version and so rebuilds every classed business view.",
+  "records": []
+}

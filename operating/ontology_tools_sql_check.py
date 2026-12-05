@@ -340,8 +340,7 @@ def check(sql: Any, *, schemas: frozenset[str] = frozenset(), allowed_schema: st
         raise _bad(
             "dynamic LIKE/ILIKE pattern matching on 'handle' forces a full-table scan",
             "join attachments to emails with exact indexed equality: "
-            "e.handle = split_part(a.handle, '#attachment=', 1), or use the package tools "
-            "(plx.shipment_cost_package / plx.purchase_order_package)",
+            "e.handle = split_part(a.handle, '#attachment=', 1)",
         )
     if bare_views and _has_qualified_table(tokens):
         raise _bad("schema-qualified names are not allowed: read the views by their bare names",

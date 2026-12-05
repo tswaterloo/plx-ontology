@@ -116,10 +116,20 @@ class Catalogue(unittest.TestCase):
         for name, opts in _variants():
             m = measures.measures().get(name)
             if m in piloted:
-                # a stated parameter (S2, R1), applied at its default (off)
-                self.assertRegex(measures.statement(name, **opts)[0], r"\(pilot\) IS NOT TRUE",
-                                 (name, opts))
-                self.assertIn("bc_pilot", [p["id"] for p in measures.parameters_of(m)])
+                # a stated parameter (S2, R1), applied at its default (12-04: a BC pilot
+                # purchase order is a real order, counted and flagged as pilot)
+                pilot = {p["id"]: p for p in measures.parameters_of(m)}.get("bc_pilot")
+                self.assertIsNotNone(pilot, name)
+                stmt = measures.statement(name, **opts)[0]
+                # a pilot record is a real record, counted in (on) and flagged; the invoice
+                # measures alone leave BC-only invoices out (off) and show them beside the
+                # headline (conventions.json "record_class")
+                self.assertEqual(bool(pilot["default"]), m.get("view") not in (
+                    "sales_invoices", "sales_invoice_lines"), name)
+                if pilot["default"]:
+                    self.assertNotRegex(stmt, r"\(pilot\) IS NOT TRUE", (name, opts))
+                else:
+                    self.assertRegex(stmt, r"\(pilot\) IS NOT TRUE", (name, opts))
             if m in of_record:
                 self.assertRegex(measures.statement(name, **opts)[0],
                                  r"(?<!NOT )\bof_record\b(?! *=)", (name, opts))
@@ -1311,12 +1321,6 @@ class Synonyms(unittest.TestCase):
         with self.assertRaises(ValueError):
             ms._check_synonyms({"a": {"name": "Revenue invoiced"},
                                 "b": {"name": "Units", "synonyms": ["revenue invoiced"]}})
-
-    def test_the_ask_prompt_runs_the_measure_first_and_says_a_custom_query(self):
-        from operator_api.simple_ask import PROMPT_MOST, system_prompt
-        p = system_prompt()
-        self.assertLessEqual(len(p), PROMPT_MOST)
-        self.assertIn("Prefer a figure's governed measure when one fits; say when you use custom SQL.", p)
 
 class PersonsMailScreen(unittest.TestCase):
     """12-02 review: a tile's person's-mail screen is the readings' bulk flags and the reply

@@ -36,6 +36,21 @@ delta layers keep running beside, then a swap that holds them off for seconds.
    the old one's) and the state set ``kept``. Readers see the old state (not ``kept``)
    or the new table kept, never a mix.
 
+**Incremental** (migration 0109): Postgres logs the link types every statement on link_rows
+changed (``ontology.link_marks_dirty``, statement triggers with transition tables; a write
+to a partition itself or a TRUNCATE logs every type). At the start, under the writers'
+lock, ``_incremental_plan`` reads that log: when the kept table is the last kept build's
+(the same basis: this module's SQL, the reader's skeleton and odd-text SQL and the SQL
+functions composing the facts; the same gated schemes, partitions and files) and every
+logged row names a type, only those types are read (step 2 with ``link_type = ANY``, by
+their partitions' type index; the same query, so a type's facts are the full build's),
+then, still under no lock, their rows in ``link_marks`` replaced in one transaction
+(readers do not take it while the state is ``building``) and the catch-up folded in; the
+swap only moves the state. Else a full build, its reason on the build record
+(``full_why``). A kept build takes the log rows it started from off; a delta layer whose
+links the slice carried takes its own off (``fold_layer``); a build that failed after
+counting layers in logs every type (``_drop_work``). ``refresh --full`` forces a full one.
+
 A build that fails at any step (an error, a broken chain, a lock it could not get) stamps
 ``failed_at`` and ``why`` on the build record (columns, never text to parse) and drops its
 tables; ``refresh_if_stale(retry_after=...)`` waits that long after it, and after the start
@@ -53,8 +68,8 @@ starts one rebuild in a process of its own (``start_rebuild``: detached, at most
 ``RETRY_SECONDS`` after a failure) and goes on; trains' command lines refresh after they
 apply (``after_apply``); an API start asks only when its role may write the rows.
 
-Stdlib and psycopg. ``python3 -m operating.pg.link_marks status|refresh|undo [--workers N]
-[--if-stale] [--retry-after S]``.
+Stdlib and psycopg. ``python3 -m operating.pg.link_marks status|refresh|adopt|undo
+[--workers N] [--if-stale] [--retry-after S] [--full]``.
 """
 
 from __future__ import annotations
@@ -99,9 +114,11 @@ NEXT = "ontology.link_marks_next"
 CATCHUP = "ontology.link_marks_catchup"
 RANGES = "ontology.link_marks_ranges"
 SKEL = "ontology.link_marks_skel"
+# migration 0109: the link types each write changed, logged by Postgres (``_incremental_plan``)
+DIRTY = "ontology.link_marks_dirty"
 
-# the build record: migration 0032 makes it; this text only for a database without 0032
-# (``_ensure_build``), the same columns
+# the build record: migration 0032 makes it (0109 adds mode .. dirty_upto); this text only
+# for a database without 0032 (``_ensure_build``), the same columns
 BUILD_SQL = f"""
 CREATE TABLE IF NOT EXISTS {BUILD} (
     one boolean PRIMARY KEY DEFAULT true CHECK (one),
@@ -115,11 +132,30 @@ CREATE TABLE IF NOT EXISTS {BUILD} (
     failed_at timestamptz,
     why text,
     kept_at timestamptz,
-    seconds double precision);
+    seconds double precision,
+    mode text,
+    touched integer,
+    full_why text,
+    dirty_upto bigint);
 INSERT INTO {BUILD} (one) VALUES (true) ON CONFLICT DO NOTHING;
 """
 
 UNDO_SQL = f"""
+DO $undo$
+DECLARE r record;
+BEGIN
+    FOR r IN SELECT t.tgname, t.tgrelid::regclass AS rel FROM pg_trigger t
+             WHERE t.tgname LIKE 'link_marks_dirty%' AND NOT t.tgisinternal LOOP
+        EXECUTE format('DROP TRIGGER IF EXISTS %I ON %s', r.tgname, r.rel);
+    END LOOP;
+END
+$undo$;
+DROP FUNCTION IF EXISTS ontology.link_marks_ensure_dirty_triggers();
+DROP FUNCTION IF EXISTS ontology.link_marks_carried();
+DROP FUNCTION IF EXISTS ontology.link_marks_note_unattributed();
+DROP FUNCTION IF EXISTS ontology.link_marks_note_all() CASCADE;
+DROP FUNCTION IF EXISTS ontology.link_marks_note_types() CASCADE;
+DROP TABLE IF EXISTS {DIRTY};
 DROP TABLE IF EXISTS {SKEL};
 DROP TABLE IF EXISTS {RANGES};
 DROP TABLE IF EXISTS {PARTS};
@@ -176,10 +212,23 @@ _STAGE = (f"INSERT INTO {PARTS} (link_type, markings, handle, until) " + _GROUPE
 _STAGE_DEFAULT = _STAGE
 
 
-def _stage_range_sql(c: str) -> str:
-    """Single-pass staging query over one ``link_id`` range using the pre-parsed
+def _range_where(c: str) -> str:
+    """The rows of one ``link_id`` range (``%(lo)s``..``%(hi)s``, None: open) of a full build."""
+    return (f"WHERE (%(lo)s::text IS NULL OR l.link_id{c} >= %(lo)s) "
+            f"AND (%(hi)s::text IS NULL OR l.link_id{c} < %(hi)s)")
+
+
+# the rows of the link types an incremental build recomputes (``%(types)s``): the partitions
+# holding them pruned, each read by its type index
+_TYPES_WHERE = "WHERE l.link_type = ANY(%(types)s::text[])"
+
+
+def _stage_range_sql(c: str, where: str | None = None) -> str:
+    """Single-pass staging query over one ``link_id`` range (or the rows ``where`` selects:
+    the same query, so a type's facts are the ones a full build makes) using the pre-parsed
     ``ontology.link_marks_skel`` table and ``c`` (``key_collate``) so Postgres uses
     ``link_rows_*_pkey`` instead of 4x full partition scans and 3x skeleton parses."""
+    where = _range_where(c) if where is None else where
     return (
         f"INSERT INTO {PARTS} (link_type, markings, handle, until) "
         "WITH rows_u AS MATERIALIZED ("
@@ -192,8 +241,7 @@ def _stage_range_sql(c: str) -> str:
         "AND k.holes = cardinality(l.slots[1:l.ek]) "
         "AND NOT (l.link_id = ANY(%(odd)s::text[]))) AS plain_packed "
         f"FROM ontology.link_rows l LEFT JOIN {SKEL} k ON k.id = l.evidence_id "
-        f"WHERE (%(lo)s::text IS NULL OR l.link_id{c} >= %(lo)s) "
-        f"AND (%(hi)s::text IS NULL OR l.link_id{c} < %(hi)s)) "
+        f"{where}) "
         "SELECT name, markings, handle, max(until COLLATE \"C\") FROM ("
         "SELECT name, markings, ''::text AS handle, max(until COLLATE \"C\") AS until "
         "FROM rows_u GROUP BY 1, 2 "
@@ -258,13 +306,16 @@ def _build_row(cur: Any) -> dict[str, Any] | None:
     cur.execute(f"SELECT to_regclass('{BUILD}') IS NOT NULL")
     if not cur.fetchone()[0]:
         return None
-    cur.execute(f"SELECT active, started_at, failed_at, why, kept_at, layers, broken, seconds "
-                f"FROM {BUILD}")
+    keys: tuple[str, ...] = ("active", "started_at", "failed_at", "why", "kept_at", "layers",
+                             "broken", "seconds")
+    cur.execute(f"SELECT count(*) = 3 FROM pg_attribute WHERE attrelid = '{BUILD}'::regclass "
+                "AND attname IN ('mode', 'touched', 'full_why') AND NOT attisdropped")
+    if cur.fetchone()[0]:   # migration 0109: which kind of build, and why a full one
+        keys += ("mode", "touched", "full_why")
+    cur.execute(f"SELECT {', '.join(keys)} FROM {BUILD}")
     row = cur.fetchone()
     if row is None:
         return None
-    keys = ("active", "started_at", "failed_at", "why", "kept_at", "layers", "broken",
-            "seconds")
     out = {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in zip(keys, row)}
     done, total = _resumable_progress(cur)
     if total > 0:
@@ -319,7 +370,26 @@ def _take_writers(cur: Any) -> None:
         cur.execute("RESET lock_timeout")
 
 
+def _has_dirty_log(cur: Any) -> bool:
+    """Whether migration 0109's log of the link types each write changed is there."""
+    cur.execute(f"SELECT to_regclass('{DIRTY}') IS NOT NULL AND "
+                "to_regprocedure('ontology.link_marks_ensure_dirty_triggers()') IS NOT NULL")
+    return bool(cur.fetchone()[0])
+
+
 def _drop_work(cur: Any) -> None:
+    """A build's work tables dropped. A build that counted delta layers into its catch-up
+    (whose layers took their own rows off the dirty log, ``fold_layer``) and never kept:
+    their link types are lost with the catch-up, so the log records every type (NULL) and
+    the next refresh is a full one."""
+    if _has_dirty_log(cur):
+        cur.execute(f"SELECT to_regclass('{CATCHUP}') IS NOT NULL AND to_regclass('{BUILD}') "
+                    "IS NOT NULL")
+        if cur.fetchone()[0]:
+            cur.execute(f"SELECT layers > 0 FROM {BUILD}")
+            row = cur.fetchone()
+            if row and row[0]:
+                cur.execute("SELECT ontology.link_marks_note_unattributed()")
     cur.execute(f"DROP TABLE IF EXISTS {SKEL}")
     cur.execute(f"DROP TABLE IF EXISTS {RANGES}")
     cur.execute(f"DROP TABLE IF EXISTS {PARTS}")
@@ -327,9 +397,10 @@ def _drop_work(cur: Any) -> None:
     cur.execute(f"DROP TABLE IF EXISTS {CATCHUP}")
 
 
-def _catch_up(conn: Any, schemes: list[str]) -> int:
+def _catch_up(conn: Any, schemes: list[str], table: str = NEXT) -> int:
     """The records the delta layers appended to the catch-up table, taken off it and their
-    links folded into ``link_marks_next`` (raised, never lowered), in one transaction."""
+    links folded into ``table`` (``link_marks_next``; an incremental build: ``link_marks``
+    itself), raised, never lowered, in one transaction."""
     with conn.transaction(), conn.cursor() as cur:
         cur.execute("CREATE TEMP TABLE IF NOT EXISTS caught (object_id text PRIMARY KEY) "
                     "ON COMMIT DELETE ROWS")
@@ -339,7 +410,7 @@ def _catch_up(conn: Any, schemes: list[str]) -> int:
         if cur.rowcount == 0:
             return 0
         cur.execute("ANALYZE caught")
-        cur.execute(_ADD.format(table=NEXT, slice=_ends_slice("caught")),
+        cur.execute(_ADD.format(table=table, slice=_ends_slice("caught")),
                     {"schemes": schemes})
         return cur.rowcount
 
@@ -411,11 +482,12 @@ def _reset_dead(cur: Any) -> str | None:
 
 
 def refresh(dsn: str, *, workers: int = WORKERS, log: Any = None,
-            settle: float | None = None) -> dict[str, Any]:
+            settle: float | None = None, full: bool = False) -> dict[str, Any]:
     """Rebuild the kept link slice beside the delta layers and swap it in (module
     docstring); the final ``status``, with ``busy`` when another refresh holds the lock.
-    ``settle``: how long the swap waits for the counts of the last layer's commit to reach
-    the shared counters (under the writers' lock)."""
+    Only the link types the dirty log names when it can (``_incremental_plan``), unless
+    ``full``. ``settle``: how long the swap waits for the counts of the last layer's commit
+    to reach the shared counters (under the writers' lock)."""
     import psycopg
     settle = SETTLE_SECONDS if settle is None else settle
     schemes = _schemes()
@@ -431,7 +503,7 @@ def refresh(dsn: str, *, workers: int = WORKERS, log: Any = None,
         began = time.monotonic()
         try:
             try:
-                _build(conn, dsn, schemes, max(1, workers), settle, say)
+                _build(conn, dsn, schemes, max(1, workers), settle, say, full)
             except BaseException as error:   # any failure stamped: the back-off holds
                 why = str(error) if isinstance(error, _Failed) else \
                     f"{type(error).__name__}: {(str(error).splitlines() or [''])[0][:300]}"
@@ -469,8 +541,80 @@ def _fail(dsn: str, why: str, seconds: float, *, keep_checkpoint: bool = False) 
             _drop_work(cur)
 
 
+# the SQL functions a link's facts are composed with (their text is part of the basis)
+_BASIS_FUNCTIONS = ("sq_l9_gated", "sq_l9_time", "link_text")
+_LEAVES_SQL = ("SELECT string_agg(concat_ws(':', l, c.relfilenode), ',' ORDER BY l) "
+               "FROM ontology.link_marks_leaf_set() l JOIN pg_class c ON c.oid = l")
+
+
+def _basis(cur: Any, c: str) -> str:
+    """What the kept facts of a link type are a function of besides its rows and the gated
+    schemes (kept on the state row): this module's and the reader's SQL that compose them
+    and the SQL functions they call (their definitions as Postgres holds them). A refresh
+    recomputes only the logged types while this is the one the kept facts were made with."""
+    import hashlib
+    from operating.pg.ontology_reader import LINK_ODD_CAP, LINK_ODD_ROWS_SQL, LINK_ODD_SQL, \
+        _LINK_SKELETONS
+    cur.execute("SELECT string_agg(md5(pg_get_functiondef(p.oid)), ',' ORDER BY "
+                "p.oid::regprocedure::text) FROM pg_proc p JOIN pg_namespace n ON "
+                "n.oid = p.pronamespace WHERE n.nspname = 'ontology' AND p.proname = ANY(%s)",
+                (list(_BASIS_FUNCTIONS),))
+    functions = cur.fetchone()[0] or ""
+    parts = (_stage_range_sql(c, _TYPES_WHERE), _STAGE, _ROW_SLICE, _GROUPED, _LINK_SKELETONS,
+             LINK_ODD_SQL, LINK_ODD_ROWS_SQL, str(LINK_ODD_CAP), functions)
+    return "sha256:" + hashlib.sha256("\x00".join(parts).encode()).hexdigest()
+
+
+def _leaves(cur: Any) -> str | None:
+    """The relations holding link_rows now and their files (a swap, a TRUNCATE, a rewrite
+    or a new partition changes it)."""
+    cur.execute(_LEAVES_SQL)
+    return cur.fetchone()[0]
+
+
+def _incremental_plan(cur: Any, schemes: list[str], basis: str) -> dict[str, Any]:
+    """In the start's transaction, under the writers' lock: which link types this build
+    recomputes. ``{"types": [...], "upto": seq}`` when the kept table is the last kept
+    build's with every later change to link_rows in the dirty log (migration 0109): the
+    types logged up to ``upto``; else ``{"why": ...}`` (a full build), ``upto`` still set
+    when the log is there (the rows a full build takes off when it keeps). Never guessed:
+    each condition is read from Postgres."""
+    if not _has_dirty_log(cur):
+        return {"why": "no dirty log (migration 0109 not applied)", "upto": None}
+    cur.execute("SELECT ontology.link_marks_ensure_dirty_triggers()")
+    installed = int(cur.fetchone()[0] or 0)
+    cur.execute(f"SELECT coalesce(max(seq), 0) FROM {DIRTY}")
+    upto = int(cur.fetchone()[0])
+    out: dict[str, Any] = {"upto": upto}
+    if installed:
+        return {**out, "why": f"{installed} dirty-log triggers were missing (installed now)"}
+    cur.execute("SELECT phase, schemes, basis, leaves FROM ontology.link_marks_state")
+    row = cur.fetchone()
+    if row is None:
+        return {**out, "why": "no state row"}
+    phase, kept_schemes, kept_basis, kept_leaves = row
+    if phase not in ("kept", "building"):
+        return {**out, "why": f"state {phase}"}
+    if kept_basis is None:
+        return {**out, "why": "no build kept with the dirty log yet"}
+    if kept_basis != basis:
+        return {**out, "why": "the code or SQL functions composing the facts changed"}
+    if list(kept_schemes or []) != list(schemes):
+        return {**out, "why": "gated schemes changed"}
+    if kept_leaves is None or kept_leaves != _leaves(cur):
+        return {**out, "why": "link_rows partitions or their files changed"}
+    cur.execute(f"SELECT EXISTS (SELECT 1 FROM {DIRTY} WHERE seq <= %s AND link_type IS NULL)",
+                (upto,))
+    if cur.fetchone()[0]:
+        return {**out, "why": "a write the log could not attribute to link types (a TRUNCATE, "
+                              "a write to a partition, a failed build's catch-up, or the "
+                              "log's start)"}
+    cur.execute(f"SELECT DISTINCT link_type FROM {DIRTY} WHERE seq <= %s ORDER BY 1", (upto,))
+    return {**out, "types": [r[0] for r in cur.fetchall()]}
+
+
 def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
-           say: Any) -> None:
+           say: Any, full: bool = False) -> None:
     import psycopg
     from ontology.pg_byte_order import key_collate
     from operating.pg.ontology_reader import LINK_ODD_CAP, LINK_ODD_ROWS_SQL, LINK_ODD_SQL, \
@@ -480,9 +624,13 @@ def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
     done_before = 0
     total_ranges = 0
     remaining: list[tuple[int, str | None, str | None]] = []
+    c = key_collate(conn)
+    plan: dict[str, Any] = {"why": "asked for a full build", "upto": None}
     # 1. start or resume: under the writers' lock for one short transaction
     with conn.cursor() as cur:
         _ensure_build(cur)
+        basis = _basis(cur, c)
+        dirty_log = _has_dirty_log(cur)
         done_cnt, total_cnt = _resumable_progress(cur)
         if done_cnt > 0 and total_cnt > 0:
             _take_writers(cur)
@@ -510,6 +658,9 @@ def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
                         done_before = done_cnt
                         total_ranges = total_cnt
                         resumed = True
+                        if dirty_log:   # the log rows the original start read
+                            cur.execute(f"SELECT dirty_upto FROM {BUILD}")
+                            plan = {"why": "resumed a full build", "upto": cur.fetchone()[0]}
             finally:
                 cur.execute(f"SELECT pg_advisory_unlock({WRITERS_LOCK})")
         if not resumed:
@@ -526,6 +677,10 @@ def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
                 with conn.transaction():
                     if _has_deterministic_counter(cur):
                         cur.execute("SELECT ontology.link_marks_ensure_triggers()")
+                    if dirty_log:
+                        plan = _incremental_plan(cur, schemes, basis)
+                        if full:
+                            plan = {"why": "asked for a full build", "upto": plan["upto"]}
                     cur.execute(f"UPDATE {BUILD} SET active = true, started_at = now(), "
                                 "counter = ontology.link_marks_counter(), "
                                 "data_version = ontology.sq_data_version(), "
@@ -534,16 +689,28 @@ def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
                                 "RETURNING counter")
                     if cur.fetchone()[0] is None:
                         raise _Failed(FAILED)
+                    if dirty_log:
+                        types = plan.get("types")
+                        cur.execute(f"UPDATE {BUILD} SET mode = %s, touched = %s, "
+                                    "full_why = %s, dirty_upto = %s",
+                                    ("full" if types is None else "incremental",
+                                     None if types is None else len(types), plan.get("why"),
+                                     plan["upto"]))
                     cur.execute("UPDATE ontology.link_marks_state SET phase = 'building', "
                                 "why = NULL WHERE phase <> 'building'")
             finally:
                 cur.execute(f"SELECT pg_advisory_unlock({WRITERS_LOCK})")
+    types: list[str] | None = plan.get("types")
+    keep = {"basis": basis if dirty_log else None, "upto": plan["upto"]}
     if resumed:
         say(f"resume: {done_before}/{total_ranges} ranges already staged; "
             f"reading {len(remaining)} remaining")
+    elif types is not None:
+        say(f"start: incremental, {len(types)} link types logged as changed")
     else:
-        say("start: building beside the delta layers")
-    # 2. read, no lock: each unfinished range appended to the staging table by one worker
+        say(f"start: full build beside the delta layers ({plan['why']})")
+    # 2. read, no lock: each unfinished range (or changed link type) appended to the staging
+    # table by one worker
     with conn.cursor() as cur:
         cur.execute(LINK_ODD_SQL, {"cap": LINK_ODD_CAP + 1})
         texts = cur.fetchone()[0] or []
@@ -553,18 +720,21 @@ def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
         elif texts:
             cur.execute(LINK_ODD_ROWS_SQL, {"texts": texts})
             odd = list(cur.fetchone()[0] or [])
-    c = key_collate(conn)
     if odd is None or len(odd) > LINK_ODD_CAP or _STAGE != _STAGE_DEFAULT:
         # too many odd evidence texts (or custom ``_STAGE`` override): compose via ``_STAGE``
-        stage_sql = _STAGE.format(
-            slice=(_ROW_SLICE + f"WHERE (%(lo)s::text IS NULL OR l.link_id{c} >= %(lo)s) "
-                   f"AND (%(hi)s::text IS NULL OR l.link_id{c} < %(hi)s)"))
+        stage_sql = _STAGE.format(slice=_ROW_SLICE + (
+            _range_where(c) if types is None else _TYPES_WHERE))
         use_skel = False
         odd = []
     else:
-        stage_sql = _stage_range_sql(c)
+        stage_sql = _stage_range_sql(c, None if types is None else _TYPES_WHERE)
         use_skel = True
-    if not resumed:
+    if types is not None:
+        remaining = [(idx, t, None) for idx, t in enumerate(types)]
+        total_ranges = len(remaining)
+        with conn.cursor() as cur:
+            cur.execute(f"DROP TABLE IF EXISTS {RANGES}")   # nothing to resume
+    elif not resumed:
         cuts = _bounds(conn, workers * 4)
         spans = list(zip(cuts, cuts[1:]))
         remaining = [(idx, lo, hi) for idx, (lo, hi) in enumerate(spans)]
@@ -596,11 +766,14 @@ def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
                     else:
                         cur.execute("SET LOCAL enable_nestloop = off")
                         cur.execute("SET LOCAL enable_sort = off")
-                    cur.execute(stage_sql,
-                                {"schemes": schemes, "odd": odd, "lo": lo, "hi": hi})
+                    params = {"schemes": schemes, "odd": odd}
+                    params.update({"types": [lo]} if types is not None else
+                                  {"lo": lo, "hi": hi})
+                    cur.execute(stage_sql, params)
                     staged = cur.rowcount
-                    cur.execute(f"UPDATE {RANGES} SET done = true, rows_staged = %s, "
-                                "done_at = now() WHERE span_idx = %s", (staged, span_idx))
+                    if types is None:
+                        cur.execute(f"UPDATE {RANGES} SET done = true, rows_staged = %s, "
+                                    "done_at = now() WHERE span_idx = %s", (staged, span_idx))
                     return staged
         except BaseException:
             stop.set()
@@ -625,40 +798,60 @@ def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
                 if why:
                     raise _Failed(why)
                 if finished:
-                    say(f"read {done_before + done}/{total_ranges} ranges, "
+                    say(f"read {done_before + done}/{total_ranges} "
+                        f"{'ranges' if types is None else 'link types'}, "
                         f"{time.monotonic() - began:.0f} s")
         except BaseException:
             stop.set()
             raise
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
-    # 3. merge, no lock: one keyed table, then the layers' records so far
-    with conn.transaction(), conn.cursor() as cur:
-        cur.execute(f"CREATE TABLE {NEXT} (LIKE ontology.link_marks INCLUDING DEFAULTS)")
-        cur.execute(f"SET LOCAL max_parallel_workers_per_gather = {min(workers, 8)}")
-        cur.execute("SET LOCAL work_mem = '256MB'")
-        cur.execute("SET LOCAL maintenance_work_mem = '1GB'")
-        try:
-            with conn.transaction():
-                cur.execute("SET LOCAL temp_file_limit = -1")
-        except Exception:  # noqa: BLE001 - non-superuser roles keep host default
-            pass
-        cur.execute(f"INSERT INTO {NEXT} (link_type, markings, handle, until) "
-                    f"SELECT link_type, markings, handle, max(until) FROM {PARTS} "
-                    "GROUP BY 1, 2, 3")
-        cur.execute(f"SET LOCAL max_parallel_maintenance_workers = {min(workers, 8)}")
-        cur.execute(f"ALTER TABLE {NEXT} ADD CONSTRAINT link_marks_next_pkey "
-                    "PRIMARY KEY (link_type, markings, handle)")
-        cur.execute(f"ANALYZE {NEXT}")
-        cur.execute(f"DROP TABLE {PARTS}")
-        cur.execute(f"DROP TABLE IF EXISTS {RANGES}")
-        cur.execute(f"DROP TABLE IF EXISTS {SKEL}")
-        _copy_owner_and_grants(cur)
-    say(f"merged, {time.monotonic() - began:.0f} s")
-    _catch_up(conn, schemes)
+    if types is not None:
+        # 3. the changed types replaced in the kept table, no lock: readers do not take it
+        # while the state is not kept (``building`` since the start), and nothing else
+        # writes it then (a layer folds only into a current slice); one transaction
+        with conn.transaction(), conn.cursor() as cur:
+            cur.execute("SET LOCAL work_mem = '256MB'")
+            cur.execute("DELETE FROM ontology.link_marks WHERE link_type = ANY(%s::text[])",
+                        (types,))
+            removed = cur.rowcount
+            cur.execute("INSERT INTO ontology.link_marks (link_type, markings, handle, until) "
+                        f"SELECT link_type, markings, handle, max(until) FROM {PARTS} "
+                        "GROUP BY 1, 2, 3")
+            added = cur.rowcount
+            cur.execute(f"DROP TABLE {PARTS}")
+            cur.execute(f"DROP TABLE IF EXISTS {SKEL}")
+        say(f"replaced {len(types)} link types ({removed} rows off, {added} on), "
+            f"{time.monotonic() - began:.0f} s")
+        _catch_up(conn, schemes, "ontology.link_marks")
+    else:
+        # 3. merge, no lock: one keyed table, then the layers' records so far
+        with conn.transaction(), conn.cursor() as cur:
+            cur.execute(f"CREATE TABLE {NEXT} (LIKE ontology.link_marks INCLUDING DEFAULTS)")
+            cur.execute(f"SET LOCAL max_parallel_workers_per_gather = {min(workers, 8)}")
+            cur.execute("SET LOCAL work_mem = '256MB'")
+            cur.execute("SET LOCAL maintenance_work_mem = '1GB'")
+            try:
+                with conn.transaction():
+                    cur.execute("SET LOCAL temp_file_limit = -1")
+            except Exception:  # noqa: BLE001 - non-superuser roles keep host default
+                pass
+            cur.execute(f"INSERT INTO {NEXT} (link_type, markings, handle, until) "
+                        f"SELECT link_type, markings, handle, max(until) FROM {PARTS} "
+                        "GROUP BY 1, 2, 3")
+            cur.execute(f"SET LOCAL max_parallel_maintenance_workers = {min(workers, 8)}")
+            cur.execute(f"ALTER TABLE {NEXT} ADD CONSTRAINT link_marks_next_pkey "
+                        "PRIMARY KEY (link_type, markings, handle)")
+            cur.execute(f"ANALYZE {NEXT}")
+            cur.execute(f"DROP TABLE {PARTS}")
+            cur.execute(f"DROP TABLE IF EXISTS {RANGES}")
+            cur.execute(f"DROP TABLE IF EXISTS {SKEL}")
+            _copy_owner_and_grants(cur)
+        say(f"merged, {time.monotonic() - began:.0f} s")
+        _catch_up(conn, schemes)
     # 4. swap, under the writers' lock: the last layers' records, the chain checked
     for attempt in range(1, SWAP_TRIES + 1):
-        if _swap(conn, schemes, settle, began, say):
+        if _swap(conn, schemes, settle, began, say, keep, in_place=types is not None):
             return
         if attempt == SWAP_TRIES:
             raise _Failed(f"readers held the old table through {SWAP_TRIES} swaps")
@@ -666,15 +859,20 @@ def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
         time.sleep(1)
 
 
-def _swap(conn: Any, schemes: list[str], settle: float, began: float, say: Any) -> bool:
+def _swap(conn: Any, schemes: list[str], settle: float, began: float, say: Any,
+          keep: dict[str, Any] | None = None, *, in_place: bool = False) -> bool:
     """The swap under the writers' lock (released on return); False: a reader held the
-    old table past ``SWAP_LOCK_TIMEOUT_MS`` (nothing changed)."""
+    old table past ``SWAP_LOCK_TIMEOUT_MS`` (nothing changed). ``in_place``: an incremental
+    build already wrote ``link_marks`` (no table to swap; only the catch-up and the state).
+    ``keep``: the basis the facts were made with and the dirty-log rows the build started
+    from (taken off as it keeps)."""
     import psycopg
+    keep = keep or {}
     with conn.cursor() as cur:
         _take_writers(cur)
     held = time.monotonic()
     try:
-        caught = _catch_up(conn, schemes)
+        caught = _catch_up(conn, schemes, "ontology.link_marks" if in_place else NEXT)
         with conn.cursor() as cur:
             deterministic = _has_deterministic_counter(cur)
             deadline = time.monotonic() + (0.0 if deterministic else settle)
@@ -693,16 +891,22 @@ def _swap(conn: Any, schemes: list[str], settle: float, began: float, say: Any) 
                 time.sleep(0.5)
         try:
             with conn.transaction(), conn.cursor() as cur:
-                cur.execute(f"SET LOCAL lock_timeout = '{SWAP_LOCK_TIMEOUT_MS}ms'")
-                cur.execute("DROP TABLE ontology.link_marks")
-                cur.execute(f"ALTER TABLE {NEXT} RENAME TO link_marks")
-                cur.execute("ALTER TABLE ontology.link_marks RENAME CONSTRAINT "
-                            "link_marks_next_pkey TO link_marks_pkey")
+                if not in_place:
+                    cur.execute(f"SET LOCAL lock_timeout = '{SWAP_LOCK_TIMEOUT_MS}ms'")
+                    cur.execute("DROP TABLE ontology.link_marks")
+                    cur.execute(f"ALTER TABLE {NEXT} RENAME TO link_marks")
+                    cur.execute("ALTER TABLE ontology.link_marks RENAME CONSTRAINT "
+                                "link_marks_next_pkey TO link_marks_pkey")
                 cur.execute("UPDATE ontology.link_marks_state SET phase = 'kept', "
                             "schemes = %s::text[], data_version = ontology.sq_data_version(), "
                             "generation = ontology.link_marks_generation(), "
                             "counter = ontology.link_marks_counter(), built_at = now(), "
                             "why = NULL", (schemes,))
+                if keep.get("basis") is not None:
+                    cur.execute(f"UPDATE ontology.link_marks_state SET basis = %s, "
+                                f"leaves = ({_LEAVES_SQL})", (keep["basis"],))
+                if keep.get("upto") is not None:
+                    cur.execute(f"DELETE FROM {DIRTY} WHERE seq <= %s", (keep["upto"],))
                 cur.execute(f"UPDATE {BUILD} SET active = false, kept_at = now(), "
                             "seconds = %s, why = NULL, failed_at = NULL",
                             (round(time.monotonic() - began, 1),))
@@ -786,6 +990,10 @@ def fold_layer(cur: Any, start: dict[str, bool] | bool,
     chain moves to this layer's counter and version. Rows added to the kept slice."""
     if isinstance(start, bool):
         start = {"current": start, "build": False}
+    if (start.get("build") or start.get("current")) and _has_dirty_log(cur):
+        # the links of this layer are carried (folded in below, or by the build's catch-up):
+        # its own rows off the dirty log, so a refresh does not recompute their types for it
+        cur.execute("SELECT ontology.link_marks_carried()")
     if start.get("build"):
         cur.execute(f"INSERT INTO {CATCHUP} (object_id) SELECT object_id FROM {owned_table}")
         cur.execute(f"UPDATE {BUILD} SET counter = ontology.link_marks_counter(), "
@@ -932,6 +1140,44 @@ def start_refresh_if_stale(dsn: str | None = None) -> threading.Thread | None:
     return thread
 
 
+def adopt(dsn: str) -> dict[str, Any]:
+    """Once, after migration 0109 lands on a database whose kept slice readers take now:
+    the kept table taken as the incremental builds' starting point (its basis and files
+    recorded, the log's start row taken off), so the first refresh after the next write
+    is an incremental one instead of a full one. Refused (``adopted`` False, ``why``)
+    unless the log is there and the slice is current now, checked under the refresher's
+    and the writers' locks: current means it is the last kept build's with every later
+    write carried, the state any later incremental build starts from."""
+    import psycopg
+    with psycopg.connect(dsn, autocommit=True) as conn, conn.cursor() as cur:
+        if not present(cur) or not _has_dirty_log(cur):
+            return {"adopted": False, "why": "migration 0028 or 0109 not applied"}
+        cur.execute(f"SELECT pg_try_advisory_lock({LOCK})")
+        if not cur.fetchone()[0]:
+            return {"adopted": False, "why": "a refresh is running"}
+        try:
+            from ontology.pg_byte_order import key_collate
+            basis = _basis(cur, key_collate(conn))
+            _take_writers(cur)
+            try:
+                with conn.transaction():
+                    if not vouched_now(cur):
+                        return {"adopted": False, "why": "the kept slice is not current"}
+                    cur.execute("SELECT ontology.link_marks_ensure_dirty_triggers()")
+                    if cur.fetchone()[0]:
+                        return {"adopted": False, "why": "dirty-log triggers were missing"}
+                    cur.execute(f"SELECT coalesce(max(seq), 0) FROM {DIRTY}")
+                    upto = int(cur.fetchone()[0])
+                    cur.execute(f"UPDATE ontology.link_marks_state SET basis = %s, "
+                                f"leaves = ({_LEAVES_SQL})", (basis,))
+                    cur.execute(f"DELETE FROM {DIRTY} WHERE seq <= %s", (upto,))
+                    return {"adopted": True, "log_rows_taken_off": cur.rowcount}
+            finally:
+                cur.execute(f"SELECT pg_advisory_unlock({WRITERS_LOCK})")
+        finally:
+            cur.execute(f"SELECT pg_advisory_unlock({LOCK})")
+
+
 def undo(dsn: str) -> None:
     """Drop what migration 0028 and the builds made (``UNDO_SQL``): readers read link_rows
     as before."""
@@ -944,19 +1190,25 @@ def undo(dsn: str) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     from operating.pg import config
     parser = argparse.ArgumentParser(prog="python3 -m operating.pg.link_marks")
-    parser.add_argument("command", choices=("status", "refresh", "undo"))
+    parser.add_argument("command", choices=("status", "refresh", "adopt", "undo"))
     parser.add_argument("--dsn", default=None)
     parser.add_argument("--workers", type=int, default=WORKERS)
     parser.add_argument("--if-stale", action="store_true",
                         help="refresh only when readers would not take it now")
     parser.add_argument("--retry-after", type=float, default=None,
                         help="with --if-stale: not within this many seconds of a failure")
+    parser.add_argument("--full", action="store_true",
+                        help="rebuild every link type, not only those the dirty log names")
     args = parser.parse_args(argv)
     dsn = args.dsn or config.dsn()
     if args.command == "undo":
         undo(dsn)
         print("link_marks: undone")
         return 0
+    if args.command == "adopt":
+        out = adopt(dsn)
+        print(json.dumps(out, sort_keys=True))
+        return 0 if out["adopted"] else 1
     if args.command == "status":
         import psycopg
         with psycopg.connect(dsn, autocommit=True) as conn:
@@ -964,9 +1216,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.if_stale:
         out = refresh_if_stale(dsn, retry_after=args.retry_after, workers=args.workers,
-                               log=sys.stderr)
+                               log=sys.stderr, full=args.full)
     else:
-        out = refresh(dsn, workers=args.workers, log=sys.stderr)
+        out = refresh(dsn, workers=args.workers, log=sys.stderr, full=args.full)
     print(json.dumps(out, sort_keys=True, default=str))
     return 0 if out["readers_use_it"] else 1
 

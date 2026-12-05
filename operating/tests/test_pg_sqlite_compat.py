@@ -678,6 +678,93 @@ class CompatTests(unittest.TestCase):
         self.assertTrue(all(800 <= n["Plan Rows"] <= 1000 for n in on_keys), on_keys)
         self.assertEqual(pg.execute("SELECT count(*) FROM sq_keys").fetchone()[0], 900)
 
+    def test_a_key_sets_statistics_write_little_wal_and_keep_its_size(self):
+        """A key set's ANALYZE writes its rows of pg_statistic again, WAL every standby is
+        sent: the key column keeps no histogram or common keys (12-05: 6-8 KB a set at the
+        default target, 18-37% of the box's WAL), the planner still knows the set's size
+        and its keys' distinct count, and the same set analyzed at the default target (the
+        control) rewrites more than ten times the statistics."""
+        from operating.pg.sqlite_compat import PgCompatConnection
+        pg = PgCompatConnection(self.dsn)
+        self.addCleanup(pg.close)
+        import hashlib   # keys as varied as real ones (a repeated filler compresses away)
+        keys = [f"aud:{hashlib.sha256(str(n).encode()).hexdigest()[:28]}" for n in range(3000)]
+        sql = ("SELECT count(*) FROM objects WHERE audience_key IN (SELECT value FROM "
+               "json_each(:aud))")
+        pg.execute(sql, {"aud": json.dumps(keys)}).fetchone()
+        stats_sql = ("SELECT attname, n_distinct, coalesce(cardinality(histogram_bounds::text::"
+                     "text[]), 0), coalesce(cardinality(most_common_vals::text::text[]), 0), "
+                     "coalesce(pg_column_size(histogram_bounds), 0) + coalesce(pg_column_size("
+                     "most_common_vals), 0) + coalesce(pg_column_size(most_common_freqs), 0) "
+                     "FROM pg_stats WHERE tablename = 'sq_keys' AND schemaname = "
+                     "pg_my_temp_schema()::regnamespace::text")
+        stats = {r[0]: r[1:] for r in pg._conn.execute(stats_sql).fetchall()}
+        self.assertIn("digest", stats)
+        self.assertEqual(stats["key"][0], -1)          # every key distinct: known
+        self.assertLessEqual(stats["key"][1], 2)       # one bucket, not a hundred
+        self.assertLessEqual(stats["key"][2], 1)
+        ours = sum(v[3] for v in stats.values())       # the bytes each ANALYZE rewrites
+        # the control: the same set at the default target (every column's row rewritten
+        # by each ANALYZE is WAL)
+        pg._conn.execute("ALTER TABLE sq_keys ALTER COLUMN key SET STATISTICS -1")
+        pg._conn.execute("ANALYZE pg_temp.sq_keys")
+        default = sum(r[4] for r in pg._conn.execute(stats_sql).fetchall())
+        self.assertLess(ours * 10, default, (ours, default))
+
+    def test_a_session_makes_its_temporary_tables_only_when_a_statement_needs_one(self):
+        """A reader session that runs plain reads makes no temporary table (four made at
+        every open were 45-50 KB of catalog WAL a session, ~5,300 sessions an hour live,
+        12-05); a long list makes its key set, a Python gate its answer tables, and each
+        statement answers as before. A gate first needed inside a caller's transaction is
+        made there and still answers."""
+        import psycopg
+        from operating.pg.sqlite_compat import PgCompatConnection
+        with psycopg.connect(self.dsn, autocommit=True) as raw:
+            raw.execute("TRUNCATE ontology.objects")
+            raw.execute("INSERT INTO ontology.objects (object_id, object_type, binding_id, "
+                        "native_key, audience_key, first_recorded_at, row_no) VALUES "
+                        "('A:1', 'T', 'b', '1', 'aud:1', '2026', 1), "
+                        "('A:2', 'T', 'b', '2', 'aud:1', '2026', 2), "
+                        "('A:3', 'T', 'b', '3', 'aud:1', '2026', 3), "
+                        "('A:4', 'T', 'b', '4', 'aud:1', '2026', 4), "
+                        "('A:5', 'T', 'b', '5', 'aud:other', '2026', 5)")
+        pg = PgCompatConnection(self.dsn)
+        self.addCleanup(pg.close)
+
+        def temps():
+            return sorted(r[0] for r in pg._conn.execute(
+                "SELECT relname FROM pg_class WHERE relnamespace = pg_my_temp_schema() "
+                "AND relkind = 'r'").fetchall())
+        self.assertEqual(pg.execute("SELECT count(*) FROM objects").fetchone()[0], 5)
+        self.assertEqual(temps(), [])
+        keys = json.dumps(["aud:1", *(f"aud:filler:{k:04d}" for k in range(400))])
+        got = pg.execute("SELECT object_id FROM objects WHERE audience_key IN (SELECT value "
+                         "FROM json_each(:aud)) ORDER BY object_id", {"aud": keys}).fetchall()
+        self.assertEqual([r[0] for r in got], ["A:1", "A:2", "A:3", "A:4"])
+        self.assertEqual(temps(), ["sq_keys"])
+        pg.create_function("plx_gate_lazy", 1, lambda h: 0 if h.endswith(":2") else 1)
+        self.assertEqual(temps(), ["sq_keys"])           # registered, not yet asked
+        with pg._conn.transaction():                     # first asked in a caller's transaction
+            got = pg.execute("SELECT object_id FROM objects WHERE plx_gate_lazy(object_id) "
+                             "ORDER BY object_id").fetchall()
+        self.assertEqual([r[0] for r in got], ["A:1", "A:3", "A:4", "A:5"])
+        self.assertEqual(temps(), ["sq_calls", "sq_keys", "sq_pending"])
+        # a session's first list already past the bound (nothing kept yet to empty)
+        from unittest import mock
+        from operating.pg import sqlite_compat
+        first = PgCompatConnection(self.dsn)
+        self.addCleanup(first.close)
+        with mock.patch.object(sqlite_compat, "MAX_KEPT_KEYS", 100):
+            got = first.execute("SELECT object_id FROM objects WHERE audience_key IN (SELECT "
+                                "value FROM json_each(:aud)) ORDER BY object_id",
+                                {"aud": keys}).fetchall()
+        self.assertEqual([r[0] for r in got], ["A:1", "A:2", "A:3", "A:4"])
+        pg.create_function("plx_gate_lazy", 1, None)     # its answers dropped with it
+        self.assertEqual(pg._conn.execute("SELECT count(*) FROM sq_calls").fetchone()[0], 0)
+        pg.create_function("plx_gate_lazy", 1, lambda h: 1)
+        self.assertEqual(len(pg.execute("SELECT object_id FROM objects WHERE "
+                                        "plx_gate_lazy(object_id)").fetchall()), 5)
+
     def test_a_large_key_set_is_read_from_the_sessions_own_buffers(self):
         """A key set past the server's 8 MB temporary-table cache is read again from the
         session's buffers, not back from the kernel on every statement (live 12-02: 16-21

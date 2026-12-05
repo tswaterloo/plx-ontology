@@ -72,11 +72,14 @@ def items_sql(feed: str, item: str = "i") -> tuple[str, str, str]:
 
 
 def present(pg: Any, guarded: str) -> list[str]:
-    """The communications views the guarded schema serves now (in ``SOURCES`` order)."""
+    """The communications views the guarded schema serves now (in ``SOURCES`` order), by
+    their per-copy door views (``comms_identity.door_view``)."""
+    from operating.pg.comms_identity import door_view
+    names = {door_view(guarded, v): v for v in SOURCES}
     rows = pg.execute("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = "
                       "c.relnamespace WHERE n.nspname = %s AND c.relkind = 'v' AND "
-                      "c.relname = ANY(%s)", (guarded, list(SOURCES))).fetchall()
-    have = {r[0] for r in rows}
+                      "c.relname = ANY(%s)", (guarded, list(names))).fetchall()
+    have = {names[r[0]] for r in rows}
     return [v for v in SOURCES if v in have]
 
 
@@ -94,8 +97,10 @@ def view_ddl(src: str, dst: str, sources: Sequence[str]) -> str:
     parts = []
     for view in sources:
         if view == "emails":
+            # one row per copy (the Ask's per-copy view): a reading names its copies' handles
+            from operating.pg.comms_identity import door_rel
             parts.append(f"SELECT e.handle, e.sender, e.subject, e.thread, e.customers, "
-                         f"e.suppliers FROM {dst}.emails e WHERE f.source = 'emails' "
+                         f"e.suppliers FROM {door_rel(dst, 'emails')} e WHERE f.source = 'emails' "
                          "AND e.handle = ANY(f.handles)")
         else:
             # a Teams reading's handles are its one message: equality on that handle reads

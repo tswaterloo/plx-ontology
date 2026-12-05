@@ -17,6 +17,20 @@ export interface LifecycleCitation {
   snippet?: string | null;
   system?: string | null;
   open_url: string;
+  /** a receipt's or supplier invoice's stored values; amounts are decimal strings in their own currency */
+  values?: CitationValues | null;
+}
+
+export interface CitationValues {
+  number?: string | null;
+  quantity?: string | null;
+  amount?: string | null;
+  currency?: string | null;
+  amount_due?: string | null;
+  due_currency?: string | null;
+  paid?: boolean | null;
+  due_date?: string | null;
+  payment?: "paid" | "credit_applied" | "open" | "credit" | "unpaid" | null;
 }
 
 export interface LifecycleStep {

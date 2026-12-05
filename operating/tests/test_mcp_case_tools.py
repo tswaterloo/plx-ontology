@@ -165,6 +165,12 @@ class ToolListingTests(CaseToolsTestCase):
                              name not in CASE_WRITE_TOOLS, name)
             if name in CASE_WRITE_TOOLS:
                 self.assertFalse(tools[name]["annotations"]["destructiveHint"], name)
+        # only an Ask read tool's listing says a result size (its results may be long);
+        # a case tool's result keeps the case bound and needs none
+        from operating import mcp_server_evidence as mse
+        for name, tool in tools.items():
+            self.assertEqual(mse.CLIENT_RESULT_CHARS_META in (tool.get("_meta") or {}),
+                             name in mse.ASK_RESULT_TOOLS, name)
         propose = tools["plx.case_propose"]["description"]
         self.assertIn("never approved or dispatched", propose)
         self.assertIn("No business write.", propose)   # shortened tool text, same promise

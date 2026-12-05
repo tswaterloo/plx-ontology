@@ -154,8 +154,8 @@ MISSION_CONTROL_KINDS = frozenset({"mc_task_stuck", "mc_approval_pending"})
 WEEKLY_OUT_KINDS = MISSION_CONTROL_KINDS | MARGIN_KINDS
 
 
-# The business views that flag a test (pilot) record: ``pilot`` true is a Business Central
-# record while BC is the pilot system (``business_views.PILOT_DOC``), and flips with go-live.
+# The business views whose rows carry the one record class (``record_class``,
+# ``operating.test_records``): an alert resting only on pilot or test records is out.
 PILOT_VIEWS = ("sales_invoices", "sales_invoice_lines", "purchase_orders",
                "purchase_order_lines", "supplier_invoices", "receipts", "receipt_lines",
                "shipments")
@@ -167,15 +167,16 @@ def _base_handle(handle: str) -> str:
 
 
 def pilot_cited(reads: "Reads", gaps: Sequence[Mapping[str, Any]]) -> set[str] | None:
-    """The cited handles (without version) of ``gaps`` that are pilot records in a business
-    view, in ONE door-guarded ``plx.sql`` statement: the same ``pilot`` flag every measure
-    leaves out. None when it could not be read (then nothing is left out, and it is said)."""
+    """The cited handles (without version) of ``gaps`` that are pilot or test records in a
+    business view (``record_class``), in ONE door-guarded ``plx.sql`` statement. None when
+    it could not be read (then nothing is left out, and it is said)."""
     wanted = sorted({_base_handle(h) for g in gaps for h in _cite_handles(g)})
     if not wanted:
         return set()
     arr = "ARRAY[" + ", ".join("'" + h.replace("'", "''") + "'" for h in wanted) + "]::text[]"
     sql = " UNION ".join(
-        f"SELECT split_part(handle, '@', 1) AS h FROM {v} WHERE pilot AND "
+        f"SELECT split_part(handle, '@', 1) AS h FROM {v} WHERE "
+        f"{_measures.record_class_sql(v)} IN ('pilot', 'test') AND "
         f"split_part(handle, '@', 1) = ANY({arr})" for v in PILOT_VIEWS)
     try:
         out = reads.call("plx.sql", {"sql": sql})
@@ -1224,7 +1225,7 @@ def meeting_brief(call: Call, held: Iterable[str], alerts: Mapping[str, Any] | N
 # kinds that review discusses, built live (no agenda is kept anywhere). Vocabulary only:
 # no entry names a meeting, a record or a person.
 import re as _re
-from operating import declared_schema as _schemas
+from operating import declared_schema as _schemas, measures as _measures
 from operating.declared_schema import briefs as _BRIEFS
 REVIEW_FAMILIES: tuple[tuple[str, str, Any, frozenset[str]], ...] = (
     ("incoming", "Incoming deliveries and ETAs", _re.compile(

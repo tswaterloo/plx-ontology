@@ -2061,9 +2061,9 @@ class WithholdingIsNeverAbsenceTests(_Base):
         for receipt in (plain, marked):
             s.link("Receipt.receives", receipt, po)
         s.link("ItemLedgerEntry.posted_by_receipt", entry, marked)
-        # plx.find: a supplier item, a type the schema marks finance as a whole.
-        supplier_item = s.obj("SupplierItem:portal.app_supplier_product:si-1", markings=FIN)
-        s.val(supplier_item, "lead_time_days", "integer", "14")
+        # plx.find: a G/L entry, a type the schema marks finance as a whole.
+        gl_entry = s.obj("GeneralLedgerEntry:bc.general_ledger_entries:gl-1", markings=FIN)
+        s.val(gl_entry, "entry_number", "integer", "14")
         tools = op.ProcessTools(ot.OntologyTools(ot.StoreReader(s.conn), self.POLICY,
                                                  schema=base.SCHEMA, contracts=base.CONTRACTS,
                                                  clock=lambda: base.NOW), base.GRAPHS)
@@ -2084,8 +2084,8 @@ class WithholdingIsNeverAbsenceTests(_Base):
             self.assert_find_withheld_only(
                 tools, {"object_type": "PurchaseInvoiceLine", "filters": [spec]},
                 ids["invoice_lines"] if op_ == "gte" else [])
-        self.assert_find_withheld_only(tools, {"object_type": "SupplierItem", "filters": [
-            {"property": "lead_time_days", "op": "gte", "value": "10"}]}, [supplier_item])
+        self.assert_find_withheld_only(tools, {"object_type": "GeneralLedgerEntry", "filters": [
+            {"property": "entry_number", "op": "gte", "value": "10"}]}, [gl_entry])
 
         full, narrow = (self.answer(tools, {"from": ids["po"]}, actor=actor).result
                         for actor in (self.FULL, self.NARROW))

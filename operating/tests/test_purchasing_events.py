@@ -107,8 +107,16 @@ class ReadOne(unittest.TestCase):
         self.assertTrue(all(stmt in text_96 for stmt in pe.ddl("assist")))
         # the view is joined to the mail by equality on the unnested handles (a hash join): the
         # `= ANY(handles)` form ran 3.5k readings x 8k mails as a nested loop, 11 s (12-02)
-        self.assertIn(pe.view_ddl("biz_sql").replace("'", "''"), text_99)
-        self.assertNotIn("= ANY(f.handles)", pe.view_ddl("biz_sql"))
+        # 0099 made it over the guarded mail view of its day, one row per mailbox copy, which
+        # is ``email_copies`` since the Ask's ``emails`` is one row per message
+        # (``comms_identity``): the runner's DDL reads that view, and ``sql_views install``
+        # (``_drop_dependents``, then ``create_view``) remakes the view over it on deploy
+        ddl = pe.view_ddl("biz_sql")
+        self.assertIn("JOIN biz_sql.email_copies e ON e.handle = h.handle", ddl)
+        self.assertNotIn("biz_sql.emails", ddl)
+        self.assertIn(ddl.replace("biz_sql.email_copies", "biz_sql.emails").replace("'", "''"),
+                      text_99)
+        self.assertNotIn("= ANY(f.handles)", ddl)
         self.assertIn("REVOKE ALL ON assist.po_events, assist.po_event_runs FROM "
                       "plx_sql_reader", text_96)
 

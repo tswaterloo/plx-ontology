@@ -754,8 +754,10 @@ def _sources_tab(sources: Sequence[Mapping[str, Any]], st: Styles) -> Sheet:
 
 # ------------------------------------------------------------------------------ the book
 
-def workbook(book: Mapping[str, Any]) -> bytes:
-    """The house-style .xlsx of a ``report_model`` book."""
+def workbook(book: Mapping[str, Any], placed: Any = None) -> bytes:
+    """The house-style .xlsx of a ``report_model`` book; ``placed``
+    (``file_measure.Placement``) is told each chart drawn, in the book's order: a native
+    chart over its rows, else its rows as a coloured table."""
     st = Styles()
     used: set[str] = {"read me", "sources"}
     tabs: list[Sheet] = []
@@ -781,6 +783,8 @@ def workbook(book: Mapping[str, Any]) -> bytes:
         title = str(chart.get("title") or f"Chart {i}")
         name = _tab_name(f"Chart - {title}", f"Chart {i}", used)
         sh, parts = _chart_tab(chart, name, st, number)
+        if placed is not None:
+            placed.chart(i - 1, drawn=True, as_table=not parts)
         for n, xml in parts:
             chart_parts.append((len(tabs), n, xml))
         number += len(parts)

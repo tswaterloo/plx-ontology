@@ -42,6 +42,7 @@ class StoredDrillDoor(unittest.TestCase):
         with psycopg.connect(cls.dsn, autocommit=True) as c:
             c.execute((MIGRATIONS_DIR / "0061_measure_values.sql").read_text())
             c.execute((MIGRATIONS_DIR / "0084_measure_values_door.sql").read_text())
+            c.execute((MIGRATIONS_DIR / "0110_measure_stamps.sql").read_text())
             c.execute(f"GRANT {sql_views.PAGE_ROLE} TO CURRENT_USER")
             cls.views = {r[0] for r in c.execute(
                 "SELECT table_name FROM information_schema.tables WHERE table_schema = 'biz'")}
@@ -130,6 +131,28 @@ class StoredDrillDoor(unittest.TestCase):
                 self.assertIsNone(n_val)
                 self.assertNotIn("_per", dims)
                 self.assertIn("sum", wh)
+
+    def test_the_page_view_reads_each_measure_as_of_its_last_build(self):
+        """A build that moves no value writes no row (migration 0109): through the reader's
+        door every row of the measure still reads as of that build (its stamp), so a page
+        never takes a stored value for stale nor shows an older date than before."""
+        full = self._grant(FULL)
+        q = "SELECT xmin::text FROM biz.measure_values WHERE measure = 'invoices_issued'"
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            before = sorted(r[0] for r in c.execute(q).fetchall())
+            self.assertTrue(before)
+            mv.build(self.dsn, self.dsn, ["invoices_issued"])
+            self.assertEqual(sorted(r[0] for r in c.execute(q).fetchall()), before)
+            stamp = c.execute("SELECT as_of FROM biz.measure_stamps WHERE measure = "
+                              "'invoices_issued'").fetchone()[0]
+            own = c.execute("SELECT max(as_of) FROM biz.measure_values WHERE measure = "
+                            "'invoices_issued'").fetchone()[0]
+            self.assertGreater(stamp, own)
+            got = ots.scoped_read(
+                c, ots.Door(full.grant),
+                lambda pg: pg.execute("SELECT DISTINCT as_of FROM measure_values WHERE "
+                                      "measure = 'invoices_issued'").fetchall(), 5, person=True)
+            self.assertEqual([tuple(r) for r in got], [(stamp,)])
 
     def test_dclass_row_fails_closed_when_handle_is_null(self):
         with psycopg.connect(self.dsn, autocommit=True) as c:

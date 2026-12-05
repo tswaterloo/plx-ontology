@@ -1965,10 +1965,15 @@ def _match_metric_threshold_events(
     )
     dims_expr = "coalesce(dims, '{}'::jsonb)" if "dims" in cols else "'{}'::jsonb"
     door_sql, door_params = door.table_sql(cols)
+    # as of the measure's last build (its stamp, migration 0110; a row's own as_of is
+    # when its value last moved)
+    stamped = bool(_table_columns(pg, "biz", "measure_stamps"))
+    as_of = "coalesce(st.as_of, mv.as_of)" if stamped else "mv.as_of"
     sql = (
-        f"SELECT measure, {dims_expr} AS d, period, {val_expr}, max(as_of) AS last_as_of "
-        f"FROM biz.measure_values "
-        f"WHERE measure = %s AND as_of >= %s"
+        f"SELECT measure, {dims_expr} AS d, period, {val_expr}, max({as_of}) AS last_as_of "
+        f"FROM biz.measure_values mv "
+        + ("LEFT JOIN biz.measure_stamps st USING (measure, version) " if stamped else "")
+        + f"WHERE measure = %s AND {as_of} >= %s"
         + door_sql
     )
     params: list[Any] = [measure, since, *door_params]
@@ -1977,7 +1982,7 @@ def _match_metric_threshold_events(
         params.append(_like_contains(flt))
     elif "dims" in cols:
         sql += " AND NOT EXISTS (SELECT 1 FROM jsonb_object_keys(coalesce(dims, '{}'::jsonb)) k WHERE k <> '_per')"
-    sql += f" GROUP BY measure, {dims_expr}, period ORDER BY period DESC, max(as_of) DESC LIMIT 25"
+    sql += f" GROUP BY measure, {dims_expr}, period ORDER BY period DESC, max({as_of}) DESC LIMIT 25"
     out: list[tuple[str, str, str]] = []
     op_words = {"gt": ">", "gte": ">=", "lt": "<", "lte": "<="}
     thresh_label = str(trig.get("threshold") or thresh).strip()

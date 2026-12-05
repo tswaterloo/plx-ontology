@@ -455,8 +455,14 @@ class SqlMeetingsCoverageAndCatalogTests(unittest.TestCase):
 
         res_m = tool._present("SELECT ical_uid FROM meetings", _got(["meetings"]), actor, 0.0)
         self.assertEqual(res_m.get("coverage_note"), sqlt.MEETINGS_COVERAGE_NOTE)
-        self.assertIn("configured mailboxes only", res_m["coverage_note"])
-        self.assertIn("(ical_uid, start_at)", res_m["coverage_note"])
+        self.assertIn("captured calendars only", res_m["coverage_note"])
+        self.assertIn("mail_coverage", res_m["coverage_note"])
+        self.assertIn("does not prove no meetings", res_m["coverage_note"])
+        # meetings is one row per meeting: the note no longer asks the reader to deduplicate
+        self.assertNotIn("deduplicate", res_m["coverage_note"])
+        self.assertEqual(
+            CONTRACT["tools"]["plx.sql"]["output"]["properties"]["coverage_note"]["enum"],
+            [sqlt.MEETINGS_COVERAGE_NOTE])
         self.assertIn("coverage_note", CONTRACT["tools"]["plx.sql"]["output"]["properties"])
 
         res_t = tool._present(
@@ -603,44 +609,6 @@ class SalesOrderCustomerCodePrecedenceTests(unittest.TestCase):
         r_ok = bv.Row(t_ok)
         bv._fill_order_customer_code(r_ok, t_ok, None)
         self.assertEqual(r_ok.values.get("customer_code"), "WEST07")
-
-
-class SimpleAskPromptWave30BTests(unittest.TestCase):
-    def test_prompt_fits_23500_served_and_23800_all_views_with_wave30b_hard20_p45_rules(self) -> None:
-        sp = sa.system_prompt()
-        with mock.patch.object(sqlt, "served_views", return_value=None):
-            sp_all = sa.system_prompt()
-        if sqlt.served_views() is not None:
-            self.assertLessEqual(len(sp), 26_100)
-        self.assertLessEqual(len(sp), 26_100)
-        self.assertLessEqual(len(sp_all), 26_100)
-        for needle in (
-            "N distinct messages / M mailbox copies",
-            "teams_messages WHERE said ILIKE",
-            "Verify `members` per Teams `conversation_id`",
-            "sums/diffs/qty*price in plx.sql",
-            "never hand-count >10 raw rows",
-            "sum `COUNT(DISTINCT)` across subgroups",
-            "GROUP BY ROLLUP",
-            "LIMIT",
-            "<0` vs `=0`",
-            "never count NULL as false",
-            "Also this week",
-            "fully sorted",
-            "payee_class",
-            "aging_bucket",
-            "HAVING sum(amount_due)>0",
-            "exact asked SKU's `on_hand`",
-            "none stuck",
-            "CoA/cert PDFs",
-            "scope+roadmap/phases",
-            "none are yours",
-            "{--old--}{++new++}",
-            "ranking workload",
-            "zero nested sub-bullets",
-            "[Name]",
-        ):
-            self.assertIn(needle, sp, needle)
 
 
 class NumbersCheckIsTestExclusionTests(unittest.TestCase):

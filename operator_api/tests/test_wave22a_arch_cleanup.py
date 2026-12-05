@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 
 from operating.agent_session import AgentRun, parse_stream_json
 from operator_api import app as app_mod
-from operator_api import ask_cover, ask_refs, assist_routes, simple_ask as sa
+from operator_api import ask_refs, assist_routes, simple_ask as sa
 from operator_api.auth import AuthRequired, DevAuth, Reader, fixture_identity
 from operator_api.errors import UserFacing
 from operator_api.mock import MockBackend
@@ -252,13 +252,12 @@ class SimpleAskArchitectureTests(unittest.TestCase):
             _host_for=lambda s: host,
             _agent_for=lambda on: UnifiedAgent(),
         )
-        with mock.patch("operator_api.ask_check.enabled", return_value=False):
-            ran = sa.run(
-                asker,
-                object(),
-                "Check mail only",
-                allowed_sources=["graph_mail"],
-            )
+        ran = sa.run(
+            asker,
+            object(),
+            "Check mail only",
+            allowed_sources=["graph_mail"],
+        )
         self.assertEqual(opened_count[0], 1)
         # Unified open_session ran without invoking the dead one-shot run() branch
         self.assertEqual(len(turns_seen), 1)

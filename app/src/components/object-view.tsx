@@ -13,6 +13,8 @@ import { portToAsk, recordPortPayload } from "@/lib/ask-port";
 import { useStaleRefreshOnReturn } from "@/lib/stale-refresh";
 import { custodyOf } from "@/lib/custody";
 import { custodyExtra, poNumberOf } from "@/lib/po-lifecycle";
+import { useSourceRecords } from "./source-records";
+import { ownMessageHandle } from "./email-page";
 import { ApiError, noticeKind, plainError } from "@/lib/errors";
 import { doorKey, formatDate, groupDigits, isRawGuid, money, objectHref, plural, readable, recordLabel, safeHref, stepWords, SYSTEM_LABEL, typeLabel } from "@/lib/format";
 import { activityTitle, emptyFactValue, extractMessageRecord, factMap, fixBrokenSingular, groupLinked, groupRelated, identifierLabel, isAccountingLinkGroup, linkSections, moneyText, plainLinkedHeading, productionSteps, receivedOf, recordHead, resolveLinkedDate, technicalFactsOf, type MessageRecordView, type RecordHead, type Thread } from "@/lib/record";
@@ -23,6 +25,7 @@ import type { ActionResult, BizPage, BizTable, Conflict, CustomerAmount, Custome
 import { conflictSentence, ConflictCard, HiddenNotice, isRealConflict, missingText, SourceLine } from "./answer-parts";
 import { CustodyRail } from "./custody-rail";
 import { usePoLifecycle } from "./po/use-po-lifecycle";
+import { PoDocument } from "./po/po-document";
 import { EtaCard } from "./eta-confirmed";
 import { History } from "./history";
 import { LinkedActivity } from "./linked-activity";
@@ -63,6 +66,7 @@ const RecordHistory = dynamic(() => import("./record-history").then((m) => m.Rec
 const ProposalCards = dynamic(() => import("./proposal-cards").then((m) => m.ProposalCards));
 const WritePanel = dynamic(() => import("./write-panel").then((m) => m.WritePanel));
 const CleanMessageBody = dynamic(() => import("./source-view").then((m) => m.CleanMessageBody));
+const SourceLoader = dynamic(() => import("./source-view").then((m) => m.SourceLoader));
 const ImpactCard = dynamic(() => import("./impact-panel").then((m) => m.ImpactCard));
 const CloseControl = dynamic(() => import("./late/close-control").then((m) => m.CloseControl));
 const DraftSheet = dynamic(() => import("./record/next-step").then((m) => m.DraftSheet));
@@ -131,9 +135,17 @@ function RecordMore({ children }: { children: ReactNode }) {
   );
 }
 
+/** A PO business page's lines total beside its header total, when it holds both. */
+function linesVsHeaderOf(door: BizPage | null | undefined) {
+  if (door?.kind !== "purchase_order") return null;
+  const lines = door.facts.find((x) => x.label === "Lines total" && x.value.money)?.value.money;
+  const header = door.facts.find((x) => x.label === "Total" && x.value.money)?.value.money;
+  return lines && header ? { lines, header } : null;
+}
+
 function Frame({ crumb, actions, pin, main, inspector }: { crumb: ReactNode; actions?: ReactNode; pin?: string | false; main: ReactNode; inspector?: ReactNode }) {
   return (
-    <div className="flex min-h-0 flex-1 flex-col" data-testid="record-page">
+    <div className="flex min-h-0 flex-1 flex-col" data-testid="record-page" data-solid-bar="">
       <Toolbar title={crumb} actions={actions} pin={pin} />
       <div className={cn("grid flex-1", inspector && "xl:grid-cols-[minmax(0,1fr)_308px]")}>
         <div className="min-w-0 max-w-full overflow-x-clip px-5 pt-5 pb-12 sm:px-6 sm:pt-6">{main}</div>
@@ -732,7 +744,7 @@ export function PossiblyRelated({ items, leftOut, olderUnchecked = false, label 
       )}
       {leftOut > 0 && (
         <p className="mt-1 text-[12px] text-muted" data-testid="system-files-left-out">
-          {leftOut === 1 ? "1 more file names it, a program or log file: not shown." : `${leftOut} more files name it, program or log files: not shown.`}
+          {leftOut === 1 ? "1 other file mentions it (a log or program file, hidden)" : `${leftOut} other files mention it (logs and program files, hidden)`}
         </p>
       )}
     </section>
@@ -2046,11 +2058,18 @@ export function ObjectView({
   // only this order's: the server keys the read to the business row this record was read into
   // (a number alone is several suppliers' orders: Portal PO100380 is FileMaker PO5447 at
   // Ningbo, BC's PO100380 is Compagnie Parento's), and the row it was opened by when given
+  // read from the first paint when the page opened on a PO's record id with its business page (the
+  // record's own read lands later); the same PO's number and record, so the read is not repeated
+  const poEarly = !obj && type === "PurchaseOrder" && id.startsWith("PurchaseOrder:") && given?.kind === "purchase_order";
   const lifecycle = usePoLifecycle(
-    obj?.type === "PurchaseOrder" ? poNumberOf(obj.label) : null,
+    obj?.type === "PurchaseOrder" ? poNumberOf(obj.label) : poEarly ? poNumberOf(given?.title) : null,
     filesFor ? (po) => po.po_handle === filesFor : undefined,
-    { record: obj?.type === "PurchaseOrder" ? obj.object_id : null },
+    { record: obj?.type === "PurchaseOrder" ? obj.object_id : poEarly ? id : null },
   );
+  const lifecycleRead = { loading: !lifecycle.data && !lifecycle.error, error: lifecycle.error, retry: lifecycle.retry };
+  // an email record opens as the email itself (the mail page), from whichever link it was opened
+  const emailHandle = obj?.type === "Email" ? ownMessageHandle((obj.facts ?? []).flatMap((x) => x.sources ?? [])) : null;
+  const emailRecords = useSourceRecords(emailHandle ?? "");
   const [error, setError] = useState<string | null>(null);
   const [notFound, setNotFound] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -2464,6 +2483,22 @@ export function ObjectView({
         pin={doorAskLabel}
         main={
           <>
+            {type === "PurchaseOrder" && door.kind === "purchase_order" ? (
+              <div data-testid="door-instant-view">
+                <h1 className="text-[24px] leading-[30px] font-semibold tracking-[-0.025em] text-fg" data-testid="object-title">
+                  {doorTitle}
+                </h1>
+                {error && !notFound ? (
+                  <p className="mt-2 text-[12px] text-muted" role="status" data-testid="door-enrichment-error">
+                    The rest of this order&apos;s record could not load right now.{" "}
+                    <button type="button" onClick={retry} className="font-medium text-fg underline decoration-border-strong underline-offset-2 cursor-pointer">
+                      Try again
+                    </button>
+                  </p>
+                ) : null}
+                <PoDocument door={door} lifecycle={lifecycle.data?.items[0] ?? null} read={poEarly || !error ? lifecycleRead : { loading: false, error, retry }} custody={null} number={poNumberOf(doorTitle) ?? doorTitle} linesVsHeader={linesVsHeaderOf(door)} />
+              </div>
+            ) : (
             <div className="space-y-5 pb-5" data-testid="door-instant-view">
               <div className="space-y-1.5">
                 <span className="inline-flex items-center rounded-md border border-border bg-bg-subtle px-2 py-0.5 text-[11px] font-medium text-muted" data-testid="record-kind-badge">
@@ -2491,6 +2526,7 @@ export function ObjectView({
                 <BizArticle page={{ ...door, subtitle: null }} />
               </div>
             </div>
+            )}
           </>
         }
         inspector={
@@ -2622,12 +2658,7 @@ export function ObjectView({
   // a PO's order day is the order's (the business row's: the earliest day any copy states, as
   // a migration or a posting is never earlier than the order it copies), else this copy's own
   // the order's lines and its header disagree (the door says "Lines total" only then): both shown
-  const doorLinesTotal = (() => {
-    if (!isPo || door?.kind !== "purchase_order") return null;
-    const lines = door.facts.find((x) => x.label === "Lines total" && x.value.money)?.value.money;
-    const header = door.facts.find((x) => x.label === "Total" && x.value.money)?.value.money;
-    return lines && header ? { lines, header } : null;
-  })();
+  const doorLinesTotal = isPo ? linesVsHeaderOf(door) : null;
   const doorOrdered = isPo ? orderedOn(obj, door)?.at : undefined;
   const ordered = isPo ? dayOf(doorOrdered ?? f.get("order_date")?.value ?? f.get("document_date")?.value) : (so?.ordered ?? null);
   const trailNeeded = isPo ? neededOf(obj) : null;
@@ -2929,7 +2960,7 @@ export function ObjectView({
           </div>
         ))}
       </div>
-      {((isPo && (ordered != null || needed != null) && !trailPending) || (isSalesOrder && needed != null)) && (
+      {(isSalesOrder && needed != null) && (
         <div>
           <OrderLine
             ordered={ordered}
@@ -2944,7 +2975,6 @@ export function ObjectView({
           />
         </div>
       )}
-      {isPo && trailPending && <div className="skeleton h-[6px] rounded-[999px]" />}
     </section>
   );
 
@@ -2995,6 +3025,14 @@ export function ObjectView({
     </div>
   );
 
+  if (emailHandle)
+    return (
+      <div className="flex min-h-0 flex-1 flex-col" data-testid="record-page" data-solid-bar="">
+        <Toolbar title={<Crumb type={obj.type} typeName={resolvedTypeLabel} title={head.title} />} actions={actions} pin={head.askLabel || head.title} />
+        <SourceLoader key={emailHandle} handle={emailHandle} wide recordsGot={emailRecords} />
+      </div>
+    );
+
   if (tab === "history")
     return (
       <Frame
@@ -3023,7 +3061,7 @@ export function ObjectView({
         {tabs}
         {isCustomer && conflictsOpen && <ConflictRows conflicts={conflicts} />}
         <Situation obj={obj} party={counterpart && "object_id" in counterpart && counterpart.object_id ? (counterpart as ObjectRef) : null} named={counterpart?.label ?? null} />
-        {figures}
+        {isPo && door ? null : figures}
       </div>
       {itemDoor && (
         <div className={mainCard}>
@@ -3031,7 +3069,13 @@ export function ObjectView({
         </div>
       )}
       {/* an order's lines are its main content: right under the hero summary */}
-      {orderLines && doorLines ? (
+      {isPo && door ? (
+        <>
+        <PoDocument door={door} lifecycle={lifecycle.data?.items[0] ?? null} read={lifecycleRead} custody={custody ?? null} number={poNumberOf(obj.label) ?? obj.label} linesVsHeader={doorLinesTotal ?? null} />
+        {/* the lines the order's own read calls late stay listed, with how late */}
+        {!pending.has("late") && <div className="pb-5"><LinesTable lines={lines.filter((l) => (l.days_late ?? 0) > 0)} title="Late lines" /></div>}
+        </>
+      ) : orderLines && doorLines ? (
         <div className="space-y-4 border-t border-border/60 py-5">
           <DoorSection s={doorLines} />
           {/* the lines the order's own read calls late stay listed, with how late */}
@@ -3131,12 +3175,12 @@ export function ObjectView({
           <EvidenceTrailCard trail={cleanedTrail} inPage showNext={!(isPo || isAo)} showEta={!isPo} />
         </div>
       )}
-      {custody && (
+      {custody && !(isPo && door) && (
         <div className={mainCard}>
           <CustodyRail custody={custody} />
         </div>
       )}
-      {isPo && (
+      {isPo && !door && (
         <div className={mainCard}>
           <PoLifecycleCard state={lifecycle} />
         </div>

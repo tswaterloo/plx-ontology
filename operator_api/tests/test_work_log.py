@@ -404,8 +404,6 @@ class WorkLogApi(unittest.TestCase):
         ask(self.ana, "which orders are late")          # not written
         page = self.log(self.ana)
         self.assertEqual((page["total"], page["events"]), (None, []))
-        mine = self.backend._my_work_call(SimpleNamespace(key="plx:staff:ana"), {})
-        self.assertEqual(set(mine), {"error"})
         self.guard = Guard()
         self.assertEqual(self.log(self.ana)["total"], 1)
         # an excluded person's own work is never written
@@ -459,30 +457,19 @@ class WorkLogApi(unittest.TestCase):
         self.assertEqual(len(events), 2, events)
         self.assertIn('{\\"id\\":\\"po-1\\"}', json.dumps(events))
 
-    def test_the_asks_work_log_tool_reads_my_own_log_only(self):
-        """``plx.my_work``: the model fills its arguments (no text rule reads the
-        question); the asker's own entries only, a record's words narrow them, an unknown
-        kind fails closed, and a session that is not the person's own has no such tool."""
-        ask(self.ana, "where is PO 90412, is it late")
-        ask(self.ben, "is the supplier for SO 5512 late")
+    def test_a_session_that_is_not_the_persons_own_gets_no_assistant_tools(self):
+        """Viewing as someone or the Ask canary: nothing is kept, made or read in the
+        person's name, so the Ask binds none of their assistant tools."""
         ana = SimpleNamespace(key=",".join(sorted(fixture_identity("plx", ["staff:ana"])()
                                                   .principals)))
-        mine = self.backend._my_work_call(ana, {})
-        self.assertEqual(mine["total"], 1, mine)
-        self.assertIn("where is PO 90412", mine["entries"][0]["what"])
-        self.assertNotIn("5512", json.dumps(mine))
-        self.assertEqual(self.backend._my_work_call(ana, {"words": "90412"})["total"], 1)
-        self.assertEqual(self.backend._my_work_call(ana, {"words": "5512"})["total"], 0)
-        self.assertEqual(self.backend._my_work_call(ana, {"kind": "ask"})["total"], 1)
-        self.assertEqual(set(self.backend._my_work_call(ana, {"kind": "mail"})), {"error"})
-        self.assertEqual(self.backend._my_work_call(ana, {"since": "2999-01-01"})["total"], 0)
+
         def names(session):
             return {t.spec["name"] for t in self.backend.assistant_tools(
                 SimpleNamespace(key=ana.key, session=session))}
-        self.assertIn("plx.my_work", names(SimpleNamespace(view_as=False, canary=False)))
+        self.assertIn("plx.remember", names(SimpleNamespace(view_as=False, canary=False)))
         for other in (SimpleNamespace(view_as=True, canary=False),
                       SimpleNamespace(view_as=False, canary=True)):
-            self.assertNotIn("plx.my_work", names(other))
+            self.assertEqual(names(other), set())
 
     def test_a_confirm_logs_its_own_row_without_reading_the_journal_again(self):
         """AP-11: the confirm's log entry comes from the row the desk just wrote (its

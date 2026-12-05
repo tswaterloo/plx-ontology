@@ -285,7 +285,7 @@ _SCALAR = {  # pg type name -> (prisma type, native attribute)
     "jsonb": ("Json", None), "json": ("Json", "@db.Json"), "bytea": ("Bytes", None),
     "uuid": ("String", "@db.Uuid"), "date": ("DateTime", "@db.Date"),
 }
-_UNSUPPORTED = frozenset({"tsvector", "halfvec", "vector", "tsquery", "bit"})
+_UNSUPPORTED = frozenset({"tsvector", "halfvec", "vector", "tsquery", "bit", "xid8"})
 _INDEX_TYPES = {"btree": None, "gin": "Gin", "gist": "Gist", "hash": "Hash",
                 "spgist": "SpGist", "brin": "Brin", "hnsw": None, "ivfflat": None}
 _SQL_TEXT_DEFAULT = re.compile(r"^'((?:[^']|'')*)'::(?:text|character varying|jsonb|json)$")
@@ -340,6 +340,8 @@ def _default(column: Mapping[str, Any], prisma_type: str) -> str | None:
     if found:
         value = found[1].replace("''", "'")
         return '@default("' + value.replace("\\", "\\\\").replace('"', '\\"') + '")'
+    if prisma_type.startswith("Unsupported") and re.fullmatch(r"[a-z_]+\(\)", text):
+        return '@default(dbgenerated("' + text + '"))'   # e.g. xid8 pg_current_xact_id()
     raise GenerationError(f"default_unsupported:{column['name']}:{text}")
 
 

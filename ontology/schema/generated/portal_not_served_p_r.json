@@ -804,35 +804,6 @@
    ]
   },
   {
-   "id": "RelPublicAppProductSellingPrice",
-   "description": "Generated not_served type: the Portal table public.app_product_selling_price (Prisma model ProductSellingPrice). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_product_selling_price (Prisma model ProductSellingPrice) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_product_selling_price is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "ProductSellingPrice",
-     "lines": "1985-2002",
-     "note": "model ProductSellingPrice @@map(\"app_product_selling_price\"); /// Portal selling price for one item, price list, currency, and qty unit. Sage `ic_pricp` stays a read-only copy. Orders do not read this table yet."
-    }
-   ]
-  },
-  {
    "id": "RelPublicAppProductUomBarcode",
    "description": "Generated not_served type: the Portal table public.app_product_uom_barcode (Prisma model ProductUomBarcode). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
    "availability": {
@@ -858,47 +829,6 @@
      "symbol": "ProductUomBarcode",
      "lines": "2056-2077",
      "note": "model ProductUomBarcode @@map(\"app_product_uom_barcode\"); /// 1:N CSE/EA barcodes per SKU (MRP-M-170). Ledger qty stays eaches on InventoryLot. Different pack qty (12 vs 24) = different barcode row, not a second inventory SKU. The same barcode may sit on two products (an FG and its Amazon variant at a different fill). Sharing is a warning, not a unique constraint.; uom: /// EA | CSE | …; units_per_case: /// Eaches represented by one scan of this barcode. 1 for EA."
-    }
-   ]
-  },
-  {
-   "id": "RelPublicAppProductionGroups",
-   "description": "Generated not_served type: the Portal table public.app_production_groups. No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_production_groups is read by 161 Portal API routes (source registry route scan) but is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_production_groups is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/admin/email/messages/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/admin/email/messages reads public.app_production_groups (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/admin/email/messages/[id]/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/admin/email/messages/[id] reads public.app_production_groups (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/admin/email/messages/[id]/cancel/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/admin/email/messages/[id]/cancel reads public.app_production_groups (source registry route scan: the route file or a first-party module it imports names it in SQL)."
     }
    ]
   },
@@ -2115,47 +2045,6 @@
      "path": "portal/src/app/api/integrations/business-central/health/route.ts",
      "commit": "52c9116f77ab",
      "note": "Route /api/integrations/business-central/health reads public.packsupp (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    }
-   ]
-  },
-  {
-   "id": "RelPublicProject",
-   "description": "Generated not_served type: the Portal table public.project. No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.project is read by 153 Portal API routes (source registry route scan) but is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.project is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/admin/email/messages/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/admin/email/messages reads public.project (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/admin/email/messages/[id]/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/admin/email/messages/[id] reads public.project (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/admin/email/messages/[id]/cancel/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/admin/email/messages/[id]/cancel reads public.project (source registry route scan: the route file or a first-party module it imports names it in SQL)."
     }
    ]
   },

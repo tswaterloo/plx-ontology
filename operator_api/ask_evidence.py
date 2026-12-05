@@ -1,7 +1,6 @@
 """Extract exact original evidence items from an Ask session's tool events
 (``plx.open``, ``plx.read_document``, ``plx.read_web_link``, ``plx.search``,
-``plx.sql``, ``plx.object``, ``plx.insight``, ``plx.my_open_work``, ``plx.po_lifecycle``,
-``plx.production`` and ``plx.projects``),
+``plx.sql`` and ``plx.object``),
 expand session short refs back to full handles, suppress unread search noise,
 and attach direct external source URLs."""
 
@@ -722,7 +721,7 @@ def _merge_item(existing: dict[str, Any], incoming: dict[str, Any]) -> None:
         or (incoming.get("opened") and len(incoming["title"]) > len(existing["title"]))
     ):
         existing["title"] = incoming["title"]
-    for field in ("who", "when", "excerpt", "_record_type", "_number", "_parent"):
+    for field in ("who", "when", "excerpt", "_record_type", "_number"):
         if not existing.get(field) and incoming.get(field):
             existing[field] = incoming[field]
     # the longest text read of it (an opened document over its search snippet)
@@ -1074,13 +1073,11 @@ def _party_key(who: Any) -> str:
 
 
 def _identity(it: Mapping[str, Any]) -> tuple[str, str, str]:
-    """(number key, party key, label) a record item is known by: its own number and party,
-    else the PO whose step it is (``_parent``); ("", "", "") for neither."""
+    """(number key, party key, label) a record item is known by: its own number and party;
+    ("", "", "") for neither (a message or file is its own, never a record's)."""
     num, who = it.get("_number"), it.get("who")
     if str(it.get("handle") or "").startswith(_DOCUMENT_SCHEMES):
-        num = who = None     # a message or file is its own: only a PO step's says whose
-    if not (num and who) and isinstance(it.get("_parent"), tuple):
-        num, who = it["_parent"]
+        num = who = None
     key = "".join(_TOKEN.findall(str(num or "").lower()))
     party = _party_key(who)
     if len(key) < 4 or not any(ch.isdigit() for ch in key) or not party:
@@ -1386,151 +1383,6 @@ def evidence_items(
                 elif oid:
                     add(_extract_object_id_row(oid, obj, opened=True))
 
-        elif name == "plx.my_open_work":
-            for list_key in ("items", "matters", "open_work", "tasks"):
-                entries = result.get(list_key)
-                if isinstance(entries, list):
-                    for entry in entries:
-                        if isinstance(entry, Mapping):
-                            item = _extract_from_mapping(entry, ref_map=ref_map, opened=False)
-                            if item:
-                                add(item)
-                            else:
-                                oid = _unwrap(entry.get("object_id"))
-                                if oid:
-                                    add(_extract_object_id_row(oid, entry, opened=False))
-
-        elif name in ("plx.po_lifecycle", "plx.production"):
-            # the POs (each step's message or record) and the production rows read
-            for po in result.get("pos") or ():
-                if not isinstance(po, Mapping):
-                    continue
-                add(_extract_from_mapping(po, ref_map=ref_map, opened=True))
-                # each step's record or message is that PO's: whose, when its number is shared
-                parent = (_unwrap(po.get("po_number")), _unwrap(po.get("supplier")))
-                for part in (*(po.get("steps") or ()), *(po.get("updates") or ())):
-                    for src in (part.get("sources") or ()) if isinstance(part, Mapping) else ():
-                        if isinstance(src, Mapping):
-                            got = _extract_from_mapping(src, ref_map=ref_map, opened=True)
-                            if got and parent[0]:
-                                got["_parent"] = parent
-                            add(got)
-            items = result.get("items") or ()
-            if items:
-                for row in items:
-                    if isinstance(row, Mapping):
-                        add(_extract_from_mapping(row, ref_map=ref_map, opened=True))
-            else:
-                cols = result.get("columns") if isinstance(result.get("columns"), list) else []
-                for row in result.get("rows") or ():
-                    if not isinstance(row, Mapping):
-                        continue
-                    cite = _is_handle(row.get("cite"), ref_map)
-                    cells = row.get("cells") if isinstance(row.get("cells"), list) else []
-                    row_map: dict[str, Any] = {
-                        str(cols[i]): cells[i] for i in range(min(len(cols), len(cells)))
-                    }
-                    if cite:
-                        row_map.setdefault("handle", cite)
-                    add(_extract_from_mapping(row_map, ref_map=ref_map, fallback_handle=cite, opened=True))
-            for rec in result.get("receipts_7d") or ():
-                if isinstance(rec, Mapping):
-                    add(_extract_from_mapping(rec, ref_map=ref_map, opened=True))
-
-        elif name == "plx.projects":
-            def _add_project_item(entry: Mapping[str, Any], *, opened: bool,
-                                  default_source: str = "", is_task: bool = False) -> None:
-                fb = _is_handle(entry.get("open_url"), ref_map)
-                got = _extract_from_mapping(entry, ref_map=ref_map, fallback_handle=fb, opened=opened)
-                if not got:
-                    return
-                src = str(entry.get("source") or default_source or "").strip().lower()
-                lbl = str(entry.get("open_label") or "").lower()
-                h_low = str(got.get("handle") or "").lower()
-                if src == "mc" or "mission" in lbl or h_low.startswith(("mc://", "mission-control://")):
-                    got["system"] = "MC"
-                    got["kind"] = "Mission Control task" if is_task else "Mission Control project"
-                elif (
-                    src == "planner"
-                    or "planner" in lbl
-                    or "tasks.office.com" in h_low
-                    or "planner.cloud.microsoft" in h_low
-                ):
-                    got["system"] = "Planner"
-                    got["kind"] = "Planner task" if is_task else "Planner plan"
-                if not got.get("who"):
-                    who = _first_field(entry, ("owner", "assignee", "ball_in_court"))
-                    if who:
-                        got["who"] = who[:140]
-                if not got.get("when"):
-                    when = _first_field(entry, ("last_activity", "due", "completed_at", "next_due", "last_done"))
-                    if when:
-                        got["when"] = when[:64]
-                if not got.get("excerpt"):
-                    note = _clean_excerpt(_first_field(entry, ("notes", "measure_note")))
-                    if note:
-                        got["excerpt"] = note
-                add(got)
-
-            proj = result.get("project")
-            proj_src = ""
-            if isinstance(proj, Mapping):
-                proj_src = str(proj.get("source") or "").strip().lower()
-                _add_project_item(proj, opened=True)
-                for rec in proj.get("linked_records") or ():
-                    if isinstance(rec, Mapping):
-                        add(_extract_from_mapping(rec, ref_map=ref_map, opened=True))
-                for th in proj.get("threads") or ():
-                    if isinstance(th, Mapping):
-                        add(_extract_from_mapping(th, ref_map=ref_map, opened=True))
-            for key in ("open_tasks", "done_7d", "recurring"):
-                for task in result.get(key) or ():
-                    if isinstance(task, Mapping):
-                        _add_project_item(task, opened=True, default_source=proj_src, is_task=True)
-            for row in result.get("items") or ():
-                if isinstance(row, Mapping):
-                    _add_project_item(row, opened=True)
-                    for rec in row.get("linked_records") or ():
-                        if isinstance(rec, Mapping):
-                            add(_extract_from_mapping(rec, ref_map=ref_map, opened=True))
-                    for th in row.get("threads") or ():
-                        if isinstance(th, Mapping):
-                            add(_extract_from_mapping(th, ref_map=ref_map, opened=True))
-
-        elif name in (
-            "plx.purchase_order_package",
-            "plx.party_relationship_brief",
-            "plx.shipment_cost_package",
-            "plx.pricing_catalog_brief",
-        ):
-            def _walk_pkg(node: Any) -> None:
-                if isinstance(node, list):
-                    for sub in node:
-                        _walk_pkg(sub)
-                elif isinstance(node, Mapping):
-                    if "untrusted_text" in node and len(node) <= 3:
-                        return
-                    h = (
-                        _is_handle(node.get("handle"), ref_map)
-                        or _is_handle(node.get("ref"), ref_map)
-                        or _is_handle(node.get("sample_invoice_handle"), ref_map)
-                    )
-                    if h:
-                        add(_extract_from_mapping(node, ref_map=ref_map, fallback_handle=h, opened=True))
-                    eh = _is_handle(node.get("email_handle"), ref_map) or _is_handle(node.get("email_ref"), ref_map)
-                    if eh and eh != h:
-                        em = {
-                            "handle": eh,
-                            "subject": node.get("email_subject"),
-                            "sender": node.get("email_sender"),
-                            "received_date": node.get("email_date"),
-                        }
-                        add(_extract_from_mapping(em, ref_map=ref_map, fallback_handle=eh, opened=True))
-                    for val in node.values():
-                        if isinstance(val, (Mapping, list)):
-                            _walk_pkg(val)
-            _walk_pkg(result)
-
         elif name == "plx.search":
             docs = result.get("documents")
             if isinstance(docs, list):
@@ -1538,7 +1390,7 @@ def evidence_items(
                     if isinstance(hit, Mapping):
                         add(_extract_from_mapping(hit, ref_map=ref_map, opened=False, from_search=True))
 
-        elif name in ("plx.sql", "plx.insight"):
+        elif name == "plx.sql":
             if isinstance(result.get("card"), Mapping):
                 _extract_sql_card(result["card"], ref_map=ref_map, add=add)
             columns = result.get("columns")
@@ -1718,14 +1570,10 @@ def evidence_items(
                         extracted_from_sql += 1
                 if extracted_from_sql == 0:
                     total_rows = int(result.get("row_count") or len(rows))
-                    raw_title = _unwrap(result.get("title")) if name == "plx.insight" else None
                     human_view = (
-                        raw_title
-                        or (
-                            ", ".join(v.split(".")[-1].replace("_", " ") for v in views).capitalize()
-                            if views
-                            else "Business records"
-                        )
+                        ", ".join(v.split(".")[-1].replace("_", " ") for v in views).capitalize()
+                        if views
+                        else "Business records"
                     )
                     row_noun = "row" if total_rows == 1 else "rows"
                     res_id = _unwrap(result.get("result")) or f"{bare_view}:{total_rows}"

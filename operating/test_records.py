@@ -26,11 +26,23 @@ What counts as one, and nothing else:
   ``series_firsts``). A series begun on any other day is ordinary business, lines or not:
   numbers alone never prove a test. Without a stated (or with an unreadable) day nothing is
   marked go-live (nothing is hidden on a guess);
-* **the deployment's own list**: record numbers an owner names as tests in
-  ``test-records.json`` in the app's data directory (``--app-data-dir``), or the file
-  ``PLX_APP_TEST_RECORDS`` names: ``{"records": ["<number>", ...], "note": "..."}``. It
-  lives with the deployment, never in the repository: a real case's number is data, not
-  code. Matched on the record's label (its number or name) as shown, whole and case-folded.
+* **the named test-record lists**: the repository's versioned list
+  (``operating/test-records.json``: ``{"version": N, "records": ["<number>", ...],
+  "note": "..."}``), which holds only records a source system itself marks as a test, each
+  added with that evidence (it starts empty: every record the rules above mark needs no
+  entry), plus the deployment's own list, ``test-records.json`` in the app's data
+  directory (``--app-data-dir``) or the file ``PLX_APP_TEST_RECORDS`` names, the same shape.
+  Matched on the record's label (its number or name) as shown, whole and case-folded. A
+  change of either list changes ``list_version``, which is part of every classed business
+  view's print, so the views are rebuilt with it.
+
+**The record class** (``record_class``): every business record view carries one class per
+row, from ``record_class`` here and nothing else: ``test`` (any rule above marks it),
+``pilot`` (a Business Central pilot record: BC holds it and no other system issued it),
+``real`` (anything else a source holds) or ``unknown`` (no copy names the system it came
+from, so the BC-only rule cannot be read). By default a measure leaves ``test`` out and
+says how many it left out; ``pilot`` and ``unknown`` are counted and flagged (revenue and
+invoice totals alone show BC-only invoices beside the headline, ``conventions.json``).
 
 Only names and numbers are judged (a record's label, its supplier's or customer's name),
 never free text such as a summary or a reason: "the supplier says do not use lot 4" is
@@ -67,6 +79,11 @@ TEST_NAME = re.compile(
 )
 ENVIRONMENT_PREFIX = re.compile(r"^\s*UAT-", re.I)
 LIST_FILE = "test-records.json"
+# the repository's named, versioned list (module doc): records a source marks as tests only
+REPO_LIST = Path(__file__).with_name(LIST_FILE)
+# the record classes (module doc), and the order a measure's flags read them in
+REAL, PILOT, TEST, UNKNOWN = "real", "pilot", "test", "unknown"
+CLASSES = (REAL, PILOT, TEST, UNKNOWN)
 GO_LIVE_ENV = "PLX_BC_GO_LIVE_DATE"
 _ISO_DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -83,20 +100,56 @@ def go_live_day(environ: Any = os.environ) -> Optional[date]:
         return None
 
 
-def listed(data_dir: Optional[Path], environ: Any = os.environ) -> frozenset[str]:
-    """The deployment's named test records (case-folded labels); empty without a file or
-    with one that is unreadable (nothing is hidden on a guess)."""
-    named = environ.get("PLX_APP_TEST_RECORDS") if environ is not None else None
-    path = Path(named) if named else (Path(data_dir) / LIST_FILE if data_dir else None)
+def _list_file(path: Optional[Path]) -> tuple[Any, frozenset[str]]:
+    """(version, case-folded labels) of one list file; (None, empty) without one or with
+    one that is unreadable (nothing is hidden on a guess)."""
     if path is None or not path.is_file():
-        return frozenset()
+        return None, frozenset()
     try:
         got = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return frozenset()
-    records = got.get("records") if isinstance(got, dict) else None
-    return frozenset(str(r).strip().casefold() for r in records or ()
-                     if isinstance(r, (str, int)) and str(r).strip())
+        return None, frozenset()
+    if not isinstance(got, dict):
+        return None, frozenset()
+    records = got.get("records")
+    return got.get("version"), frozenset(
+        str(r).strip().casefold() for r in (records if isinstance(records, list) else ())
+        if isinstance(r, (str, int)) and str(r).strip())
+
+
+def _deployment_list(data_dir: Optional[Path], environ: Any) -> Optional[Path]:
+    named = environ.get("PLX_APP_TEST_RECORDS") if environ is not None else None
+    return Path(named) if named else (Path(data_dir) / LIST_FILE if data_dir else None)
+
+
+def listed(data_dir: Optional[Path], environ: Any = os.environ) -> frozenset[str]:
+    """The named test records (case-folded labels): the repository's list and the
+    deployment's own; a missing or unreadable file names none."""
+    return (_list_file(REPO_LIST)[1]
+            | _list_file(_deployment_list(data_dir, environ))[1])
+
+
+def list_version(data_dir: Optional[Path] = None, environ: Any = os.environ) -> str:
+    """What the named lists say, as one print: each list's stated version and a digest of
+    its labels. A view whose class reads the lists is rebuilt when this changes."""
+    import hashlib
+    parts = []
+    for path in (REPO_LIST, _deployment_list(data_dir, environ)):
+        version, labels = _list_file(path)
+        parts.append(f"{version}:" + hashlib.sha256(
+            "\n".join(sorted(labels)).encode("utf-8")).hexdigest()[:16])
+    return "|".join(parts)
+
+
+def record_class(*, test: bool, pilot: Optional[bool]) -> str:
+    """The one record class (module doc): ``test`` when a test rule marks the record (a
+    test pilot record is a test), else ``unknown`` when the BC-only rule could not be read
+    (``pilot`` None), else ``pilot`` or ``real``."""
+    if test:
+        return TEST
+    if pilot is None:
+        return UNKNOWN
+    return PILOT if pilot else REAL
 
 
 def is_test(texts: Iterable[Any], named: frozenset[str] = frozenset(),

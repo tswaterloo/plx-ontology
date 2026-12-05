@@ -9,10 +9,11 @@ from __future__ import annotations
 import datetime as dt
 from typing import Iterator
 
+from operating.pg.record_class import bc_only, classify
 from operating.pg.business_views import (
     AR_HISTORY_PROPS, AR_OPEN, CHAIN_COL, ORDER_RECORD_SYSTEM, SAGE_AR_DOC, Reader, Row,
-    Thing, _text, add_chain, aging_bucket, ar_open_docs, customer_chains, customer_link,
-    customer_things, doc_type_doc, fill, handle_col, money, pick, to_date, view)
+    Thing, _text, add_chain, aging_bucket, ar_open_docs, customer_chains,
+    customer_link, customer_things, doc_type_doc, fill, handle_col, money, pick, to_date, view)
 from operating.pg.business_views_links import set_col_handle, single_linked_with_marks
 
 
@@ -43,7 +44,7 @@ from operating.pg.business_views_links import set_col_handle, single_linked_with
        ("shipment_handle", "text", f"handle of linked shipment ({AR_OPEN}.shipment; join shipments on handle)")],
       reads=(AR_OPEN, "Customer", "SalesOrder", "SalesInvoice", "Shipment"),
       memos=("customers", "chains", "ar_open"),
-      covers=False, version=3)   # every AR document stays in records too
+      covers=False, version=4, classed=True)   # every AR document stays in records too
 def _receivable_documents(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     docs, things, chains, owner = ar_open_docs(rd)
     so_recs = rd.records("SalesOrder", ())
@@ -89,6 +90,8 @@ def _receivable_documents(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         set_col_handle(row, "order_handle", *single_linked_with_marks(ar_to_so.get(oid, ()), so_by_id))
         set_col_handle(row, "invoice_handle", *single_linked_with_marks(ar_to_si.get(oid, ()), si_by_id))
         set_col_handle(row, "shipment_handle", *single_linked_with_marks(ar_to_ship.get(oid, ()), ship_by_id))
+        classify(row, rd, pilot=bc_only(thing.members),
+                 labels=("document_number", "order_number", "customer_po"), parties=("customer",))
         yield row
 
 

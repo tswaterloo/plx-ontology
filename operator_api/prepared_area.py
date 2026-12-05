@@ -29,6 +29,7 @@ from pathlib import Path
 import re
 from typing import Any, Mapping, Optional
 
+from operating import file_measure
 from operating import prepared_writes as pw
 
 from . import models as m
@@ -62,6 +63,9 @@ def _flatten_change_text(value: Any) -> list[str]:
     elif value is not None:
         out.append(str(value))
     return out
+
+
+EDIT_MADE_NOTE = file_measure.note("edited_copy.made")
 
 
 class DocumentEditMixin:
@@ -487,7 +491,8 @@ class DocumentEditMixin:
                                 "Edited copy made for the person only; nothing in SharePoint "
                                 "changed (no write-back prepared). It is shown under your "
                                 "answer to download: say so, never its link. A further change: "
-                                "call again with this result's citation."
+                                "call again with this result's citation. "
+                                + EDIT_MADE_NOTE
                             ),
                         }
                 return {"refused": refused.problems}
@@ -500,7 +505,7 @@ class DocumentEditMixin:
                 out["note"] = ("Prepared, not done: the file in SharePoint changes only when "
                                "the person confirms it in the app. The edited copy is kept "
                                "for them only and shown under your answer to download now: "
-                               "say so, never its link.")
+                               "say so, never its link. " + EDIT_MADE_NOTE)
             return out
 
         return LocalTool(spec=DOC_TOOL, call=call)
@@ -549,7 +554,7 @@ class DocumentEditMixin:
                 "note": "Edited copy made for the person only; nothing in any system changed "
                         "and nothing waits for a confirm. It is shown under your answer to "
                         "download: say so, never its link. A further change: call again "
-                        "with this result's citation."}
+                        "with this result's citation. " + EDIT_MADE_NOTE}
 
     def _pw_redline(self, reader: Reader, desk: pw.Desk, citation: str,
                     arguments: Mapping[str, Any]) -> dict[str, Any]:
@@ -640,7 +645,9 @@ class DocumentEditMixin:
         except Exception:  # noqa: BLE001 - the prepared edit stands without its copy
             return None
         return {"name": row["name"], "kind": kind, "size": int(row["size"]),
-                "download_url": f"/api/instruct/files/{row['file_id']}"}
+                "download_url": f"/api/instruct/files/{row['file_id']}",
+                # what the edited bytes hold (no chart or table is drawn by an edit)
+                "made": file_measure.made(kind, data, name=str(row["name"]))}
 
 
 class PreparedWritesMixin(DocumentEditMixin, TeamsConnectMixin):

@@ -607,7 +607,7 @@ class WeeklyReview(unittest.TestCase):
 
         def with_pilot(st, flagged):
             def call(tool, args):
-                if tool == "plx.sql" and "WHERE pilot AND" in args.get("sql", ""):
+                if tool == "plx.sql" and "IN ('pilot', 'test') AND" in args.get("sql", ""):
                     asked.append(args["sql"])
                     return flagged if isinstance(flagged, dict) else {
                         "rows": [{"cells": [h]} for h in flagged if h in args["sql"]]}

@@ -270,7 +270,33 @@ class CacheDerivedViewWatermarksTests(unittest.TestCase):
         self.assertIn(aac.AR_SNAPSHOTS_SOURCE, snap_min)
 
 
+class WholeWindow(DocReadBase):
+    def test_a_long_file_is_read_whole_in_one_call(self):
+        """12-04: one read held 38,000 bytes, so a 100,000-character file came back as its
+        first third. It now comes back whole (no offset to read on from)."""
+        tool = self.tools(self.ana)["plx.read_document"]
+        text = "\n".join(f"line {i:05d} " + "x" * 60 for i in range(1500))
+        cite = self.own_file(self.ana, text.encode("utf-8"), name="long.txt")
+        res = tool.call({"citation": cite})
+        self.assertNotIn("error", res, res)
+        got = res["content"]["untrusted_text"]
+        self.assertIn("line 00000", got)
+        self.assertIn("line 01499", got)
+        self.assertGreater(len(got), 100_000)
+
+
 class SingleCitationDocReadByteGuardTests(DocReadBase):
+    """What happens to one read past its byte budget: cut, said, and read on losslessly.
+    The fixtures are a few hundred rows; the budget (360,000 bytes since 12-04) holds them
+    whole, so these run at the 38,000 it was. The mechanics are the same at any size."""
+
+    def setUp(self):
+        super().setUp()
+        from unittest import mock
+        small = mock.patch.object(drt, "SINGLE_MAX_BYTES", 38_000)
+        small.start()
+        self.addCleanup(small.stop)
+
     def _wide_csv(self, n: int, *, payload_width: int = 180) -> bytes:
         # Multi-byte UTF-8 + wide columns so 500 rows would blow past 100 KB without the cap.
         pad = "αβγ" * (payload_width // 3)

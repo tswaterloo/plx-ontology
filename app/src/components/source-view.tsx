@@ -9,6 +9,7 @@ const SentDocuments = dynamic(() => import("@/components/sent-documents").then((
 import { isIdColumn, RecordCell } from "./answer-format";
 import { getSource, peekFresh, sourceReadPath } from "@/lib/api";
 import { RecordSummaryBlock } from "./record-summary";
+import { EmailPage } from "@/components/email-page";
 import { cn } from "@/lib/cn";
 import { ApiError, plainError } from "@/lib/errors";
 import { currencyCode, fieldLabel, formatDateTime, isUnsetDate, mailField, plural, recordKind, safeHref, SYSTEM_LABEL } from "@/lib/format";
@@ -31,7 +32,7 @@ export {
   parseCompositePk,
   type RecordIdentity,
 };
-import type { SourceView } from "@/lib/types";
+import type { SourceRecords, SourceView } from "@/lib/types";
 import {
   cleanMessageText,
   cleanSenderName,
@@ -42,6 +43,7 @@ import {
 } from "./comms/clean-message";
 import { QuerySource } from "./query-source";
 import { curatedFields } from "./source-chip";
+import { readableFields } from "./source-fields";
 import { StatusGlyph, SystemCode } from "./ui/glyphs";
 import { ErrorNotice } from "./ui/notice";
 import { SkeletonLines } from "./ui/skeleton";
@@ -248,7 +250,7 @@ export function CleanMessageBody({
         <FormattedMessageText
           text={parsed.main}
           mentions={isTeams}
-          className={cn("max-w-[68ch] text-fg/95", wide ? "text-[14px] leading-[23px]" : "text-[13px] leading-[21px]")}
+          className="max-w-[72ch] text-fg text-[16.5px] leading-[1.65]"
           testId={testId}
         />
       ) : (
@@ -1030,6 +1032,15 @@ export function splitSummaryAndRawFields(
   return { summary, raw };
 }
 
+/** The first words of a message as a title: its first line, cut at a word under 60 characters. */
+function firstWords(text: string): string {
+  const line = (text.split("\n").find((l) => l.trim()) ?? "").replace(/\s+/g, " ").trim();
+  if (line.length <= 60) return line;
+  const cut = line.slice(0, 60);
+  const at = cut.lastIndexOf(" ");
+  return `${(at > 30 ? cut.slice(0, at) : cut).replace(/[\s,;:.-]+$/, "")}…`;
+}
+
 /** A source's title as a reader names it: the subject, "Email from X, date", "Invoice IN00000366 · CUST01", or "PO 106001 · Vendor". */
 export function sourceTitle(view: SourceView): string {
   const f = view.fields ?? {};
@@ -1041,9 +1052,15 @@ export function sourceTitle(view: SourceView): string {
     return [from ? `Email from ${from}` : "Email", at ? formatDateTime(at) : null].filter(Boolean).join(", ");
   }
   if (view.system === "Teams") {
-    const topic = fieldLookup(f, ["subject", "chat_topic", "channel_name", "channel", "title"]) || view.title;
-    if (!isGenericRecordTitle(topic)) return topic!.replace(/^Message\s+(?=Teams message\b)/i, "").trim();
+    // a message is named by its own subject, never by the chat or channel it sits in ("General"):
+    // without a subject, by its sender and first words
+    const place = fieldLookup(f, ["chat_topic", "channel_name", "channel"]);
+    const subject = (fieldLookup(f, ["subject"]) || view.title || "").replace(/^Message\s+(?=Teams message\b)/i, "").trim();
+    if (!isGenericRecordTitle(subject) && subject.toLowerCase() !== place.toLowerCase()) return subject;
     const from = cleanSenderName(mailField(f, "from") || fieldLookup(f, ["sender", "author"]));
+    const said = firstWords(cleanMessageText(view.text ?? ""));
+    if (from && said) return `${from}: ${said}`;
+    if (said) return said;
     return from ? `Teams from ${from}` : "Teams message";
   }
   const identity = extractRecordIdentity({
@@ -1054,8 +1071,16 @@ export function sourceTitle(view: SourceView): string {
     fields: f,
   });
   const rawTitle = (view.title ?? "").replace(/^Message\s+(?=Teams message\b)/i, "").trim();
+  // a title that is the record's type code ("SharePointListItem") names nothing: the record's
+  // own title column does
+  const typeCode = /^[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)+$/.test(rawTitle);
+  if (typeCode) {
+    const own = readableFields(view.system, f);
+    const named = (own?.Title ?? own?.title ?? "").trim();
+    if (named) return named;
+  }
   // Prefer synthesized executive title when rawTitle is generic or a raw pipe-delimited PK
-  if (!isGenericRecordTitle(rawTitle) && !rawTitle.includes("|")) {
+  if (!typeCode && !isGenericRecordTitle(rawTitle) && !rawTitle.includes("|")) {
     return rawTitle;
   }
   if (identity.title) return identity.title;
@@ -1126,7 +1151,9 @@ export function SourceDocument({
   context,
   listedAttachmentsCount = 0,
   openUrl,
+  recordsGot,
 }: {
+  recordsGot?: SourceRecords | null | "failed";
   view: SourceView;
   text: string;
   cited?: string[];
@@ -1158,14 +1185,22 @@ export function SourceDocument({
     title: view.title,
     fields: view.fields,
   });
-  const scalarPairs = !message ? extractScalarFieldPairs(view.fields) : [];
+  // a record's values as a person reads them (source-fields: JSON as names, a list's columns,
+  // a source's own scales in words); a message's fields are its headers, left as they are
+  const recordFields = message
+    ? view.fields
+    : Object.fromEntries(
+        // the page's own "Open in ..." link is not a field of the record
+        Object.entries(readableFields(view.system, view.fields) ?? {}).filter(([, v]) => !view.external_url || v.trim() !== view.external_url.trim()),
+      );
+  const scalarPairs = !message ? extractScalarFieldPairs(recordFields) : [];
   const looksErp =
     !message &&
     (view.system === "Sage" ||
       view.system === "FileMaker" ||
       scalarPairs.some(([k]) => TECHNICAL_ERP_KEY_RE.test(normErpKey(k))));
   const erpSplit = looksErp ? splitSummaryAndRawFields(scalarPairs, { system: view.system, handle: view.handle }) : null;
-  const curated = curatedFields(view.fields, cited);
+  const curated = curatedFields(recordFields, cited);
   const lead = mergeTotals(curated.lead);
   const more = mergeTotals(curated.more);
   // a record its governed view holds is named as that view names it (the API's summary)
@@ -1174,8 +1209,11 @@ export function SourceDocument({
   const system = email ? "Email" : teams ? "Teams" : view.system === "Sage" ? "Sage 300" : (SYSTEM_LABEL[view.system] ?? view.system);
   const H = headingLevel === 1 ? "h1" : "h2";
   const citedCount = !erpSplit && cited.length > 0 ? lead.filter((_, i) => i < cited.length).length : 0;
-  const shownFields = erpSplit ? erpSplit.summary : lead.length > 0 ? lead : more.slice(0, 12);
-  const rest = erpSplit ? [] : lead.length > 0 ? more : more.slice(12);
+  // the sheet leads with the curated fields, filled up to six from the rest so a record with one
+  // curated field never shows a lone half-empty row; the rest stay under "All fields"
+  const fill = lead.length >= 6 ? 0 : 6 - lead.length;
+  const shownFields = erpSplit ? erpSplit.summary : lead.length > 0 ? [...lead, ...more.slice(0, fill)] : more.slice(0, 12);
+  const rest = erpSplit ? [] : lead.length > 0 ? more.slice(fill) : more.slice(12);
   const erpRawFields = erpSplit ? erpSplit.raw : [];
   const read = view.as_of ? formatDateTime(view.as_of) : "";
   // Respect the server's link honesty: when opens_copy is true or external_url is explicitly null,
@@ -1357,7 +1395,7 @@ export function SourceDocument({
             <CleanMessageBody text={text} isEmail={email} isTeams={teams} wide={wide} testId="source-text" />
           ) : (
             <div
-              className={cn("max-w-[68ch] whitespace-pre-wrap break-words text-fg/95", wide ? "text-[14px] leading-[23px]" : "text-[13px] leading-[21px]")}
+              className="max-w-[72ch] whitespace-pre-wrap break-words text-fg text-[16.5px] leading-[1.65]"
               data-testid="source-text"
             >
               {text}
@@ -1438,6 +1476,41 @@ export function SourceDocument({
     </>
   );
 
+  if (email && wide)
+    return (
+      <EmailPage
+        view={view}
+        recordsGot={recordsGot}
+        cited={cited}
+        thread={threadContext}
+        extUrl={extUrl}
+        extLabel={extLabel}
+        actions={actions}
+        context={context}
+        body={
+          <div className="space-y-4">
+            {view.changed_since && (
+              <p className="flex items-center gap-2 text-[14px] leading-5">
+                <StatusGlyph status="risk" size={14} />
+                Changed since the answer cited it. Reread before acting.
+              </p>
+            )}
+            {quote && (
+              <figure className="relative rounded-lg bg-[color-mix(in_srgb,var(--accent)_6%,transparent)] py-2.5 pr-3.5 pl-4" data-testid="cited-passage">
+                <span className="absolute inset-y-2.5 left-0 w-[3px] rounded-r-[3px] bg-accent" aria-hidden />
+                <figcaption className="mb-0.5 text-[14px] leading-5 text-muted">
+                  {quoteOccurs(quote, text, view.fields) ? "Cited passage" : "Quoted in the link (not found in this source)"}
+                </figcaption>
+                <blockquote className="text-[16px] leading-6">“{cleanMessageText(quote) || quote}”</blockquote>
+              </figure>
+            )}
+            {text ? <CleanMessageBody text={text} isEmail isTeams={false} wide={wide} testId="source-text" /> : <p className="text-[14px] text-muted">No readable text.</p>}
+            {after}
+          </div>
+        }
+      />
+    );
+
   if (!wide)
     return (
       <div className="min-w-0 space-y-5" data-testid="source-document">
@@ -1460,7 +1533,7 @@ export function SourceDocument({
             <dl>
               <Prop label="Source">
                 <span className="inline-flex items-center gap-2">
-                  <SystemCode system={view.system} size={16} />
+                  <SystemCode system={view.system} size={16} bare />
                   {system}
                 </span>
               </Prop>
@@ -1515,6 +1588,7 @@ export function SourceLoader({
   wide = false,
   onView,
   aside,
+  recordsGot,
   context,
   listedAttachmentsCount = 0,
   openUrl,
@@ -1528,6 +1602,7 @@ export function SourceLoader({
   wide?: boolean;
   onView?: (view: SourceView) => void;
   aside?: React.ReactNode;
+  recordsGot?: SourceRecords | null | "failed";
   context?: string | null;
   listedAttachmentsCount?: number;
   openUrl?: string | null;
@@ -1635,6 +1710,7 @@ export function SourceLoader({
         actions={actions?.(view)}
         wide={wide}
         aside={aside}
+        recordsGot={recordsGot}
         context={context}
         listedAttachmentsCount={listedAttachmentsCount}
         openUrl={openUrl}

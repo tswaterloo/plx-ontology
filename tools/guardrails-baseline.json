@@ -587,7 +587,6 @@
   "operator_api/explorer.py": 3,
   "operator_api/feedback.py": 2,
   "operator_api/history.py": 3,
-  "operator_api/insight_tool.py": 1,
   "operator_api/insights.py": 3,
   "operator_api/insights_fast.py": 1,
   "operator_api/insights_runs.py": 2,

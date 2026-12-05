@@ -96,6 +96,6 @@ All Spark workloads read the Spark's local hot standby Postgres (`--pg standby` 
 | `05:15` | `plx-worktree-prune.timer` | VM | `180s` |
 | `05:40` | `plx-labour.timer` | VM | `180s` |
 | `06:05 EST` (`11:05 UTC`) | `plx-capture-restore-test.timer` | VM | `300s` |
-| `06:45` | `plx-offbox-copy.timer` | VM -> Spark | `10m` |
+| `06:45` | `plx-offbox-restic.timer` | VM -> Spark (dedup, changed chunks only) | `10m` |
 | `06:50` | `ops-expiry.timer` | VM (lightweight) | — |
 | `12:30` | `plx-offbox-restore-test.timer` | VM / Spark | `10m` |

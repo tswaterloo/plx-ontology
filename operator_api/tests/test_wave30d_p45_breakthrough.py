@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import time
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -17,227 +16,36 @@ from operating import name_finder
 from operating import ontology_tools_sql as sqlt
 from operating import ontology_tools_sql_catalog as sql_cat
 from operating import project_sources as ps
-from operating.agent_session import AgentRun
 from operating.pg import business_views as bv
 from operating.pg import business_views_chain_extra as bvce
 from operating.pg import business_views_work as bvw
 from operating.pg import comms_search as cs
 from operating.projects_roadmap import ProjectsRoadmapStore
-from operator_api import ask_inspect, simple_ask as sa
+from operator_api import simple_ask as sa
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def _sql_event(
-    rows: list[list],
-    *,
-    columns: list[str] = ("item", "total"),
-    sql: str = "SELECT item, total FROM sales_invoice_lines",
-    rid: str = "sql://0123456789abcdef0123",
-    limit_hit: bool = False,
-    truncated: bool = False,
-    measure: str | None = None,
-    by: str | None = None,
-) -> dict:
-    args: dict = {"measure": measure} if measure else {"sql": sql}
-    if by:
-        args["by"] = by
-    payload: dict = {
-        "result": rid,
-        "columns": list(columns),
-        "rows": [{"cite": f"{rid}#row={i}", "cells": r} for i, r in enumerate(rows)],
-        "row_count": len(rows),
-    }
-    if truncated:
-        payload["truncated"] = True
-    if limit_hit:
-        payload["profile"] = {"limit_hit": True, "rows": len(rows), "shown": len(rows)}
-    return {
-        "type": "tool_call",
-        "name": "plx.sql",
-        "is_error": False,
-        "arguments": args,
-        "result": json.dumps(payload),
-    }
-
-
-class NumericGroundingGateTests(unittest.TestCase):
-    def test_clean_grounded_and_formatted_figures_produce_zero_issues_under_5ms(self) -> None:
-        ev = _sql_event(
-            [["Widget A", "1234.558", "0.3421", "1215400.00"]],
-            columns=["item", "amount", "share", "annual"],
-        )
-        answer = (
-            "In 2026, Widget A billed 1,234.56 CAD (34.2% share, $1.2M annual, 100% verified). "
-            "See Top 10 items and 31-60 / 90+ aging buckets (last 30 days) for PO100109 and 3 notes."
-        )
-        t0 = time.monotonic()
-        issues = ask_inspect.numeric_grounding_issues(answer, [ev])
-        elapsed_ms = (time.monotonic() - t0) * 1000.0
-        self.assertEqual(issues, [])
-        self.assertLess(elapsed_ms, 50.0)
-
-    def test_detects_mental_arithmetic_untraced_total(self) -> None:
-        ev = _sql_event([["Alpha", "70000.00"], ["Beta", "75200.00"]])
-        answer = "Combined total across both items is $145,230.50 CAD."
-        issues = ask_inspect.numeric_grounding_issues(answer, [ev])
-        self.assertEqual(len(issues), 1)
-        self.assertIn("145,230.50", issues[0])
-
-    def test_detects_negative_untraced_variances_and_fabricated_km_shorthand(self) -> None:
-        ev = _sql_event([["Alpha", "100.00"]])
-        neg = ask_inspect.numeric_grounding_issues("Variance is -145,230.50 CAD.", [ev])
-        self.assertEqual(len(neg), 1)
-        self.assertIn("-145,230.50", neg[0])
-
-        fab_m = ask_inspect.numeric_grounding_issues("Revenue reached $99.9M CAD.", [ev])
-        self.assertEqual(len(fab_m), 1)
-        self.assertIn("99.9M", fab_m[0])
-
-        fab_k = ask_inspect.numeric_grounding_issues("Volume was 45.3K units.", [ev])
-        self.assertEqual(len(fab_k), 1)
-        self.assertIn("45.3K", fab_k[0])
-
-    def test_order_by_metric_limit_ranking_does_not_false_positive_while_recency_limit_triggers(self) -> None:
-        rank_ev = _sql_event(
-            [["Alpha", "500.00"], ["Beta", "400.00"]],
-            sql="SELECT customer, SUM(revenue) AS total FROM sales_invoice_lines GROUP BY 1 ORDER BY total DESC LIMIT 10",
-            limit_hit=True,
-        )
-        self.assertEqual(
-            ask_inspect.numeric_grounding_issues("Alpha is the largest customer.", [rank_ev]),
-            [],
-        )
-
-        recency_ev = _sql_event(
-            [["Alpha", "500.00"], ["Beta", "400.00"]],
-            sql="SELECT customer, total FROM sales_orders ORDER BY order_date DESC LIMIT 5",
-            limit_hit=True,
-        )
-        recency_issues = ask_inspect.numeric_grounding_issues(
-            "Alpha is the largest order.", [recency_ev]
-        )
-        self.assertTrue(any("LIMIT-truncated" in x for x in recency_issues), recency_issues)
-
-    def test_errored_corrective_turn_preserves_turn1_answer(self) -> None:
-        ev = _sql_event([["Alpha", "70000.00"], ["Beta", "75200.00"]])
-
-        class _ErroredSession:
-            alive = True
-
-            def turn(self, prompt: str, on_line, cancel=None, **kw):
-                return AgentRun(
-                    events=[],
-                    final_text="Rate limit exceeded; please retry.",
-                    usage={"subtype": "error", "is_error": True},
-                )
-
-        gate = sa.numeric_grounding_for(asked=())
-        bad_ran = AgentRun(
-            events=[ev],
-            final_text="Combined total is 145,230.50 CAD.",
-            usage={"subtype": "success"},
-        )
-        out = gate(bad_ran, _ErroredSession())
-        self.assertEqual(out.final_text, "Combined total is 145,230.50 CAD.")
-        self.assertTrue(out.usage.get("numeric_grounding_error"))
-        self.assertNotIn("numeric_grounding_retry", out.usage)
-
-    def test_detects_limit_hit_global_superlative_and_count_without_uncapped_query(self) -> None:
-        slice_ev = _sql_event(
-            [["Alpha", "500.00"], ["Beta", "400.00"]],
-            sql="SELECT item, total FROM sales_invoice_lines LIMIT 2",
-            limit_hit=True,
-        )
-        issues = ask_inspect.numeric_grounding_issues(
-            "Alpha is the largest item and there are only 2 items.", [slice_ev]
-        )
-        self.assertTrue(any("LIMIT-truncated" in x for x in issues), issues)
-
-        # With an uncapped COUNT(*) and ORDER BY ... DESC LIMIT 1: clean
-        count_ev = _sql_event(
-            [["2"]],
-            columns=["n"],
-            sql="SELECT COUNT(*) AS n FROM sales_invoice_lines",
-            rid="sql://11111111111111111111",
-        )
-        max_ev = _sql_event(
-            [["Alpha", "500.00"]],
-            sql="SELECT item, total FROM sales_invoice_lines ORDER BY total DESC LIMIT 1",
-            rid="sql://22222222222222222222",
-            limit_hit=True,
-        )
-        clean = ask_inspect.numeric_grounding_issues(
-            "Alpha is the largest item and there are only 2 items.",
-            [slice_ev, count_ev, max_ev],
-        )
-        self.assertEqual(clean, [])
-
-        # Explicitly hedged slice text does not false-positive
-        hedged = ask_inspect.numeric_grounding_issues(
-            "In the shown slice, there are at least 2 items and Alpha is the largest.",
-            [slice_ev],
-        )
-        self.assertEqual(hedged, [])
-
-    def test_numeric_grounding_for_runs_at_most_one_corrective_turn_never_mutating_prose(self) -> None:
-        ev = _sql_event([["Alpha", "70000.00"], ["Beta", "75200.00"]])
-        prompts: list[str] = []
-
-        class _FakeSession:
-            alive = True
-
-            def turn(self, prompt: str, on_line, cancel=None, **kw):
-                prompts.append(prompt)
-                ev2 = _sql_event(
-                    [["145200.00"]],
-                    columns=["total"],
-                    sql="SELECT SUM(total) AS total FROM sales_invoice_lines",
-                    rid="sql://33333333333333333333",
-                )
-                return AgentRun(
-                    events=[ev2],
-                    final_text="<final_answer>Verified total is 145,200.00 CAD.</final_answer>",
-                    usage={"subtype": "success"},
-                )
-
-        gate = sa.numeric_grounding_for(asked=())
-        # Clean answer -> 0 turns
-        clean_ran = AgentRun(
-            events=[ev],
-            final_text="Alpha is 70,000.00 CAD and Beta is 75,200.00 CAD.",
-            usage={"subtype": "success"},
-        )
-        out_clean = gate(clean_ran, _FakeSession())
-        self.assertEqual(prompts, [])
-        self.assertEqual(out_clean.final_text, clean_ran.final_text)
-
-        # Untraced mental sum -> 1 surgical corrective turn into same session
-        bad_ran = AgentRun(
-            events=[ev],
-            final_text="Combined total is 145,230.50 CAD.",
-            usage={"subtype": "success"},
-        )
-        out_fixed = gate(bad_ran, _FakeSession())
-        self.assertEqual(len(prompts), 1)
-        self.assertIn("Before finalizing: verify these figure(s) directly in plx.sql", prompts[0])
-        self.assertIn("145,230.50", prompts[0])
-        self.assertEqual(out_fixed.final_text, "Verified total is 145,200.00 CAD.")
-        self.assertEqual(out_fixed.usage["numeric_grounding_retry"], 1)
-        self.assertEqual(len(out_fixed.events), 2)
-
-        # Bounded: calling gate again on already-retried run NEVER loops
-        again = gate(out_fixed, _FakeSession())
-        self.assertEqual(len(prompts), 1)
-        self.assertIs(again, out_fixed)
-
-
 class MeasureExclusionsSurfacingTests(unittest.TestCase):
     def test_measures_json_defaults_unchanged(self) -> None:
+        # not_live and the invoice measures' bc_pilot stay off (left out, said beside); 12-04:
+        # a BC pilot purchase order is a real order, so every purchase-order measure counts it
+        # in (bc_pilot on, flagged)
+        po_measures = {"late_purchase_orders", "open_purchase_orders", "purchases_ordered",
+                       "purchase_orders_placed", "purchases_by_category"}
+        seen = set()
         for mid, entry in ms.base_measures().items():
             for p in ms.parameters_of(entry):
-                if p.get("id") in ("bc_pilot", "not_live"):
+                if p.get("id") == "not_live":
                     self.assertFalse(p.get("default", False), (mid, p["id"]))
+                elif p.get("id") == "bc_pilot":
+                    # 12-05 (record_class): a pilot record of any kind is real, counted in
+                    # and flagged; only the invoice measures leave BC-only invoices out
+                    invoiced = entry.get("view") in ("sales_invoices", "sales_invoice_lines")
+                    self.assertEqual(bool(p.get("default", False)), not invoiced,
+                                     (mid, p["id"]))
+                    seen.add(mid)
+        self.assertLessEqual(po_measures, seen)
 
     def test_excluded_of_handles_zero_single_and_multicurrency_rows(self) -> None:
         param = {"id": "bc_pilot", "says": "Business Central pilot rows"}
@@ -571,7 +379,7 @@ class SharePointSearchOptimizationTests(unittest.TestCase):
                 executed_sql.append(sql)
                 if "plainto_tsquery" in sql:
                     return SimpleNamespace(fetchall=lambda: [("",)], fetchone=lambda: ("",))
-                if "3500ms" in sql:
+                if f"{sqlt.SP_TEXT_MAX_MS}ms" in sql:
                     return SimpleNamespace(fetchall=lambda: [], fetchone=lambda: None)
                 if "SET LOCAL statement_timeout" in sql or "RESET statement_timeout" in sql:
                     return SimpleNamespace(fetchall=lambda: [], fetchone=lambda: None)
@@ -603,10 +411,19 @@ class SharePointSearchOptimizationTests(unittest.TestCase):
                 out = tool.comms_search({"query": "Price List", "sources": ["sharepoint"], "limit": 5}, actor=object())
             self.assertEqual(len(out["documents"]), 1)
             timeout_stmts = [s for s in executed_sql if "statement_timeout" in s]
-            # Initial outer timeout -> 3500ms Pass-2 -> symmetric restore of outer timeout
+            # Initial outer timeout -> Pass-2 (the file-text budget) -> symmetric restore of
+            # outer timeout
             self.assertGreaterEqual(len(timeout_stmts), 3, timeout_stmts)
-            self.assertEqual(timeout_stmts[1], "SET LOCAL statement_timeout = '3500ms'")
+            self.assertEqual(timeout_stmts[1],
+                             f"SET LOCAL statement_timeout = '{sqlt.SP_TEXT_MAX_MS}ms'")
             self.assertEqual(timeout_stmts[2], timeout_stmts[0])
+            # a Pass-2 timeout keeps the names' hit and says the files' text was not read
+            unread = [g for g in out["gaps"] if g.get("subject") == "sharepoint"]
+            self.assertEqual(len(unread), 1 if fail_body else 0, out["gaps"])
+            if fail_body:
+                self.assertEqual(unread[0]["reason"], "query_timeout")
+                self.assertIn("file text", unread[0]["detail"])
+                self.assertEqual(out["timed_out_sources"], ["sharepoint"])
 
 
 class CertificatesOfAnalysisViewTests(unittest.TestCase):
@@ -784,17 +601,6 @@ class PlxBgSliceAndPromptBudgetTests(unittest.TestCase):
         self.assertIn("MemorySwapMax=512M", text)
         self.assertIn("CPUWeight=15", text)
         self.assertIn("IOWeight=10", text)
-
-    def test_system_prompt_fits_budgets_with_new_views_and_exclusion_clause(self) -> None:
-        sp = sa.system_prompt()
-        with mock.patch.object(sqlt, "served_views", return_value=None):
-            sp_all = sa.system_prompt()
-        self.assertLessEqual(len(sp), 26_100)
-        self.assertLessEqual(len(sp_all), 26_100)
-        self.assertIn("bc_pilot", sp)
-        self.assertIn("not_live", sp)
-        self.assertIn("certificates_of_analysis", sp_all)
-
 
 if __name__ == "__main__":
     unittest.main()

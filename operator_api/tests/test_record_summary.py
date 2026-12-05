@@ -23,6 +23,12 @@ PO_OLD = "api://public.app_purchase_order/%7B%22id%22%3A%22cm1%22%7D@v1-1"   # a
 SUPP = "bc://production/co/vendors/v1@v1"
 INV = "api://sage.ap_open_document/%7B%22pk%22%3A%22O%27NEIL%7C55%22%7D@v1"   # a quote in it
 TWICE = "api://public.app_sales_order/%7B%22id%22%3A%22so2%22%7D@v1"
+PROD, PROD2, PROD3 = ("bc://production/co/items/i1@v1", "bc://production/co/items/i2@v1",
+                      "bc://production/co/items/i3@v1")
+SO, SO2, SO3 = ("api://sage.oe_order_header/%7B%22o%22%3A1%7D@v1",
+                "api://sage.oe_order_header/%7B%22o%22%3A2%7D@v1",
+                "api://sage.oe_order_header/%7B%22o%22%3A3%7D@v1")
+LOT = "api://public.receipt_raw_material/%7B%22id%22%3A12491%7D@v1"
 
 
 class RecordSummary(unittest.TestCase):
@@ -56,6 +62,32 @@ class RecordSummary(unittest.TestCase):
                        "('Ningbo Packaging', 'V07830', ARRAY['api://public.app_supplier/x@v1'], %s)", (SUPP,))
             for _ in range(2):   # two rows hold one handle: not one record
                 pg.execute("INSERT INTO biz.sales_orders (order_number, handle) VALUES ('OR1', %s)", (TWICE,))
+            # 12-05 walk: codes and FileMaker's hint text read as words, from tables we hold
+            pg.execute("CREATE TABLE biz.records (type text, fields jsonb)")
+            pg.execute("CREATE TABLE biz.staff (name text, email text, person_id text)")
+            pg.execute("INSERT INTO biz.records VALUES "
+                       "('RelBcItemCategories', '{\"code\": \"RAW\", \"display_name\": \"Raw Material\"}'),"
+                       "('RelBcItemCategories', '{\"code\": \"RAW\", \"display_name\": \"Raw Material\"}'),"
+                       "('RelBcItemCategories', '{\"code\": \"DUP\", \"display_name\": \"One\"}'),"
+                       "('RelBcItemCategories', '{\"code\": \"DUP\", \"display_name\": \"Two\"}'),"
+                       "('RelSageArSalesperson', '{\"codeslsp\": \"SB      \", \"codeempl\": \"shannel   \"}'),"
+                       "('RelSageArSalesperson', '{\"codeslsp\": \"JJ      \", \"codeempl\": \"jj\"}')")
+            pg.execute("INSERT INTO biz.staff VALUES ('Shannel Brooks', 'Shannel@petra.example', 'p1'), "
+                       "('J One', 'jj@petra.example', 'p2'), ('J Two', 'jj@other.example', 'p3')")
+            pg.execute("INSERT INTO biz.products (item_code, item_type, category, handle) VALUES "
+                       "('R-1455', 'RAW_MATERIAL', 'RAW', %s), ('R-2', 'Inventory', 'DUP', %s), "
+                       "('R-3', 'BULK', 'PLABEL', %s)", (PROD, PROD2, PROD3))
+            pg.execute("INSERT INTO biz.sales_orders (order_number, status, salesperson, handle) VALUES "
+                       "('1000089609', 'closed', 'SB', %s), ('1000000002', 'partly_shipped', 'JJ', %s), "
+                       "('1000000003', 'Open', 'ZZ', %s)", (SO, SO2, SO3))
+            pg.execute("INSERT INTO biz.lots (lot_number, lab_id, product, product_handle, handle) VALUES "
+                       "('14780-14781', '26334-2', 'Sodium Laureth Sulfate Hint: ES-2 / SLES', %s, %s)",
+                       (PROD, LOT))
+            # a schema whose code tables cannot be read: the summary still reads, codes stay
+            pg.execute("CREATE SCHEMA bare")
+            pg.execute("CREATE TABLE bare.sales_orders AS SELECT * FROM biz.sales_orders WHERE handle = %s", (SO,))
+            for v in sorted(views - {"sales_orders"}):
+                pg.execute(f"CREATE TABLE bare.{v} AS SELECT * FROM biz.{v} WHERE false")
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -91,6 +123,41 @@ class RecordSummary(unittest.TestCase):
     def test_a_merged_party_is_found_by_its_copies_handle(self) -> None:
         got = self.summary("api://public.app_supplier/x@v1")
         self.assertEqual((got.kind, got.number), ("Supplier", "V07830"))
+
+    def facts(self, handle, schema="biz"):
+        import psycopg
+        with psycopg.connect(self.dsn) as pg:
+            got = rs.summary_on(pg, handle, schema)
+        return {f.label: f.value for f in got.facts}, {f.label: f.value for f in got.related}
+
+    def test_codes_read_as_words_from_the_tables_that_hold_their_meaning(self) -> None:
+        facts, _ = self.facts(PROD)
+        self.assertEqual((facts["Type"], facts["Category"]), ("Raw material", "Raw Material"))
+        # two meanings for one code, or a code no table holds: the code stays, never a guess
+        self.assertEqual(self.facts(PROD2)[0]["Category"], "DUP")
+        self.assertEqual(self.facts(PROD3)[0], {"Type": "BULK", "Category": "PLABEL"})
+        facts, _ = self.facts(SO)
+        self.assertEqual((facts["Status"], facts["Salesperson"]), ("Closed", "Shannel Brooks (SB)"))
+        facts, _ = self.facts(SO2)   # the login names two people: the code stays
+        self.assertEqual((facts["Status"], facts["Salesperson"]), ("Partly shipped", "JJ"))
+        self.assertEqual(self.facts(SO3)[0], {"Status": "Open", "Salesperson": "ZZ"})
+
+    def test_a_lot_names_its_product_without_filemakers_hint(self) -> None:
+        facts, related = self.facts(LOT)
+        self.assertEqual(related["Product"], "Sodium Laureth Sulfate")
+        self.assertEqual(facts["Lab ID"], "26334-2")
+
+    def test_a_code_table_that_cannot_be_read_leaves_the_code_and_the_summary(self) -> None:
+        with self.assertLogs("operator_api.record_summary", "WARNING"):
+            facts, _ = self.facts(SO, schema="bare")
+        self.assertEqual((facts["Status"], facts["Salesperson"]), ("Closed", "SB"))
+
+    def test_enum_words_only_rewrites_codes(self) -> None:
+        for raw, want in (("RAW_MATERIAL", "Raw material"), ("closed", "Closed"), ("on_hold", "On hold"),
+                          ("Quarantine", "Quarantine"), ("RAW", "RAW"), ("Partly received", "Partly received"),
+                          ("FG2", "FG2"), ("", "")):
+            with self.subTest(raw=raw):
+                self.assertEqual(rs.enum_words(raw), want)
 
     def test_unknown_or_ambiguous_records_get_no_summary(self) -> None:
         for h in (TWICE, "api://public.nothing/%7B%7D@v1", "graph-mail://m/1", "sql://abc", "",

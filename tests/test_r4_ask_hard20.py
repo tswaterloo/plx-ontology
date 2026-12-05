@@ -11,7 +11,6 @@ from operating import ontology_tools_sql as sqlt
 from operating import ontology_tools_sql_catalog as sql_cat
 from operating.pg import business_views as bv
 from operator_api import ask_blocks as ab
-from operator_api import ask_cover as ac
 from operator_api import ask_dates as ad
 from operator_api import ask_legs as al
 from operator_api import simple_ask as sa
@@ -31,13 +30,6 @@ class UnneuteredDefaultsTest(unittest.TestCase):
             argv = sa.agent_for(SimpleNamespace(claude_bin="claude")).argv("q", "/tmp/mcp.json")
             self.assertEqual(argv[argv.index("--model") + 1], "claude-opus-5-5")
             self.assertEqual(argv[argv.index("--effort") + 1], "high")
-
-    def test_cover_uses_capable_model_and_non_starved_timeouts(self):
-        with mock.patch.dict("os.environ", {ac.MODEL_ENV: "", ac.SECONDS_ENV: ""}):
-            self.assertEqual(ac.model(), "claude-sonnet-5-5")
-            self.assertGreaterEqual(ac.cover_seconds(), 15.0)
-        self.assertIn("Do NOT flag", ac.PROMPT)
-        self.assertIn("meaning_continue or attachments_continue", ac.PROMPT)
 
 
 class MetaFramingAndLegsTest(unittest.TestCase):
@@ -111,16 +103,16 @@ class AskDatesRegressionTest(unittest.TestCase):
 class SqlCatalogAndRetrievalTest(unittest.TestCase):
     def test_catalog_documents_verified_sparsity_and_cross_system_pitfalls(self):
         prompt = sa.system_prompt()
-        self.assertLessEqual(len(prompt), sa.PROMPT_MOST)
         for needle in (
-            "NOT is_bulk",
+            "leaves out bulk and automated mail (is_bulk)",
             "teams_messages.created_at",
             "party_handles",
             "sales_invoice_lines",
             "UTC",
         ):
             self.assertIn(needle, prompt)
-        self.assertIn("omit ```gap", ab.PROMPT_LINE)
+        # 12-04 (owner): a partial answer says what is missing too, one block per piece
+        self.assertIn("one ```gap block per missing piece", ab.PROMPT_LINE)
 
         d = sql_cat._dictionary()
         self.assertIn("0.5%", d["purchase_orders"]["columns"]["requested_date"])

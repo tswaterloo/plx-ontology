@@ -1216,6 +1216,103 @@
         "title": "AlertType",
         "type": "object"
       },
+      "AnswerBlock": {
+        "additionalProperties": false,
+        "description": "A table or record card the host printed in an Ask answer from a query result the\nsession read (``ask_show``), never written by the model: kept here whole and printed\nas markdown at its place in ``direct_answer``.",
+        "properties": {
+          "caption": {
+            "description": "What it holds, as the answer says it (rows shown of how many, or the record's kind).",
+            "title": "Caption",
+            "type": "string"
+          },
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Columns",
+            "type": "array"
+          },
+          "complete": {
+            "description": "Every row of it is printed.",
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "kind": {
+            "enum": [
+              "table",
+              "record"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Notes",
+            "type": "array"
+          },
+          "record": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RecordSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A record card: the record page's own summary of it, read as this reader."
+          },
+          "result": {
+            "description": "The query result it was printed from (sql://<id>).",
+            "title": "Result",
+            "type": "string"
+          },
+          "rows": {
+            "description": "Every row as printed (an empty cell says what it means in words).",
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "title": "Rows",
+            "type": "array"
+          },
+          "shown": {
+            "description": "Rows printed.",
+            "minimum": 0,
+            "title": "Shown",
+            "type": "integer"
+          },
+          "total": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Rows the result (or the rows its key names) holds; null: not known.",
+            "title": "Total"
+          }
+        },
+        "required": [
+          "kind",
+          "result",
+          "caption",
+          "columns",
+          "rows",
+          "shown",
+          "complete"
+        ],
+        "title": "AnswerBlock",
+        "type": "object"
+      },
       "AnswerCheck": {
         "additionalProperties": false,
         "description": "One call with no tools checked the answer against what the session read before it\nwas shown (Ask plan A4): checked (nothing wrong), repaired (sent back once and written\nagain), flagged (claims it could not confirm, with no turn to send them back on; the\nanswer is shown as written), disagrees (a claim it found wrong is still in the answer: each is shown under\nit with what the records hold) or not_checked (why).",
@@ -1429,6 +1526,14 @@
               "$ref": "#/components/schemas/AskAttachmentNote"
             },
             "title": "Attachments",
+            "type": "array"
+          },
+          "blocks": {
+            "description": "The tables and record cards the host printed in the answer from its query results (also printed at their place in direct_answer).",
+            "items": {
+              "$ref": "#/components/schemas/AnswerBlock"
+            },
+            "title": "Blocks",
             "type": "array"
           },
           "charts": {
@@ -11639,6 +11744,120 @@
           }
         },
         "title": "ChartsEvent",
+        "type": "object"
+      },
+      "CitationValues": {
+        "additionalProperties": false,
+        "description": "A receipt's or supplier invoice's stored values (its ``receipts`` /\n``supplier_invoices`` row): quantities and amounts as decimal strings, each amount in its\nown currency, never parsed from the citation's snippet.",
+        "properties": {
+          "amount": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Amount"
+          },
+          "amount_due": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Amount Due"
+          },
+          "currency": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency"
+          },
+          "due_currency": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Due Currency"
+          },
+          "due_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Due Date"
+          },
+          "number": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Number"
+          },
+          "paid": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Paid"
+          },
+          "payment": {
+            "anyOf": [
+              {
+                "enum": [
+                  "paid",
+                  "credit_applied",
+                  "open",
+                  "credit",
+                  "unpaid"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Payment"
+          },
+          "quantity": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quantity"
+          }
+        },
+        "title": "CitationValues",
         "type": "object"
       },
       "CitedProfile": {
@@ -28721,6 +28940,16 @@
               }
             ],
             "title": "System"
+          },
+          "values": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CitationValues"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -34984,7 +35213,7 @@
                 "type": "null"
               }
             ],
-            "description": "Business Central pilot purchase orders of the account (test and migration orders), left out of orders_total and drafts and said here.",
+            "description": "Business Central pilot purchase orders placed with the account: real orders, counted inside orders_total (never added to it) and said here.",
             "title": "Pilot"
           }
         },

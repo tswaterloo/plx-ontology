@@ -101,23 +101,7 @@ class ChainOfCustodyTests(unittest.TestCase):
 
 
 class MethodRulesTests(unittest.TestCase):
-    """The prompt never lets the session stop on a read count, never names a system as the
-    live one by rule, and says where document text is found."""
-
-    def test_method_has_no_stop_early_escape_or_fixed_system_precedence(self):
-        method = sa.METHOD
-        self.assertNotIn("synthesize with explicit data gaps", method)
-        self.assertNotIn("10+ raw pages", method)
-        self.assertNotIn("canonical active ERP", method)
-        self.assertIn("never stop early", method.lower())
-        self.assertIn("attachments", method.lower())
-        self.assertIn("never inferred or invented", method)
-
-    def test_method_names_no_question_type(self):
-        method = sa.METHOD
-        for case_rule in ("most overloaded", "For inbound shipments", "yesterday: ET date",
-                          "State exact 0 on hand"):
-            self.assertNotIn(case_rule, method)
+    """The search contract says where document text is found."""
 
     def test_search_contract_says_it_reads_inside_attachments(self):
         from operating.ontology_tools_policy import load_contracts

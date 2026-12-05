@@ -697,7 +697,7 @@ def _graph_env() -> tuple[str, ...]:
 def system_prompt() -> str:
     """The Simple Ask's data dictionary and method, for a session that drafts a reply."""
     from . import simple_ask
-    text = simple_ask.system_prompt()
+    text = simple_ask.system_prompt(blocks=False)   # no table or record card here
     return text.replace("You answer PLX employees' questions about PLX's own business records.",
                         "You look up PLX's own business records to draft a reply for a PLX "
                         "employee; the task says what to answer and in what form.", 1)
@@ -707,7 +707,7 @@ def job_system_prompt() -> str:
     """The Simple Ask's data dictionary and method, for a session that prepares the system
     work an event calls for (``operating.autopilot_jobs``)."""
     from . import simple_ask
-    text = simple_ask.system_prompt()
+    text = simple_ask.system_prompt(blocks=False)   # no table or record card here
     return text.replace("You answer PLX employees' questions about PLX's own business records.",
                         "You look up PLX's own business records to prepare, for a PLX "
                         "employee, the system changes an event calls for; the task says "
@@ -718,7 +718,7 @@ def agent_system_prompt() -> str:
     """The Simple Ask's data dictionary and method, for the assistant's session that
     prepares what a person would do at a moment (``operating.autopilot_agent``)."""
     from . import simple_ask
-    text = simple_ask.system_prompt()
+    text = simple_ask.system_prompt(blocks=False)   # no table or record card here
     return text.replace("You answer PLX employees' questions about PLX's own business records.",
                         "You are a PLX employee's assistant: you look up PLX's own business "
                         "records and prepare what the employee would do next; the task says "

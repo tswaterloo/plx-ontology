@@ -167,8 +167,8 @@ from operating import ontology_tools_policy
 from operating import ontology_tools_results
 from operating import ontology_tools_traverse as tt
 from operating.capability_guards import read_field, value_state
-from operating.captured_originals import (WITHHELD_GATE_DENIED, WITHHELD_UNKNOWN_ACL,
-                                          holds_words, vocabulary)
+from operating.captured_originals import (MAX_LISTING_CHECKS, WITHHELD_GATE_DENIED,
+                                          WITHHELD_UNKNOWN_ACL, holds_words, vocabulary)
 from operating.excluded_people import people_excluded, strings
 
 from operating.ontology_tools import OntologyTools
@@ -240,7 +240,10 @@ MENTIONS_SHOWN = 5
 MAX_SUMMARY_IDENTIFIERS = 20
 MAX_READINGS = 8           # identifier kinds named in a bare query's reading gap
 LINK_SCAN_CAP = 5000       # visible links read per root (identity, documents)
-DOC_SCAN_CAP = 2000        # candidate documents considered per documents call
+# Candidate documents one documents call reads whole (kept, memory: a common word's match is
+# the corpus, 28.3M text chunks / 22 GB of text and 3.3M mails measured 12-04, each candidate
+# read into the process before the page is cut; past it the answer says scan_cap)
+DOC_SCAN_CAP = 10000
 # The sources whose item checks a capture host reads ahead (mail and SharePoint files).
 READ_AHEAD_FAMILIES = frozenset({"mail", "sharepoint"})
 # A text search lists the matching chunks of its sources' chunk runs (``_matched_chunks``)
@@ -251,7 +254,6 @@ CHUNK_BATCH = 4 * (DOC_SCAN_CAP + 1)
 TWIN_ROOTS = 50            # identifier records whose firm twins a documents call reads
 FIRM_TIERS = ("verified", "reviewed", "corroborated")   # a link that firmly joins records
 CANDIDATE_CAP = 200        # identifier rows read per key (near misses)
-ORIGINAL_SCAN = 50         # operator originals listed per documents call
 CAPPED_LISTED = 5          # capped files with no match one documents answer names one by one
 DEFAULT_LIMIT = 10
 # plx.documents ``participant``: the mail whose sender, To or CC is an address, a domain
@@ -378,7 +380,9 @@ class CitationReader:
     def read(self, handle: str, actor: Actor, *, page: int | None = None) -> dict[str, Any]:
         raise NotImplementedError
 
-    def originals(self, actor: Actor, limit: int) -> list[dict[str, Any]]:
+    def originals(self, actor: Actor, limit: int | None) -> list[dict[str, Any]]:
+        """Newest-first operator originals ``actor`` may read now: at most ``limit``, every
+        one when None."""
         return []
 
     def original_text(self, handle: str, actor: Actor) -> dict[str, Any] | None:
@@ -1028,8 +1032,8 @@ class RuntimeCitations(CitationReader):
         return out
 
     def _mail_attachments(self, message_handle: str) -> list[dict[str, Any]]:
-        """The attachments of a captured message (``MAX_ATTACHMENTS_LISTED``, files
-        first, inline images last): each one's citation, name, type and whether its text
+        """The attachments of a captured message (every one: files first, inline images
+        last): each one's citation, name, type and whether its text
         was read. Only for a message this reader was just allowed to read; reading an
         attachment is a plx.read of its citation, gated again."""
         limit = (getattr(self, "limits", None) or {}).get("max_untrusted_text_chars", 20000)
@@ -1270,7 +1274,7 @@ class RuntimeCitations(CitationReader):
 
     # ---- originals (plx.documents) --------------------------------------------
 
-    def originals(self, actor: Actor, limit: int) -> list[dict[str, Any]]:
+    def originals(self, actor: Actor, limit: int | None) -> list[dict[str, Any]]:
         try:
             return list(self.runtime.originals.list_visible(actor, limit=limit))
         except Exception:  # noqa: BLE001 - the store refused this reader: nothing listed
@@ -2798,7 +2802,7 @@ class EvidenceTools:
         kinds = _hybrid_kinds(families)
         hits = plug.ranked(self.traverse.policy, scope.actor, self.base._item_allowed,
                            query, kinds=kinds).hits
-        return [h["object_id"] for h in hits][:DOC_SCAN_CAP]  # guard-ok: declared scan bound; the cut is counted and stated in completeness as scan_cap
+        return [h["object_id"] for h in hits]
 
     def _document_text_hits(self, scope: Any, tokens: Sequence[str], families: Sequence[str],
                             snippets: dict[str, dict[str, Any]], *,
@@ -3379,14 +3383,9 @@ class EvidenceTools:
     def _original_documents_in(self, arguments: Mapping[str, Any], actor: Actor,
                                info: Mapping[str, Any], gaps: list[dict[str, Any]]
                                ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        # one past the cap: a cut is proven by an original left unscanned, never assumed
-        # from a count that merely reaches it
-        listed = self.reader.originals(actor, ORIGINAL_SCAN + 1)
-        cut, listed = len(listed) > ORIGINAL_SCAN, listed[:ORIGINAL_SCAN]  # guard-ok: declared scan bound; the cut is counted and stated in completeness as scan_cap
-        if cut:
-            gaps.append(_gap("unknown", "scan_cap", "source:original",
-                             f"only the newest {ORIGINAL_SCAN} readable originals were "
-                             "scanned", {"sources": ["original"]}))
+        # every readable operator original; their
+        # texts are read below until ORIGINAL_SCAN_SECONDS, a gap when that ends the scan
+        listed = self.reader.originals(actor, None)
         query = arguments.get("query")
         root = arguments.get("object_id")
         capped: list[dict[str, Any]] = []
@@ -3397,7 +3396,9 @@ class EvidenceTools:
         words = _content_words(tokens) if tokens else []
         # The capture store's case originals, each behind its source item's gate, those
         # holding the query's words in their name or stored extracted text first.
-        captured = self.reader.captured_originals(actor, words, ORIGINAL_SCAN)
+        # bounded only by the store's per-item source-gate bound (MAX_LISTING_CHECKS: each
+        # a permission decision), never by a count of its own
+        captured = self.reader.captured_originals(actor, words, MAX_LISTING_CHECKS)
         if captured.get("cut"):
             gaps.append(_gap("unknown", "scan_cap", "source:original",
                              "only the first captured case originals (file names matching "
@@ -3421,11 +3422,12 @@ class EvidenceTools:
         query_wanted = set(info["query_keys"])
         out = []
         original_deadline = time.monotonic() + ORIGINAL_SCAN_SECONDS
-        for summary in listed:
+        for scanned, summary in enumerate(listed):
             if time.monotonic() >= original_deadline:
                 gaps.append(_gap("unknown", "scan_cap", "source:original",
-                                 "originals search reached its time budget; partial "
-                                 "results returned", {"sources": ["original"]}))
+                                 f"the originals search did not finish: {len(listed) - scanned}"
+                                 f" of {len(listed)} readable originals past its time were "
+                                 "not read", {"sources": ["original"]}))
                 break
             citation = summary.get("citation")
             if not isinstance(citation, str) or not _HANDLE.match(citation):
@@ -3678,7 +3680,6 @@ MEETING_SCHEMES = ("calendar-event", "planner-task", "meeting-transcript")
 LIVE_METADATA_ONLY = "live_metadata_only"
 # The mail capture relations of a file (whose text is extracted), not of a message body.
 _MAIL_FILES = ("graph-mail.attachment", "graph-mail.containerMember")
-MAX_ATTACHMENTS_LISTED = 30
 # Text statuses of an attachment whose text a plx.read gives (integrations.capture_mail).
 _TEXT_READ = frozenset({"extracted", "extracted_ocr"})
 
@@ -3997,10 +3998,15 @@ STOP_WORDS = frozenset({
 # by RELAX_TOTAL_SECONDS / RELAX_PASS_SECONDS so long prose queries never stall on PG.
 RELAX_MIN_WORDS = 3
 RELAX_MAX_PASSES = 3
-RELAX_PASS_SECONDS = 2.5
-RELAX_TOTAL_SECONDS = 3.5
-TEXT_SCAN_SECONDS = 6.0
-ORIGINAL_SCAN_SECONDS = 8.0
+# Raised to fit, all
+# together, inside plx.documents' own 40 s listed limit for the agents that keep one
+# (``call_limits.LIMITS``; the Ask's plx.search reads it in process, unlimited) and the 75 s
+# documents leg of plx.search: 12-04 2.5 / 3.5 / 6 / 8 s.
+# Each a hang guard: it only stops a stuck read, and a gap names the source it stopped.
+RELAX_PASS_SECONDS = 5.0
+RELAX_TOTAL_SECONDS = 7.0
+TEXT_SCAN_SECONDS = 15.0
+ORIGINAL_SCAN_SECONDS = 15.0
 
 
 # The whole mention list of each document a ``plx.documents`` call summarised, by citation,

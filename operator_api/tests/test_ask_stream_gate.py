@@ -1,5 +1,5 @@
-"""The answer streams as written, never a figure the repair after it would take back, and
-``ask_phases`` times the words that stay on screen."""
+"""The answer streams as written, never a figure no result holds, and ``ask_phases`` times
+the words that stay on screen."""
 from __future__ import annotations
 
 import json
@@ -70,57 +70,6 @@ class StreamGateTest(unittest.TestCase):
         for text in shown:
             self.assertNotRegex(text, r"703,058\.?$")
         self.assertEqual(shown[-1].strip(), "CAD was 703,058.44 CAD in all")
-
-
-class CheckedFirstTest(unittest.TestCase):
-    """With the covering check on, the answer's words wait for its verdict (12-03 replay:
-    'Sage shows 206 supplier invoices past due' shown at 198 s, the check made it 188 at
-    224 s); the opening it passes shows at once, the sentences it sends back wait for their
-    repair (the gated answer)."""
-
-    WRITTEN = ("October was {{%s#row=0.total}} CAD. Every currency is complete. "
-               "USD was {{%s#row=1.total}} USD.") % (OCT["result"]["result"],
-                                                     OCT["result"]["result"])
-
-    def _run(self, flags):
-        from dataclasses import dataclass, field
-        from operator_api import ask_check, ask_cover
-
-        @dataclass
-        class Ran:
-            final_text: str
-            events: list = field(default_factory=list)
-            usage: dict = field(default_factory=dict)
-        shown = []
-        stream = sa.Streamed(lambda kind, data: shown.append((kind, data["text"])), [])
-        asker = SimpleNamespace(_cover_call=lambda _p: json.dumps({"flags": flags}))
-        checking = sa.Checking(asker, "October sales?", lambda k, d: None)
-        env = {ask_check.ENABLE_ENV: "cover", ask_cover.MODE_ENV: "always"}
-        with mock.patch.dict("os.environ", env):
-            stream.hold = ask_check.enabled() and ask_check.covering()
-            checking.release = stream.release
-            for line, message in _lines(CALL, BACK, START, _delta(self.WRITTEN), STOP):
-                stream.line(line, message)
-            before = list(shown)
-            checking.hook(Ran(self.WRITTEN, [OCT], {"subtype": "success"}))
-        return before, [t for k, t in shown if k == "text"]
-
-    def test_nothing_shows_before_the_verdict_and_the_passed_opening_after_it(self):
-        before, texts = self._run([{"kind": "A", "sentence": "Every currency is complete.",
-                                    "why": "two currencies read", "would_settle": "count"}])
-        self.assertEqual([t for k, t in before if k == "text"], [])
-        # Wave 26A: read-only verification releases the full answer intact without
-        # withholding or splicing flagged sentences.
-        self.assertEqual(texts, [
-            "October was 703,058.44 CAD. Every currency is complete. USD was 701,688.25 USD."
-        ])
-
-    def test_an_answer_the_check_passes_shows_whole_at_its_verdict(self):
-        before, texts = self._run([])
-        self.assertEqual([t for k, t in before if k == "text"], [])
-        self.assertEqual(texts[-1].strip(),
-                         "October was 703,058.44 CAD. Every currency is complete. "
-                         "USD was 701,688.25 USD.")
 
 
 class PhasesTest(unittest.TestCase):

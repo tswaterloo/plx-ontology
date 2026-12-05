@@ -933,9 +933,10 @@ def _pdf_markup(text: str) -> str:
 
 def pdf(content: str, charts: Sequence[Mapping[str, Any]] = (), title: str = "",
         table_notes: Mapping[int, Sequence[str]] = (),
-        citations: Sequence[Sequence[str]] = ()) -> bytes:
+        citations: Sequence[Sequence[str]] = (), placed: Any = None) -> bytes:
     """The content as a laid-out PDF (module doc, **PDF**). ImportError without
-    reportlab (the caller refuses the kind)."""
+    reportlab (the caller refuses the kind). ``placed`` (``file_measure.Placement``) is
+    told each chart once it is drawn on its page."""
     from reportlab.lib import colors
     from reportlab.lib.enums import TA_RIGHT
     from reportlab.lib.pagesizes import letter
@@ -963,6 +964,8 @@ def pdf(content: str, charts: Sequence[Mapping[str, Any]] = (), title: str = "",
     page = landscape(letter) if widest > letter[0] - 1.5 * inch else letter
     width = page[0] - 1.5 * inch
 
+    asked = {id(c): n for n, c in enumerate(charts)}
+
     class ChartFlowable(Flowable):
         def __init__(self, chart: Mapping[str, Any]) -> None:
             super().__init__()
@@ -974,6 +977,10 @@ def pdf(content: str, charts: Sequence[Mapping[str, Any]] = (), title: str = "",
 
         def draw(self) -> None:
             chart_pdf.draw(self.canv, self.chart, 0, self.h, width, with_notes=False)
+            if placed is not None:   # on its page now (a heatmap, table or KPI as cells)
+                from operating import chart_ooxml as ox
+                placed.chart(asked.get(id(self.chart), -1), drawn=True,
+                             as_table=self.chart.get("kind") in ox.TABLES)
 
     note = ParagraphStyle("note", parent=body, fontSize=chart_pdf.NOTE_SIZE,
                           leading=chart_pdf.NOTE_LEAD, textColor=colors.HexColor("#6B7280"),

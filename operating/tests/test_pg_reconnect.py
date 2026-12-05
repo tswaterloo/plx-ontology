@@ -93,8 +93,10 @@ class ReconnectTests(unittest.TestCase):
             self.assertEqual(self.conn.execute("SELECT 2 AS two").fetchone()["two"], 2)
         self.assertEqual(len(logged.records), 1)
         self.assertNotEqual(self.conn._conn.info.backend_pid, before)
-        # the session is set again: search path and the item gate's tables
-        self.assertEqual(self.conn.execute("SELECT count(*) FROM sq_calls").fetchone()[0], 0)
+        # the session is set again: search path; its temporary tables are made when a
+        # statement first needs one (``_temps``), so none yet
+        self.assertEqual(self.conn.execute("SELECT to_regclass('pg_temp.sq_calls') IS NULL "
+                                           "AS none").fetchone()["none"], True)
         # the readers' own queries (``conn._pg``) get the live connection too
         kill(self.conn._conn.info.backend_pid)
         with self.assertLogs("operating.pg.sqlite_compat", "WARNING"):
@@ -173,9 +175,9 @@ class ReconnectTests(unittest.TestCase):
                 self.assertIn("command in progress", logged.output[0])
                 self.assertLess(time.monotonic() - started, 2.5)   # never waited out
                 self.assertNotEqual(self.conn._conn.info.backend_pid, before)
-                # the session is the reader's: search path and the item gate's tables
-                self.assertEqual(
-                    self.conn.execute("SELECT count(*) FROM sq_calls").fetchone()[0], 0)
+                # the session is the reader's: search path; no temporary table made yet
+                self.assertEqual(self.conn.execute(
+                    "SELECT to_regclass('pg_temp.sq_calls') IS NULL AS none").fetchone()[0], 1)
         # the readers' own queries (``conn._pg``) get a usable connection too
         self.conn._conn.pgconn.send_query(b"SELECT 1")
         with self.assertLogs("operating.pg.sqlite_compat", "WARNING"):
@@ -185,12 +187,14 @@ class ReconnectTests(unittest.TestCase):
         # review 797b1bff3e: a connection left in COPY FROM STDIN (the item gate loads
         # sq_calls that way on every gated query) answered a COPY result forever and the
         # drain spun holding the lock. Each copy direction ends within the 2 s limit.
-        cases = ((b"COPY sq_calls FROM STDIN", "SELECT count(*) AS n FROM sq_calls", 0),
+        cases = ((b"COPY sq_calls FROM STDIN", "SELECT count(*) AS n FROM pg_class WHERE "
+                  "relnamespace = pg_my_temp_schema()", 0),   # a new session: none made yet
                  (b"COPY (SELECT g, repeat('x', 200) FROM generate_series(1, 200000) g) "
                   b"TO STDOUT", "SELECT 18 AS n", 18))
         for statement, check, want in cases:
             with self.subTest(left=statement[:24]):
-                self.conn.execute("SELECT 1")   # the session's tables exist
+                self.conn.execute("SELECT 1")
+                self.conn._temps(self.conn._conn, "sq_calls")   # as a gated statement makes it
                 before = self.conn._conn.info.backend_pid
                 self.conn._conn.pgconn.send_query(statement)
                 started = time.monotonic()

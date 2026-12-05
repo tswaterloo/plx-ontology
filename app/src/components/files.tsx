@@ -370,8 +370,10 @@ export function RecordFiles({ record, findName }: { record: string; findName?: s
               </button>
             )}
             {items.length > 0 && name.length >= 2 && (
-              <Link href={`/ask?find=${encodeURIComponent(name)}`} className="text-muted hover:text-fg hover:underline" data-testid="record-files-find">
-                Files named like &ldquo;{name}&rdquo;
+              // an action under the list it extends, never a heading of its own (12-05 walk: it read as
+              // an empty "Files named like" section)
+              <Link href={`/ask?find=${encodeURIComponent(name)}`} className="font-medium text-accent hover:underline" data-testid="record-files-find">
+                Search all files for {name}
               </Link>
             )}
           </div>

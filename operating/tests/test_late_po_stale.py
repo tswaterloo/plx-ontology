@@ -133,7 +133,7 @@ class Stale(unittest.TestCase):
         live, _ = self.split("p1")
         self.assertEqual(live, ["p10"])
 
-    def test_legacy_multi_year_zombie_pos_and_orders_fold_out_of_active_lists(self):
+    def test_legacy_zombie_pos_fold_out_and_orders_follow_their_open_state(self):
         # Even without any closed PO baseline or with a recent ERP sync touch, a 2018 zombie PO
         # (> 365 days late and requested before CURRENT_DATE - 365) folds into stale, never live.
         self.add(
@@ -148,26 +148,36 @@ class Stale(unittest.TestCase):
         self.assertEqual(live, ["recent2026"])
         self.assertEqual(stale, ["zombie2018"])
 
-        # Legacy 2017-2022 zombie sales orders are also excluded from active late_order_* reads.
+        # A sales order's age decides nothing on its own: the late_orders measure counts an
+        # order only while its view's open_state is live (worked within the time closed
+        # orders take). A 2020 order nobody worked since is stale and off the list; a
+        # 2020 order invoiced last month is live and stays late, however old its date.
+        # (A table built before open_state keeps the old cut: test_order_open_state.)
         self.c.execute(
             "CREATE TABLE sales_orders (handle text, order_number text, customer text, "
             "customer_po text, order_type text, of_record boolean, days_late int, "
             "required_date date, order_date date, status text, value numeric, "
             "value_currency text, salesperson text, line_count int, withheld text[], "
-            "source_systems text, verdict text)"
+            "source_systems text, verdict text, open_state text, record_class text, "
+            "undated boolean)"
         )
         self.c.execute(
             "INSERT INTO sales_orders VALUES "
             "('so-2020', 'SO-2020', 'OldCo', 'CPO-1', 'standard', true, 2100, '2020-06-01', "
-            "'2020-05-01', 'open', 100, 'CAD', 'Rep', 1, '{}', 'sage', 'late'),"
+            "'2020-05-01', 'open', 100, 'CAD', 'Rep', 1, '{}', 'sage', 'late', 'stale', 'real', false),"
+            "('so-2020-worked', 'SO-2020W', 'OldCo', 'CPO-3', 'standard', true, 2050, "
+            "'2020-07-20', '2020-07-01', 'open', 100, 'CAD', 'Rep', 1, '{}', 'sage', 'late', "
+            "'live', 'real', false),"
             "('so-2026', 'SO-2026', 'NewCo', 'CPO-2', 'standard', true, 10, '2026-11-01', "
-            "'2026-10-15', 'open', 200, 'CAD', 'Rep', 1, '{}', 'bc', 'late')"
+            "'2026-10-15', 'open', 200, 'CAD', 'Rep', 1, '{}', 'bc', 'late', 'live', 'real', false),"
+            "('so-test', 'SO-T', 'NewCo', 'CPO-4', 'standard', true, 10, '2026-11-01', "
+            "'2026-10-15', 'open', 200, 'CAD', 'Rep', 1, '{}', 'bc', 'late', 'live', 'test', false)"
         )
-        self.assertEqual(self.c.execute(pr.QUERIES["late_order_count"].sql).fetchone()[0], 1)
+        self.assertEqual(self.c.execute(pr.QUERIES["late_order_count"].sql).fetchone()[0], 2)
         got_orders = [r[9] for r in self.c.execute(
             pr.QUERIES["late_order_list"].sql, {"limit": 50, "offset": 0}
         ).fetchall()]
-        self.assertEqual(got_orders, ["so-2026"])
+        self.assertEqual(got_orders, ["so-2020-worked", "so-2026"])
 
 
 if __name__ == "__main__":

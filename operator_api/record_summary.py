@@ -22,6 +22,7 @@ that fails is logged and the page says the summary could not be read (never "non
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
@@ -134,7 +135,7 @@ SPECS: dict[str, Spec] = {
     "lots": Spec(
         "Lot", ("lot_number",), None,
         (("Item", "item_code"), ("QC status", "qc_status"), ("On hold", "on_hold"),
-         ("Received", "received_date"), ("Expires", "expiry_date"), ("Lab id", "lab_id")),
+         ("Received", "received_date"), ("Expires", "expiry_date"), ("Lab ID", "lab_id")),
         related=(("Product", "product", "product_handle"),
                  ("Receipt", "receipt_number", "receipt_handle"))),
     "quotes": Spec(
@@ -165,6 +166,81 @@ SPECS: dict[str, Spec] = {
          ("Phone", "phone"), ("Credit limit", "credit_limit"), ("Blocked", "blocked")),
         party_handles=True),
 }
+
+
+# How a fact's value is read, by what its column holds (one rule per kind of column, never per
+# record; 12-05 walk: "Type RAW_MATERIAL", "Category RAW", "Status closed", "Salesperson SB",
+# a product named "Sodium Laureth Sulfate Hint: ES-2 / SLES").
+# An item's name: FileMaker's trailing "Hint: ..." is no part of it (``name_and_hint``, the one
+# rule the product views apply).
+_ITEM_NAMES = frozenset({"product", "item_name"})
+# A column of a fixed set of values (a status, a kind): its code in words, sentence case.
+_ENUMS = frozenset({"status", "qc_status", "quality_status", "item_type", "document_type",
+                    "quote_kind"})
+# A code whose meaning a system's own code table holds: (record type, code field, name field).
+_CODE_TABLES: dict[str, tuple[str, str, str]] = {
+    "category": ("RelBcItemCategories", "code", "display_name"),
+}
+# A salesperson code: Sage's salesperson table names its employee login, the staff directory
+# the person whose mail login it is.
+_SALESPERSON = ("RelSageArSalesperson", "codeslsp", "codeempl")
+
+
+def enum_words(value: str) -> str:
+    """A fixed value as words: ``RAW_MATERIAL`` -> "Raw material", ``closed`` -> "Closed",
+    ``on_hold`` -> "On hold". A value already in words ("Quarantine", "Partly received") or a
+    bare upper-case code with no separator ("RAW", a code that may be an acronym) stays."""
+    text = value.strip()
+    if re.fullmatch(r"[A-Z0-9]+(?:_[A-Z0-9]+)+", text) or re.fullmatch(r"[a-z][a-z0-9]*(?:[_ ][a-z0-9]+)*", text):
+        words = text.replace("_", " ").lower()
+        return words[:1].upper() + words[1:]
+    return value
+
+
+def _one(rows: list[Any]) -> Optional[str]:
+    """The one value the rows agree on, else None (two meanings: none is shown as the meaning)."""
+    got = {str(r[0]).strip() for r in rows if r and r[0] is not None and str(r[0]).strip()}
+    return got.pop() if len(got) == 1 else None
+
+
+def _code_name(conn: Any, schema: str, table: tuple[str, str, str], code: str) -> Optional[str]:
+    rtype, code_field, name_field = table
+    return _one(conn.execute(
+        f"SELECT fields->>%(n)s FROM {schema}.records WHERE type = %(t)s "
+        "AND btrim(fields->>%(c)s) = %(v)s LIMIT 5",
+        {"n": name_field, "t": rtype, "c": code_field, "v": code.strip()}).fetchall())
+
+
+def _salesperson_name(conn: Any, schema: str, code: str) -> Optional[str]:
+    login = _code_name(conn, schema, _SALESPERSON, code)
+    if not login:
+        return None
+    return _one(conn.execute(
+        f"SELECT name FROM {schema}.staff WHERE lower(split_part(email, '@', 1)) = %(l)s LIMIT 3",
+        {"l": login.strip().lower()}).fetchall())
+
+
+def _named(conn: Any, schema: str, col: str, value: str) -> str:
+    """``value`` of ``col`` as a person reads it (the rules above); a code no table names, or a
+    lookup that fails (logged), stays as it is."""
+    if col in _ITEM_NAMES:
+        from operating.pg.business_views import name_and_hint
+        return name_and_hint(value)[0] or value
+    if col in _ENUMS:
+        return enum_words(value)
+    if col not in _CODE_TABLES and col != "salesperson":
+        return value
+    from contextlib import nullcontext
+    tx = getattr(conn, "transaction", None)   # a failed lookup never ends the summary's read
+    try:
+        with (tx() if callable(tx) else nullcontext()):
+            if col in _CODE_TABLES:
+                return _code_name(conn, schema, _CODE_TABLES[col], value) or value
+            name = _salesperson_name(conn, schema, value)
+            return f"{name} ({value.strip()})" if name else value
+    except Exception as exc:  # noqa: BLE001 - said; the code stays
+        LOG.warning("record summary: %s %r not named (%s)", col, value, type(exc).__name__)
+    return value
 
 
 def _columns(view: str) -> frozenset[str]:
@@ -321,13 +397,14 @@ def summary_on(conn: Any, handle: str, schema: str) -> Optional[m.RecordSummary]
             continue
         val = _shown(col, _text(row.get(col)), row, money)
         if val is not None:
-            facts.append(m.RecordFact(label=label, value=val))
+            facts.append(m.RecordFact(label=label, value=_named(conn, schema, col, val)))
     related = []
     for label, text_col, h_col in spec.related:
         h = _text(row.get(h_col))
         if h and h != row_handle:
+            text = _text(row.get(text_col)) if text_col else None
             related.append(m.RecordFact(label=label,
-                                        value=(_text(row.get(text_col)) if text_col else None) or label,
+                                        value=(_named(conn, schema, text_col, text) if text else None) or label,
                                         handle=h, open_url=open_url(h)))
     line_cols: list[str] = []
     lines: list[m.RecordLine] = []
@@ -342,8 +419,12 @@ def summary_on(conn: Any, handle: str, schema: str) -> Optional[m.RecordSummary]
             {"h": row_handle})
         line_cols = [lab for lab, _ in shown]
         for lr in lrows:
+            cells = []
+            for _, c in shown:
+                v = _shown(c, _text(lr.get(c)), lr, lmoney)
+                cells.append(_named(conn, schema, c, v) if v is not None and c in _ITEM_NAMES else v)
             lines.append(m.RecordLine(
-                cells=[_shown(c, _text(lr.get(c)), lr, lmoney) for _, c in shown],
+                cells=cells,
                 handle=_text(lr.get("handle"))))
     kind = (own_kind[:1].upper() + own_kind[1:].replace("_", " ")) if own_kind else spec.kind
     return m.RecordSummary(kind=kind, view=view, handle=row_handle, number=number,

@@ -43,30 +43,26 @@ def reads_for(question: str, *, context_record: Optional[str] = None
 
 
 def bundle_for(question: str, *, context_record: Optional[str] = None,
-               allow_records: bool = True, allow_search: bool = True,
-               allow_po_lifecycle: bool = False) -> list[tuple[str, dict[str, Any]]]:
+               allow_records: bool = True, allow_search: bool = True) -> list[tuple[str, dict[str, Any]]]:
     """Turn-0 parallel pre-fetch bundle for ``question`` (delegates to the one shared
     definition ``operating.session_prefetch.entity_bundle``): ``plx.sql`` record/name
-    reads plus parallel ``plx.po_lifecycle`` (for PO codes) and ``plx.search``."""
+    reads plus parallel ``plx.search``."""
     from operating import session_prefetch
     return session_prefetch.entity_bundle(
         question, context_record=context_record, allow_records=allow_records,
-        allow_search=allow_search, allow_po_lifecycle=allow_po_lifecycle)
+        allow_search=allow_search)
 
 
 def _is_valid_result(tool: str, parsed: Mapping[str, Any]) -> bool:
     if tool == "plx.search":
         return isinstance(parsed.get("documents"), list)
-    if tool == "plx.po_lifecycle":
-        return parsed.get("ok") is True and isinstance(parsed.get("pos"), list)
     rid = parsed.get("result")
     return isinstance(rid, str) and rid.startswith("sql://")
 
 
 def valid_events(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Pre-read ``tool_call`` events that returned a non-error usable result (``sql://...``
-    for ``plx.sql``, ``documents`` for ``plx.search``, ``ok=True`` + ``pos`` for
-    ``plx.po_lifecycle``)."""
+    for ``plx.sql``, ``documents`` for ``plx.search``)."""
     kept: list[dict[str, Any]] = []
     for event in events:
         if event.get("type") != "tool_call" or event.get("is_error"):
@@ -142,35 +138,12 @@ def _compact_search(parsed: Mapping[str, Any], max_chars: int) -> str:
                       ensure_ascii=False, separators=(",", ":"))
 
 
-def _compact_po_lifecycle(parsed: Mapping[str, Any], max_chars: int) -> str:
-    text = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
-    if len(text) <= max_chars:
-        return text
-    trimmed = {k: v for k, v in parsed.items() if k not in ("rows", "columns")}
-    text = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"))
-    if len(text) <= max_chars:
-        return text
-    pos = parsed.get("pos") if isinstance(parsed.get("pos"), list) else []
-    meta = {k: parsed[k] for k in ("ok", "as_of", "po", "found", "note", "row_count")
-            if k in parsed}
-    kept: list[Any] = []
-    for entry in pos:
-        trial = {**meta, "pos": [*kept, entry], "prompt_truncated": True}
-        if len(json.dumps(trial, ensure_ascii=False, separators=(",", ":"))) > max_chars:
-            break
-        kept.append(entry)
-    return json.dumps({**meta, "pos": kept, "prompt_truncated": True},
-                      ensure_ascii=False, separators=(",", ":"))
-
-
 def _compact_result(parsed: Mapping[str, Any], max_chars: int, tool: str = "plx.sql") -> str:
     """Compact JSON for one pre-read result; if the full rows exceed ``max_chars``, keep
     its result id, scope, profile, columns, chain and card summary and point to paging so
     the result id is always usable."""
     if tool == "plx.search":
         return _compact_search(parsed, max_chars)
-    if tool == "plx.po_lifecycle":
-        return _compact_po_lifecycle(parsed, max_chars)
     text = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
     if len(text) <= max_chars:
         return text

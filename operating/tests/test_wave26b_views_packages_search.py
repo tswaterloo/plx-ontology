@@ -414,14 +414,23 @@ class TestRecordsRevenueAndColumnsTests(unittest.TestCase):
         self.assertIn("linked_orders", so_cols)
 
     def test_measures_exclude_is_test_and_keep_revenue_pilot_excluded(self) -> None:
+        # 12-05: test records are left out by the one record class, a stated parameter
+        # (test_records, off by default) every measure over a business record view carries
         ms = mmod.base_measures()
+        # the stored class, else (a table built before it) the is_test flag it held
+        test = ("coalesce(to_jsonb({0}) ->> 'record_class', CASE WHEN (to_jsonb({0}) ->> "
+                "'is_test') = 'true' THEN 'test' END, '') = 'test'")
         for mid in ("revenue", "gross_margin", "units_sold", "invoices_issued",
                     "orders_booked", "open_orders"):
             m = ms[mid]
-            self.assertIn("is_test", m["where"], mid)
+            params = {p["id"]: p for p in mmod.parameters_of(m)}
+            self.assertEqual((params["test_records"]["excludes_where"],
+                              params["test_records"]["default"]),
+                             (test.format(m["view"]), False), mid)
+            self.assertNotIn("is_test", m["where"], mid)
             self.assertEqual(m["version"], mmod.version(m), mid)
         sql_rev, entry_rev = mmod.statement("revenue")
-        self.assertIn("is_test", sql_rev)
+        self.assertIn(f"({test.format('sales_invoice_lines')}) IS NOT TRUE", sql_rev)
         self.assertIn("(pilot) IS NOT TRUE", sql_rev)
         self.assertIn("default_filters", entry_rev)
         self.assertTrue(any(e["parameter"] == "bc_pilot"
@@ -432,7 +441,7 @@ class TestRecordsRevenueAndColumnsTests(unittest.TestCase):
 
 class SqlCapFunctionsMeasuresAndJoinPlanTests(unittest.TestCase):
     def test_grouped_aggregate_returns_over_200_rows_and_loud_truncation_metadata(self) -> None:
-        self.assertEqual(sql_rows.SHOWN_ROWS, 1000)
+        self.assertGreaterEqual(sql_rows.SHOWN_ROWS, 1000)
         # 350 compact grouped rows fit within MAX_BYTES and are NOT silently truncated at 200
         compact_rows = [(f"CUST-{i:04d}", "CAD", Decimal(f"{1000 + i}.00")) for i in range(350)]
         shown, cut, _ = sql_rows._shown("sql://0123456789abcdef0123", ["customer", "cur", "rev"],
@@ -656,9 +665,18 @@ class PurchaseOrderPackageBudgetTests(unittest.TestCase):
         # Confirm raw payload would have blown way past MAX_RESULT_BYTES before our fix
         self.assertGreater(pkg._envelope_budget_bytes(raw, pkg.PO_PACKAGE), mcp_server.MAX_RESULT_BYTES)
 
-        final = pkg._finalize_package(raw, pkg.PO_PACKAGE)
+        # 12-04: the Ask's own bound holds it whole, every pilot order listed
+        import copy
+        from operating.tests import result_window
+        whole = pkg._finalize_package(copy.deepcopy(raw), pkg.PO_PACKAGE)
+        self.assertFalse(whole.get("truncated"))
+        self.assertEqual(len(whole["pilot_purchase_orders"]), len(pilot_pos))
+        self.assertLessEqual(pkg._envelope_budget_bytes(whole, pkg.PO_PACKAGE),
+                             pkg._PACKAGE_ENVELOPE_BUDGET_BYTES)
+        # past its budget (the small window) it is cut, said, and its summary kept
+        final = result_window.finalize_small(raw, pkg.PO_PACKAGE)
         env_bytes = pkg._envelope_budget_bytes(final, pkg.PO_PACKAGE)
-        self.assertLessEqual(env_bytes, pkg._PACKAGE_ENVELOPE_BUDGET_BYTES)
+        self.assertLessEqual(env_bytes, result_window.SMALL_PACKAGE_ENVELOPE_BYTES)
         self.assertLessEqual(env_bytes + 4000, mcp_server.MAX_RESULT_BYTES)  # capture-label headroom!
         self.assertTrue(final.get("truncated"))
         # Exact top-level summary counts AND full draft PO list MUST survive trimming

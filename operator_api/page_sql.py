@@ -1909,10 +1909,13 @@ def _open_totals(rows: list[Mapping[str, Any]]) -> tuple[int, int, list[str], in
     return n, late, totals, unvalued
 
 
-def _orders_note(n: int, late: int, totals: list[str], unvalued: int, shown: int) -> str:
+def _orders_note(n: int, late: int, totals: list[str], unvalued: int, shown: int,
+                 pilot: int = 0) -> str:
+    """``pilot``: the BC pilot orders counted inside ``n`` (real orders, said, never added)."""
     if not n:
         return "None open."
-    parts = [f"{n} open" + (f", {late} late" if late else "")]
+    parts = [f"{n} open" + (f", {late} late" if late else "")
+             + (f", including {pilot} BC pilot" if pilot else "")]
     if totals:
         parts.append("worth " + " and ".join(totals))
     if unvalued:
@@ -2165,7 +2168,9 @@ def _supplier(backend: Any, reader: Any, handle: str, day: str, started: float) 
             _d(p, "order_date"), _d(p, "requested_date"), _d(p, "promised_date"),
             m.BizCell(number=clean_number_text(d_late)) if (d_late := _purchase_order_live_days_late(p)) is not None else m.BizCell(),
             _m(p, "total")] for p in listed], total=n,
-        note=_orders_note(n, late, totals, unvalued, len(listed)))]
+        note=_orders_note(n, late, totals, unvalued, len(listed),
+                          pilot=sum(int(r.get("pilot") or 0)
+                                    for r in rows["supplier_open_totals"])))]
     sections.append(_owed(rows["supplier_owed"], "What we owe them"))
     inv = rows["supplier_invoices"]
     sections.append(m.BizTable(key="invoices", title="Last invoices", columns=[

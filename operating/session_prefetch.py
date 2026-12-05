@@ -24,7 +24,7 @@ from typing import Any, Mapping, Optional, Sequence
 MAX_MENTIONS = 6     # identifiers of one question looked up first
 MAX_ROOTS = 4        # records read in the follow-up round
 MAX_PER_ENTITY = 2   # records of one resolved name read (the same thing in two systems)
-MAX_BUNDLE_CODES = 2   # distinct entity codes bundled for parallel search / lifecycle pre-fetch
+MAX_BUNDLE_CODES = 2   # distinct entity codes bundled for parallel search pre-fetch
 MAX_BUNDLE_READS = 6   # total parallel Turn-0 pre-fetch reads per question
 PROCESS_DIR = Path(__file__).resolve().parents[1] / "ontology" / "schema" / "process"
 # Own-company aliases must never auto-prefetch intercompany customer accounts (e.g. PETRA-1, LP)
@@ -152,7 +152,7 @@ def sql_reads(question: str, *, context_record: Optional[str] = None
 
 def _is_plain_code(value: str) -> bool:
     """True when ``value`` is a short human-readable identifier (not a handle, JSON key,
-    or raw UUID) suitable for Turn-0 ``plx.search`` / ``plx.po_lifecycle`` pre-fetch."""
+    or raw UUID) suitable for Turn-0 ``plx.search`` pre-fetch."""
     text = str(value or "").strip()
     if not text or len(text) > 40 or "://" in text or "{" in text or "}" in text:
         return False
@@ -162,11 +162,6 @@ def _is_plain_code(value: str) -> bool:
     if len(hex_only) >= 24 and all(ch in "0123456789abcdefABCDEF" for ch in hex_only):
         return False
     return True
-
-
-def _is_po_lead(lead: Any) -> bool:
-    types = getattr(lead, "types", None) or ()
-    return "PurchaseOrder" in types or getattr(lead, "prefer", None) == "PurchaseOrder"
 
 
 def _search_key(lead: Any) -> str:
@@ -184,12 +179,11 @@ def _search_key(lead: Any) -> str:
 
 
 def entity_bundle(question: str, *, context_record: Optional[str] = None,
-                  allow_records: bool = True, allow_search: bool = True,
-                  allow_po_lifecycle: bool = False) -> list[tuple[str, dict[str, Any]]]:
+                  allow_records: bool = True, allow_search: bool = True
+                  ) -> list[tuple[str, dict[str, Any]]]:
     """Turn-0 parallel pre-fetch bundle for an entity-named Ask (shared through
     ``question_named``): combines the deterministic ``plx.sql`` card/name reads with
-    parallel ``plx.po_lifecycle`` (for PurchaseOrder codes when available) and
-    ``plx.search`` (for named codes or a single unambiguous entity name). Returns ``[]``
+    parallel ``plx.search`` (for named codes or a single unambiguous entity name). Returns ``[]``
     immediately (0 calls) when the question names no entity or open record."""
     out: list[tuple[str, dict[str, Any]]] = []
     seen: set[str] = set()
@@ -217,24 +211,14 @@ def entity_bundle(question: str, *, context_record: Optional[str] = None,
         for name in names:
             add("plx.sql", {"names": name})
 
-    po_codes: list[str] = []
     search_codes: list[str] = []
     if ctx_args and _is_plain_code(str(ctx_args.get("record") or "")):
-        code = str(ctx_args["record"]).strip()
-        if ctx_args.get("type") == "PurchaseOrder":
-            po_codes.append(code)
-        search_codes.append(code)
+        search_codes.append(str(ctx_args["record"]).strip())
     for lead in leads:
-        code = _code_key(lead)
-        if code and _is_plain_code(code) and _is_po_lead(lead) and code not in po_codes:
-            po_codes.append(code)
         skey = _search_key(lead)
         if skey and _is_plain_code(skey) and skey not in search_codes:
             search_codes.append(skey)
 
-    if allow_po_lifecycle:
-        for code in po_codes[:MAX_BUNDLE_CODES]:
-            add("plx.po_lifecycle", {"po": code})
     if allow_search:
         for skey in search_codes[:MAX_BUNDLE_CODES]:
             add("plx.search", {"query": skey})

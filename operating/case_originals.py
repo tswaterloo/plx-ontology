@@ -831,9 +831,9 @@ class OriginalStore:
                 view["lines"] = list(spans[0]["lines"])
         return view, record
 
-    def list_visible(self, actor: Actor, limit: int = 50,
+    def list_visible(self, actor: Actor, limit: int | None = 50,
                      max_source_checks: int = 20) -> list[dict[str, Any]]:
-        """Newest-first originals ``actor`` may read now.
+        """Newest-first originals ``actor`` may read now (at most ``limit``; None: all).
 
         A source original needs a live check (``source_gate``); at most
         ``max_source_checks`` are made per listing, and source originals beyond
@@ -844,7 +844,7 @@ class OriginalStore:
             sources = {row["original_id"]: self._source(db, row["original_id"]) for row in rows}
         found, checks = [], 0
         for row in rows:
-            if len(found) >= limit:
+            if limit is not None and len(found) >= limit:
                 break
             source = sources[row["original_id"]]
             if source is not None and _visible(row, actor):

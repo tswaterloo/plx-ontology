@@ -32,10 +32,15 @@ class PoolAndCatalogTests(unittest.TestCase):
         self.assertEqual(sqlt._parse_pool_size("16"), 16)
 
     def test_calendar_catalog_text_updated_from_stale_23_of_165(self):
-        doc = catalog.DOC_UNTIL_TRAIN[("meetings", "")]
+        # what the Ask is told of the meetings (its catalogue entry): no stale capture count,
+        # and whose calendar is captured is read from the coverage view, never assumed
+        doc = catalog._dictionary()["meetings"]["about"]
         self.assertNotIn("23 of", doc)
         self.assertNotIn("165", doc)
-        self.assertIn("active staff calendars", doc)
+        self.assertNotIn("all active staff calendars", doc)
+        self.assertIn("mail_coverage", doc)
+        self.assertIn("no row is not proof of no meeting", doc)
+        self.assertNotIn(("meetings", ""), catalog.DOC_UNTIL_TRAIN)
 
 
 class SqlTokenViewExtractionTests(unittest.TestCase):
@@ -437,7 +442,11 @@ class EverySystemChunksAndSharePointRoutingTests(unittest.TestCase):
                     return SimpleNamespace(fetchall=lambda: chunk_rows)
                 if "to_regclass" in sql:
                     return SimpleNamespace(fetchone=lambda: (params[0],))
-                if "JOIN biz_sql.emails pe" in sql:
+                if "FROM pg_class c JOIN pg_namespace" in sql:   # the schema's comms layout
+                    return SimpleNamespace(fetchall=lambda: [("email_copies",),
+                                                             ("meeting_copies",)])
+                # the parent mail by its copy's handle: the per-copy view (``email_copies``)
+                if "JOIN biz_sql.email_copies pe" in sql:
                     executed_att_sql.append(sql)
                     return SimpleNamespace(fetchall=lambda: [
                         ("graph-mail://alice/m77@v1#attachment=77", "Spec.pdf",

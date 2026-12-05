@@ -512,9 +512,11 @@ class ProjectedTests(unittest.TestCase):
             self.assertEqual(other["error"]["code"], "invalid_cursor", number)
         self.assertEqual(self.investigate_with("PO100912", cursor="bm90LWEtY3Vyc29y")["error"]
                          ["code"], "invalid_cursor")
-        # The same question whose answer changed (the reader lost the finance marking): the
-        # next page is refused, never joined to the first.
-        table = self.table(markings=[m for m in store_ddl.MARKINGS if m != "finance"])
+        # The same question whose answer changed (the reader lost the finance marking and
+        # the supply-cost one, which reads the order's freight since 2026-12-04): the next
+        # page is refused, never joined to the first.
+        table = self.table(markings=[m for m in store_ddl.MARKINGS
+                                     if m not in ("finance", "purchasing_prices")])
         stale = table["plx.investigate"]["handler"](
             {"family": "landed_cost", "root": {"identifier": "PO100912"}, "as_known_at": AT,
              "cursor": cursor}, self.actor)

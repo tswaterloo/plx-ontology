@@ -28,10 +28,11 @@ class PilotRecordsSaidAsTheyAre(unittest.TestCase):
                       "system did)", prompt)
         self.assertIn("Where a row is held is only its source_systems, every system named, "
                       "never inferred", prompt)
-        self.assertIn("a named or linked record in full", prompt)
-        self.assertIn("Include all served rows (pilot = true and pilot = false) by default", prompt)
-        self.assertIn("never filter WHERE pilot IS NOT TRUE unless asked", prompt)
-        self.assertLessEqual(len(prompt), sa.PROMPT_MOST)
+        self.assertIn("a named or linked record is reported in full whatever its flags", prompt)
+        # 12-04: a pilot order 142 days late was called "not counted" and "on track": the
+        # flag never takes a record out of open, late or owed
+        self.assertIn("its flag never makes it less open, less late or less owed", prompt)
+        self.assertIn("Purchase orders count pilot orders in and flag them", prompt)
         from operating.po_pilot import PILOT_WORDS
         po_says = [PILOT_WORDS]
         for mid, entry in measures.measures().items():

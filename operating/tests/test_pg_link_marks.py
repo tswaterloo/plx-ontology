@@ -11,6 +11,11 @@ write (to the table, straight to a partition, an update, a delete, a TRUNCATE), 
 schemes, a new partition, another table or counts not kept; a layer's fold keeps it current
 and covering; a whole facts read takes it without reading a link_rows range; undo drops it;
 an apply's command line (train, steps, link_apply, link_partitions) refreshes it after.
+Migration 0109: a refresh after writes reads only the link types Postgres logged as changed
+and keeps the very rows a full build keeps; a write the log cannot attribute, a new basis
+(code, SQL functions, schemes), new partition files, a missing trigger, a state not kept or
+a failed build that counted layers in each make it a full build that says why; a layer the
+slice carried is not logged; adopt starts the log from a current slice and only then.
 Scratch Postgres database, no network, no credentials. Evidence: isolated-fixture.
 """
 
@@ -130,9 +135,9 @@ class LinkMarks(unittest.TestCase):
         with reader.lock:
             return tools._slices("link")
 
-    def refresh(self):
+    def refresh(self, **kw):
         from operating.pg import link_marks
-        return link_marks.refresh(self.dsn, workers=2, log=io.StringIO(), settle=0)
+        return link_marks.refresh(self.dsn, workers=2, log=io.StringIO(), settle=0, **kw)
 
     def assertCovers(self, kept, composed):
         """Every marking and gated handle of the composed slice is kept, with an end at
@@ -383,7 +388,8 @@ class LinkMarks(unittest.TestCase):
                 return [None, *ids[1:], None]
 
             with mock.patch.object(link_marks, "_bounds", side_effect=every_link):
-                out = link_marks.refresh(self.dsn, workers=8, log=io.StringIO(), settle=0)
+                out = link_marks.refresh(self.dsn, workers=8, log=io.StringIO(), settle=0,
+                                         full=True)
             self.assertTrue(out["readers_use_it"], (n, out))
             self.assertEqual(staged, [["id:true"]],
                              "the staging table has no slice key to wait on")
@@ -843,6 +849,181 @@ class LinkMarks(unittest.TestCase):
                 st = link_marks.status(pg)
         self.assertGreater(st["rows"], 0)
         self.assertFalse(any("count(*) from ontology.link_marks" in s.lower() for s in seen_sql), seen_sql)
+
+
+    # migration 0109: a refresh recomputes only the link types Postgres logged as changed,
+    # with the same rows a full build makes; anything the log cannot vouch for is a full
+    # build that says why
+
+    def marks_rows(self):
+        return self.sql("SELECT link_type, markings, handle, until FROM ontology.link_marks "
+                        "ORDER BY 1, 2, 3")
+
+    def dirty_types(self):
+        return [r[0] for r in self.sql("SELECT DISTINCT coalesce(link_type, '*') "
+                                       "FROM ontology.link_marks_dirty ORDER BY 1")]
+
+    def assertBuilt(self, out, mode, why=None):
+        self.assertTrue(out["readers_use_it"], out)
+        self.assertEqual(out["build"]["mode"], mode, out["build"])
+        if why is not None:
+            self.assertIn(why, out["build"]["full_why"] or "", out["build"])
+        self.assertEqual(self.slice_of(True), self.slice_of(False))
+
+    def test_an_incremental_build_reads_only_logged_types_and_equals_a_full_one(self):
+        self.assertBuilt(self.refresh(), "full")   # never built; the log's start
+        self.assertEqual(self.dirty_types(), [], "a kept build takes its rows off")
+        self.sql((INSERT, ("N1", "N.new", '["n"]', 9101, 2, [9001, 9004], None, None)),
+                 ("UPDATE ontology.link_rows SET superseded_at = '2026-03-03' "
+                  "WHERE link_id = 'L1'",),
+                 # the delta's upsert: its transition tables on a partitioned table too
+                 (INSERT + (" ON CONFLICT (link_id)" if self.plain else
+                            " ON CONFLICT (link_id, link_type)") +
+                  " DO UPDATE SET markings = excluded.markings", ("L3", "A.b", '["hr"]', 9101, 2, [9003, 9004], None,
+                                        None)),
+                 ("DELETE FROM ontology.link_rows WHERE link_type = 'E.f'",),  # a type gone
+                 ("UPDATE ontology.link_rows SET markings = markings WHERE false",))  # no row
+        self.assertEqual(self.dirty_types(), ["A.b", "E.f", "N.new"])
+        # a marker on an untouched type: an incremental build never reads or rewrites it
+        self.sql("INSERT INTO ontology.link_marks VALUES ('C.d', 'marker', '', '~')")
+        out = self.refresh()
+        self.assertEqual(out["build"]["mode"], "incremental", out["build"])
+        self.assertEqual(out["build"]["touched"], 3)
+        self.assertIsNone(out["build"]["full_why"])
+        self.assertTrue(out["readers_use_it"], out)
+        self.assertEqual(self.dirty_types(), [])
+        rows = self.marks_rows()
+        self.assertIn(("C.d", "marker", "", "~"), rows)
+        self.assertFalse([r for r in rows if r[0] == "E.f"], "a type with no rows left")
+        self.assertTrue([r for r in rows if r[0] == "N.new"])
+        self.assertIn('["hr"]', self.slice_of(True)["A.b"][0])
+        self.sql("DELETE FROM ontology.link_marks WHERE markings = 'marker'")
+        incremental = self.marks_rows()
+        self.assertBuilt(self.refresh(full=True), "full", "asked for a full build")
+        self.assertEqual(incremental, self.marks_rows(), "row for row the full build's")
+        # nothing logged since: an incremental build of no type still keeps it current
+        self.sql("SELECT ontology.link_marks_stale('test')")
+        self.sql("UPDATE ontology.link_marks_state SET phase = 'building'")
+        self.assertBuilt(self.refresh(), "incremental")
+        self.assertEqual(self.marks_rows(), incremental)
+
+    def test_whatever_the_log_cannot_vouch_for_rebuilds_in_full_and_says_why(self):
+        from operating.pg import link_marks
+        self.assertBuilt(self.refresh(), "full")
+        leaf = self.sql("SELECT relid::regclass::text FROM pg_partition_tree("
+                        "'ontology.link_rows') WHERE isleaf LIMIT 1")
+        table = leaf[0][0] if leaf else "ontology.link_rows"
+        n = iter(range(100))
+
+        def write(target="ontology.link_rows"):
+            i = next(n)
+            self.sql((INSERT.replace("ontology.link_rows", target),
+                      (f"Z{i}", "A.b", f'["z{i}"]', None, 0, [], "[]", None)))
+
+        cases = [
+            ("the composing SQL functions changed", "code or SQL functions",
+             lambda: self.sql("ALTER FUNCTION ontology.sq_l9_time(text) COST 77")),
+            ("a trigger went missing", "dirty-log triggers were missing",
+             lambda: self.sql("DROP TRIGGER link_marks_dirty_ins ON ontology.link_rows")),
+            ("a partition's file rewritten", "partitions or their files",
+             lambda: self.sql(f"VACUUM FULL {table}")),
+            ("a state that is not kept", "state stale",
+             lambda: self.sql("SELECT ontology.link_marks_stale('test')")),
+        ]
+        if leaf:
+            cases.append(("a write to a partition itself", "could not attribute",
+                          lambda: write(table)))
+        for what, why, change in cases:
+            change()
+            write()
+            self.assertBuilt(self.refresh(), "full", why)
+            write()
+            self.assertBuilt(self.refresh(), "incremental")
+        with mock.patch.object(link_marks, "_GROUPED", link_marks._GROUPED + " "):
+            write()
+            self.assertBuilt(self.refresh(), "full", "code or SQL functions")
+        write()
+        self.assertBuilt(self.refresh(), "full", "code or SQL functions")  # changed back
+        with mock.patch.object(link_marks, "_schemes",
+                               return_value=sorted(link_marks._schemes() + ["zz-test"])):
+            write()
+            out = self.refresh()
+            self.assertEqual(out["build"]["mode"], "full")
+            self.assertIn("gated schemes", out["build"]["full_why"])
+        write()
+        self.assertBuilt(self.refresh(), "full", "gated schemes")   # changed back
+        self.sql("TRUNCATE ontology.link_rows")
+        self.assertEqual(self.dirty_types(), ["*"])
+        self.assertBuilt(self.refresh(), "full", "partitions or their files")   # new files
+        self.assertEqual(self.marks_rows(), [])
+
+    def test_a_layer_the_slice_carried_is_not_logged_and_a_failed_build_logs_every_type(self):
+        from operating.pg import link_marks
+        self.assertBuilt(self.refresh(), "full")
+        moved = INSERT.replace("'a', 'b'", "'a2', 'b'")
+        current, _ = self.fold([(moved, ("F1", "A.b", '["f1"]', None, 0, [], "[]", None))])
+        self.assertTrue(current)
+        self.assertEqual(self.dirty_types(), [], "folded: carried by the kept slice")
+        self.sql((INSERT, ("X1", "C.d", '["x"]', None, 0, [], "[]", None)))
+        current, _ = self.fold([(moved, ("F2", "N.n", '["f2"]', None, 0, [], "[]", None))])
+        self.assertFalse(current)
+        self.assertEqual(self.dirty_types(), ["C.d", "N.n"], "not current: logged")
+        real = link_marks._catch_up
+        calls = []
+
+        def a_layer_then_a_failure(conn, schemes, table=link_marks.NEXT):
+            calls.append(table)
+            # a layer counted into this build (its rows off the log), then the build dies
+            self.fold([(moved, ("F3", "G.g", '["f3"]', None, 0, [], "[]", None))])
+            raise RuntimeError("killed")
+
+        # the log's NULL row survives a layer that logged it itself and was then carried
+        import psycopg
+        with psycopg.connect(self.dsn) as pg:
+            pg.execute("SELECT ontology.link_marks_note_unattributed()")
+            pg.execute(moved, ("F9", "A.b", '["f9"]', None, 0, [], "[]", None))
+            pg.execute("SELECT ontology.link_marks_carried()")
+        self.assertEqual(self.dirty_types(), ["*", "C.d", "N.n"])
+        self.sql("DELETE FROM ontology.link_marks_dirty WHERE link_type IS NULL")
+        with mock.patch.object(link_marks, "_catch_up", side_effect=a_layer_then_a_failure):
+            out = self.refresh()
+        self.assertEqual(calls, ["ontology.link_marks"], "an incremental build's catch-up")
+        self.assertFalse(out["readers_use_it"])
+        self.assertIn("*", self.dirty_types(), "the layer's types are lost with the build")
+        self.assertBuilt(self.refresh(), "full", "could not attribute")
+        self.assertIn('["f3"]', self.slice_of(True)["G.g"][0])
+        self.assertIs(link_marks._catch_up, real)
+
+    def test_adopt_starts_the_log_from_a_current_kept_slice_and_refuses_otherwise(self):
+        from operating.pg import link_marks
+        self.assertBuilt(self.refresh(), "full")
+        # a kept slice from before migration 0109: no basis, the log's start row
+        self.sql("UPDATE ontology.link_marks_state SET basis = NULL, leaves = NULL",
+                 "SELECT ontology.link_marks_note_unattributed()")
+        self.sql((INSERT, ("D1", "A.b", '["d"]', None, 0, [], "[]", None)))
+        self.assertEqual(link_marks.adopt(self.dsn),
+                         {"adopted": False, "why": "the kept slice is not current"})
+        self.assertBuilt(self.refresh(), "full")
+        self.sql("UPDATE ontology.link_marks_state SET basis = NULL, leaves = NULL",
+                 "SELECT ontology.link_marks_note_unattributed()")
+        self.assertTrue(link_marks.adopt(self.dsn)["adopted"])
+        self.assertEqual(self.dirty_types(), [])
+        self.assertTrue(self.kept_now(), "adopting moves nothing readers check")
+        self.sql((INSERT, ("D2", "C.d", '["d2"]', None, 0, [], "[]", None)))
+        self.assertBuilt(self.refresh(), "incremental")
+        incremental = self.marks_rows()
+        self.assertBuilt(self.refresh(full=True), "full")
+        self.assertEqual(incremental, self.marks_rows())
+
+    def test_undo_drops_the_log_and_its_triggers(self):
+        from operating.pg import link_marks
+        self.refresh()
+        link_marks.undo(self.dsn)
+        self.assertEqual(self.sql("SELECT count(*) FROM pg_trigger WHERE tgname LIKE "
+                                  "'link_marks_dirty%'"), [(0,)])
+        self.assertEqual(self.sql("SELECT to_regclass('ontology.link_marks_dirty') IS NULL"),
+                         [(True,)])
+        self.sql((INSERT, ("U1", "A.b", '["u"]', None, 0, [], "[]", None)))   # writes go on
 
 
 class PlainLinkMarks(LinkMarks):

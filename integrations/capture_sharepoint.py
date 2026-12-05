@@ -2235,16 +2235,19 @@ class SharePointCaptureStore:
                     "removed_reason", "digest", "content_status", "content_sha256")})
         return out
 
-    def index(self, actor: Actor, audience: LiveSourceAudience, *, limit: int = 5000
+    def index(self, actor: Actor, audience: LiveSourceAudience, *, limit: int | None = 5000
               ) -> dict[str, Any]:
         """Current captured versions this reader may see, as identifiers only
-        (``visible_current``); ``state`` names that list: the same state, the same list."""
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100_000:
+        (``visible_current``; at most ``limit``, every one when None); ``state`` names
+        that list: the same state, the same list."""
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int)
+                                  or not 1 <= limit <= 100_000):
             raise CaptureError("limit_invalid")
         state, rows = self.visible_current(actor, audience)
+        kept = rows if limit is None else rows[:limit]
         items = [{"drive_id": r[0], "item_id": r[1], "l1_handle": r[2],
-                  "content_sha256": r[3], "recorded_at": r[4]} for r in rows[:limit]]
-        return {"items": items, "truncated": len(rows) > limit, "lineage": LINEAGE,
+                  "content_sha256": r[3], "recorded_at": r[4]} for r in kept]
+        return {"items": items, "truncated": len(rows) > len(kept), "lineage": LINEAGE,
                 "state": state}
 
     # The columns a version's visibility is decided on (``_row_visible``), and those

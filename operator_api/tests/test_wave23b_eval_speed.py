@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from operating import ontology_tools_sql as sqlt
-from operator_api import ask_cover, ask_inspect, ask_refs, simple_ask as sa
+from operator_api import ask_refs, simple_ask as sa
 
 
 RID_A = "sql://aaaaaaaaaaaaaaaaaaaa"
@@ -213,7 +213,8 @@ class MultiRefArithmeticAndSafetyTests(unittest.TestCase):
             [ev],
         )
         self.assertEqual(ok.bad, [])
-        self.assertEqual(ok.text, "POs=7, Qty=350, Days=13, Kg=20.0")
+        # a quantity with no unit column in the result says so (ask_refs.NO_UNIT_COLUMN)
+        self.assertEqual(ok.text, "POs=7, Qty=350 (no unit in this result), Days=13, Kg=20.0")
 
         # Count + money MUST still be rejected!
         bad = ask_refs.render(f"{{{{{RID_A}#row=0.po_count + {RID_A}#row=0.total | 2}}}}", [ev])
@@ -458,125 +459,6 @@ class TracingAndCoverChurnEliminationTests(unittest.TestCase):
             ask_refs.typed("Price is CAD 999.99/kg or -888.88/kg on PO999123, OR600, SO700.", back),
             ["999.99/kg", "-888.88/kg", "PO999123", "OR600", "SO700"],
         )
-
-    def test_headline_vs_table_ignores_dates_years_ids_money_units_and_qty_fractions(self) -> None:
-        timeline = (
-            "| Step | Date | What the records show |\n"
-            "|---|---|---|\n"
-            "| Ordered | 24 Sep 2026 | Open |\n"
-            "| Confirmed | 25 Sep 2026 | Confirmed |\n"
-            "| Shipped | 9 Oct 2026 | Carrier note |\n"
-            "| Invoiced | 13 Oct 2026 | Paid in full |"
-        )
-        po_answer = (
-            "**PO 9001 (Portal PO100901), Northstar Containers:** the PO is still open and no "
-            "receipt has been posted (0 of 2,990 received). Delivery was expected 9 Oct 2026, "
-            "and invoice 88101 for CAD 3,581.42 is already **paid in full**.\n\n" + timeline
-        )
-        self.assertFalse(ask_cover.headline_vs_table(po_answer))
-
-        rev_answer = (
-            "In October 2026 (1–31 Oct) we invoiced **637,051.47 CAD** and **688,513.34 USD**.\n\n"
-            "| Currency | Oct 2026 | Sep 2026 |\n|---|---|---|\n"
-            "| CAD | 637,051.47 | 472,011.04 |\n| USD | 688,513.34 | 350,992.64 |"
-        )
-        self.assertFalse(ask_cover.headline_vs_table(rev_answer))
-
-        # Blank-header key-value card does not act as a multi-item list
-        kv_answer = (
-            "Of the 16 batches on QC hold, one blocks an open order.\n\n"
-            "| | |\n|---|---|\n| Batch | BC-9001 |\n| Weight | 500 kg |\n| Status | Hold |"
-        )
-        self.assertFalse(ask_cover.headline_vs_table(kv_answer))
-
-        # Real headline-vs-table count contradictions MUST still fire, including prose with
-        # common English words ("case 2 orders", "order 2 items")!
-        four_row_table = (
-            "| PO | Supplier | Days late |\n|---|---|---|\n"
-            "| PO9001 | Northstar | 55 |\n| PO9002 | Acme | 23 |\n"
-            "| PO9003 | Beta | 6 |\n| PO9004 | Gamma | 1 |"
-        )
-        self.assertTrue(ask_cover.headline_vs_table("**1 open purchase orders are late today.**\n\n" + four_row_table))
-        self.assertTrue(ask_cover.headline_vs_table("In this case 2 orders are late.\n\n" + four_row_table))
-        self.assertTrue(ask_cover.headline_vs_table("We need to order 2 items urgently.\n\n" + four_row_table))
-
-    def test_package_grounded_po_with_empty_receipts_defers_cover_to_background(self) -> None:
-        pkg_ev = {
-            "type": "tool_call",
-            "name": "plx.purchase_order_package",
-            "arguments": {"po": "9001"},
-            "result": json.dumps({
-                "ok": True,
-                "po_count": 1,
-                "purchase_orders": [{"po_number": "PO9001", "status": "open", "supplier": "Northstar"}],
-                "receipts": [],
-                "supplier_invoices": [{"invoice_number": "88101", "total": "3581.42", "currency": "CAD", "paid": True}],
-                "truncated": False,
-                "partial": False,
-            }),
-        }
-        open_ev = {
-            "type": "tool_call",
-            "name": "plx.open",
-            "arguments": {"citation": "graph-mail://m/1"},
-            "result": json.dumps({"citation": "graph-mail://m/1", "text": "Delivered 9 Oct 2026"}),
-        }
-        po_answer = (
-            "**PO 9001, Northstar:** open with no receipt posted (not received on this PO). "
-            "Invoice 88101 for CAD 3,581.42 is paid in full.\n\n"
-            "| Step | Date |\n|---|---|\n| Ordered | 24 Sep 2026 |\n| Invoiced | 13 Oct 2026 |"
-        )
-        # 1. Single package: package_grounded() is True and headline_vs_table is False
-        self.assertTrue(ask_inspect.package_grounded([pkg_ev]))
-        self.assertFalse(ask_cover.headline_vs_table(po_answer))
-        # 2. Package + plx.open: explicit PO receipt absence does not trigger sync cover
-        run_sync, reason = ask_cover.needs_sync_check(po_answer, [pkg_ev, open_ev])
-        self.assertFalse(run_sync, reason)
-        # 3. Overly broad phrases ("nothing recorded", bare "not received") STILL trigger sync cover!
-        broad_answer = "**PO 9001, Northstar:** nothing recorded and not received.\n\n| Step | Date |\n|---|---|\n| Ordered | 24 Sep 2026 |"
-        self.assertTrue(ask_cover.needs_sync_check(broad_answer, [pkg_ev, open_ev])[0])
-        # 4. If receipts were NON-EMPTY on ANY PO package (no sticky OR!), sync cover MUST fire!
-        non_empty_pkg = {
-            **pkg_ev,
-            "result": json.dumps({
-                "ok": True,
-                "po_count": 1,
-                "purchase_orders": [{"po_number": "PO9002", "status": "open"}],
-                "receipts": [{"receipt_number": "R-1", "qty": 100}],
-                "truncated": False,
-                "partial": False,
-            }),
-        }
-        self.assertTrue(ask_cover.needs_sync_check(po_answer, [pkg_ev, non_empty_pkg])[0])
-        # 5. If plx.search or plx.sql was also called, stripping is disabled -> sync cover fires!
-        search_ev = {
-            "type": "tool_call",
-            "name": "plx.search",
-            "arguments": {"query": "PO9001", "since": "2026-09-01"},
-            "result": json.dumps({"documents": [], "completeness": {"complete": True, "truncated": False}}),
-        }
-        self.assertTrue(ask_cover.needs_sync_check(po_answer, [pkg_ev, search_ev])[0])
-        # 6. plx.shipment_cost_package empty shipments NEVER strips negative shipment claims!
-        ship_pkg = {
-            "type": "tool_call",
-            "name": "plx.shipment_cost_package",
-            "arguments": {"shipper": "Northstar"},
-            "result": json.dumps({"ok": True, "shipments": [], "freight_bills": [{"id": "FB1"}]}),
-        }
-        ship_ans = "No shipments were found; order was not shipped."
-        self.assertTrue(ask_cover.needs_sync_check(ship_ans, [ship_pkg, open_ev])[0])
-        # 7. Unrelated universal claim ("no emails found") MUST still trigger sync cover!
-        with_mail_claim = po_answer + "\n\nNo emails were found for this supplier."
-        self.assertTrue(ask_cover.needs_sync_check(with_mail_claim, [pkg_ev, open_ev])[0])
-
-    def test_system_prompt_includes_compact_measure_dimensions_within_24k_budget(self) -> None:
-        sp = sa.system_prompt()
-        self.assertLessEqual(len(sp), 26_100)
-        with mock.patch.object(sqlt, "served_views", return_value=None):
-            sp_all = sa.system_prompt()
-        self.assertLessEqual(len(sp_all), 26_100)
-        self.assertIn("purchases_ordered (purchase_orders, order_date, by supplier/purchaser/status/verdict)", sp)
-        self.assertIn("revenue (sales_invoice_lines, invoice_date, by customer/customer_chain/item_code/category/line_type)", sp)
 
 
 if __name__ == "__main__":

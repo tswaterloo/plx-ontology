@@ -189,3 +189,11 @@ changes a guarded view's DDL, run as a superuser:
 
 It makes the operator when missing and re-makes only the views whose DDL hash changed, each
 step lock-bounded (`LOCK_TIMEOUT_MS`). No reader role needs a grant on `plx_guard`.
+
+The comms layout (12-05: `emails`/`meetings` one row per message or meeting, the per-copy
+rows under `email_copies`/`meeting_copies`, `mail_coverage`) is made without that step:
+`python3 -m operating.pg.sql_views follow` (with the API's `PLX_PG_DSN`, the views' owner)
+runs from `plx-release` once a release that reads it serves, and at the start of every
+business views refresh.
+Until it has run, the code reads the per-copy views under their old names and answers
+an identity read "not ready" (`comms_identity.served`).

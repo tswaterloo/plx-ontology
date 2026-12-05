@@ -465,10 +465,11 @@ class ProjectedWiringTest(unittest.TestCase):
         self.assertEqual(computed["landed_cost_estimate_line_1"]["value"], "2.065")
         self.assertIn("duty_rate_source_absent", {g["reason"] for g in result["gaps"]})
 
-    def test_a_reader_without_the_finance_marking_reads_no_row_rate(self):
+    def test_a_reader_without_the_supply_cost_marking_reads_no_row_rate(self):
+        # the supplier's tariff is a supply cost (purchasing_prices, every staff reader's): a reader holding neither it nor finance reads none
         from ontology import store_ddl
-        result = self.investigate("PO100961", markings=[m for m in store_ddl.MARKINGS
-                                                        if m != "finance"])
+        result = self.investigate("PO100961", markings=[
+            m for m in store_ddl.MARKINGS if m not in ("finance", "purchasing_prices")])
         self.assertFalse([e for e in result["answer"] if e.get("property") == "tariff_rate"])
         text = repr(result)
         self.assertNotIn("4%", text)

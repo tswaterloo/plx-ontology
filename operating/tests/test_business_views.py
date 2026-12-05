@@ -25,6 +25,7 @@ from operating import ontology_tools_table as tt
 from operating.claim_checks_values import returned_evidence
 from operating.pg import business_staff as bs
 from operating.pg import business_views as bv
+from operating.pg import comms_ranks
 from operating.tests import test_ontology_tools_table as tab
 from tests import test_ontology_tools_evidence as ev
 
@@ -401,6 +402,26 @@ def production_fixture(s):
     rd = obj(s, "RelPublicFormula", "gen.public.formula", "base-rd", {
         "id": "1", "formulacode": "F-20-0001"})
     s.link("base-rd-p", "RelPublicFormula.bulk_product", rd, bulk, "verified")
+
+
+def operations_fixture(s):
+    """One of each step B2a record (business_views_operations): Acme's project, a selling
+    price, a warehouse scan and the bin stock line naming its lot's item, so every view has
+    a row the door checks run over (operating.tests.test_operations_views proves the views)."""
+    raw = "Product:portal.app_product:base-raw"
+    proj = obj(s, "RelPublicProject", "gen.public.project", "base-proj", {
+        "projectno": "PD-26-0001", "name": "Base Project", "status": "Created"})
+    s.link("base-proj-c", "RelPublicProject.customer", proj, "Customer:portal.app_customer:acme",
+           "verified")
+    price = obj(s, "RelPublicAppProductSellingPrice", "gen.public.app_product_selling_price",
+                "base-sp", {"price_list_code": "DIST", "qty_unit": "EA", "currency": "CAD"})
+    s.val(price, "unit_price", "text", "4.10", markings='["finance"]')
+    s.link("base-sp-p", "RelPublicAppProductSellingPrice.product", price, raw, "verified")
+    stock = obj(s, "RelPublicWarehouseLocationProduct", "gen.public.warehouse_location_product",
+                "base-bs", {"idlab": "BASE-LAB", "idloc": "A01-A01", "qty_c": "1"})
+    s.link("base-bs-m", "RelPublicWarehouseLocationProduct.raw_material", stock, raw, "verified")
+    obj(s, "RelPublicWarehouseMovement", "gen.public.warehouse_movement", "base-mv", {
+        "typemove": "Put Away", "idlab": "BASE-LAB", "idloc": "A01-A01", "qty": "1"})
 
 
 def build():
@@ -801,6 +822,7 @@ def build():
                                                 "SalesOrderLine:portal.app_sales_order_line:o3-a",
                                                 p_gone, a_gone, p_gone_item))
     production_fixture(s)
+    operations_fixture(s)
     s.conn.commit()
     return s
 
@@ -1588,12 +1610,13 @@ class BusinessViews(unittest.TestCase):
                          "measures": [{"fn": "count"}]}, OPS)
         self.assertNotIn("open lines", json.dumps(out))
 
-    def test_bc_pilot_orders_are_flagged_and_left_out_of_late_and_totals(self):
+    def test_bc_pilot_orders_are_flagged_and_counted_late_by_the_measure(self):
         """Served 12-01: BC's developer test PO100109 was Home's second late PO and BC
         106001 (posted from a 2016 FileMaker draft) its first. A BC order no other system
-        issued is pilot; the late measure every late list, alert and page reads leaves it
-        out. An order the Portal issued and completed is no pilot, and its BC posting's
-        inflated total and unreceived draft lines never speak for it."""
+        issued is pilot. 12-04: a pilot order is a real order, so the late measure every late
+        list, alert and page reads counts it, flagged as pilot. An order the Portal issued and
+        completed is no pilot, and its BC posting's inflated total and unreceived draft lines
+        never speak for it."""
         from operating import measures
         cols = ["po_number", "pilot", "verdict", "status", "status_reason", "total",
                 "line_count", "source_systems"]
@@ -1632,7 +1655,7 @@ class BusinessViews(unittest.TestCase):
                 "SELECT received_quantity FROM biz.purchase_order_lines l JOIN "
                 "biz.purchase_orders p ON p.handle = l.po_handle WHERE p.po_number = "
                 "'PO-BT'").fetchall()
-        self.assertEqual([r[0] for r in late], ["PO-1", "PO-FIN"])
+        self.assertEqual([r[0] for r in late], ["PO-1", "PO-FIN", "PO100-MG", "PO100-PL"])
         self.assertEqual([str(r[0]) for r in pbt_lines], ["4"])   # the Portal's lines
 
     def test_copies_stating_different_statuses_are_named_on_the_row(self):
@@ -2023,7 +2046,8 @@ class BusinessViews(unittest.TestCase):
             self.assertEqual(sorted(r[0] for r in c.execute(
                 "SELECT tablename FROM pg_tables WHERE schemaname = 'biz'")),
                 sorted([*bv.VIEWS, "state", "access_classes", "col_classes", "lineage",
-                        "class_counts", "comms_units"]))   # comms read units
+                        "class_counts", "comms_units",   # comms read units
+                        *comms_ranks.SIDE.values()]))   # and who outranks whom
         with self.assertRaises(ValueError):
             bv.drop_scratch_schema(self.dsn)
         for bad in ("biz; DROP TABLE x", "Biz", "public", "a-b", "x" * 64):
@@ -2421,7 +2445,8 @@ class BusinessViews(unittest.TestCase):
                                     "'biz.customers'::regclass").fetchone()[0]
         self.assertEqual(persistence, "p")   # the served table stays logged (the standbys)
         self.assertEqual(tables, sorted([*bv.VIEWS, "state", "access_classes", "col_classes",
-                                         "lineage", "class_counts", "comms_units"]))
+                                         "lineage", "class_counts", "comms_units",
+                                         *comms_ranks.SIDE.values()]))
         self.assertEqual(state["customers"], 21)   # 20 + the owner's alone
 
     def test_a_reshaped_view_is_staged_unlogged_and_swapped_in_logged(self):

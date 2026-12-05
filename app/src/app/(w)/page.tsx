@@ -233,7 +233,7 @@ export default function WHome() {
   );
 }
 function Full({ children }: { title?: string; children: React.ReactNode }) {
-  return <div className="wn mx-auto min-h-[calc(100dvh-20px)] max-w-[1200px] px-4 pt-2 pb-16 sm:px-6">{children}</div>;
+  return <div className="wn home-keep mx-auto min-h-[calc(100dvh-20px)] max-w-[1200px] px-4 pt-2 pb-16 sm:px-6">{children}</div>;
 }
 
 /* ---------- the desk ---------- */
@@ -423,7 +423,7 @@ function Desk() {
     tell({ text: `${title} added to Home` });
   }, [lay, tell]);
   return (
-    <div className="wn mx-auto max-w-[1360px] px-4 pt-2 pb-28 sm:px-6 md:px-8">
+    <div className="wn home-keep mx-auto max-w-[1360px] px-4 pt-2 pb-28 sm:px-6 md:px-8">
       <PageBar title={va ? `Home, ${va.name}` : `Home, ${PRESET_LABEL[lay.l.preset]} view`}>
         {editing
           ? <button type="button" className="btn btn-primary" onClick={() => setEditing(false)}>Done</button>

@@ -277,7 +277,7 @@ class PackageAccuracyAndTruncationTests(unittest.TestCase):
             if "FROM sales_orders" in sql and "GROUP BY customer_handle, value_currency" in sql:
                 # Customer 1 has 250 open orders, Customer 2 has 4 open orders (beyond row 200!)
                 return (
-                    ["customer_handle", "value_currency", "order_count", "total_value"],
+                    ["customer_handle", "value_currency", "open", "open_value"],
                     [
                         (c1, "CAD", 250, Decimal("125000.00")),
                         (c2, "USD", 4, Decimal("8400.50")),
@@ -352,10 +352,10 @@ class PackageAccuracyAndTruncationTests(unittest.TestCase):
                 )
             if "FROM purchase_orders" in sql and "GROUP BY supplier_handle, total_currency" in sql:
                 return (
-                    ["supplier_handle", "total_currency", "order_count", "total_value"],
+                    ["supplier_handle", "total_currency", "open", "open__bc_pilot", "open_value"],
                     [
-                        (s1, "CAD", 220, Decimal("88000.00")),
-                        (s2, "EUR", 3, Decimal("4500.25")),
+                        (s1, "CAD", 220, 5, Decimal("88000.00")),
+                        (s2, "EUR", 3, 0, Decimal("4500.25")),
                     ],
                 )
             if "FROM purchase_orders" in sql and "ROW_NUMBER() OVER" in sql:
@@ -388,10 +388,16 @@ class PackageAccuracyAndTruncationTests(unittest.TestCase):
         self.assertEqual(out[0]["open_purchase_orders"]["total_by_currency"], {"CAD": "88000.00"})
         self.assertEqual(out[1]["open_purchase_orders"]["count"], 3)
         self.assertEqual(out[1]["open_purchase_orders"]["total_by_currency"], {"EUR": "4500.25"})
+        # the count is open_purchase_orders', the BC pilot orders it counts in flagged beside
+        said = out[0]["open_purchase_orders"]["counted_as"]["count"]
+        # its stated exclusions are listed with their counts (none here): the test records
+        self.assertEqual({x["parameter"]: x["count"] for x in said["left_out"]},
+                         {"test_records": 0})
+        self.assertEqual((said["measure"], said["flagged"][0]["parameter"],
+                          said["flagged"][0]["count"]), ("open_purchase_orders", "bc_pilot", 5))
 
-    def test_all_packages_report_limit_plus_one_truncation_and_package_grounded_rejects_it(self) -> None:
+    def test_all_packages_report_limit_plus_one_truncation(self) -> None:
         from operating import ontology_tools_packages as pkg
-        from operator_api import ask_inspect
 
         # 1) pricing_catalog_brief with limit=2 returning 3 products -> truncated=True, truncated_sections=["products"]
         def price_responder(sql, params):
@@ -418,38 +424,6 @@ class PackageAccuracyAndTruncationTests(unittest.TestCase):
         self.assertTrue(out["truncated"])
         self.assertEqual(out["truncated_sections"], ["products"])
         self.assertEqual(len(out["products"]), 2)
-
-        # 2) package_grounded MUST return False when truncated=True OR truncated_sections is non-empty!
-        ev_trunc_flag = {
-            "type": "tool_call",
-            "name": pkg.PRICING_BRIEF,
-            "result": json.dumps(out),
-        }
-        self.assertFalse(ask_inspect.package_grounded([ev_trunc_flag]))
-
-        ev_sections_only = {
-            "type": "tool_call",
-            "name": pkg.PO_PACKAGE,
-            "result": json.dumps({
-                "ok": True,
-                "truncated": False,
-                "truncated_sections": ["lines"],
-                "purchase_orders": [{"po_number": "PO-1"}],
-            }),
-        }
-        self.assertFalse(ask_inspect.package_grounded([ev_sections_only]))
-        self.assertFalse(ask_inspect.single_package_only([ev_sections_only]))
-
-        ev_clean = {
-            "type": "tool_call",
-            "name": pkg.PO_PACKAGE,
-            "result": json.dumps({
-                "ok": True,
-                "truncated": False,
-                "purchase_orders": [{"po_number": "PO-1"}],
-            }),
-        }
-        self.assertTrue(ask_inspect.package_grounded([ev_clean]))
 
 
 class DoorOwnerOnlyAndMigrationTests(unittest.TestCase):
@@ -504,17 +478,6 @@ class DoorOwnerOnlyAndMigrationTests(unittest.TestCase):
 
 
 class SimpleAskFastBypassSearchTimeoutsAndDisplayNumbersTests(unittest.TestCase):
-    def test_simple_ask_retired_fast_bypass_cannot_skip_sync_cover(self) -> None:
-        from operator_api import simple_ask
-
-        chk = simple_ask.Checking(
-            asker=None, question="Test?", emit=lambda *a: None, fast=True,
-        )
-        self.assertFalse(chk.fast)
-        src = (ROOT / "operator_api/simple_ask.py").read_text()
-        self.assertNotIn('fast=(ask_mode == "fast")', src)
-        self.assertNotIn('"ask_mode_fast"', src)
-
     def test_records_search_propagates_subleg_timeouts_as_timed_out_sources_and_gaps(self) -> None:
         import psycopg
         from operating.ontology_tools_sql import SqlTool
@@ -672,8 +635,9 @@ class SimpleAskFastBypassSearchTimeoutsAndDisplayNumbersTests(unittest.TestCase)
         self.assertEqual(rendered.bad, [])
         self.assertEqual(rendered.untraced, [])
         self.assertIn("Unit cost is 116.25 CAD (raw 116.25, clean 116.25; note: cost 0.30).", rendered.text)
-        # Fenced block remains untouched
-        self.assertIn('{"exact": 116.25000000000001}', rendered.text)
+        # A fenced block stays a fence; its words are the answer's own, polished as every
+        # other word of the answer (a float artefact reads as shown), never a host value
+        self.assertIn('```json\n{"exact": 116.25}\n```', rendered.text)
 
 
 if __name__ == "__main__":

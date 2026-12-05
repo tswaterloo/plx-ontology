@@ -24,19 +24,25 @@ from operator_api import trust
 
 
 class Bug1LateBcOnlyPoTests(unittest.TestCase):
-    def test_late_purchase_orders_leave_bc_pilot_orders_out_unless_asked(self) -> None:
-        # Reversed 12-02 on evidence: PO100109 (Croda, $664,210 CAD, BC only) is BC test data
-        # (its BC purchase invoice is INVOICETEST2, Portal dev scripts probe it; every one of
-        # BC's 26 purchase invoices is TEST/DEMO/UAT). It must not head Home's late list.
+    def test_late_purchase_orders_count_bc_pilot_orders_flagged(self) -> None:
+        # 12-02 left PO100109 (BC only, its BC purchase invoice INVOICETEST2) out as test data;
+        # 12-04 the first measured run settled it the other way: a BC pilot purchase order is
+        # a real order, counted late and flagged as pilot (a PO 142 days late is never "not
+        # counted"). The measure decides; switched off, the pilot orders are left out.
         where = measures.where_sql("late_purchase_orders")
         self.assertIn("verdict = 'late'", where)
-        self.assertIn("(pilot) IS NOT TRUE", where)
-        # asked for, the pilot orders count in (the parameter is said beside the figure)
-        opt_in_sql, _ = measures.statement("late_purchase_orders", parameters={"bc_pilot": True})
-        self.assertNotIn("(pilot) IS NOT TRUE", opt_in_sql)
-        self.assertIn(where, alerts.RULES["po_late"].select)
+        self.assertNotIn("pilot", where)
+        self.assertEqual([(x["parameter"], x["count"]) for x in
+                          measures.counted_as("late_purchase_orders", {"n__bc_pilot": 1}, "n")["flagged"]],
+                         [("bc_pilot", 1)])
+        opt_out_sql, _ = measures.statement("late_purchase_orders", parameters={"bc_pilot": False})
+        self.assertIn("(pilot) IS NOT TRUE", opt_out_sql)
+        # the rule and the page reads name the view by an alias: the same where, read for it
+        self.assertIn(measures.where_sql("late_purchase_orders", alias="r"),
+                      alerts.RULES["po_late"].select)
         for name in ("alerts_late_po_count", "alerts_late_po_list", "alerts_late_po_suppliers"):
-            self.assertIn(where, pr.QUERIES[name].sql, name)
+            self.assertIn(measures.where_sql("late_purchase_orders", alias="p"),
+                          pr.QUERIES[name].sql, name)
         # a late order's live days_late is the view's (the list decides which orders show)
         self.assertEqual(
             ps._purchase_order_live_days_late({

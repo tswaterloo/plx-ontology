@@ -36,11 +36,18 @@ def _stale_measure_views(meta: Any) -> set[str]:
         if not built:
             return set()
         stored: dict[tuple[str, str], dt.datetime] = {}
+        # a build stamps each measure (``measure_values.STAMPS``) and writes only the rows
+        # that moved: the stamp is when it was built
+        stamps = meta.execute(f"SELECT to_regclass('{_schema()}.{mv.STAMPS}')").fetchone()[0]
         for mname, ver, as_of in meta.execute(
             f"SELECT measure, version, max(as_of) FROM {_schema()}.measure_values GROUP BY 1, 2"
+            + ("" if stamps is None else f" UNION ALL SELECT measure, version, as_of FROM "
+               f"{_schema()}.{mv.STAMPS}")
         ).fetchall():
             if isinstance(as_of, dt.datetime):
-                stored[(str(mname), str(ver))] = as_of if as_of.tzinfo else as_of.replace(tzinfo=dt.timezone.utc)
+                as_of = as_of if as_of.tzinfo else as_of.replace(tzinfo=dt.timezone.utc)
+                key = (str(mname), str(ver))
+                stored[key] = max(as_of, stored.get(key, as_of))
         stale: set[str] = set()
         for mname, entry in measures.measures().items():
             view_name = str(entry.get("view") or "")

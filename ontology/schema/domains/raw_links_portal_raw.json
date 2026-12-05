@@ -260,6 +260,78 @@
    ]
   },
   {
+   "id": "RelPublicAppGroupTasks.crew_layout",
+   "from": "RelPublicAppGroupTasks",
+   "to": "RelPublicAppProductionGroups",
+   "name": "crew_layout",
+   "reverse_name": "public_app_group_tasks_rows_by_crew_layout",
+   "cardinality": "N:1",
+   "description": "public.app_group_tasks: group_code = public.app_production_groups.group_code: the crew layout the step belongs to (verified; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.app_group_tasks",
+     "to_binding": "gen.public.app_production_groups",
+     "pairs": [
+      {
+       "from": "group_code",
+       "to": "group_code",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.app_group_tasks (group_code = public.app_production_groups.group_code): the crew layout the step belongs to (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicAppProductSellingPrice.product",
+   "from": "RelPublicAppProductSellingPrice",
+   "to": "Product",
+   "name": "product",
+   "reverse_name": "public_app_product_selling_price_rows_by_product",
+   "cardinality": "N:1",
+   "description": "public.app_product_selling_price: product_id = public.app_product.id: the product the price is for (verified; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.app_product_selling_price",
+     "to_binding": "portal.app_product",
+     "pairs": [
+      {
+       "from": "product_id",
+       "to": "id",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.app_product_selling_price (product_id = public.app_product.id): the product the price is for (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
    "id": "RelPublicBatchItem.batch",
    "from": "RelPublicBatchItem",
    "to": "Batch",
@@ -872,6 +944,78 @@
    ]
   },
   {
+   "id": "RelPublicProject.customer",
+   "from": "RelPublicProject",
+   "to": "Customer",
+   "name": "customer",
+   "reverse_name": "public_project_rows_by_customer",
+   "cardinality": "N:1",
+   "description": "public.project: idcust = public.customer.id: the customer the project is for (verified; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.project",
+     "to_binding": "portal.fm_customer",
+     "pairs": [
+      {
+       "from": "idcust",
+       "to": "id",
+       "compare": "integer_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.project (idcust = public.customer.id): the customer the project is for (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicProject.finished_product",
+   "from": "RelPublicProject",
+   "to": "Product",
+   "name": "finished_product",
+   "reverse_name": "public_project_rows_by_finished_product",
+   "cardinality": "N:1",
+   "description": "public.project: idfp = public.finished_product.id: the finished product the project became, when it names one (verified; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.project",
+     "to_binding": "portal.fm_finished_product",
+     "pairs": [
+      {
+       "from": "idfp",
+       "to": "id",
+       "compare": "integer_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.project (idfp = public.finished_product.id): the finished product the project became, when it names one (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
    "id": "RelPublicRawsupp.material",
    "from": "RelPublicRawsupp",
    "to": "Product",
@@ -1046,6 +1190,496 @@
        "kind": "workbench_code",
        "path": "ontology/schema/generated/meta/portal_catalog.json",
        "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicTierPricing.pack_supplier_item",
+   "from": "RelPublicTierPricing",
+   "to": "SupplierItem",
+   "name": "pack_supplier_item",
+   "reverse_name": "public_tier_pricing_rows_by_pack_supplier_item",
+   "cardinality": "N:1",
+   "description": "public.tier_pricing: idprodsupp = public.packaging_supplier.id: the packaging item as this supplier supplies it (pack tiers only) (verified; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.tier_pricing",
+     "to_binding": "portal.fm_packaging_supplier",
+     "pairs": [
+      {
+       "from": "idprodsupp",
+       "to": "id",
+       "compare": "integer_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.tier_pricing (idprodsupp = public.packaging_supplier.id): the packaging item as this supplier supplies it (pack tiers only) (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ],
+     "where": [
+      {
+       "path": "rawpack",
+       "op": "in",
+       "value": [
+        "pack"
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicTierPricing.raw_supplier_item",
+   "from": "RelPublicTierPricing",
+   "to": "SupplierItem",
+   "name": "raw_supplier_item",
+   "reverse_name": "public_tier_pricing_rows_by_raw_supplier_item",
+   "cardinality": "N:1",
+   "description": "public.tier_pricing: idprodsupp = public.raw_material_supplier.id: the raw material as this supplier supplies it (raw tiers only: a pack tier's id is a packaging-supplier id) (verified; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.tier_pricing",
+     "to_binding": "portal.fm_raw_material_supplier",
+     "pairs": [
+      {
+       "from": "idprodsupp",
+       "to": "id",
+       "compare": "integer_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.tier_pricing (idprodsupp = public.raw_material_supplier.id): the raw material as this supplier supplies it (raw tiers only: a pack tier's id is a packaging-supplier id) (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ],
+     "where": [
+      {
+       "path": "rawpack",
+       "op": "in",
+       "value": [
+        "raw"
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicTierPricing.supplier",
+   "from": "RelPublicTierPricing",
+   "to": "Supplier",
+   "name": "supplier",
+   "reverse_name": "public_tier_pricing_rows_by_supplier",
+   "cardinality": "N:1",
+   "description": "public.tier_pricing: idsupp = public.supplier.id: the supplier quoting the tier (verified; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.tier_pricing",
+     "to_binding": "portal.fm_supplier",
+     "pairs": [
+      {
+       "from": "idsupp",
+       "to": "id",
+       "compare": "integer_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.tier_pricing (idsupp = public.supplier.id): the supplier quoting the tier (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicWarehouseLocationProduct.bin",
+   "from": "RelPublicWarehouseLocationProduct",
+   "to": "RelPublicWarehouseLocation",
+   "name": "bin",
+   "reverse_name": "public_warehouse_location_product_rows_by_bin",
+   "cardinality": "N:1",
+   "description": "public.warehouse_location_product: idloc = public.warehouse_location.name_c: the bin the lot sits in (verified; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.warehouse_location_product",
+     "to_binding": "gen.public.warehouse_location",
+     "pairs": [
+      {
+       "from": "idloc",
+       "to": "name_c",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.warehouse_location_product (idloc = public.warehouse_location.name_c): the bin the lot sits in (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicWarehouseLocationProduct.bulk_batch",
+   "from": "RelPublicWarehouseLocationProduct",
+   "to": "Batch",
+   "name": "bulk_batch",
+   "reverse_name": "public_warehouse_location_product_rows_by_bulk_batch",
+   "cardinality": "N:1",
+   "description": "public.warehouse_location_product: idlab = public.batch.namebatch_c: the batch the bulk lot is (Bulk lots only) (verified, one candidate only; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.warehouse_location_product",
+     "to_binding": "portal.fm_batch",
+     "pairs": [
+      {
+       "from": "idlab",
+       "to": "namebatch_c",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.warehouse_location_product (idlab = public.batch.namebatch_c): the batch the bulk lot is (Bulk lots only) (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ],
+     "unique_target": true,
+     "where": [
+      {
+       "path": "category",
+       "op": "in",
+       "value": [
+        "Bulk"
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicWarehouseLocationProduct.bulk_product",
+   "from": "RelPublicWarehouseLocationProduct",
+   "to": "Product",
+   "name": "bulk_product",
+   "reverse_name": "public_warehouse_location_product_rows_by_bulk_product",
+   "cardinality": "N:1",
+   "description": "public.warehouse_location_product: idbulk = public.bulk_product.id: the bulk product, for a bulk lot (verified; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.warehouse_location_product",
+     "to_binding": "portal.fm_bulk_product",
+     "pairs": [
+      {
+       "from": "idbulk",
+       "to": "id",
+       "compare": "integer_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.warehouse_location_product (idbulk = public.bulk_product.id): the bulk product, for a bulk lot (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicWarehouseLocationProduct.packaging",
+   "from": "RelPublicWarehouseLocationProduct",
+   "to": "Product",
+   "name": "packaging",
+   "reverse_name": "public_warehouse_location_product_rows_by_packaging",
+   "cardinality": "N:1",
+   "description": "public.warehouse_location_product: idpack = public.packaging.id: the packaging item, for a packaging lot (verified; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.warehouse_location_product",
+     "to_binding": "portal.fm_packaging",
+     "pairs": [
+      {
+       "from": "idpack",
+       "to": "id",
+       "compare": "integer_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.warehouse_location_product (idpack = public.packaging.id): the packaging item, for a packaging lot (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicWarehouseLocationProduct.raw_lot",
+   "from": "RelPublicWarehouseLocationProduct",
+   "to": "ReceiptLine",
+   "name": "raw_lot",
+   "reverse_name": "public_warehouse_location_product_rows_by_raw_lot",
+   "cardinality": "N:1",
+   "description": "public.warehouse_location_product: idlab = public.receipt_raw_material.idlabid: the raw-material receipt line that received the lab-ID lot (Raw lots only; a lab id two receipt lines hold links neither) (verified, one candidate only; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.warehouse_location_product",
+     "to_binding": "portal.fm_receipt_raw_material",
+     "pairs": [
+      {
+       "from": "idlab",
+       "to": "idlabid",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.warehouse_location_product (idlab = public.receipt_raw_material.idlabid): the raw-material receipt line that received the lab-ID lot (Raw lots only; a lab id two receipt lines hold links neither) (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ],
+     "unique_target": true,
+     "where": [
+      {
+       "path": "category",
+       "op": "in",
+       "value": [
+        "Raw"
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicWarehouseLocationProduct.raw_material",
+   "from": "RelPublicWarehouseLocationProduct",
+   "to": "Product",
+   "name": "raw_material",
+   "reverse_name": "public_warehouse_location_product_rows_by_raw_material",
+   "cardinality": "N:1",
+   "description": "public.warehouse_location_product: idraw = public.raw_material.id: the raw material, for a raw lot (verified; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.warehouse_location_product",
+     "to_binding": "portal.fm_raw_material",
+     "pairs": [
+      {
+       "from": "idraw",
+       "to": "id",
+       "compare": "integer_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.warehouse_location_product (idraw = public.raw_material.id): the raw material, for a raw lot (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicWarehouseMovement.bin",
+   "from": "RelPublicWarehouseMovement",
+   "to": "RelPublicWarehouseLocation",
+   "name": "bin",
+   "reverse_name": "public_warehouse_movement_rows_by_bin",
+   "cardinality": "N:1",
+   "description": "public.warehouse_movement: idloc = public.warehouse_location.name_c: the bin the lot moved into or out of (verified; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.warehouse_movement",
+     "to_binding": "gen.public.warehouse_location",
+     "pairs": [
+      {
+       "from": "idloc",
+       "to": "name_c",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.warehouse_movement (idloc = public.warehouse_location.name_c): the bin the lot moved into or out of (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicWarehouseMovement.bulk_batch",
+   "from": "RelPublicWarehouseMovement",
+   "to": "Batch",
+   "name": "bulk_batch",
+   "reverse_name": "public_warehouse_movement_rows_by_bulk_batch",
+   "cardinality": "N:1",
+   "description": "public.warehouse_movement: idlab = public.batch.namebatch_c: the batch the bulk lot is (Bulk moves only) (verified, one candidate only; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.warehouse_movement",
+     "to_binding": "portal.fm_batch",
+     "pairs": [
+      {
+       "from": "idlab",
+       "to": "namebatch_c",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.warehouse_movement (idlab = public.batch.namebatch_c): the batch the bulk lot is (Bulk moves only) (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ],
+     "unique_target": true,
+     "where": [
+      {
+       "path": "category",
+       "op": "in",
+       "value": [
+        "Bulk"
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicWarehouseMovement.raw_lot",
+   "from": "RelPublicWarehouseMovement",
+   "to": "ReceiptLine",
+   "name": "raw_lot",
+   "reverse_name": "public_warehouse_movement_rows_by_raw_lot",
+   "cardinality": "N:1",
+   "description": "public.warehouse_movement: idlab = public.receipt_raw_material.idlabid: the raw-material receipt line that received the lab-ID lot (Raw moves only; a lab id two receipt lines hold links neither) (verified, one candidate only; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.warehouse_movement",
+     "to_binding": "portal.fm_receipt_raw_material",
+     "pairs": [
+      {
+       "from": "idlab",
+       "to": "idlabid",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.warehouse_movement (idlab = public.receipt_raw_material.idlabid): the raw-material receipt line that received the lab-ID lot (Raw moves only; a lab id two receipt lines hold links neither) (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ],
+     "unique_target": true,
+     "where": [
+      {
+       "path": "category",
+       "op": "in",
+       "value": [
+        "Raw"
+       ]
       }
      ]
     }

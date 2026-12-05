@@ -234,6 +234,28 @@ class HostTest(unittest.TestCase):
                          [MAIL, CHAT, open_refs.short(MAIL + "x")])
         self.assertEqual(got["opened"][2]["error"]["code"], "not_found")
 
+    def test_a_hit_and_an_opened_item_are_dated_in_the_company_s_time(self):
+        """A UTC evening is the previous New York day: the model quotes the date it is
+        shown, so the result shows the business's own (summer and winter offsets)."""
+        self.assertEqual(open_refs.local_time("2026-11-25T00:41:00Z"), "2026-11-24T19:41:00-05:00")
+        self.assertEqual(open_refs.local_time("2026-07-01T03:00:00+00:00"), "2026-06-30T23:00:00-04:00")
+        for kept in ("2026-11-25", None, "", "2026-11-24T19:41:00-05:00", "not a date", 7):
+            self.assertEqual(open_refs.local_time(kept), kept)
+        refs = open_refs.Refs()
+        got = refs.search({"documents": [{"citation": CHAT, "date": "2026-11-25T00:41:00Z"},
+                                         {"citation": MAIL, "date": None}]})
+        self.assertEqual([h["date"] for h in got["documents"]], ["2026-11-24T19:41:00-05:00", None])
+        one = refs.opened({"citation": CHAT, "date": "2026-11-25T00:41:00Z"})
+        self.assertEqual(one["date"], "2026-11-24T19:41:00-05:00")
+        many = refs.opened({"opened": [{"citation": CHAT, "date": "2026-11-25T00:41:00Z"},
+                                       {"error": {"code": "not_found"}}]})
+        self.assertEqual(many["opened"][0]["date"], "2026-11-24T19:41:00-05:00")
+        # the size check reads the result as it is sent
+        from operating import mcp_server_calls
+        sized = mcp_server_calls._with_refs({"documents": [{"citation": CHAT,
+                                                             "date": "2026-11-25T00:41:00Z"}]})
+        self.assertEqual(sized["documents"][0]["date"], "2026-11-24T19:41:00-05:00")
+
 
 if __name__ == "__main__":
     unittest.main()

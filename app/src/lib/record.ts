@@ -396,19 +396,20 @@ function supplierHead(obj: ObjectPage, f: Map<string, RecordFact>): RecordHead {
 
 /**
  * The supplier's purchase orders as its account summary counts them (`obj.supplier`: every PO
- * placed with the account, drafts and Business Central pilot orders said beside, never the few
- * the page lists); `count` null when the summary says they could not be counted. A page
+ * placed with the account, never the few the page lists; its Business Central pilot orders are
+ * counted in it and said, its drafts are apart and said beside); `count` null when the summary
+ * says they could not be counted. A page
  * without the summary (an older page) counts the purchase orders it lists.
  */
 export function supplierPos(obj: ObjectPage): { count: number | null; caption?: string } {
   const s = obj.supplier;
   if (!s) return { count: related(obj, /^PurchaseOrder$/).length };
   if (typeof s.orders_total !== "number") return { count: null, caption: "could not be counted" };
-  const beside = [
-    s.drafts ? plural(s.drafts, "draft") : null,
-    s.pilot ? `${s.pilot} BC pilot` : null,
+  const said = [
+    s.pilot ? `including ${s.pilot} BC pilot` : null,
+    s.drafts ? `plus ${plural(s.drafts, "draft")}` : null,
   ].filter(Boolean);
-  return { count: s.orders_total, caption: beside.length ? `plus ${beside.join(" and ")}` : undefined };
+  return { count: s.orders_total, caption: said.length ? said.join(", ") : undefined };
 }
 
 /**

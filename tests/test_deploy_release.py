@@ -1063,7 +1063,7 @@ class ReleaseRestart(unittest.TestCase):
                     mint: str = "canary", release_mint: bool = False,
                     release_owner: str = "", probe: str | None = None,
                     mint_version: int = 0, release_mint_version: int = 0,
-                    measures: tuple[str, str] | None = None
+                    measures: tuple[str, str] | None = None, follow: int | None = None
                     ) -> subprocess.CompletedProcess:
         tmp = self.tmp = tempfile.mkdtemp()
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", tmp]))
@@ -1137,6 +1137,27 @@ class ReleaseRestart(unittest.TestCase):
                     "PLX_DEPLOY_ENV": "/nonexistent", "PLX_RELEASES": str(rel),
                     "PLX_API_URL": "http://127.0.0.1:1", "PLX_RELEASE_OWNER": release_owner,
                     "PLX_HOST_OPS": f"{tmp}/ops", "PLX_MINT_LINK": str(mint_path)})
+        if follow is not None:
+            # Postgres mode over releases that read the Ask's comms views one row per message:
+            # the venv's Python answers the migration status (none pending) and records the
+            # views' ``follow`` (exit ``follow``) with the tree it ran in
+            venv = Path(tmp, "venv", "bin"); venv.mkdir(parents=True)
+            py = venv / "python3"
+            py.write_text("#!/bin/bash\n"
+                          'case "$1 $2 $3" in\n'
+                          f'  "-m operating.pg.sql_views follow") echo "follow $(basename "$PWD") '
+                          f'dsn=$PLX_PG_DSN key=${{PLX_WORKBENCH_API_KEY:-none}}" >> {calls}; exit {follow};;\n'
+                          """  -c*) echo '{"applied_now": [], "pending": [], "drift": []}';;\n"""
+                          '  *) exec python3 "$@";; esac\n')
+            py.chmod(0o755)
+            limit = stubs / "timeout"   # the bound itself is not under test (no GNU timeout here)
+            limit.write_text('#!/bin/bash\nshift\nexec "$@"\n'); limit.chmod(0o755)
+            for rid in ("old", "new"):
+                Path(rel, rid, "operating", "pg").mkdir(parents=True, exist_ok=True)
+                for f in ("comms_identity.py", "migrate.py"):
+                    Path(rel, rid, "operating", "pg", f).write_text("")
+            env.update({"PLX_ONTOLOGY_PG": "only", "PLX_PG_DSN": "postgresql://stub/plx",
+                        "PLX_VENV": str(venv.parent), "PLX_WORKBENCH_API_KEY": "k3y"})
         if probe is not None:
             env["PLX_RELEASE_AUTH_PROBE"] = probe
         if preflight is not None:
@@ -1279,6 +1300,27 @@ class ReleaseRestart(unittest.TestCase):
         got = self.run_release("restart", health="000", measures=('{"a": 1}', '{"a": 2}'))
         self.assertNotEqual(got.returncode, 0)     # not serving: no check of a release rolled back
         self.assertNotIn("plx-numbers-check", self.calls)
+
+    def test_a_release_serving_makes_the_comms_views_it_reads(self) -> None:
+        # a release reading the Ask's comms views one row per message serves before anything
+        # made them: once it serves, its own code makes them (``sql_views follow``) with the
+        # API's DSN and never the API key; a failure alarms and never fails the restart
+        got = self.run_release("restart", follow=0)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertIn("follow new dsn=postgresql://stub/plx key=none", self.calls)
+        self.assertEqual(self.alarms, [])
+        got = self.run_release("restart", follow=75)    # a refresh runs: it makes them
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertIn("a business views refresh is running", self.history)
+        self.assertEqual(self.alarms, [])
+        got = self.run_release("restart", follow=1)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertEqual(self.current, "new")
+        self.assertTrue(any("one-row-per-message views were not made with new" in a
+                            for a in self.alarms), self.alarms)
+        got = self.run_release("restart", health="000", follow=0)
+        self.assertNotEqual(got.returncode, 0)    # not serving: the rolled-back release's never
+        self.assertNotIn("\nfollow ", "\n" + self.calls)
 
     def test_a_switch_runs_the_preflight_and_a_failed_one_switches_nothing(self) -> None:
         got = self.run_release("switch", "old", check_ok=False)

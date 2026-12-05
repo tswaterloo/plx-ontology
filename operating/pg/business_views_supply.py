@@ -15,10 +15,11 @@ from dataclasses import dataclass, field as dc_field, replace as dc_replace
 from decimal import Decimal
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
+from operating.pg.record_class import CLASS_INHERIT, bc_only, classify, pilot_binding
 from operating.pg.business_views import (
-    CATEGORY_DOC, Cell, MERGE_RULES_DOC, doc_type_doc, PARTY_MERGE, PILOT_DOC, Reader, Rec, Row, Thing, _rep_handle, _text,
+    CATEGORY_DOC, Cell, MERGE_RULES_DOC, doc_type_doc, PARTY_MERGE, Reader, Rec, Row, Thing, _rep_handle, _text,
     aging_bucket, binding_rank, cents, fill, fill_category, handle_col, money, money_of, name_linked,
-    party_codes, party_handle, pick, pilot_binding, to_currency, to_date, to_decimal,
+    party_codes, party_handle, pick, to_currency, to_date, to_decimal,
     numbers_copy, unique_things, view)
 from operating.pg import business_views as _bv
 from operating.pg import party_keys, payee_class
@@ -945,17 +946,14 @@ def _copy_states(thing: Thing) -> list[tuple[Rec, str, Cell, str | None]]:
 
 
 def pilot_po(thing: Thing) -> bool:
-    """A Business Central pilot order: BC holds it and no other system ever issued it, the
-    rule ``sales_invoices.pilot`` states (every copy BC's) read over the copies that are
-    orders: a copy whose own header is a draft (FileMaker/Portal DRAFT, never sent) holds
-    no order, so a BC order whose only other copy is a draft is BC's alone (106001: BC Open,
-    posted by the Portal's 2026-03-28 migration from a 2016 FileMaker draft). A copy that
-    states no status word counts as an order (never guessed away)."""
-    if not any(pilot_binding(r.binding) for r in thing.members):
-        return False
-    stated = {rec.object_id: state for rec, _s, _c, state in _copy_states(thing)}
-    return all(stated.get(r.object_id) == "draft" for r in thing.members
-               if not pilot_binding(r.binding))
+    """A Business Central pilot order: the one BC-only rule (``business_views.bc_only``)
+    read over the copies that are orders: a copy whose own header is a draft
+    (FileMaker/Portal DRAFT, never sent) holds no order, so a BC order whose only other copy
+    is a draft is BC's alone (106001: BC Open, posted by the Portal's 2026-03-28 migration
+    from a 2016 FileMaker draft). A copy that states no status word counts as an order
+    (never guessed away)."""
+    drafts = [rec.object_id for rec, _s, _c, state in _copy_states(thing) if state == "draft"]
+    return bool(bc_only(thing.members, drafts))
 
 
 def record_first(thing: Thing, pilot: bool) -> list[Rec]:
@@ -1122,21 +1120,18 @@ def receipt_note(found: Sequence[Any]) -> tuple[str | None, "Sources"]:
        ("line_count", "integer", "PO lines (of the copy that holds them: the issuing "
         "system's, a BC posting's only when no other copy holds lines)"),
        ("as_of", "date", "the day the verdict was computed"),
-       ("pilot", "boolean", "true: a Business Central pilot order, held in BC and issued by "
-        "no other system (every other copy, if any, a never-sent draft); whether one is a "
-        "test is what its records say, never this flag. Left out of late lists, alerts and "
-        "purchase measures unless asked for (filter on pilot)"),
        handle_col("supplier", "the PO's PurchaseOrder.ordered_from link")],
        reads=("PurchaseOrder", "PurchaseOrderLine", "SupplierConfirmation", "SupplierInvoice",
               "Supplier", "RelSilverPurchaseOrders", "Receipt", "Product"),
-       memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products"), version=9)
+       memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products"), version=10,
+       classed=True)
 def _purchase_orders(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     model = purchase_model(rd, as_of)
     suppliers, things = supplier_things(rd)
     ordered_from, num_fallbacks, lines, held, numbers = _po_shared(rd, model, suppliers)
     for top, po in model["orders"].items():
         yield _po_row(po, things, ordered_from, as_of, lines, held,
-                      num_fallbacks=num_fallbacks, numbers=numbers)
+                      num_fallbacks=num_fallbacks, numbers=numbers, rd=rd)
 
 
 def _po_shared(
@@ -1429,7 +1424,7 @@ def _is_fm_migrated_portal_po(rec: Rec) -> bool:
 def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str, list],
             as_of: dt.date, lines: Mapping[str, Rec], held: Counter,
             num_fallbacks: tuple[dict[str, Rec], dict[str, list[tuple[Rec, str]]]] | None = None,
-            numbers: Mapping[str, tuple[Rec, str]] | None = None) -> Row:
+            numbers: Mapping[str, tuple[Rec, str]] | None = None, rd: Any = None) -> Row:
     thing = po.thing
     numbers = numbers or {}
     row = Row(thing)
@@ -1509,7 +1504,6 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
     row.values["status"] = read.status.cls
     row.values["status_reason"] = read.status.reason or CLOSED_BY.get(read.status.code or "") \
         if read.status.cls == "closed" else read.status.reason
-    row.values["pilot"] = po.pilot
     row.values["copy_statuses"] = copy_statuses(row, thing)
     row.values["receipt_note"] = po.note
     row.values["supplier_date_note"] = po.date_note
@@ -1575,6 +1569,9 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
         fill(row, thing, "purchaser", "requisitioner")
     row.values["line_count"] = len(po.lines)
     row.values["as_of"] = as_of
+    classify(row, rd, pilot=po.pilot,
+             labels=("po_number", "portal_po_number", "supplier_po_number"),
+             parties=("supplier",))
     return row
 
 
@@ -1605,7 +1602,6 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
         "copy's own stated total; a system that states none (FileMaker's lines: a quantity and "
         "an item cost) is ordered_quantity x unit_price to the cent"),
        ("expected_date", "date", "expected receipt date (BC)"),
-       ("pilot", "boolean", "the PO's pilot (purchase_orders.pilot)"),
        ("po_handle", "text", "the purchase_orders row it is a line of (join "
         "purchase_orders on handle)"),
        ("product_handle", "text", "handle of linked item (PurchaseOrderLine.for_item; join "
@@ -1614,7 +1610,8 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
                   "supplier_handle)")],
       reads=("PurchaseOrderLine", "PurchaseOrder", "SupplierConfirmation", "SupplierInvoice",
              "Supplier", "Product", "RelSilverPurchaseOrders", "Receipt"),
-      memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products"), version=10)
+      memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products"), version=11,
+      classed=True)
 def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     model = purchase_model(rd, as_of)
     suppliers, things = supplier_things(rd)
@@ -1626,7 +1623,7 @@ def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         if not po.lines:
             continue
         head = _po_row(po, things, ordered_from, as_of, lines, held,
-                       num_fallbacks=num_fallbacks, numbers=numbers)
+                       num_fallbacks=num_fallbacks, numbers=numbers, rd=rd)
         carrier = _carrier(po, lines)
         order_cur = to_currency(_text(getattr(carrier.cell("currency"), "value", None)))
         shown_lines = _shown_lines(po, lines, held, numbers)
@@ -1649,7 +1646,7 @@ def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                                ("supplier_po_number", "supplier_po_number"),
                                ("supplier", "supplier"),
                                ("po_status", "status"), ("verdict", "verdict"),
-                               ("pilot", "pilot"), ("supplier_handle", "supplier_handle")))
+                               ("supplier_handle", "supplier_handle"), *CLASS_INHERIT))
             row.marks.add(link_marks or "[]")
             row.values["po_handle"] = head.handle
             prod_thing, prod_lmarks = resolve_solid_then_lead(
@@ -1855,7 +1852,6 @@ def ap_open_docs(rd: Reader) -> tuple[dict[str, Rec], dict[str, Thing],
        ("description", "text", "Sage document description (descinvc)"),
        ("vendor_group", "text", VENDOR_GROUP_DOC),
        ("payee_class", "text", payee_class.DOC + "; a Business Central invoice: unknown"),
-       ("pilot", "boolean", PILOT_DOC),
        ("po_handle", "text", "handle of linked purchase order (RelSageApOpenDocument.purchase_order / "
         "PurchaseInvoice.invoices, else exact po_number match; join purchase_orders on handle)"),
        handle_col("supplier", "a Sage document's vendor (its RelSageApOpenDocument.vendor link) "
@@ -1863,7 +1859,7 @@ def ap_open_docs(rd: Reader) -> tuple[dict[str, Rec], dict[str, Thing],
                   f"({', '.join(VENDOR_SUPPLIER_LINKS)}); a BC invoice's "
                   "PurchaseInvoice.billed_by link")],
       reads=(AP_OPEN, "RelSageApVendor", "PurchaseInvoice", "PurchaseOrder", "Supplier", *GL_CHART),
-      memos=("suppliers", "vendor_suppliers", "gl_chart", "ap_open"), version=4)
+      memos=("suppliers", "vendor_suppliers", "gl_chart", "ap_open"), version=5, classed=True)
 def _supplier_invoices(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     docs, vendors, owner = ap_open_docs(rd)
     po_recs = rd.records("PurchaseOrder", ("po_number", "sage_po_number", "fm_po_number"))
@@ -1879,7 +1875,8 @@ def _supplier_invoices(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         paid = rec.cell("swpaid")
         row.used(rec, paid)
         row.values["paid"] = None if paid is None else (_text(paid.value) or "") == "1"
-        row.values["pilot"] = False
+        classify(row, rd, pilot=bc_only([rec]), labels=("document_number", "po_number"),
+                 parties=("supplier",))
         po_thing, po_lmarks = single_linked_with_marks(ap_to_po.get(oid, ()), po_by_id)
         po_from_text = False
         if po_thing is None:
@@ -1913,7 +1910,8 @@ def _supplier_invoices(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         row.values["paid"] = None if left is None else left == 0
         fill(row, thing, "po_number", "order_number")
         row.values["description"] = None
-        row.values["pilot"] = all(pilot_binding(r.binding) for r in thing.members)
+        classify(row, rd, pilot=bc_only(thing.members), labels=("document_number", "po_number"),
+                 parties=("supplier",))
         row.values["payee_class"] = "unknown"
         po_thing, po_lmarks = resolve_solid_then_lead(
             [e for r in thing.members for e in bc_to_po.get(r.object_id, ())],
@@ -1959,7 +1957,8 @@ def _supplier_invoices(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                   f"({', '.join(VENDOR_SUPPLIER_LINKS)}); a BC invoice's "
                   "PurchaseInvoice.billed_by link")],
       reads=(AP_OPEN, "RelSageApVendor", "Supplier", *GL_CHART),
-      memos=("suppliers", "vendor_suppliers", "gl_chart", "ap_open"), covers=False, version=3)   # the open documents only
+      memos=("suppliers", "vendor_suppliers", "gl_chart", "ap_open"), covers=False, version=4,
+      classed=True)   # the open documents only
 def _supplier_balances(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     docs, vendors, owner = ap_open_docs(rd)
     for oid in sorted(docs):
@@ -1974,6 +1973,8 @@ def _supplier_balances(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         for col in ("days_overdue", "aging_bucket"):
             row.derive(col, row, "due_date")
         row.values["as_of"] = as_of
+        classify(row, rd, pilot=bc_only([rec]), labels=("document_number", "po_number"),
+                 parties=("supplier",))
         yield row
 
 

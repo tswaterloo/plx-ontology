@@ -121,10 +121,6 @@ COMMS_TOOLS = frozenset({
     "plx.search",
     "plx.open",
     "plx.read_document",
-    "plx.po_lifecycle",
-    "plx.purchase_order_package",
-    "plx.party_relationship_brief",
-    "plx.shipment_cost_package",
 })
 
 _UNSET = object()
@@ -146,29 +142,7 @@ READ_ONLY_TOOLS = frozenset({
     "plx.open",
     "plx.read_document",
     "plx.read_web_link",
-    "plx.my_open_work",
-    "plx.my_work",
-    "plx.insight",
     "plx.legs",
-    "plx.po_lifecycle",
-    "plx.production",
-    "plx.projects",
-    "plx.purchase_order_package",
-    "plx.party_relationship_brief",
-    "plx.shipment_cost_package",
-    "plx.pricing_catalog_brief",
-})
-
-_PACKAGE_TOOLS = frozenset({
-    "plx.purchase_order_package",
-    "plx.party_relationship_brief",
-    "plx.shipment_cost_package",
-    "plx.pricing_catalog_brief",
-})
-_COMMS_PACKAGE_TOOLS = frozenset({
-    "plx.purchase_order_package",
-    "plx.party_relationship_brief",
-    "plx.shipment_cost_package",
 })
 
 SEARCH_SOURCE_VIEWS: dict[str, tuple[str, ...]] = {
@@ -713,16 +687,6 @@ def extract_sources(ran: Any) -> tuple[Optional[frozenset[str]], str]:
                     sources.add(STORE_SOURCE)
             else:
                 sources.add(STORE_SOURCE)
-        elif name == "plx.insight":
-            if result.get("not_measurable") or result.get("status") in ("failed", "error"):
-                return None, "insight_not_ok"
-            views = result.get("views")
-            if isinstance(views, list) and views:
-                for view in views:
-                    if isinstance(view, str) and view.strip():
-                        _add_view_source(sources, view)
-            else:
-                sources.add(STORE_SOURCE)
         elif name == "plx.search":
             gaps = result.get("gaps") or ()
             for gap in gaps:
@@ -742,54 +706,32 @@ def extract_sources(ran: Any) -> tuple[Optional[frozenset[str]], str]:
             for src in opened:
                 for view in SEARCH_SOURCE_VIEWS.get(src, ()):
                     sources.add(f"{VIEW_PREFIX}{view}")
-        elif name == "plx.my_open_work":
-            if result.get("status") != "ok" or result.get("notes_status"):
-                return None, "open_work_not_ok"
-            sources.add(MATTERS_SOURCE)
-            sources.add(OPEN_WORK_STATE_SOURCE)
-        elif name == "plx.po_lifecycle":
-            if result.get("ok") is False or result.get("events_status") not in (None, "ok"):
-                return None, "po_lifecycle_not_ok"
-            sources.add(STORE_SOURCE)
-            sources.add(f"{VIEW_PREFIX}emails")
-        elif name == "plx.production":
-            if result.get("ok") is False:
-                return None, "production_not_ok"
-            sources.add(STORE_SOURCE)
-            sources.add(MATTERS_SOURCE)
-        elif name == "plx.projects":
-            if result.get("ok") is False:
-                return None, "projects_not_ok"
-            if result.get("unread"):
-                return None, "projects_partial"
-            sources.add(STORE_SOURCE)
-            sources.add(PROJECTS_STATE_SOURCE)
-        elif name == "plx.my_work":
-            if result.get("total") is None:
-                return None, "my_work_not_ok"
-            if (
-                args.get("sends")
-                or args.get("open_loops")
-                or (args.get("kind") and str(args.get("kind")) != "ask")
-            ):
-                sources.add(WORK_LOG_NON_ASK_SOURCE)
-            else:
-                sources.add(WORK_LOG_SOURCE)
         elif name == "plx.read_web_link":
             if result.get("ok") is False:
                 return None, "web_link_not_ok"
             saw_web_link = True
-        elif name in _PACKAGE_TOOLS:
-            if result.get("ok") is False or result.get("status") in ("failed", "error"):
-                return None, "package_tool_not_ok"
-            sources.add(STORE_SOURCE)
-            if name in _COMMS_PACKAGE_TOOLS:
-                sources.add(f"{VIEW_PREFIX}emails")
-            views = result.get("views")
-            if isinstance(views, list):
-                for view in views:
-                    if isinstance(view, str) and view.strip():
-                        _add_view_source(sources, view)
+
+    # the host's tables and record cards (``ask_show``): a table printed in part (its rows
+    # could not all be read again: refused, failed or too slow) is never kept in that form;
+    # a record card read its record from the governed view its handle resolved to (the
+    # summary's ``view``) and its lines from that view's lines view
+    # (``record_summary.SPECS``): those two views' marks keep it fresh. A card whose view
+    # is not one summarised is never kept (nothing would say when it changed).
+    blocks = list(getattr(ran, "blocks", None) or ())
+    if any(isinstance(b, Mapping) and not b.get("complete", True) for b in blocks):
+        return None, "block_incomplete"
+    for block in blocks:
+        if not isinstance(block, Mapping) or block.get("kind") != "record":
+            continue
+        from .record_summary import SPECS
+        record = block.get("record")
+        view = record.get("view") if isinstance(record, Mapping) else None
+        spec = SPECS.get(view) if isinstance(view, str) else None
+        if spec is None:
+            return None, "record_view_unknown"
+        _add_view_source(sources, view)
+        if spec.lines is not None:
+            _add_view_source(sources, spec.lines.view)
 
     if not sources and saw_web_link:
         sources.add(STORE_SOURCE)
@@ -1886,6 +1828,7 @@ class AnswerCache:
             "inspect": copy.deepcopy(getattr(ran, "inspect", None)),
             "working": list(ran.working),
             "coverage": copy.deepcopy(list(ran.coverage)),
+            "blocks": copy.deepcopy(list(getattr(ran, "blocks", None) or ())),
         }
         entry = CachedEntry(
             key=key,
@@ -1941,6 +1884,7 @@ def to_simple_run(entry: CachedEntry, *, seconds: float) -> Any:
         inspect=copy.deepcopy(d.get("inspect")),
         working=list(d["working"]),
         coverage=copy.deepcopy(d["coverage"]),
+        blocks=copy.deepcopy(d.get("blocks") or []),
         cached=True,
     )
 

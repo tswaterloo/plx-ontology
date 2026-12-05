@@ -155,6 +155,27 @@ LONG_LIST_CHARS = 4096
 # tuples; one long-lived API session grew to 878 MB and each new list cost 58-170 ms).
 MAX_KEPT_LISTS = 256
 MAX_KEPT_KEYS = 400_000
+# The statistics target of a key set's ``key`` column. ANALYZE writes each column's row of
+# pg_statistic again, and that catalog is WAL sent to every standby: at the default (100)
+# the key's histogram and common keys were 6.2 KB a set (8.4 KB with three sets held), 18-37%
+# of the box's WAL (12-05 09h). At 1 it is 1.0-1.2 KB; the distinct count is still read from
+# the digest's sample (target 100), so plans stay the same: 35 of 35 EXPLAINs over 17.3M
+# objects (sets of 300 to 10,288 keys, one and three held) had the same shape, 34 the same
+# estimates (one 298 -> 300 rows, 300 real). With no ANALYZE at all 23 of 35 changed.
+KEY_STATISTICS = 1
+# The session's temporary tables, each made when a statement first needs it
+# (``PgCompatConnection._temps``): the Python functions' answers and queue (``sq_call``), the
+# item gates' recorded keys (``sq_item_gate``), the principal-key sets (``_bound_lists``).
+_TEMP_TABLES = {
+    "sq_calls": ("CREATE TEMP TABLE IF NOT EXISTS sq_calls (fn text, arg text, result boolean, "
+                 "PRIMARY KEY (fn, arg))",),
+    "sq_pending": ("CREATE TEMP TABLE IF NOT EXISTS sq_pending (fn text, arg text, "
+                   "PRIMARY KEY (fn, arg))",),
+    "sq_gates": ("CREATE TEMP TABLE IF NOT EXISTS sq_gates (fn text PRIMARY KEY, keys text[] "
+                 "NOT NULL, rosters text[] NOT NULL)",),
+    "sq_keys": ("CREATE TEMP TABLE IF NOT EXISTS sq_keys (digest text NOT NULL, key text NOT "
+                "NULL, PRIMARY KEY (digest, key))",
+                f"ALTER TABLE sq_keys ALTER COLUMN key SET STATISTICS {KEY_STATISTICS}")}
 # The session's temporary-table cache, set before its first temporary table: room for the
 # key sets at ``MAX_KEPT_KEYS`` (84 MB with the primary key, measured live 12-02). At the
 # server's 8 MB each statement read its set back from the kernel: 16-21 MB a statement,
@@ -1168,7 +1189,8 @@ class PgCompatConnection:
 
     def _open(self, **kwargs: Any) -> Any:
         """A new connection with this connection's session (search path, time zone,
-        statement timeout, planner settings, the item gate's temp tables)."""
+        statement timeout, planner settings; its temporary tables come when first needed,
+        ``_temps``)."""
         import psycopg
 
         # client-side binding: a parameter is a literal typed by its context, as in
@@ -1250,27 +1272,18 @@ class PgCompatConnection:
                 except psycopg.Error as exc:
                     log.warning("reader session: temp_buffers not set (%s); the key sets are "
                                 "read at the server's own size", type(exc).__name__)
-            with (contextlib.nullcontext() if self.stateless else conn.transaction()):
-                if not self.stateless:
-                    cur.execute("SET TRANSACTION READ WRITE")
-                    cur.execute("CREATE TEMP TABLE IF NOT EXISTS sq_calls (fn text, arg text, "
-                                "result boolean, PRIMARY KEY (fn, arg))")
-                    cur.execute("CREATE TEMP TABLE IF NOT EXISTS sq_pending (fn text, arg text, "
-                                "PRIMARY KEY (fn, arg))")
-                    # the principal-key sets this session holds (``_bound_lists``): a new session
-                    # holds none
-                    cur.execute("CREATE TEMP TABLE IF NOT EXISTS sq_keys (digest text NOT NULL, "
-                                "key text NOT NULL, PRIMARY KEY (digest, key))")
-                    cur.execute("TRUNCATE sq_keys")
-                    # the recorded item audiences (migration 0027): a gate carrying its
-                    # reader's keys (``create_function``) is answered from them where a
-                    # decision is recorded
-                    cur.execute("SELECT to_regproc('ontology.sq_item_gate') IS NOT NULL")
-                    self.item_audiences = bool(cur.fetchone()[0])
-                    if self.item_audiences:
-                        cur.execute("CREATE TEMP TABLE IF NOT EXISTS sq_gates (fn text "
-                                    "PRIMARY KEY, keys text[] NOT NULL, rosters text[] NOT NULL)")
-                        cur.execute("TRUNCATE sq_gates")
+            # the session's temporary tables are made when a statement first needs one
+            # (``_temps``), never here: a session that runs no gate and keeps no list (most:
+            # health checks, a page's plain reads, a reader reopened after 15 s idle) makes
+            # none. Four made at every open were 45-50 KB of catalog WAL a session, ~5,300
+            # sessions an hour on the box (12-05), all of it sent to the standbys.
+            self._temps_made: set[str] = set()
+            if not self.stateless:
+                # the recorded item audiences (migration 0027): a gate carrying its
+                # reader's keys (``create_function``) is answered from them where a
+                # decision is recorded
+                cur.execute("SELECT to_regproc('ontology.sq_item_gate') IS NOT NULL")
+                self.item_audiences = bool(cur.fetchone()[0])
             recorded = getattr(self, "_recorded", None) or {}
             for name, keys in list(recorded.items()):
                 # a new session holds the gates registered before (their rosters re-read)
@@ -1278,6 +1291,36 @@ class PgCompatConnection:
                     del recorded[name]
         self._kept: dict[str, str] = {}
         self._kept_keys = 0   # rows in ``sq_keys``
+
+    def _temps(self, conn: Any, *names: str) -> None:
+        """Make the held connection's (``conn``) temporary tables ``names``
+        (``_TEMP_TABLES``) that it does not hold yet. Idle: in a read-write transaction of
+        their own (a read-only login, plx_eval, may write its own temporary tables but not
+        make them), committed, and remembered. Inside a caller's transaction: made there if missing (``IF NOT
+        EXISTS``) and not remembered, since a rollback undoes them; a read-only login then
+        fails the statement, said as its error."""
+        import psycopg
+        todo = [n for n in names if n not in self._temps_made]
+        if not todo:
+            return
+        idle = conn.pgconn.transaction_status == psycopg.pq.TransactionStatus.IDLE
+        with (conn.transaction() if idle else contextlib.nullcontext()), conn.cursor() as cur:
+            if idle:
+                cur.execute("SET TRANSACTION READ WRITE")
+            for name in todo:
+                for ddl in _TEMP_TABLES[name]:
+                    cur.execute(ddl)
+        if idle:
+            self._temps_made.update(todo)
+
+    def _holds_temp(self, conn: Any, name: str) -> bool:
+        """Whether the held connection ``conn`` holds temporary table ``name`` (made by
+        ``_temps``, or inside a caller's transaction, which ``_temps`` does not remember)."""
+        if name in self._temps_made:
+            return True
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass(%s) IS NOT NULL", (f"pg_temp.{name}",))
+            return bool(cur.fetchone()[0])
 
     @contextmanager
     def deadline_bounded(self) -> Iterator[None]:
@@ -1582,6 +1625,9 @@ class PgCompatConnection:
             if "ontology.sq_json_array" in text:
                 text, params = self._bound_lists(text, params)
             text, params = _typed_null_tests(text, params)
+            if gated and not self.stateless:   # the gate's answers, queue and recorded keys
+                self._temps(self._conn, "sq_calls", "sq_pending", *(
+                    ("sq_gates",) if "ontology.sq_item_gate(" in text else ()))
             for _ in range(MAX_ROUNDS):
                 with self._cursor(text) as cur:
                     if fenced:   # joined from the word rows, in the written order
@@ -1820,14 +1866,14 @@ class PgCompatConnection:
                 with self._pg.cursor() as cur:
                     if self.stateless:
                         reader_settings.put(cur, dict.fromkeys(self._sq_gates.pop(key, ()), ""))
-                    else:
+                    elif self._holds_temp(cur.connection, "sq_gates"):
                         cur.execute("DELETE FROM sq_gates WHERE fn = %s", (key,))
             if func is None:
                 self._functions.pop(key, None)
                 with self._pg.cursor() as cur:
                     if self.stateless:
                         reader_settings.put(cur, dict.fromkeys(self._sq_answered.pop(key, ()), ""))
-                    else:
+                    elif self._holds_temp(cur.connection, "sq_calls"):
                         cur.execute("DELETE FROM sq_calls WHERE fn = %s", (key,))
                 return
             if narg != 1:
@@ -1853,6 +1899,7 @@ class PgCompatConnection:
             if self.stateless:
                 reader_settings.hold_gate(cur, self._sq_gates, name, keys, ())
                 return True
+            self._temps(cur.connection, "sq_gates")
             cur.execute("INSERT INTO sq_gates (fn, keys, rosters) VALUES (%s, %s::text[], "
                         "ARRAY['full']::text[]) ON CONFLICT (fn) DO UPDATE SET "
                         "keys = excluded.keys, rosters = excluded.rosters",
@@ -1867,6 +1914,7 @@ class PgCompatConnection:
         if self.stateless:
             reader_settings.hold_gate(cur, self._sq_gates, name, keys, rosters)
             return True
+        self._temps(cur.connection, "sq_gates")
         cur.execute("INSERT INTO sq_gates (fn, keys, rosters) VALUES (%s, %s::text[], "
                     "%s::text[]) ON CONFLICT (fn) DO UPDATE SET keys = excluded.keys, "
                     "rosters = excluded.rosters", (name, list(keys), rosters))
@@ -2024,8 +2072,8 @@ class PgCompatConnection:
                 if members is not None and None not in members:
                     fresh[raw] = sorted(set(members))
         adding = sum(len(members) for members in fresh.values())
-        if fresh and (len(self._kept) + len(fresh) > MAX_KEPT_LISTS
-                      or self._kept_keys + adding > MAX_KEPT_KEYS):
+        if fresh and self._kept and (len(self._kept) + len(fresh) > MAX_KEPT_LISTS
+                                     or self._kept_keys + adding > MAX_KEPT_KEYS):
             # emptied before this statement keeps a set, never between two of its lists:
             # one already bound to its digest would read as empty (``NOT IN`` of nothing
             # excludes nothing)
@@ -2090,6 +2138,7 @@ class PgCompatConnection:
             return
         digests = {raw: hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
                    for raw in lists}
+        self._temps(self._conn, "sq_keys")
         with self._conn.cursor() as cur:
             with cur.copy("COPY sq_keys (digest, key) FROM STDIN") as copy:
                 for raw, members in lists.items():

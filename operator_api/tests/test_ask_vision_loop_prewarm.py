@@ -1,8 +1,7 @@
 """Tests for Pillar 2 Ask improvements:
 1. ACL-gated multimodal image viewing in ``plx.read_document`` + ``serve_gate`` MCP image blocks
    (0-OCR photos, OCR+image, size/dimension caps, fail-closed ACL & people-exclusion, no base64 leak).
-2. Non-blocking runaway read-loop guard (``ReadLoopGuard`` + ``serve_gate``) and tightened
-   ``simple_ask.METHOD`` guidance.
+2. Non-blocking runaway read-loop guard (``ReadLoopGuard`` + ``serve_gate``).
 3. ``AgentAsk.prewarm()`` and ``AgentAsk.agent_for()`` regression (no ``AttributeError``).
 
 All people, files, and records here are synthetic; no network or external systems.
@@ -31,7 +30,6 @@ from operating.session_identity import CHANNEL_CONSOLE, fixture_session
 from operator_api import agent_ask as aa
 from operator_api import ask_refs
 from operator_api import doc_read_tool as drt
-from operator_api import simple_ask as sa
 from operator_api.auth import Reader
 from operator_api.mock import MockBackend
 
@@ -378,19 +376,6 @@ class RunawayReadLoopGuardTests(unittest.TestCase):
             else:
                 self.assertIn("_nudge", body)
                 self.assertIn("4 consecutive empty plx.sql", body["_nudge"])
-
-    def test_simple_ask_method_mentions_templates_multimodal_docs_and_prepare_write(self):
-        method = sa.METHOD
-        self.assertIn("plx.template", method)
-        self.assertIn("list` -> `clone` -> `plx.edit_document`" if "`list`" in method else "list", method)
-        self.assertIn("plx.edit_document", method)
-        self.assertIn("plx.read_document", method)
-        self.assertIn("reads images", method)
-        self.assertIn("plx.prepare_write", sa.PREPARE_TOOLS)
-        self.assertIn("plx.prepare_write", sa.CALL_STEPS)
-        self.assertLessEqual(len(method), 14_000)
-        self.assertLess(len(sa.system_prompt()), sa.PROMPT_MOST)
-
 
 class AgentAskPrewarmTests(unittest.TestCase):
     TENANT = "11111111-1111-4111-8111-111111111111"

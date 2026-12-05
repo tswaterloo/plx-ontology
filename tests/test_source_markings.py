@@ -46,10 +46,10 @@ PORTAL = {
     "purchase order": ("public.app_purchase_order", {"id": "po-t1"}, {
         "id": "po-t1", "po_number": "PO-T1", "status": "SUBMITTED", "currency": "CAD",
         "total_cost": 48213.77, "subtotal": 48213.77, "discount": 0,
-        "shipping_cost": 311.4, "duties_cost": 92.15, "tax_amount": 0,
+        "shipping_cost": 311.4, "duties_cost": 92.15, "tax_amount": 57.33,
         "custom_fields": {"fmPoNumber": "PO#T1", "legacyTotal": "48213.77"},
-        "notes": "rush"}, {"48213.77": "purchasing_prices", "311.4": "finance",
-                           "92.15": "finance"}),
+        "notes": "rush"}, {"48213.77": "purchasing_prices", "311.4": "purchasing_prices",
+                           "92.15": "purchasing_prices", "57.33": "finance"}),
     "sales order": ("public.app_sales_order", {"id": "so-t1"}, {
         "id": "so-t1", "order_number": "SO-T1", "status": "OPEN",
         "subtotal": "7311.25", "total_amount": "7311.25", "tax_amount": "0",
@@ -198,7 +198,9 @@ class RelationMarkingTests(unittest.TestCase):
         po = rm.relation_markings(rm.PORTAL, "public.app_purchase_order")
         self.assertEqual(po.of("subtotal"), {"purchasing_prices"})   # shadowed generated
         self.assertEqual(po.of("total_cost"), {"purchasing_prices"})
-        self.assertEqual(po.of("shipping_cost"), {"finance"})
+        # supply costs: the PO freight estimate; tax stays finance
+        self.assertEqual(po.of("shipping_cost"), {"purchasing_prices"})
+        self.assertEqual(po.of("tax_amount"), {"finance"})
         self.assertEqual(po.of("po_number"), frozenset())
         self.assertEqual(rm.relation_markings(rm.PORTAL, "sage.po_header").of("extended"),
                          {"purchasing_prices"})

@@ -11,7 +11,7 @@ from pathlib import Path
 
 from operating import page_reads as pr
 from operating.pg import alerts
-from operating.measures import where_sql
+from operating.measures import record_class_sql, where_sql
 from operating.po_pilot import bc_pilot_po_sql
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -23,30 +23,60 @@ class PilotPurchaseOrder(unittest.TestCase):
         self.assertEqual(bc_pilot_po_sql(),
                          "coalesce((to_jsonb(purchase_orders) ->> 'pilot')::boolean, false)")
 
-    def test_every_late_po_read_leaves_pilot_orders_out(self):
+    def test_every_late_po_read_counts_with_the_late_measure(self):
         """Served 12-01: BC's test PO100109 and BC 106001 were Home's late POs and drew a
-        chase draft to the real supplier. The late measure leaves pilot orders out by default,
-        and every late read (the po_late alert, Home's and the review's late lists, the
-        supplier page) counts with it or the fragment."""
+        chase draft to the real supplier, so pilot orders were left out; 12-04 a measured run
+        showed that wrong (a PO 142 days late called "not counted"): the late measure now counts
+        a pilot order, flagged. Every late read (the po_late alert, Home's and the review's late
+        lists, the supplier page) counts with the measure, so the convention flows through."""
         measures = json.loads((ROOT / "operating/measures.json").read_text())["measures"]
         by = {m["id"]: m for m in measures}
-        for mid in ("late_purchase_orders", "purchases_ordered", "purchase_orders_placed"):
+        # 12-04 convention (a measured run called a PO 142 days late "not counted"): a BC
+        # pilot purchase order is a real order: every purchase-order measure counts it,
+        # flagged as pilot (open, late, placed and spend alike)
+        for mid, default in (("late_purchase_orders", True), ("open_purchase_orders", True),
+                             ("purchases_ordered", True), ("purchase_orders_placed", True)):
             params = {p["id"]: p for p in by[mid].get("parameters") or ()}
             self.assertEqual((params["bc_pilot"]["excludes_where"], params["bc_pilot"]["default"]),
-                             ("pilot", False), mid)
-        for mid in ("po_count_and_value_by_supplier", "open_alerts_by_person"):
-            self.assertIn("NOT coalesce(pilot, false)", by[mid]["sql"], mid)
-            self.assertNotIn("source_systems", by[mid]["sql"].split("late_po AS")[-1], mid)
+                             ("pilot", default), mid)
+        # the per-supplier count and value count pilot orders in, their number said beside
+        self.assertNotIn("NOT coalesce(pilot, false)", by["po_count_and_value_by_supplier"]["sql"])
+        po_class = record_class_sql("purchase_orders")
+        self.assertIn(f"FILTER (WHERE {po_class} = 'pilot') AS pilot_po_count",
+                      by["po_count_and_value_by_supplier"]["sql"])
+        # a test PO is no order: left out of the count and value (the record class)
+        self.assertIn(f"{po_class} <> 'test'", by["po_count_and_value_by_supplier"]["sql"])
+        self.assertNotIn("source_systems", by["po_count_and_value_by_supplier"]["sql"])
+        # the per-person alerts count late POs with the late measure itself (pilot left out)
+        alerts_late = by["open_alerts_by_person"]["sql"].split("late_po AS")[-1]
+        self.assertIn("{where:late_purchase_orders}", alerts_late)
+        self.assertNotIn("source_systems", alerts_late)
         late = where_sql("late_purchase_orders")
-        self.assertIn("(pilot) IS NOT TRUE", late)
-        self.assertIn(late, alerts.RULES["po_late"].select)
+        from operating import measures as ms
+        self.assertIn(late, ms.measures()["open_alerts_by_person"]["sql"])
+        self.assertNotIn("pilot", late)
+        # (the rule's FROM names the view ``r``: the same where, read for that alias)
+        self.assertIn(where_sql("late_purchase_orders", alias="r"), alerts.RULES["po_late"].select)
+        # the open-PO alerts read open_purchase_orders' rows, with no pilot guard of their own
+        from operating.governed_truth import governed_where
         for rule in ("po_due", "po_undated"):
-            self.assertIn("NOT " + bc_pilot_po_sql("r"), alerts.RULES[rule].select, rule)
+            self.assertIn(governed_where("open_purchase_orders", "r"), alerts.RULES[rule].select, rule)
+            self.assertNotIn("pilot", alerts.RULES[rule].select, rule)
         for name in ("late_po_count", "late_po_list", "late_po_suppliers",
                      "alerts_late_po_count", "alerts_late_po_list", "alerts_late_po_suppliers"):
-            self.assertIn(late, pr.QUERIES[name].sql, name)
+            # (the page reads name the view ``p``: the same where, read for that alias)
+            self.assertIn(where_sql("late_purchase_orders", alias="p"), pr.QUERIES[name].sql, name)
+        # the supplier page's open orders and totals are open_purchase_orders' rows, the
+        # pilot ones flagged (``pilot``), never left out by a guard of the page's own
         for name in ("supplier_open_pos", "supplier_open_totals"):
-            self.assertIn("NOT " + bc_pilot_po_sql(), pr.QUERIES[name].sql, name)
+            self.assertIn(where_sql("open_purchase_orders"), pr.QUERIES[name].sql, name)
+            self.assertNotIn("NOT " + bc_pilot_po_sql(), pr.QUERIES[name].sql, name)
+        self.assertIn(bc_pilot_po_sql() + " AS pilot", pr.QUERIES["supplier_open_pos"].sql)
+        self.assertIn("FILTER (WHERE " + bc_pilot_po_sql() + ") AS pilot",
+                      pr.QUERIES["supplier_open_totals"].sql)
+        self.assertNotIn("NOT " + bc_pilot_po_sql("p"), pr.QUERIES["supplier_same_name"].sql)
+        self.assertIn(governed_where("open_purchase_orders", "p"), pr.QUERIES["supplier_same_name"].sql)
+        self.assertNotIn("pilot", pr.QUERIES["po_dating"].sql)
         self.assertIn(where_sql("purchases_ordered"), pr.QUERIES["supplier_buys_years"].sql)
 
     def test_the_lead_time_tile_reads_every_linked_receipt(self):

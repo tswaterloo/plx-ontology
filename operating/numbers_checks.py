@@ -106,17 +106,14 @@ def keyed(rows: Iterable[tuple], n: int) -> dict[str, Any]:
 
 def po_test_sql(ctx: Ctx) -> str:
     """The SQL condition "this purchase order is flagged as a test", from the data's own
-    flags: a ``pilot``/``is_test`` column of the order itself when its view has one, and the
-    pilot flag of its supplier invoices (a PO whose every invoice is a pilot invoice, and has
-    one)."""
+    flags: an ``is_test``/``test`` column of the order itself when its view has one; false when
+    it has none. A Business Central pilot order (``pilot``) is no test: since 12-04 it is a
+    real order, counted open and late and flagged as pilot, as the measures count it."""
     cols = {r[0] for r in ctx.db.q(
         "SELECT column_name FROM information_schema.columns WHERE table_schema = 'biz' "
-        "AND table_name = 'purchase_orders' AND column_name IN ('pilot', 'is_test', 'test')")}
+        "AND table_name = 'purchase_orders' AND column_name IN ('is_test', 'test')")}
     parts = [f"coalesce(po.{c}, false)" for c in sorted(cols)]
-    parts.append("(EXISTS (SELECT 1 FROM biz.supplier_invoices si WHERE si.po_number = "
-                 "po.po_number) AND NOT EXISTS (SELECT 1 FROM biz.supplier_invoices si WHERE "
-                 "si.po_number = po.po_number AND si.pilot IS NOT TRUE))")
-    return "(" + " OR ".join(parts) + ")"
+    return "(" + (" OR ".join(parts) or "false") + ")"
 
 
 # A supplier's mail saying the goods arrived (``assist.po_events``, the model's reading of each
@@ -256,9 +253,10 @@ def order_open(t: str = "") -> str:
 
 
 ORDER_BOOKED, ORDER_OPEN = order_booked(), order_open()
-# An open order is counted as open only while it is live: something is left to ship and it is
-# not past its required date by more than closed orders take with nothing ordered or invoiced
-# since. One open on the books but not live (nothing outstanding, stale) is said beside the
+# An open order is counted as open only while it is live: something is left to ship and
+# neither work on it (an order, invoice or shipment day) nor its required date falls longer
+# ago than closed orders take, dated or not (the view's stored open_state, read as stored).
+# One open on the books but not live (nothing outstanding, stale) is said beside the
 # count, never in it: the late count and the late share already count live orders only, and
 # an open count with 214 dead orders in it beside a late count without them read as 33 late
 # of 632 open (12-02 audit).
@@ -358,16 +356,16 @@ def sql_batches_rejected(ctx, months):
 
 def sql_purchase_orders_placed(ctx, months):
     return _by_month(ctx, "/* numbers_check:purchase_orders_placed */ SELECT date_trunc('month', order_date)::date, "
-                     "count(DISTINCT handle) FROM biz.purchase_orders WHERE NOT pilot "
-                     "AND status IS DISTINCT FROM 'draft' "
+                     "count(DISTINCT handle) FROM biz.purchase_orders "
+                     "WHERE status IS DISTINCT FROM 'draft' "
                      "AND date_trunc('month', order_date)::date = ANY(%(months)s) GROUP BY 1",
                      months, 1)
 
 
 def sql_purchases_ordered(ctx, months):
     return _by_month(ctx, "/* numbers_check:purchases_ordered */ SELECT date_trunc('month', order_date)::date, "
-                     "total_currency, sum(total) FROM biz.purchase_orders WHERE NOT pilot "
-                     "AND status IS DISTINCT FROM 'draft' "
+                     "total_currency, sum(total) FROM biz.purchase_orders "
+                     "WHERE status IS DISTINCT FROM 'draft' "
                      "AND date_trunc('month', order_date)::date = ANY(%(months)s) GROUP BY 1, 2",
                      months, 2)
 
@@ -736,9 +734,9 @@ def _last_message_check(ctx: Ctx, id: str, label: str, panel: Callable[[], Mappi
     return ctx.compare(id, label, route, "text", page, truth)
 
 
-# a purchase order placed: not a draft, and not a Business Central pilot order (``pilot``: issued
-# by no other system; where it is held is its source_systems)
-PO_PLACED = "po.status IS DISTINCT FROM 'draft' AND po.pilot IS NOT TRUE"
+# a purchase order placed: not a draft. A Business Central pilot order (``pilot``: issued by no
+# other system) is a real order since 12-04, counted and flagged as pilot
+PO_PLACED = "po.status IS DISTINCT FROM 'draft'"
 
 
 def supplier_page(ctx: Ctx, code: Optional[str], handle: str) -> Mapping[str, Any]:

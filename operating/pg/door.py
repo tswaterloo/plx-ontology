@@ -887,10 +887,16 @@ def measure_values_ddl(write: Any, src: str, dst: str) -> str:
                 if withheld_parts else "'{}'::text[]")
     known_sql = ", ".join(lit(mid) for mid in known_ids)
     where = [f"({held_class_sql()})", f"t.measure IN ({known_sql})", *row_hides]
+    # as of the measure's last build (``measure_values.STAMPS``, migration 0109): a build
+    # writes only the rows whose value moved, so a row's own as_of is when it last changed
+    stamps = write.execute("SELECT to_regclass(%s)", (f"{src}.{mv.STAMPS}",)).fetchone()[0]
+    as_of, join = ("t.as_of", "") if stamps is None else (
+        "coalesce(st.as_of, t.as_of) AS as_of", f" LEFT JOIN {src}.{mv.STAMPS} st ON "
+        "st.measure = t.measure AND st.version = t.version")
     return (f"CREATE VIEW {dst}.measure_values WITH (security_barrier) AS SELECT "
             f"t.measure, t.version, {dims_expr} AS dims, t.period, {n_expr} AS n, "
-            f"{sum_expr} AS sum, t.as_of, t.handle, {withheld} AS withheld "
-            f"FROM {src}.measure_values t WHERE " + " AND ".join(where))
+            f"{sum_expr} AS sum, {as_of}, t.handle, {withheld} AS withheld "
+            f"FROM {src}.measure_values t{join} WHERE " + " AND ".join(where))
 
 
 # ---------------------------------------------------------------------- the reader's side

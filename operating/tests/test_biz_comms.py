@@ -49,6 +49,7 @@ PLATFORM = ("mx.example-plx.com; spf=pass smtp.mailfrom=bounce.vendor2.example; 
             "dkim=pass header.d=em123.vendor2.example")
 PERSON = "jane.doe@vendor2.example"
 SECOND = "orders.desk@example-plx.com"   # a second address of the orders mailbox
+JOINT, JOINT_SUBJECT = "J-JOINT", "Joint delivery plan"   # one message in two mailboxes
 
 
 _BASE_GRAPH = tmp.graph
@@ -103,6 +104,15 @@ def _graph():
         at="2026-09-22T11:00:00Z")
     put("R-IN2", "RE: Quote please again", sender=tmp.SUPPLIER, to=[tmp.UPN_A],
         conv="CONV-R", at="2026-09-22T12:00:00Z")
+    # one message delivered to two mailboxes (orders and sales): one Internet Message-ID,
+    # two copies, each with its own mailbox and permission (``comms_identity``)
+    for box in (tmp.BOX_A, tmp.BOX_C):
+        g.put(box, JOINT, "CK-" + JOINT, subject=JOINT_SUBJECT, body="Both desks, one plan.",
+              received="2026-09-24T09:00:00Z")
+        m = g.messages[box][JOINT]
+        m["from"] = {"emailAddress": {"address": tmp.SUPPLIER}}
+        m["toRecipients"] = [{"emailAddress": {"address": a}} for a in (tmp.UPN_A, tmp.UPN_C)]
+        m["ccRecipients"] = []
     return g
 
 
@@ -206,10 +216,17 @@ class EmailsThroughTheDoor(unittest.TestCase):
         self.assertNotIn("error", out, out)
         return out
 
-    def handles(self, actor, tag=None, owner=False):
-        out = self.sql(actor, "SELECT handle FROM emails", tag, owner)
+    def handles(self, actor, tag=None, owner=False, view="email_copies"):
+        """The handles ``actor`` reads: of every mailbox copy (the door's own grain, the item
+        gate's), or of ``view``."""
+        out = self.sql(actor, f"SELECT handle FROM {view}", tag, owner)
         self.assertFalse(out["truncated"])
         return {_cell(r["cells"][0]) for r in out["rows"]}
+
+    def rows(self, actor, sql, owner=False):
+        out = self.sql(actor, sql, owner=owner)
+        self.assertFalse(out["truncated"])
+        return [[_cell(c) for c in r["cells"]] for r in out["rows"]]
 
     def test_each_readers_rows_are_the_item_gates(self):
         runtime = self.runtime()
@@ -309,12 +326,17 @@ class EmailsThroughTheDoor(unittest.TestCase):
             n = _cell(row["cells"][0]).split()[1]
             counts[n] = counts.get(n, 0) + 1
         self.assertEqual(counts, {"1": 1, "10": 10, "60": 60})
-        out = self.sql(tmp.MID, "SELECT count(*) FROM emails")
+        out = self.sql(tmp.MID, "SELECT count(*) FROM email_copies")
         self.assertEqual(int(_cell(out["rows"][0]["cells"][0])), len(self.handles(tmp.MID)))
+        # one row per message: the message in two of MID's mailboxes once
+        out = self.sql(tmp.MID, "SELECT count(*) FROM emails")
+        self.assertEqual(int(_cell(out["rows"][0]["cells"][0])),
+                         len(self.handles(tmp.MID)) - 1)
 
     def test_columns_hold_the_message(self):
+        # a copy's own columns (its mailbox) are the per-copy view's
         out = self.sql(tmp.OWNER, "SELECT subject, sender, addresses, domains, received_date, "
-                                  "mailbox, bulk_sender, attachments FROM emails "
+                                  "mailbox, bulk_sender, attachments FROM email_copies "
                                   "WHERE subject = 'Order note one'")
         self.assertEqual(len(out["rows"]), 1, out)
         row = dict(zip(out["columns"], (_cell(c) for c in out["rows"][0]["cells"])))
@@ -327,8 +349,10 @@ class EmailsThroughTheDoor(unittest.TestCase):
         self.assertTrue(bc.bulk_sender("no-reply@shop.example"))
 
     def flags(self, actor=tmp.OWNER):
+        # the owner's place on a copy and their reply are facts of that mailbox's copy
         out = self.sql(actor, "SELECT subject, is_bulk, owner_role, owner_replied_at, "
-                              "bulk_sender FROM emails WHERE mailbox = '%s'" % tmp.BOX_A.lower())
+                              "bulk_sender FROM email_copies WHERE mailbox = '%s'"
+                       % tmp.BOX_A.lower())
         rows = [[_cell(c) for c in r["cells"]] for r in out["rows"]]
         got = {r[0]: tuple(r[1:4]) for r in rows}
         self.assertEqual(len(got), len(rows), "one copy per subject in the orders mailbox")
@@ -1041,7 +1065,9 @@ class EmailsThroughTheDoor(unittest.TestCase):
         notes = self.found(tmp.OWNER, query="note")
         with psycopg.connect(self.dsn) as pg:
             oid = dict(pg.execute(f"SELECT handle, object_ids[1] FROM {bv.SCHEMA}.emails"))
-        rest = sorted(h for h in self.handles(tmp.OWNER) - notes if h in oid)
+        # one copy per message (the search keeps one per message; the message in two
+        # mailboxes is ranked by the copy ``emails`` cites)
+        rest = sorted(h for h in self.handles(tmp.OWNER, view="emails") - notes if h in oid)
         self.assertGreater(len(rest), 4)
         ranked = plug.Ranked([{"object_id": oid[h], "handle": None} for h in rest],
                              "hybrid:x")
@@ -1879,6 +1905,7 @@ class EmailsThroughTheDoor(unittest.TestCase):
                     (sql_views.ROLE, "ontology.text_chunks", False),
                     (sql_views.ROLE, "ontology.chunk_words", False),
                     ("plx_api", f"{guarded}.emails", True),
+                    ("plx_api", f"{guarded}.email_copies", True),
                     ("plx_api", f"{person}.emails", True)):
                 with self.subTest(role=role, what=what):
                     try:
@@ -1889,12 +1916,14 @@ class EmailsThroughTheDoor(unittest.TestCase):
                     except psycopg.errors.InsufficientPrivilege:
                         read = False
                     self.assertEqual(read, ok)
-            # plx_api's SELECT there is on the communications views only
-            self.assertFalse(pg.execute(
-                "SELECT bool_or(has_table_privilege('plx_api', c.oid, 'SELECT')) FROM "
-                "pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = "
-                "%s AND c.relname NOT IN ('emails', 'teams_messages')", (guarded,)
-            ).fetchone()[0])
+            # plx_api's SELECT there is on the communications views only (the mail's
+            # identity view, its per-copy view, which the API's search reads, and the
+            # capture coverage, read with the same settings)
+            self.assertEqual([r[0] for r in pg.execute(
+                "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = "
+                "c.relnamespace WHERE n.nspname = %s AND has_table_privilege('plx_api', "
+                "c.oid, 'SELECT') AND c.relname NOT IN ('emails', 'email_copies', "
+                "'teams_messages', 'mail_coverage')", (guarded,)).fetchall()], [])
 
     def test_a_missing_grant_falls_back_to_the_old_path_and_never_fails(self):
         import psycopg
@@ -1902,8 +1931,10 @@ class EmailsThroughTheDoor(unittest.TestCase):
         tool = self.api_tool()
         guarded = sql_views.guarded_schema()
         hit = sorted(self.found(tmp.OWNER, query="agreed"))[0]
+        from operating.pg.comms_identity import door_rel
         with psycopg.connect(self.dsn, autocommit=True) as pg:
-            pg.execute(f"REVOKE SELECT ON {guarded}.emails FROM plx_api")
+            # the per-copy view the API's search reads
+            pg.execute(f"REVOKE SELECT ON {door_rel(guarded, 'emails')} FROM plx_api")
         self.addCleanup(sql_views.install, self.dsn)
         reads, docs = [], []
 
@@ -2096,8 +2127,9 @@ class EmailsThroughTheDoor(unittest.TestCase):
     def test_hidden_ids_are_one_hashed_set_per_statement(self):
         import psycopg
         with psycopg.connect(self.dsn) as pg:
+            from operating.pg.comms_identity import door_rel
             ddl = pg.execute("SELECT pg_get_viewdef(%s::regclass)",
-                             (f"{sql_views.guarded_schema()}.emails",)).fetchone()[0]
+                             (door_rel(sql_views.guarded_schema(), "emails"),)).fetchone()[0]
             pg.execute("SELECT set_config('plx.reader_hidden', '[\"x\"]', true)")
             plan = "\n".join(r[0] for r in pg.execute(
                 f"EXPLAIN SELECT * FROM {bv.SCHEMA}.emails t WHERE t.object_ids[1] NOT IN "

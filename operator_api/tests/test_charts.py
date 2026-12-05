@@ -706,6 +706,51 @@ class DocumentShapes(unittest.TestCase):
         self.assertIn("Table 1 is not a table", got["refused"])
         self.assertEqual(made, [])
 
+    def test_result_carries_what_the_file_holds(self):
+        # the charts and tables as the builder placed them, the length from the bytes
+        length = {"pptx": "slides", "docx": "words", "pdf": "pages", "xlsx": "sheets"}
+        for kind in ("pptx", "docx", "pdf", "xlsx"):
+            got, made = self.call(kind=kind)
+            held = got["made"]
+            self.assertEqual(held["charts"], [{"title": "Top", "drawn": True,
+                                               "drawn_as": "chart"}], kind)
+            self.assertEqual(held["tables"], [{"title": "Top customers", "placed": True,
+                                               "rows": 2}], kind)
+            self.assertEqual(held["mismatch"], [], kind)
+            self.assertIn(length[kind], held, kind)
+            self.assertIn("made is what the file holds", got["note"])
+            self.assertEqual(len(made), 1)
+        self.assertGreater(self.call(kind="pptx")[0]["made"]["slides"], 1)
+
+    def test_a_kpi_chart_is_drawn_and_never_said_missing(self):
+        kpi = [{"sql": "SELECT 1", "type": "kpi", "y": ["total"], "title": "Open balance"}]
+        for kind in ("pptx", "docx", "pdf", "xlsx"):
+            got, _made = self.call(kind=kind, charts=kpi)
+            self.assertEqual(got["made"]["charts"], [{"title": "Open balance", "drawn": True,
+                                                      "drawn_as": "table"}], kind)
+            self.assertEqual(got["made"]["mismatch"], [], kind)
+
+    def test_a_chart_the_builder_could_not_draw_is_reported(self):
+        from unittest import mock
+        from operating import chart_ooxml as ox
+        for kind in ("pptx", "docx"):
+            with mock.patch.object(ox, "embedded_charts", lambda *a, **k: []):
+                got, _made = self.call(kind=kind)
+            self.assertFalse(got["made"]["charts"][0]["drawn"], kind)
+            self.assertEqual(got["made"]["mismatch"], [
+                "chart 1 (Top) asked for, not drawn: no chart could be drawn from its rows"],
+                kind)
+
+    def test_measuring_that_fails_still_returns_the_file(self):
+        from unittest import mock
+        from operating import file_measure
+        boom = mock.Mock(side_effect=KeyError("part"))
+        with mock.patch.dict(file_measure._MEASURES, {"pptx": boom}):
+            got, made = self.call(kind="pptx")
+        self.assertEqual(got["made"], {"unreadable": "KeyError: the file could not be measured"})
+        self.assertEqual((got["file_id"], len(made)), ("f_1", 1))
+        self.assertTrue(made[0]["data"])
+
     def test_wrapped_cells_and_object_citations_make_the_file(self):
         for kind in ("pptx", "docx", "pdf", "xlsx"):
             got, made = self.call(kind=kind)

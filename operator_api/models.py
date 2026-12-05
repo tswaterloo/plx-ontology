@@ -955,6 +955,10 @@ class AnswerPayload(_Model):
         default_factory=list, json_schema_extra=_optional,
         description="The question's parts the answer declared (plx.legs) and what read each "
                     "(Ask plan A3b-4): shown under the answer as what was read.")
+    blocks: list["AnswerBlock"] = Field(
+        default_factory=list, json_schema_extra=_optional,
+        description="The tables and record cards the host printed in the answer from its "
+                    "query results (also printed at their place in direct_answer).")
     untraced: list[str] = Field(
         default_factory=list, json_schema_extra=_optional,
         description="Figures, dates or record numbers in the answer that no result of its "
@@ -1994,9 +1998,9 @@ class SupplierSummary(_Model):
                                         "account (measure purchase_orders_placed: drafts "
                                         "apart), counted over the whole set.")
     drafts: Optional[int] = Field(None, description="Draft purchase orders of the account.")
-    pilot: Optional[int] = Field(None, description="Business Central pilot purchase orders of "
-                                 "the account (test and migration orders), left out of "
-                                 "orders_total and drafts and said here.")
+    pilot: Optional[int] = Field(None, description="Business Central pilot purchase orders "
+                                 "placed with the account: real orders, counted inside "
+                                 "orders_total (never added to it) and said here.")
     last_order: Optional[str] = Field(None, description="The newest order date of its POs.")
     last_message: Optional[LinkedItem] = Field(
         None, description="The newest message the mail view names this supplier in "
@@ -2688,6 +2692,26 @@ class RecordSummary(_Model):
     related: list[RecordFact] = Field(default_factory=list)
     line_columns: list[str] = Field(default_factory=list)
     lines: list[RecordLine] = Field(default_factory=list)
+
+
+class AnswerBlock(_Model):
+    """A table or record card the host printed in an Ask answer from a query result the
+    session read (``ask_show``), never written by the model: kept here whole and printed
+    as markdown at its place in ``direct_answer``."""
+    kind: Literal["table", "record"]
+    result: str = Field(description="The query result it was printed from (sql://<id>).")
+    caption: str = Field(description="What it holds, as the answer says it (rows shown of "
+                                     "how many, or the record's kind).")
+    columns: list[str]
+    rows: list[list[str]] = Field(description="Every row as printed (an empty cell says what "
+                                              "it means in words).")
+    shown: int = Field(ge=0, description="Rows printed.")
+    total: Optional[int] = Field(None, ge=0, description="Rows the result (or the rows its "
+                                                         "key names) holds; null: not known.")
+    complete: bool = Field(description="Every row of it is printed.")
+    notes: list[str] = Field(default_factory=list)
+    record: Optional[RecordSummary] = Field(None, description="A record card: the record "
+                                            "page's own summary of it, read as this reader.")
 
 
 class SourceView(_Model):

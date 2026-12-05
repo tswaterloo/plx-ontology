@@ -1141,7 +1141,7 @@
           "value_type": "decimal",
           "description": "Average unit cost. No currency is stored with it (company currency, CAD by Portal convention; unverified), so it is a decimal, not money.",
           "markings": [
-            "finance"
+            "purchasing_prices"
           ],
           "sources": [
             {
@@ -1197,7 +1197,7 @@
           "name": "total_cost",
           "value_type": "decimal",
           "markings": [
-            "finance"
+            "purchasing_prices"
           ],
           "sources": [
             {
@@ -1251,7 +1251,7 @@
           "money_measure": "unit_price",
           "currency": "CAD",
           "markings": [
-            "finance"
+            "purchasing_prices"
           ],
           "availability": "degraded",
           "availability_reason": "BC item unit cost is in the company LCY, which the record does not carry; CAD is proven only for the books the Portal writes (manufacturing, distribution).",
@@ -3549,7 +3549,7 @@
           "money_measure": "unit_price",
           "description": "FM computed system cost, in each record's currency: per kg for raw materials, per purchase unit (uofm) for packaging.",
           "markings": [
-            "finance"
+            "purchasing_prices"
           ],
           "sources": [
             {
@@ -3664,7 +3664,7 @@
           "money_measure": "unit_price",
           "description": "Supplier price as entered in FM, in the supplier's currency: per kg for raw materials (not per purchase unit), per purchase unit (uofm) for packaging. The gold copy app_supplier_product.unit_cost is not served.",
           "markings": [
-            "finance"
+            "purchasing_prices"
           ],
           "sources": [
             {
@@ -3888,7 +3888,7 @@
           "value_type": "text",
           "description": "Duty rate as FileMaker records it on the supplier row (tariff_c), kept as text: FM stores it unit-less and the Portal copies it as text, so the landed-cost estimate applies it only when it is written with its unit (for example 4%). A blank tariff_c is absent, not a zero rate.",
           "markings": [
-            "finance"
+            "purchasing_prices"
           ],
           "sources": [
             {
@@ -3954,9 +3954,6 @@
       ],
       "display": [
         "supplier_item_number"
-      ],
-      "markings": [
-        "finance"
       ],
       "evidence": [
         {
@@ -5190,9 +5187,6 @@
             }
           ]
         }
-      ],
-      "markings": [
-        "finance"
       ]
     },
     {

@@ -4,9 +4,9 @@ Read-only sampler designed to run against the Spark standby PostgreSQL replica
 (``host=/run/plx-standby-pg dbname=plx user=plx_api``) or any isolated test DB.
 
 Surfaces audited for the configured pilot personas:
-  1. ``home``       — late POs & Home cards vs governed measures + pilot exclusion + rec gate
+  1. ``home``       — late POs & Home cards vs governed measures (BC pilot POs counted, flagged) + rec gate
   2. ``needs_you``  — visible Needs-you items per pilot person (actionability, open state, source)
-  3. ``alerts``     — open alert rows vs governed measures (pilot/stale/non-live/quote leaks)
+  3. ``alerts``     — open alert rows vs governed measures (rows outside the measure, stale/non-live/quote leaks)
   4. ``insights``   — built-in Insights tiles vs governed SQL measures & exclusions
   5. ``ask``        — governed measure definitions, cross-system record identity & link honesty
   6. ``assist``     — Assist cards/recommendations (100% fact + source + next step) & links
@@ -125,7 +125,8 @@ def _table_exists(pg: Any, qualified: str) -> bool:
 
 
 def check_home(pg: Any, *, schema: str = "biz") -> dict[str, Any]:
-    """Compare Home late-PO & open-order figures against governed measures and check pilot leaks."""
+    """Compare Home late-PO & open-order figures against governed measures: no alert outside
+    the late measure, its BC pilot orders said as flagged."""
     passed = 0
     total = 0
     issues: list[str] = []
@@ -142,22 +143,30 @@ def check_home(pg: Any, *, schema: str = "biz") -> dict[str, Any]:
         home_late = _safe_scalar(
             pg, f"SELECT count(DISTINCT handle) FROM {schema}.alerts WHERE rule = 'po_late' AND state = 'open'"
         )
-        pilot_leak = _safe_scalar(
+        # a po_late alert on an order the late measure does not count is a leak; a BC pilot
+        # order is a real order (12-04): counted late by the measure and said as flagged
+        leak = _safe_scalar(
             pg,
             f"SELECT count(*) FROM {schema}.alerts a JOIN {schema}.purchase_orders p ON p.handle = a.handle "
-            f"WHERE a.rule = 'po_late' AND a.state = 'open' AND coalesce(p.pilot, false)",
+            f"WHERE a.rule = 'po_late' AND a.state = 'open' AND NOT ({late_where})",
+        )
+        pilot_flagged = _safe_scalar(
+            pg,
+            f"SELECT count(*) FROM {schema}.alerts a JOIN {schema}.purchase_orders p ON p.handle = a.handle "
+            f"WHERE a.rule = 'po_late' AND a.state = 'open' AND {late_where} AND coalesce(p.pilot, false)",
         )
         details["home_po_late_alerts"] = home_late
-        details["home_po_late_pilot_leaks"] = pilot_leak
-        # Check 1: late count parity (each governed late PO accounted for, zero pilot leaks)
+        details["home_po_late_outside_measure"] = leak
+        details["home_po_late_pilot_flagged"] = pilot_flagged
+        # Check 1: late count parity (each governed late PO accounted for, none outside the measure)
         denom = max(gov_late or 0, home_late or 0, 1)
         diff = abs((gov_late or 0) - (home_late or 0))
         total += denom
-        passed += max(0, denom - diff - (pilot_leak or 0))
+        passed += max(0, denom - diff - (leak or 0))
         if diff:
             issues.append(f"late PO count drift: governed={gov_late} vs alerts(po_late)={home_late}")
-        if pilot_leak:
-            issues.append(f"BC pilot PO leaked into Home po_late alerts: {pilot_leak}")
+        if leak:
+            issues.append(f"Home po_late alerts on orders late_purchase_orders does not count: {leak}")
 
     # Check 2: Home late-PO rows carry unambiguous cross-system identity (handle + supplier)
     try:
@@ -188,7 +197,8 @@ def check_home(pg: Any, *, schema: str = "biz") -> dict[str, Any]:
 
 
 def check_alerts(pg: Any, *, schema: str = "biz") -> dict[str, Any]:
-    """Audit open alert rules for pilot leaks, non-live/quote sales order leaks, and freshness."""
+    """Audit open alert rules for rows outside their measure, non-live/quote sales order leaks,
+    and freshness; BC pilot purchase orders are counted and said as flagged."""
     if not _table_exists(pg, f"{schema}.alerts"):
         return _surface_entry("alerts", passed=0, total=0, bar=BARS["figures"], category="figures",
                               issues=["alerts table missing"])
@@ -197,24 +207,35 @@ def check_alerts(pg: Any, *, schema: str = "biz") -> dict[str, Any]:
     issues: list[str] = []
     details: dict[str, Any] = {}
 
-    # 1. PO alert rules: zero BC pilot leaks across po_late, po_due, po_undated, eta_slipped, vendor_no_reply
+    # 1. PO alert rules: every open alert of po_late, po_due, po_undated, eta_slipped and
+    # vendor_no_reply is on an order open_purchase_orders counts; a BC pilot order is a real
+    # order (12-04), counted and said as flagged, never a leak
     po_rules = ("po_late", "po_due", "po_undated", "eta_slipped", "vendor_no_reply")
+    open_where = gt.governed_where("open_purchase_orders", "p")
     po_open = _safe_scalar(
         pg, f"SELECT count(*) FROM {schema}.alerts WHERE state = 'open' AND rule = ANY(%s)", (list(po_rules),)
     ) or 0
     po_leaks = _safe_scalar(
         pg,
         f"SELECT count(*) FROM {schema}.alerts a JOIN {schema}.purchase_orders p ON p.handle = a.handle "
-        f"WHERE a.state = 'open' AND a.rule = ANY(%s) AND coalesce(p.pilot, false)",
+        f"WHERE a.state = 'open' AND a.rule = ANY(%s) AND NOT ({open_where})",
+        (list(po_rules),),
+    ) or 0
+    po_pilot = _safe_scalar(
+        pg,
+        f"SELECT count(*) FROM {schema}.alerts a JOIN {schema}.purchase_orders p ON p.handle = a.handle "
+        f"WHERE a.state = 'open' AND a.rule = ANY(%s) AND {open_where} AND coalesce(p.pilot, false)",
         (list(po_rules),),
     ) or 0
     details["po_alerts_open"] = po_open
-    details["po_alerts_pilot_leaks"] = po_leaks
+    details["po_alerts_outside_measure"] = po_leaks
+    details["po_alerts_pilot_flagged"] = po_pilot
     if po_open > 0:
         total += po_open
         passed += max(0, po_open - po_leaks)
         if po_leaks:
-            issues.append(f"{po_leaks} of {po_open} open PO alerts are BC pilot orders")
+            issues.append(f"{po_leaks} of {po_open} open PO alerts are on orders "
+                          "open_purchase_orders does not count")
 
     # 2. Sales order alert rules: zero non-live / quote leaks
     so_rules = ("customer_order_late", "customer_order_slower_than_usual",
@@ -237,14 +258,20 @@ def check_alerts(pg: Any, *, schema: str = "biz") -> dict[str, Any]:
         if so_non_live:
             issues.append(f"{so_non_live} of {so_open} open sales-order alerts are non-live or quotes")
 
-    # 3. Rule definitions in code include governed pilot/live guards
-    for rname in ("po_late", "po_due", "po_undated", "eta_slipped", "vendor_no_reply", "customer_order_at_risk"):
+    # 3. Rule definitions in code read their measure's rows (the measure decides what a BC
+    # pilot order counts as; a rule carries no pilot guard of its own)
+    governed = (("po_late", gt.governed_where("late_purchase_orders")),
+                ("po_due", gt.governed_where("open_purchase_orders", "r")),
+                ("po_undated", gt.governed_where("open_purchase_orders", "r")),
+                ("eta_slipped", gt.governed_where("open_purchase_orders", "r")),
+                ("vendor_no_reply", gt.governed_where("open_purchase_orders", "p")),
+                ("customer_order_at_risk", gt.late_po_where("p")))
+    for rname, where in governed:
         total += 1
-        sel = alerts_mod.RULES[rname].select
-        if "pilot" in sel:
+        if where in alerts_mod.RULES[rname].select:
             passed += 1
         else:
-            issues.append(f"alert rule {rname} missing pilot exclusion in SQL")
+            issues.append(f"alert rule {rname} does not read its measure's rows")
 
     return _surface_entry("alerts", passed=passed, total=total, bar=BARS["figures"],
                           category="figures", issues=issues, details=details)

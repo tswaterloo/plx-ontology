@@ -39,9 +39,13 @@ from operating.crypto import cells as _cells
 from operating.pg import business_views as bv
 # the unit rule's operator (re-exported: callers read business_comms.UNIT_OP)
 from operating.pg.comms_unit_op import GUARD_SCHEMA, UNIT_OP, ensure_unit_op  # noqa: F401
-from operating.pg import mail_owners, mail_said, swap_dependents, swap_lock, write_stamp
+from operating.pg import capture_coverage, comms_ranks, mail_owners, mail_said
+from operating.pg import swap_dependents, swap_lock, write_stamp
 from operating.pg.mail_owners import capture_db, mailbox_addresses  # noqa: F401 (callers)
 from operating.pg.build_pause import before_build, check_write
+# whether the installed views check PLX's own documents (callers read them here)
+from operating.pg.comms_own_issued import (  # noqa: F401
+    OWN_VIEWS_RECHECK_S, own_issued_in_views, views_check_own_issued)
 
 OWNERS_TABLE = mail_owners.TABLE   # the kept owners' addresses (``mail_owners``)
 
@@ -143,8 +147,9 @@ EMAIL_COLS = (
     ("cc_addresses", "list", "the Cc addresses, lower-case"),
     ("thread", "text", "the conversation (thread) id: messages of one thread share it"),
     ("message_id", "text", "the Internet Message-ID: copies of one message in several "
-                           "mailboxes share it (count distinct message_id for messages)"),
-    ("mailbox", "text", "the mailbox's owner id (one row per mailbox copy)"),
+                           "mailboxes share it (the identity of one message)"),
+    ("mailbox", "text", "the mailbox's owner id (staff.person_id; a shared mailbox's own "
+                        "id): one row per mailbox copy"),
     mail_said.SAID_COL,
 )
 
@@ -203,6 +208,7 @@ def build_view(v: Any, write: Any, *, as_of: dt.date, digest: str | None = None
             notes = {"as_of": as_of.isoformat(), "marks": dict(v.fill(write, nxt, as_of)),
                      "code": _code_fingerprint(v)}
             count = write.execute(f"SELECT count(*) FROM {bv.SCHEMA}.{nxt}").fetchone()[0]
+        comms_ranks.stage(write, name, nxt)   # its outranked copies, swapped in with it
     except BaseException:
         # the stage the readers committed outlives the rolled-back transaction
         drop_stage(write, nxt)
@@ -227,6 +233,7 @@ def build_view(v: Any, write: Any, *, as_of: dt.date, digest: str | None = None
             write.execute(f"ALTER TABLE IF EXISTS {bv.SCHEMA}.{name} RENAME TO {old}")
             write.execute(f"ALTER TABLE {bv.SCHEMA}.{nxt} RENAME TO {name}")
             write.execute(f"DROP TABLE IF EXISTS {bv.SCHEMA}.{old}")
+            comms_ranks.swap(write, name)
             if guarded is not None:
                 guarded.create(write, v, bv.SCHEMA)
             swap_dependents.restore(write, leaning_now)   # views over it, as they were
@@ -274,8 +281,9 @@ def _register(spec: Spec, doc: str, cols: Sequence[tuple[str, str, str]]) -> Non
                                   listed=spec.listed, version=spec.version)
 
 
-_register(EMAIL, "Every captured email, one row per mailbox copy (count distinct message_id "
-          "for messages): when, who (from/to/cc addresses and domains), the mailbox and "
+_register(EMAIL, "Every captured email, one row per mailbox copy (the door's grain: each copy "
+          "is read by its own mailbox's readers; the Ask reads one row per message, "
+          "operating.pg.comms_identity): when, who (from/to/cc addresses and domains), the mailbox and "
           "whether it is shared, the thread, attachments, whether the sender is automated "
           "or bulk, the customers, suppliers and business records it is from or names (their "
           "handles), what it itself says (said); open the handle for the body. The latest "
@@ -387,16 +395,19 @@ MEETING_COLS = (
     ("is_online", "boolean", "a Teams (online) meeting"),
     ("is_organizer", "boolean", "the calendar's owner organizes it"),
     ("is_all_day", "boolean", "an all-day event"),
-    ("ical_uid", "text", "the meeting's id: every attendee's copy shares it (count "
-                         "distinct ical_uid for meetings); meeting_transcripts joins on it"),
-    ("mailbox", "text", "the calendar owner's id (one row per calendar copy)"),
+    ("ical_uid", "text", "the meeting's iCalendar id: every calendar's copy and every "
+                         "occurrence of a series share it, so with start_at it names one "
+                         "meeting; meeting_transcripts joins on it"),
+    ("mailbox", "text", "the calendar owner's id (staff.person_id): one row per calendar "
+                        "copy"),
     ("source_kind", "text", "where this meeting fact came from: 'calendar' (Graph calendar), "
                             "'mail_invite' (invitation/update email when calendar is "
                             "unreadable), or 'calendar_updated_by_mail' (calendar row updated "
                             "by a newer mail move or cancellation)"),
 )
 _register(MEETING, "Calendar events (meetings) on the calendars and invitation/update emails "
-          "you may read, one row per mailbox copy (count distinct ical_uid for meetings): "
+          "you may read, one row per calendar copy (the door's grain; the Ask reads one row "
+          "per meeting, (ical_uid, start_at), operating.pg.comms_identity): "
           "when, subject, organizer, attendees, place, online or not, cancelled or not, "
           "source_kind, and the customers, suppliers and records it names. Join "
           "meeting_transcripts on ical_uid for what was said.",
@@ -1357,6 +1368,7 @@ def fill(spec: Spec, write: Any, table: str, *, connect: Any = None) -> dict[str
     if spec.view == "meetings":
         from operating.pg import mail_calendar
         got["mail_calendar"] = mail_calendar.apply(write, t)
+    got.update(capture_coverage.refreshed(write, spec.view))   # whose mail is captured
     if spec.view in ("emails", "teams_messages"):
         # the parties a message's addresses and words name, before the indexes (no index
         # to keep up with the rows it sets)
@@ -1487,6 +1499,7 @@ def refresh_changed(write: Any, view: str, since: Mapping[str, Any], *,
             write.execute("DROP TABLE IF EXISTS pg_temp.cm_threads")
             write.execute(f"CREATE TEMP TABLE cm_threads AS SELECT DISTINCT mailbox, thread "
                           f"FROM {bv.SCHEMA}.{view} t WHERE {drop}")
+        comms_ranks.note(write, view, drop)   # the keys its rows had: decided again below
         dropped = write.execute(f"DELETE FROM {bv.SCHEMA}.{view} t WHERE {drop}").rowcount
         rows_where = "o.object_id IN (SELECT object_id FROM cm_changed)"
         if _sealed_cols(spec):
@@ -1531,6 +1544,10 @@ def refresh_changed(write: Any, view: str, since: Mapping[str, Any], *,
         if spec.view == "meetings":
             from operating.pg import mail_calendar
             got["mail_calendar"] = mail_calendar.apply(write, f"{bv.SCHEMA}.{view}")
+        # who outranks whom, after every write of this refresh to a row's rank (the calendar
+        # moves above included)
+        comms_ranks.follow(write, view, "t.object_ids[1] IN (SELECT object_id FROM cm_changed)")
+        got.update(capture_coverage.refreshed(write, spec.view))   # whose mail is captured
         if spec.view in ("emails", "teams_messages"):
             from operating.pg import message_parties
             stamp = links_rule(spec)
@@ -1715,62 +1732,6 @@ def _participants(write: Any, table: str, where: str) -> None:
             ([h for h, _ in part], [json.dumps(i) for _, i in part]))
 
 
-# Whether the installed guarded comms views check PLX's own sales documents in the table
-# (``ontology.own_issued_documents``) themselves. A release's view definitions are applied by
-# ``sql_views.install``, not by the deploy: until then the live views read only
-# ``plx.reader_hidden``, so the code keeps sending the own-issued ids in that setting until
-# every comms view it serves carries the table check (11-22 review: no window in which PLX's own
-# documents show). Unreadable or missing: not carried (the ids are sent).
-_OWN_VIEWS: list[Any] = [0.0, False]
-OWN_VIEWS_RECHECK_S = 120.0
-
-
-def views_check_own_issued(pg: Any, schema: str | None = None) -> bool:
-    """Whether every comms view in the guarded and the page schema names the table."""
-    from operating.pg import sql_views
-    for where in (sql_views.guarded_schema(schema), sql_views.page_schema(schema)):
-        # a schema this role cannot use holds nothing it could show (the eval role has no
-        # grant on the page schema: the check then failed with a permission error, was read
-        # as "not carried", and every comms statement on a Spark carried the 10 MB list of
-        # PLX's own document ids, 3-4 s a statement, 11-24)
-        usable = pg.execute("SELECT has_schema_privilege(n.oid, 'USAGE') FROM pg_namespace n "
-                            "WHERE n.nspname = %s", (where,)).fetchone()
-        if usable is None or not usable[0]:
-            continue
-        for name in SPECS:
-            found = pg.execute("SELECT to_regclass(%s)", (f"{where}.{name}",)).fetchone()[0]
-            if found is None:
-                continue   # not built here: nothing it could show
-            text = pg.execute("SELECT pg_get_viewdef(%s::regclass)", (f"{where}.{name}",)
-                              ).fetchone()[0]
-            if "own_issued_documents" not in (text or ""):
-                return False
-    return True
-
-
-def own_issued_in_views(*, now: float | None = None) -> bool:
-    """:func:`views_check_own_issued` on the live store, kept ``OWN_VIEWS_RECHECK_S``; any
-    failure is False."""
-    import time
-    at = time.monotonic() if now is None else now
-    if _OWN_VIEWS[0] and at - _OWN_VIEWS[0] < OWN_VIEWS_RECHECK_S:
-        return bool(_OWN_VIEWS[1])
-    try:
-        import psycopg
-        from operating.pg import config
-        from operating.pg.pool import when_free
-        with when_free(lambda: psycopg.connect(config.dsn(), connect_timeout=5)) as pg:
-            found = views_check_own_issued(pg)
-    except Exception as exc:  # noqa: BLE001 - not read: not carried, said (the ids are sent)
-        import logging
-        logging.getLogger("operating.pg.business_comms").warning(json.dumps({
-            "own_issued_check_failed": type(exc).__name__,
-            "effect": "own-issued ids are sent in plx.reader_hidden with every statement"}))
-        found = False
-    _OWN_VIEWS[0], _OWN_VIEWS[1] = at, found
-    return found
-
-
 # the setting a search statement admits ``FILES`` rows by (``SqlTool._comms_search`` only)
 FILES_SETTING, FILES_SEARCH = "plx.reader_files", "search"
 # the setting ``plx.sql`` sets, for a full reader only, on a statement naming ``sharepoint_files``:
@@ -1883,7 +1844,8 @@ def _where(v: Any, src: str, dst: str, *, ai: bool, a: str = "t", base: bool = F
     return where, join
 
 
-def view_ddl(v: Any, src: str, dst: str, *, ai: bool = True, stamp: bool = False) -> str:
+def view_ddl(v: Any, src: str, dst: str, *, ai: bool = True, stamp: bool = False,
+             name: str | None = None) -> str:
     """``CREATE VIEW`` of a communications table's guarded view (door v2): the row's unit
     among the units the reader holds (``comms_units`` whose audience key and record marks
     the reader holds, one array per statement), Freightcom decided at build (``ai_ok``),
@@ -1894,19 +1856,21 @@ def view_ddl(v: Any, src: str, dst: str, *, ai: bool = True, stamp: bool = False
     (Freightcom is kept from the AI only; a person may read it). ``stamp``: the table has the
     write stamp (``write_stamp.stamped``): the view shows it, so plx_aead's candidate
     narrowing can recheck the rows past the sealed index's cut-off (``comms.WATERMARK``; a
-    view over a table without it would not be made)."""
+    view over a table without it would not be made). ``name``: the view's own name when it
+    is not the table's (the Ask's per-copy views, ``comms_identity.COPIES``)."""
     where, join = _where(v, src, dst, ai=ai)
     body = (f"t.handle, t.systems, t.copies, '{{}}'::text[] AS withheld"
             + (f", t.{write_stamp.WRITE_STAMP}" if stamp else "")
             + f" FROM {src}.{v.name} t{join} WHERE " + " AND ".join(where))
-    return opened_layers(v.name, dst, [c.name for c in v.cols], body, stamp=stamp)
+    return opened_layers(v.name, dst, [c.name for c in v.cols], body, stamp=stamp,
+                         name=name)
 
 
 SEALED_SUFFIX = "_sealed"   # the schema of a guarded view's stored-value layer
 
 
 def opened_layers(view: str, dst: str, names: Sequence[str], body: str, *,
-                  stamp: bool = False) -> str:
+                  stamp: bool = False, name: str | None = None) -> str:
     """DDL of the guarded view ``dst.view`` selecting ``names`` then ``body`` (``t.handle ...
     FROM ... WHERE <door>``). Comms switch off (or no comms column): the one security-barrier
     view, as it always was. Not off: two layers, ``<dst>_sealed.view`` (the same door, security
@@ -1914,22 +1878,24 @@ def opened_layers(view: str, dst: str, names: Sequence[str], body: str, *,
     (``comms.opened``). The outer view is no barrier, so the planner folds it into the reader's
     query: a value is opened only for a row that passed the door and the reader's other
     conditions, and only where it is used (a join into a barrier view that opened in its own
-    select list opened every row first: 153k opens for a 200-row page, 11-30)."""
+    select list opened every row first: 153k opens for a 200-row page, 11-30). ``name``: the
+    view's name when it is not the table's (``view``: the table, whose comms columns open)."""
     from operating.crypto import comms
     table = f"biz.{view}"
+    shown_as = name or view
     sealed = [n for n in names if f"{table}.{n}" in comms.BY_NAME
               and comms.ready(comms.BY_NAME[f"{table}.{n}"])]
     stored = ", ".join(f't."{n}"' for n in names)
     if not sealed or not comms.reading():
-        return f"CREATE VIEW {dst}.{view} WITH (security_barrier) AS SELECT {stored}, {body}"
-    raw = f"{dst}{SEALED_SUFFIX}.{view}"
+        return f"CREATE VIEW {dst}.{shown_as} WITH (security_barrier) AS SELECT {stored}, {body}"
+    raw = f"{dst}{SEALED_SUFFIX}.{shown_as}"
     shown = ", ".join(comms.opened(f'r."{n}"', table, n, "r.handle") + f' AS "{n}"'
                       if n in sealed else f'r."{n}"' for n in names)
     return (f"CREATE SCHEMA IF NOT EXISTS {dst}{SEALED_SUFFIX}; "
             f"REVOKE ALL ON SCHEMA {dst}{SEALED_SUFFIX} FROM PUBLIC; "
             f"DROP VIEW IF EXISTS {raw}; "
             f"CREATE VIEW {raw} WITH (security_barrier) AS SELECT {stored}, {body}; "
-            f"CREATE VIEW {dst}.{view} AS SELECT {shown}, r.handle, r.systems, r.copies, "
+            f"CREATE VIEW {dst}.{shown_as} AS SELECT {shown}, r.handle, r.systems, r.copies, "
             f"r.withheld" + (f", r.{write_stamp.WRITE_STAMP}" if stamp else "")
             + f" FROM {raw} r")
 

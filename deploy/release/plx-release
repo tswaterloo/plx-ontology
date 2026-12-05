@@ -816,7 +816,7 @@ restart() {
   else seen=$(serving) && bad=0 || bad=1; fi
   log "restart ($units) $seen ($api) on $(current_id)"
   echo "$(plx_now) restarted on $(current_id): $seen ($api)"
-  if [ "$bad" = 0 ]; then measures_rechecked; return 0; fi
+  if [ "$bad" = 0 ]; then measures_rechecked; comms_layout_followed; return 0; fi
   local failed prev; failed=$(current_id)
   prev=$(basename "$(readlink "$PLX_RELEASES/previous" 2>/dev/null || true)")
   local served=""
@@ -860,6 +860,27 @@ measures_rechecked() {
   else
     raise_alarm numbers_check "the measure catalogue changed with $(current_id) but the number check did not start: changed measures read not checked until its nightly run"
   fi
+}
+
+# The Ask's guarded views are code: a release that reads one row per message or meeting
+# (operating/pg/comms_identity.py) serves before anything made those views, and reads the
+# per-copy ones meanwhile (refusing the identity views as not ready). They are made here, by
+# the release now serving, under the business views refresh's lock (a refresh running then
+# makes them itself; the half-hourly refresh does too). Only after the release serves: the
+# release before it never reads them. Never blocks the restart; a failure alarms.
+comms_layout_followed() {
+  local tree="$PLX_RELEASES/$(current_id)" dsn rc=0
+  pg_only || return 0
+  [ -f "$tree/operating/pg/comms_identity.py" ] || return 0
+  dsn=$(pg_dsn)
+  [ -n "$dsn" ] || { raise_alarm comms_layout "no PLX_PG_DSN: the Ask's one-row-per-message views were not made with $(current_id); the business views refresh makes them"; return 0; }
+  (cd "$tree" && PLX_PG_DSN="$dsn" env -u PLX_WORKBENCH_API_KEY timeout "${PLX_COMMS_FOLLOW_TIMEOUT_S:-300}" \
+     "$PLX_VENV/bin/python3" -m operating.pg.sql_views follow >/dev/null 2>&1) || rc=$?
+  case $rc in
+    0) clear_alarm comms_layout ;;
+    75) log "comms layout: a business views refresh is running on $(current_id); it makes them" ;;
+    *) raise_alarm comms_layout "the Ask's one-row-per-message views were not made with $(current_id) (exit $rc): identity reads answer not ready until the business views refresh makes them" ;;
+  esac
 }
 
 deploy() {

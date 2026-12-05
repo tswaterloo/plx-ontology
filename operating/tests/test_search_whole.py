@@ -101,6 +101,15 @@ class WholePeriodTest(unittest.TestCase):
                 # the answer repair asks for no page: the period is read
                 self.assertEqual(ask_legs.unfollowed([event(args, got)]), [])
 
+    def test_a_hit_is_counted_in_the_month_it_is_shown_dated_in(self):
+        """Hits are shown in New York time: an evening message on a month's last day (the
+        next month in UTC) counts in the month its date says; a bare date is its own."""
+        months = w.counts([{"kind": "email", "date": "2026-12-01T03:30:00Z"},
+                           {"kind": "email", "date": "2026-12-01T15:00:00Z"},
+                           {"kind": "file", "date": "2026-12-01"},
+                           {"kind": "file"}])["months"]
+        self.assertEqual(months, {"undated": 1, "2026-12": 2, "2026-11": 1})
+
     def test_the_hits_after_the_first_continue_from_the_read_and_reach_every_one(self):
         comms = leg(130)
         h = host({s.COMMS_SEARCH: comms, s.DOCUMENTS: lambda wanted: {"documents": []}})
@@ -119,6 +128,8 @@ class WholePeriodTest(unittest.TestCase):
         self.assertEqual(sorted(seen), sorted(f"graph-mail://c1/{i}" for i in range(130)))
 
     def test_a_rollup_too_long_for_one_response_continues_and_the_repair_asks_for_it(self):
+        from operating.tests import result_window
+        result_window.small(self)
         comms = leg(3000, title="")
         # every hit its own subject line: 3,000 lines, more than one response holds
         distinct = lambda wanted: {**comms(wanted), "documents": [

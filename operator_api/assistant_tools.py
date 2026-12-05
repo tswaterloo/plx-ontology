@@ -30,7 +30,7 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping, Optional, Sequence
 
-from operating import learning
+from operating import file_measure, learning
 
 
 REMEMBER = "plx.remember"
@@ -40,10 +40,8 @@ DOCUMENT = "plx.make_document"
 EDITED = "plx.edit_document"
 WATCH = "plx.watch_measure"
 READ_DOCUMENT = "plx.read_document"
-MY_WORK = "plx.my_work"
 HAND_OFF = "plx.hand_off"
-OPEN_WORK = "plx.my_open_work"   # ``open_work_tool``
-NAMES = (REMEMBER, TEMPLATE, DOCUMENT, WATCH, READ_DOCUMENT, MY_WORK, HAND_OFF, OPEN_WORK)
+NAMES = (REMEMBER, TEMPLATE, DOCUMENT, WATCH, READ_DOCUMENT, HAND_OFF)
 # the kinds of file plx.make_document makes (``operating.instruct_files.KINDS``)
 KINDS = ("docx", "xlsx", "pdf", "pptx", "csv")
 MOST_LISTED = 40
@@ -268,34 +266,6 @@ def autopilot_effect(text: Any) -> list[str]:
             if str(r.get("key", "")).startswith(learning.RULE_PREFIXES)]
 
 
-MY_WORK_SPEC = {
-    "name": MY_WORK,
-    "description": (
-        "The person's own work log in the Workbench, newest first: the questions they asked "
-        "here, alerts they saw, dismissed or snoozed, Autopilot drafts they accepted, edited "
-        "or rejected, messages and changes prepared, confirmed or sent from the Workbench, "
-        "records they followed or saved, notes. Mail they sent from Outlook and approvals "
-        "they gave in another system are not in it (those are in the emails view and the "
-        "systems' own records). since / until: ISO dates or times (the business time zone "
-        "is America/Toronto); words: a record number or words its entries name; kind: "
-        "ask | alert | autopilot | action | write | watch | note | save; sends: only "
-        "messages that went out; waiting: only messages still waiting for a reply. Each "
-        "entry: at, what (as the log says it), records it names."),
-    "inputSchema": {
-        "type": "object", "additionalProperties": False,
-        "properties": {
-            "since": {"type": "string", "maxLength": 40},
-            "until": {"type": "string", "maxLength": 40},
-            "words": {"type": "string", "maxLength": 200},
-            "kind": {"type": "string",
-                     "enum": ["ask", "alert", "autopilot", "action", "write", "watch",
-                              "note", "save"]},
-            "sends": {"type": "boolean"}, "waiting": {"type": "boolean"},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 50}}},
-    "annotations": {"readOnlyHint": True, "destructiveHint": False},
-}
-MY_WORK_MOST = 50
-
 HAND_OFF_SPEC = {
     "name": HAND_OFF,
     "description": (
@@ -433,10 +403,10 @@ class AssistantToolsMixin:
 
     def assistant_tools(self, reader: Any) -> list[Any]:
         """The reader's assistant tools (``plx.remember``, ``plx.template``,
-        ``plx.make_document``, ``plx.my_work``, ``plx.hand_off``, ...) for the Ask; none
-        that cannot be made, and none for a session that is not the person's own (viewing
-        as someone, the Ask canary): it keeps nothing, makes nothing and reads no work log
-        in their name."""
+        ``plx.make_document``, ``plx.read_document``, ``plx.read_web_link``, ...) for the
+        Ask; none that cannot be made, and none for a session that is not the person's own
+        (viewing as someone, the Ask canary): it keeps nothing and makes nothing in their
+        name."""
         from operating.agent_session import LocalTool
         session = getattr(reader, "session", None)
         if getattr(session, "view_as", False) or getattr(session, "canary", False):
@@ -459,13 +429,6 @@ class AssistantToolsMixin:
             out.append(self.quote_tool(reader))   # draft quotes (``quote_api``)
         if callable(getattr(self, "insight_store", None)):
             out.append(LocalTool(spec=WATCH_SPEC, call=lambda a: self._watch_call(reader, a)))
-        if getattr(self, "work_log", None) is not None:
-            out.append(LocalTool(spec=MY_WORK_SPEC,
-                                 call=lambda a: self._my_work_call(reader, a)))
-        if callable(getattr(self, "_apa_rows", None)):
-            from . import open_work_tool
-            out.append(LocalTool(spec=open_work_tool.SPEC,
-                                 call=lambda a: open_work_tool.call(self, reader, a)))
         if callable(getattr(self, "instruct_ask", None)):
             # the call itself does nothing: the interactive /api/ask route sees it in the
             # answer (``handed_off``) and hands the line to ``instruct_ask``, whereas
@@ -483,34 +446,6 @@ class AssistantToolsMixin:
                 ),
             }))
         return out
-
-    # -- plx.my_work --------------------------------------------------------------------
-
-    def _my_work_call(self, reader: Any, args: Mapping[str, Any]) -> Any:
-        """The reader's own work-log entries (``work_log.recall``): theirs only, each row
-        re-checked against the people exclusion; unreadable while it cannot decide."""
-        from . import work_log as wl
-        store = getattr(self, "work_log", None)
-        if store is None:
-            return {"error": "The work log is not set up on this server."}
-        kind = args.get("kind")
-        if kind is not None and kind not in wl.KINDS:
-            return {"error": f"kind is one of {', '.join(wl.KINDS)}"}
-        limit = args.get("limit") if type(args.get("limit")) is int else 20
-        found = wl.recall(store, reader.key, since=_words(args.get("since")) or None,
-                          until=_words(args.get("until")) or None,
-                          words=_words(args.get("words")) or None, kind=kind,
-                          sends=args.get("sends") is True,
-                          open_loops=args.get("waiting") is True,
-                          limit=max(1, min(limit, MY_WORK_MOST)))
-        if found["total"] is None:
-            return {"error": "The work log cannot be read right now (the list of people "
-                             "kept out of the Workbench is not loaded): nothing is shown."}
-        return {"total": found["total"], "entries": [
-            {"at": e["at"], "what": wl.say(e),
-             "records": [{k: r[k] for k in ("object_id", "type", "label") if r.get(k)}
-                         for r in e.get("records") or ()]}
-            for e in found["events"]]}
 
     # -- plx.watch_measure --------------------------------------------------------------
 
@@ -1406,6 +1341,7 @@ class AssistantToolsMixin:
             return {"refused": "A CSV file holds rows only, never a chart: make an xlsx "
                     "(Excel) for the chart, or the CSV without it."}
         from operating import instruct_files as files
+        placed = files.Placement()   # what the file holds, as its builder made it
         if kind in ("xlsx", "csv") and files.data_rows(str(args.get("content") or "")) \
                 > files.MAX_ROWS:
             return {"refused": f"More than {files.MAX_ROWS:,} rows typed into content: put "
@@ -1426,7 +1362,7 @@ class AssistantToolsMixin:
                 summary=[x for x in args.get("summary") or () if isinstance(x, str)]
                 if isinstance(args.get("summary"), list) else [],
                 next_steps=[x for x in args.get("next_steps") or () if isinstance(x, str)]
-                if isinstance(args.get("next_steps"), list) else [])
+                if isinstance(args.get("next_steps"), list) else [], placed=placed)
         except UserFacing as refused:
             return {"refused": refused.message}
         file_id = doc.download_url.rsplit("/", 1)[-1]
@@ -1435,6 +1371,8 @@ class AssistantToolsMixin:
                "note": "Made and kept for them only. The app shows the file and its "
                        "download link under your answer: say what it holds, never its file "
                        "name or link."}
+        out["made"] = placed.made()
+        out["note"] += " " + file_measure.note()
         if held:
             out["tables"] = held
         return out

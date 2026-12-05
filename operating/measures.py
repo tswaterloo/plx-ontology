@@ -51,14 +51,43 @@ _VALUE = re.compile(r"^(sum|count|avg|min|max)\((DISTINCT )?([a-z_]+|\*)\)$")
 _NAME = re.compile(r"^[a-z_]+$")
 
 
-def where_sql(name: str) -> str:
+def where_sql(name: str, alias: str = "") -> str:
     """The one definition of which rows a measure counts (its ``where``), for every reader
     of the fact: a page's count and list, an alert's rows, an Insights tile and Ask all
-    select with this text, never a copy of it."""
+    select with this text, never a copy of it. ``alias``: the name the reader's FROM gives
+    the measure's view; a whole-row read (``to_jsonb(<view>)``, how a where reads a column
+    a view built before it may lack) then names that alias, since Postgres knows the row
+    only by it."""
     m = measures().get(name)
     if m is None or not effective_where(m):
         raise KeyError(f"no measure {name!r} with a where")
-    return f"({effective_where(m)})"
+    text = f"({effective_where(m)})"
+    if alias:
+        if not re.fullmatch(r"[a-z_][a-z0-9_]*", alias):
+            raise ValueError(f"invalid SQL alias: {alias!r}")
+        text = text.replace(f"to_jsonb({m.get('view')})", f"to_jsonb({alias})")
+    return text
+
+
+# the flags a table built before ``record_class`` held, in the class's precedence order
+_CLASS_FLAGS = (("test", "is_test"), ("pilot", "pilot"))
+
+
+def record_class_sql(rel: str, through: str = "pilot") -> str:
+    """The record class of a row of business view ``rel`` (``record_class``: real, pilot,
+    test, unknown) as SQL, on either layout of its table: the stored class; on a table built
+    before the class (the window between a code landing and the view's rebuild) the flags
+    it held then (``is_test``: test; ``pilot``: pilot), so a measure leaves out the same test
+    rows on both. The one text every measure's class condition is (``measures.json``).
+    ``through`` stops the fallback at that class: whether a row is a test is decided by
+    ``is_test`` alone, so the test condition reads no pilot flag."""
+    j = f"to_jsonb({rel})"
+    whens = []
+    for cls, flag in _CLASS_FLAGS:
+        whens.append(f"WHEN ({j} ->> '{flag}') = 'true' THEN '{cls}'")
+        if cls == through:
+            break
+    return f"coalesce({j} ->> 'record_class', CASE {' '.join(whens)} END, '')"
 
 
 def parameters_of(m: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -169,12 +198,134 @@ def fill(sql: str) -> str:
     return _WHERE_REF.sub(lambda m: where_sql(m.group(1)), sql.replace("{business_tz}", BUSINESS_TZ))
 
 
-def _validate_entry(m: Mapping[str, Any]) -> dict[str, Any]:
+def base_where_sql(name: str) -> str:
+    """The rows a measure's definition sorts: the ones it counts (``where_sql``) and each
+    bucket a stated exclusion leaves out (``left_out_sql``), together. A surface that counts
+    the fact and says what it left out reads these rows, never its own wider or narrower set."""
+    m = measures().get(name)
+    if m is None or not m.get("where"):
+        raise KeyError(f"no measure {name!r} with a where")
+    return f"({m['where']})"
+
+
+def left_out_sql(name: str, on: Mapping[str, Any] = {}) -> list[tuple[dict[str, Any], str]]:
+    """(parameter, its rows) for each stated exclusion of measure ``name`` that ``on`` leaves
+    switched off: the disjoint buckets of ``effective_where(..., only=)``, in catalogue order."""
+    m = measures()[name]
+    return [(p, f"({effective_where(m, on, only=p['id'])})") for p in parameters_of(m)
+            if not on.get(p["id"], p.get("default", False))]
+
+
+def flagged_sql(name: str, on: Mapping[str, Any] = {}) -> list[tuple[dict[str, Any], str]]:
+    """(parameter, its rows) for each stated exclusion of measure ``name`` switched on (by
+    default or by ``on``): rows the measure counts in and flags (a BC pilot purchase order is
+    a real order: counted, said as pilot), within the counted rows."""
+    m = measures()[name]
+    counted = effective_where(m, on)
+    return [(p, f"(({counted}) AND ({p['excludes_where']}))") for p in parameters_of(m)
+            if on.get(p["id"], p.get("default", False)) and p.get("excludes_where")]
+
+
+def _buckets(name: str, on: Mapping[str, Any]) -> list[tuple[dict[str, Any], str]]:
+    return left_out_sql(name, on) + flagged_sql(name, on)
+
+
+def counted_where(name: str, on: Mapping[str, Any] = {}) -> str:
+    """The rows measure ``name`` counts with ``on`` switched on: ``where_sql`` itself (the
+    same text) when nothing is switched on."""
+    return where_sql(name) if not on else f"({effective_where(measures()[name], on)})"
+
+
+def count_columns(name: str, key: str, on: Mapping[str, Any] = {}) -> str:
+    """SELECT items over the measure's own view (named as the measure names it, no alias):
+    its value over the rows it counts (``AS <key>``) and over each bucket it leaves out or
+    counts in flagged (``AS <key>__<parameter>``), read back by ``counted_as``. One pass,
+    one definition."""
+    m = measures()[name]
+    if not _NAME.match(key) or m.get("sql") or m.get("source"):
+        raise ValueError(f"measure {name!r} is not counted over a view as {key!r}")
+    items = [f"{m['value']} FILTER (WHERE {counted_where(name, on)}) AS {key}"]
+    items += [f"{m['value']} FILTER (WHERE {cond}) AS {key}__{p['id']}"
+              for p, cond in _buckets(name, on)]
+    return ", ".join(items)
+
+
+def _cell(cell: Any) -> Any:
+    """A cell as read, or its value when a reader's result wraps it."""
+    while isinstance(cell, Mapping):
+        if "value" in cell:
+            cell = cell["value"]
+        elif "untrusted_text" in cell:
+            cell = cell["untrusted_text"]
+        else:
+            return None
+    return cell
+
+
+def flag_columns(name: str, key: str, on: Mapping[str, Any] = {}) -> str:
+    """SELECT items marking each row of the measure's view (no alias) true or false, never
+    NULL: counted by the measure (``AS <key>``) and in the bucket of a stated exclusion, left
+    out or counted in flagged (``AS <key>__<parameter>``). A list's rows say which are the fact and which are not;
+    summed, they are ``counted_as``'s row."""
+    if not _NAME.match(key):
+        raise ValueError(f"{key!r} is not a column name")
+    items = [f"coalesce({counted_where(name, on)}, false) AS {key}"]
+    items += [f"coalesce({cond}, false) AS {key}__{p['id']}" for p, cond in _buckets(name, on)]
+    return ", ".join(items)
+
+
+def flag_sums(rows: Sequence[Mapping[str, Any]], name: str, key: str,
+              on: Mapping[str, Any] = {}) -> dict[str, int]:
+    """The ``flag_columns`` of ``rows`` summed: the counted rows and each bucket."""
+    cols = [key] + [f"{key}__{p['id']}" for p, _cond in _buckets(name, on)]
+
+    def true(cell: Any) -> bool:
+        cell = _cell(cell)
+        return cell is True or str(cell).strip().lower() in ("true", "t", "1")
+    return {c: sum(1 for r in rows if true(r.get(c))) for c in cols}
+
+
+def counted_as(name: str, row: Mapping[str, Any] = {}, key: str = "",
+               on: Mapping[str, Any] = {}) -> dict[str, Any]:
+    """What a surface's count of measure ``name`` is, said with the number: the measure, its
+    definition, each bucket its stated exclusions leave out (``left_out``) and each it counts
+    in and flags (``flagged``: a BC pilot purchase order, counted as the real order it is),
+    with that bucket's count from ``row`` (the ``count_columns`` read; ``None`` when the row
+    does not hold it)."""
+    m = measures()[name]
+
+    def n(col: str) -> Optional[int]:
+        raw = _cell(row.get(col))
+        try:
+            return None if raw is None or isinstance(raw, bool) else int(raw)
+        except (TypeError, ValueError):
+            return None
+    def said(buckets: list[tuple[dict[str, Any], str]]) -> list[dict[str, Any]]:
+        return [{"parameter": p["id"], "what": _short_def(p.get("says", ""), 90),
+                 "count": n(f"{key}__{p['id']}") if key else None} for p, _cond in buckets]
+    return {"measure": name, "definition": str(m.get("definition") or ""),
+            "left_out": said(left_out_sql(name, on)), "flagged": said(flagged_sql(name, on))}
+
+
+def _fill_where_refs(sql: str, known: Mapping[str, Mapping[str, Any]]) -> str:
+    """A saved statement's ``{where:<measure>}`` references filled with that measure's rows
+    (``effective_where``, as ``where_sql`` says them) from ``known``, the measures read so
+    far: a saved-SQL measure counts a fact with its measure's text, never a copy of it."""
+    def one(ref: re.Match) -> str:
+        target = known.get(ref.group(1))
+        if target is None or target.get("sql") or not effective_where(target):
+            raise ValueError(f"no measure {ref.group(1)!r} with a where to fill")
+        return f"({effective_where(target)})"
+    return _WHERE_REF.sub(one, sql)
+
+
+def _validate_entry(m: Mapping[str, Any],
+                    known: Mapping[str, Mapping[str, Any]] = {}) -> dict[str, Any]:
     from operating import measure_sources as srcs
     from operating.ontology_tools_sql_check import check as check_sql, check_where
     entry = dict(m)
     if entry.get("sql"):
-        entry["sql"] = check_sql(entry["sql"], bare_views=True)
+        entry["sql"] = check_sql(_fill_where_refs(entry["sql"], known), bare_views=True)
         if not all(_NAME.match(d) for d in entry.get("dimensions") or ()):
             raise ValueError(f"measure {entry['id']}: dimensions are not plain")
         return entry
@@ -212,7 +363,7 @@ def _validate_entry(m: Mapping[str, Any]) -> dict[str, Any]:
 # A measure's second path (``reconcile``): the same figure read from another view of the same
 # business facts (an invoice's lines against its header's subtotal), declared in the catalogue
 # beside the measure. It is the measure's own check, never a second definition an answer uses:
-# Ask's check (``operator_api.ask_inspect``) reads it with the same period, filter and
+# a second read of a figure reads it with the same period, filter and
 # parameters as the measure call and says whether the two agree.
 RECONCILE_FIELDS = ("view", "value", "per", "date", "where", "dimensions")
 
@@ -280,9 +431,12 @@ def base_measures() -> dict[str, dict[str, Any]]:
     """The git-tracked catalogue measures from ``measures.json`` alone."""
     data = json.loads(CATALOGUE.read_text(encoding="utf-8"))["measures"]
     out: dict[str, dict[str, Any]] = {}
-    for m in data:
-        entry = _validate_entry(m)
+    # a saved statement may name other measures' rows ({where:<measure>}): those first,
+    # then the statements, in catalogue order
+    for m in sorted(data, key=lambda m: bool(m.get("sql"))):
+        entry = _validate_entry(m, out)
         out[entry["id"]] = entry
+    out = {m["id"]: out[m["id"]] for m in data}
     _check_synonyms(out)
     return out
 
@@ -326,7 +480,7 @@ def _measures_at(_stamp: tuple[str, int, int]) -> dict[str, dict[str, Any]]:
         if not mid or mid in out:
             continue
         try:
-            entry = _validate_entry(raw)
+            entry = _validate_entry(raw, out)
         except (ValueError, KeyError, ToolError):
             continue
         if entry.get("synonyms") is not None:

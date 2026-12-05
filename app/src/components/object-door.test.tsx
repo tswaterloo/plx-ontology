@@ -98,7 +98,9 @@ describe("a supplier invoice's record page", () => {
     expect(screen.getByTestId("door-instant-view")).toBeInTheDocument();
     expect(screen.getByTestId("object-title")).toHaveTextContent("PO1");
     expect(screen.getByText("Micro fiber towels")).toBeInTheDocument();
-    expect(screen.getByTestId("door-enriching")).toBeInTheDocument();
+    // a PO paints as its document at once: receipts and invoices say they are being read, never the old loading card
+    expect(screen.getByTestId("po-receipts")).toHaveTextContent("Reading receipts…");
+    expect(screen.queryByTestId("door-enriching")).toBeNull();
   });
 
   it("loads only primary sections (late, trail) on mount when lazySections is enabled", async () => {

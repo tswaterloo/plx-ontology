@@ -1415,7 +1415,7 @@ class SqlDoor(unittest.TestCase):
             got.append(page["cell"]["untrusted_text"])
             at, pieces = page["next"], pieces + 1
         self.assertEqual("".join(got), kept["rows"][0][0])
-        self.assertEqual(pieces, 5_000_000 // sqlt.CELL_PAGE)
+        self.assertEqual(pieces, -(-5_000_000 // sqlt.CELL_PAGE))
         # an array cell reads on as its JSON text, to the end
         page = tool.call("plx.sql", {"page": out["result"], "offset": 3, "column": 1,
                                      "from": 5_000_000}, FULL)
@@ -1449,7 +1449,20 @@ class SqlDoor(unittest.TestCase):
             seen = sqlt._visible(Pg(), ["customers"], ["handle"], rows)
         self.assertEqual(len(seen["customers"]), 12_000)
         self.assertEqual(sum(len(a) for a in asked), 12_000)
-        self.assertIn(_cell("x" * 25_000)[0]["chars"], (25_000,))
+        self.assertEqual(_cell("x" * (sqlt.CELL_PAGE + 5_000))[0]["chars"],
+                         sqlt.CELL_PAGE + 5_000)
+
+    def test_the_contract_states_the_page_as_the_code_cuts_it(self):
+        """A page of rows is bounded by its size alone and a cell by CELL_PAGE: the published
+        output schema says the same (12-04: it still said 1,000 rows and 20,000 a cell)."""
+        import pathlib
+        out = json.loads(pathlib.Path(sqlt.__file__).with_name("ontology_tool_contracts.json")
+                         .read_text(encoding="utf-8"))["tools"]["plx.sql"]
+        text = json.dumps(out["output"])
+        self.assertNotIn('"maxItems": 1000', text)
+        self.assertNotIn('"maxLength": 20000', text)
+        self.assertIn(f'"maxLength": {sqlt.CELL_PAGE}', text)
+        self.assertIn(f"cells >{sqlt.CELL_PAGE} chars", out["description"])
 
     def test_cte_and_from_alias_column_lists_are_accepted(self):
         out = self.sql("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r "

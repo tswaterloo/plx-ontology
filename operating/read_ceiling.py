@@ -35,18 +35,26 @@ BUSINESS_TZ = ZoneInfo("America/New_York")
 
 # view -> the predicate keeping a row known before the ceiling: %(at)s the ceiling as a
 # timestamptz literal, %(day)s its business day as a date literal, %(g)s the views' schema
+# an invitation's subject as the meeting's (its reply and invitation prefixes cut)
+_INVITED = ("lower(regexp_replace(coalesce(e.subject, ''), '^[[:space:]]*(((re|fw|fwd|"
+            "invitation|updated invitation)[[:space:]]*:[[:space:]]*)+)', '', 'i'))")
+_INVITE_WINDOW = "e.received_at < {at} AND e.received_at > {at} - interval '180 days'"
 _MESSAGES = {
+    # one row per message (``comms_identity``) and one per mailbox copy
     "emails": "coalesce(received_at, sent_at) < {at}",
+    "email_copies": "coalesce(received_at, sent_at) < {at}",
     "teams_messages": "created_at < {at}",
     # a meeting is known once it started, or once its invitation reached that calendar's
     # mailbox in the 180 days before (an upcoming meeting is known from its invitation:
     # answering it, a day's start reading today's meetings)
-    "meetings": ("(start_at < {at} OR (mailbox, lower(subject)) IN (SELECT e.mailbox, "
-                 "lower(regexp_replace(coalesce(e.subject, ''), '^[[:space:]]*(((re|fw|fwd|"
-                 "invitation|updated invitation)[[:space:]]*:[[:space:]]*)+)', '', 'i')) "
-                 "FROM {g}.emails e WHERE e.received_at < {at} AND e.received_at > {at} - "
-                 "interval '180 days' AND e.mailbox IN (SELECT DISTINCT m.mailbox FROM "
-                 "{g}.meetings m)))"),
+    "meeting_copies": ("(start_at < {at} OR (mailbox, lower(subject)) IN (SELECT e.mailbox, "
+                       + _INVITED + " FROM {g}.email_copies e WHERE " + _INVITE_WINDOW
+                       + " AND e.mailbox IN (SELECT DISTINCT m.mailbox FROM "
+                       "{g}.meeting_copies m)))"),
+    # one row per meeting: its invitation reached one of the calendars holding it
+    "meetings": ("(start_at < {at} OR EXISTS (SELECT 1 FROM {g}.email_copies e WHERE "
+                 "e.mailbox = ANY(meetings.mailboxes) AND " + _INVITE_WINDOW + " AND "
+                 + _INVITED + " = lower(meetings.subject)))"),
     "meeting_transcripts": "coalesce(created_at, meeting_start) < {at}",
 }
 _DATED = {

@@ -406,7 +406,7 @@ class InvestigateHistoryTest(unittest.TestCase):
         report.write_artifact(doc, Path(tmp.name) / da.ARTIFACT_DIR)
         return da.ActualsFile.under(tmp.name)
 
-    def test_history_reaches_a_finance_reader_only(self):
+    def test_history_reaches_a_supply_cost_reader_only(self):
         result = self.investigate("PO100901", self.table(self.artifact_with_history()))
         computed = world._entries(result, "computed")
         estimate = computed["landed_cost_estimate"]
@@ -417,8 +417,19 @@ class InvestigateHistoryTest(unittest.TestCase):
         # The actual landed cost is not made from an estimate.
         self.assertIsNone(computed["landed_cost"]["value"])
         self.assertTrue(result["claim_checks"]["passed"], result["claim_checks"])
+        # A staff reader holds the supply-cost marking, not finance:
+        # the order's freight estimate reaches it, the recorded charges never
+        # do, so its estimate is the labelled company-wide one, never an actual.
         no_finance = [m for m in store_ddl.MARKINGS if m != "finance"]
-        for table in (self.table(self.artifact_with_history(), markings=no_finance),
+        staff = self.investigate(
+            "PO100901", self.table(self.artifact_with_history(), markings=no_finance))
+        self.assertIn("actual_charges_withheld", world._gap_reasons(staff))
+        computed = world._entries(staff, "computed")
+        self.assertIsNotNone(computed["landed_cost_estimate"]["value"])
+        self.assertIn("ESTIMATED FROM PLX HISTORY", json.dumps(staff))
+        self.assertIsNone(computed["landed_cost"]["value"])
+        neither = [m for m in store_ddl.MARKINGS if m not in ("finance", "purchasing_prices")]
+        for table in (self.table(self.artifact_with_history(), markings=neither),
                       self.table(self.artifact_with_history(), held=False)):
             hidden = self.investigate("PO100901", table)
             self.assertNotIn("ESTIMATED FROM PLX HISTORY", json.dumps(hidden))

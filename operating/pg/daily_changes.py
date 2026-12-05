@@ -69,11 +69,26 @@ FROM ontology.object_versions v WHERE v.ver > %(lo)s AND v.ver <= %(hi)s GROUP B
 ON CONFLICT (day, object_id) DO UPDATE SET created = biz.{OBJECTS}.created + excluded.created,
                                            changed = biz.{OBJECTS}.changed + excluded.changed"""
 
+# ``removed`` per (day, object) from the removals, written only where it differs: a row no
+# removal names any more back to 0, a counted one inserted or set when its count moved. Every
+# run used to set all of them to 0 and back (61k rows twice a run, 12-05: 24.9M updates for
+# 17.6M inserts), each a full row in the WAL the standbys are sent.
+_REMOVALS = f"""
+SELECT (r.since::timestamptz AT TIME ZONE '{ZONE}')::date AS day, r.object_id, count(*) AS n
+FROM ontology.object_removals r WHERE r.since IS NOT NULL GROUP BY 1, 2"""
+# (NOT IN: one hash of the removals whatever the planner guesses of ``removed <> 0``; a NOT
+# EXISTS planned from a guess of one row was a nested loop of 61k x 61k; no key is NULL)
+_UNREMOVED = f"""
+UPDATE biz.{OBJECTS} d SET removed = 0 WHERE d.removed <> 0 AND (d.day, d.object_id) NOT IN
+  (SELECT r.day, r.object_id FROM ({_REMOVALS}) r)"""
+# (an equal row is left out before the upsert: ON CONFLICT locks the row it meets, and that
+# lock is WAL too, 6.7 MB a run for 61k rows on the scratch copy)
 _REMOVED = f"""
-INSERT INTO biz.{OBJECTS} (day, object_id, removed)
-SELECT (r.since::timestamptz AT TIME ZONE '{ZONE}')::date, r.object_id, count(*)
-FROM ontology.object_removals r WHERE r.since IS NOT NULL GROUP BY 1, 2
-ON CONFLICT (day, object_id) DO UPDATE SET removed = excluded.removed"""
+INSERT INTO biz.{OBJECTS} (day, object_id, removed) SELECT r.day, r.object_id, r.n
+FROM ({_REMOVALS}) r WHERE NOT EXISTS (SELECT 1 FROM biz.{OBJECTS} d
+  WHERE d.day = r.day AND d.object_id = r.object_id AND d.removed = r.n)
+ON CONFLICT (day, object_id) DO UPDATE SET removed = excluded.removed
+WHERE biz.{OBJECTS}.removed IS DISTINCT FROM excluded.removed"""
 
 # the groups of one bounded (day, object_id) slice of daily_changes_objects, aggregated by
 # what each object is NOW (an object the store lacks: the owner's). Slicing keeps every join
@@ -128,9 +143,10 @@ def advance(write: Any, chunk: int = CHUNK) -> dict[str, Any]:
 
 
 def refresh_removed(write: Any) -> int:
-    """``removed`` per (day, object) recomputed whole from ``ontology.object_removals``."""
+    """``removed`` per (day, object) recomputed whole from ``ontology.object_removals``;
+    only the rows whose count differs are written."""
     with write.transaction():
-        write.execute(f"UPDATE biz.{OBJECTS} SET removed = 0 WHERE removed <> 0")
+        write.execute(_UNREMOVED)
         write.execute(_REMOVED)
         return write.execute(f"SELECT count(*) FROM biz.{OBJECTS} WHERE removed > 0"
                              ).fetchone()[0]

@@ -46,6 +46,8 @@ def _with_refs(result: dict[str, Any]) -> dict[str, Any]:
         if (isinstance(cited, str) and len(cited) >= open_refs.MIN_CHARS and "://" in cited
                 and cited.split("://", 1)[0] in open_refs.SCHEMES):
             hit = {**hit, "ref": open_refs.short(cited)}
+        if isinstance(hit, dict) and "date" in hit:   # sized as it is sent (``Refs.search``)
+            hit = {**hit, "date": open_refs.local_time(hit["date"])}
         shaped.append(hit)
     return {**result, "documents": shaped}
 

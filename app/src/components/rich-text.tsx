@@ -398,14 +398,14 @@ export function RichText({
             b.level <= 2 ? (
               <h2
                 key={i}
-                className="mt-6 mb-2.5 text-[17px] leading-[1.35] font-semibold tracking-[-0.015em] text-fg first:mt-0"
+                className="mt-6 mb-2.5 text-[18px] leading-[1.35] font-semibold tracking-[-0.01em] text-fg first:mt-0"
               >
                 <Inlines xs={b.inlines} map={map} linkRecords={linkRecords} knownRecords={knownRecords} />
               </h2>
             ) : (
               <h3
                 key={i}
-                className="mt-5 mb-2 text-[15px] leading-[1.4] font-semibold text-fg first:mt-0"
+                className="mt-5 mb-2 text-[16px] leading-[1.4] font-semibold text-fg first:mt-0"
               >
                 <Inlines xs={b.inlines} map={map} linkRecords={linkRecords} knownRecords={knownRecords} />
               </h3>

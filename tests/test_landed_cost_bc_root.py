@@ -160,21 +160,20 @@ class BcRootedLandedCost(unittest.TestCase):
         computed = {e["name"]: e for e in result["answer"] if e["kind"] == "computed"}
         self.assertIsNone(computed["landed_cost_estimate"]["value"])
 
-    def test_a_purchasing_reader_reads_the_bc_prices_but_not_the_header_estimate(self):
+    def test_a_purchasing_reader_reads_the_bc_prices_and_the_supply_costs(self):
+        # Every staff reader holds the supply-cost marking, not finance:
+        # the header freight estimate and the receipt actuals reach it as they
+        # reach a finance reader; the neither-marking reader below gets none of them.
         result = self.investigate([m for m in store_ddl.MARKINGS if m != "finance"])
         prices = [e for e in result["answer"] if e["kind"] == "property"
                   and e.get("property") == "bc_direct_unit_cost"]
         self.assertEqual(sorted(str(e["value"]) for e in prices), sorted(PRICES))
         reasons = {g["reason"] for g in result["gaps"]}
-        self.assertFalse(reasons & {"unpriced_line", "not_carried", "unit_price_withheld"},
-                         reasons)
-        self.assertFalse([e for e in result["answer"]
-                          if e.get("property") == "shipping_cost_estimate"])
-        text = json.dumps(result)
-        self.assertIsNone(re.search(rf"(?<![0-9A-Za-z.]){re.escape(SHIPPING)}(?![0-9A-Za-z])",
-                                    text))
-        # The receipt actuals stay finance: named withheld, never absent.
-        self.assertIn("receipt_actual_withheld", reasons)
+        self.assertFalse(reasons & {"unpriced_line", "not_carried", "unit_price_withheld",
+                                    "receipt_actual_withheld"}, reasons)
+        freight = [e for e in result["answer"] if e.get("property") == "shipping_cost_estimate"]
+        self.assertEqual([str(e["value"]) for e in freight], [SHIPPING])
+        self.assertTrue(freight[0]["lead_basis"])
 
     def test_a_reader_with_neither_marking_gets_the_price_named_withheld_never_missing(self):
         result = self.investigate([m for m in store_ddl.MARKINGS

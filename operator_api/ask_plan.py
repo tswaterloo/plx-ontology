@@ -199,12 +199,6 @@ def call_phrase(tool: str, arguments: Any) -> Optional[str]:
         return "messages and documents"
     if tool == "plx.read_document":
         return "the document"
-    if tool == "plx.my_open_work":
-        return "your open work"
-    if tool == "plx.my_work":
-        return "your work log"
-    if tool == "plx.insight":
-        return "Insights"
     if tool == "plx.legs":
         legs = args.get("legs")
         if isinstance(legs, list):

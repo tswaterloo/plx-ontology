@@ -132,15 +132,15 @@ export function Property({ label, children, stacked = false }: { label: string; 
   if (stacked) {
     return (
       <div className="py-2 first:pt-0">
-        <dt className="text-[12px] font-medium text-muted">{label}</dt>
-        <dd className="mt-1 min-w-0 text-[13px] leading-relaxed whitespace-pre-line break-words [overflow-wrap:anywhere] text-fg/90">{children}</dd>
+        <dt className="text-[14px] leading-5 font-medium text-muted">{label}</dt>
+        <dd className="mt-1 min-w-0 text-[16px] leading-relaxed whitespace-pre-line break-words [overflow-wrap:anywhere] text-fg">{children}</dd>
       </div>
     );
   }
   return (
-    <div className="grid grid-cols-[minmax(84px,112px)_minmax(0,1fr)] items-start gap-x-3 gap-y-1 py-1.5">
-      <dt className="text-[12px] leading-5 text-muted">{label}</dt>
-      <dd className="min-w-0 text-[13px] leading-5 break-words [overflow-wrap:anywhere]">{children}</dd>
+    <div className="grid grid-cols-[minmax(96px,128px)_minmax(0,1fr)] items-start gap-x-3 gap-y-1 py-1.5">
+      <dt className="text-[14px] leading-6 text-muted">{label}</dt>
+      <dd className="min-w-0 text-[16px] leading-6 text-fg break-words [overflow-wrap:anywhere]">{children}</dd>
     </div>
   );
 }

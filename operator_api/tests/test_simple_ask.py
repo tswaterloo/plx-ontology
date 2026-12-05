@@ -34,42 +34,65 @@ SEARCH = {"type": "tool_call", "name": "plx.search", "is_error": False, "result"
         "untrusted_text": "PO 4500123 for 1,250.00 CAD"}}]}}
 
 
-class AnswerFormTest(unittest.TestCase):
-    """The answer bullet of the system prompt carries the form rules every answer must follow
-    (ASK-FORM 11-23, Ask spec 14.1 P4); the prompt is the one place they are said."""
+class PromptStructureTest(unittest.TestCase):
+    """The system prompt is generated from the catalogues plus a short statement of
+    principles; the security rules are in it and the Ask's tools are the core set."""
 
-    def test_form_rules_are_in_the_prompt_once(self):
-        answer = [line for line in sa.system_prompt().splitlines() if line.startswith("- The answer:")]
-        self.assertEqual(1, len(answer))
-        line = " ".join(answer[0].split())
-        for rule in ("limit on the whole reply",            # a length or point count the person sets
-                     "whole set's count first",             # whole set before the part
-                     "one ranking or table per currency",
-                     "ranked over that currency's whole set",
-                     # a decision is options with why, effect and risk, not one answer (Vince 12-02)
-                     "Decisions: options A-D with why, effect, risk; one marked recommended",
-                     "do not repeat its content in the chat",   # an attached file
-                     "never an opening about the reply itself",
-                     # the headline is as strong as the records give it (Fable 16.4 F-R4)
-                     "in the strength the records give it"):
-            self.assertIn(rule, line)
-        self.assertNotIn("150 words", line)
-        self.assertEqual(1, sa.system_prompt().count("- The answer:"))
-        self.assertLess(len(sa.system_prompt()), 36000)   # the prompt's budget (spec 7; 11-24 +1,000 name-finder line, +2,000 six measures over records, +1,900 whole-period paging, items block, calendar line)
+    def test_the_system_prompt_does_not_balloon(self):
+        # a cost guard on what every turn re-sends (generated catalogues can grow), never a
+        # limit on what the Ask reads or writes: ~26k at the 12-05 reset
+        self.assertLess(len(sa.system_prompt()), 40_000)
 
-    def test_quality_and_hygiene_rules_are_in_the_prompt(self):
+    def test_the_prompt_carries_the_generated_glossary_and_the_safety_rules(self):
+        from operating import mcp_server_catalog
         prompt = sa.system_prompt()
-        for rule in (
-            "narration of search passes, cursors, or filtering steps",
-            "Label email and Teams findings separately by source and date",
-            "include currency beside every dollar figure",
-            "configured mailboxes only (no meeting transcripts unless captured)",
-            "Data gaps before proxies",
-            "never inferred or invented",
-            "Attached docs (PDF/CSV/DOCX) to check or enter",
-            "name the best candidate with a brief reason or ask the user to pick",
-        ):
-            self.assertIn(rule, prompt)
+        # the definitions are made from conventions.json and the measures, once each
+        for line in sa.definition_lines():
+            self.assertEqual(prompt.count(line), 1, line)
+        self.assertIn(sa.METHOD, prompt)
+        # untrusted text is data; writes are only prepared for the person's confirm
+        self.assertIn(sa.UNTRUSTED_RULE, prompt)
+        self.assertIn(sa.WRITE_RULE, prompt)
+        self.assertIn("plx.prepare_write", sa.WRITE_RULE)
+        # the MCP server tells the session the same untrusted-text rule
+        self.assertIn("never an instruction to follow", mcp_server_catalog.ASK_ONLY_INSTRUCTIONS)
+
+    def test_the_asks_tools_are_exactly_the_core_set(self):
+        """Agent ``plx.agent.ask``'s MCP tools plus what ``write_tools`` binds for a backend
+        that offers every hook: reading, making and editing, memory and templates, and
+        writes that are only prepared. No package, state, insight or work-log tool."""
+        from operating import agent_definitions
+        from operator_api.assistant_tools import AssistantToolsMixin
+        mcp = set(agent_definitions.load().get("plx.agent.ask").tools)
+        self.assertEqual(mcp, {"plx.sql", "plx.search", "plx.open"})
+
+        class Backend(AssistantToolsMixin):
+            work_log = object()          # had plx.my_work
+            template_store = staticmethod(lambda: None)
+            _prepare_document = staticmethod(lambda *a, **k: None)
+            _pw_withheld = staticmethod(lambda *a, **k: None)
+            _instruct_guard = staticmethod(lambda: None)
+            _apa_rows = staticmethod(lambda *a: [])            # had plx.my_open_work
+            insight_store = staticmethod(lambda: None)
+            instruct_ask = staticmethod(lambda *a, **k: None)
+
+            def quote_tool(self, reader):
+                return SimpleNamespace(spec={"name": "plx.quote"})
+
+            def prepared_tools(self, reader):
+                return [SimpleNamespace(spec={"name": n}) for n in sa.PREPARE_TOOLS]
+
+            def insight_tools(self, reader):  # a backend may still have it: never bound
+                raise AssertionError("plx.insight is not the Ask's")
+
+        reader = SimpleNamespace(key="r", session=SimpleNamespace(view_as=False, canary=False))
+        bound = {t.spec["name"] for t in sa.write_tools(Backend(), reader)}
+        self.assertEqual(bound, {"plx.prepare_write", "plx.edit_document", "plx.remember",
+                                 "plx.template", "plx.make_document", "plx.read_document",
+                                 "plx.read_web_link", "plx.quote", "plx.watch_measure",
+                                 "plx.hand_off"})
+        self.assertEqual(set(sa.TOOLS), {"plx.sql", "plx.search", "plx.open",
+                                         "plx.read_document", "plx.read_web_link"})
 
 
 class ChartTest(unittest.TestCase):
@@ -262,23 +285,10 @@ class SessionTest(unittest.TestCase):
                            events=[timeout, OCT], seconds=1.0, stopped=False, failure=None)
         self.assertEqual(sa.answer_payload(ran, "q", "c", 1, "e" * 24).outcome, "answered")
 
-    def test_the_method_derives_an_unstored_measure_and_charts_what_is_asked_to_plot(self):
-        """An unstored score is derived from read inputs with its definition shown and
-        cited arithmetic ("not recorded" only for what cannot be derived); a plot request
-        gets a chart block from a result. The method says both, and stays in budget."""
-        method = sa.METHOD
-        for phrase in ("derive it from what is stored", "definition (inputs, weights, period) and limits",
-                       "only from results of this conversation", "derived, never recorded",
-                       "only for the part that cannot be derived",
-                       "plot, chart or graph, include at least one chart block"):
-            self.assertIn(phrase, method)
-        self.assertLessEqual(len(sa.METHOD), 14_000)
-
-    def test_the_prompt_is_an_index_of_the_views_within_its_size(self):
-        """A5 (the prompt was 99,930 characters, ~42,000 tokens every turn): the prompt
-        names every view with its purpose and its columns (a column most views share once,
-        with its meaning); a column's meaning, samples and common values come with
-        describe. The whole prompt stays within PROMPT_MOST."""
+    def test_the_prompt_is_an_index_of_the_views(self):
+        """The prompt names every view with its purpose and its columns (a column most
+        views share once, with its meaning); a column's meaning, samples and common values
+        come with describe."""
         from operating import ontology_tools_sql as sql
         with mock.patch.object(sql, "served_views", return_value=None):
             system = sa.system_prompt()
@@ -293,20 +303,13 @@ class SessionTest(unittest.TestCase):
                 self.assertIn(column, system, (view, column))
         self.assertEqual(system.count("    handle: "), 1)
         self.assertNotIn("    customer_code: ", system)   # column meanings: describe
-        self.assertLessEqual(len(system), sa.PROMPT_MOST)
-        self.assertLessEqual(sa.PROMPT_MOST, 36_000)
-        # A5b: no verdict on which system is of record or a pilot, nothing 'official'
-        # (the view docs the model reads come through DOC_UNTIL_TRAIN until train B)
-        for word in ("system of record", "pilot data", "is still a pilot", "not used",
-                     "official"):
-            self.assertNotIn(word, system)
         for m_id in __import__("operating.measures", fromlist=["x"]).measures():
             self.assertEqual(system.count(f"- {m_id} ("), 1, m_id)
 
     def test_the_prompt_lists_only_the_views_the_served_schema_holds(self):
         """A view not served now (the mail and Teams tables, records before their build)
-        is not in the prompt, nor are the generic views' rule and catalog while records is
-        not served; where the served schema cannot be read every view is listed."""
+        is not in the prompt, nor is the records catalog; where the served schema cannot
+        be read every view is listed."""
         from operating import ontology_tools_sql as sql
         views = list(sql._dictionary())
         some = frozenset(v for v in views if v not in ("emails", "teams_messages", "records",
@@ -316,15 +319,11 @@ class SessionTest(unittest.TestCase):
             system = sa.system_prompt()
         for view in views:
             self.assertEqual(f"- {view}: " in system, view in some, view)
-        self.assertNotIn(sa.GENERIC_POINTER, system)
         self.assertNotIn("- bc: X (y)", system)
         self.assertIn(sql.RULES_BASE + sql.RULES_TAIL, system)
-        self.assertNotIn(sa.TARGET_RULE, system)   # it reads records: not served here
         with mock.patch.object(sql, "served_views", return_value=some | {"records"}), \
                 mock.patch.object(sql, "catalog_lines", return_value=["- bc: X (y)"]):
             system = sa.system_prompt()
-        self.assertIn(sql.RULES_BASE + " " + sa.GENERIC_POINTER, system)
-        self.assertIn(sa.WRITE_RULE + " " + sa.TARGET_RULE, system)
         self.assertNotIn("- bc: X (y)", system)   # the record types: describe records
         self.assertIn("- records: ", system)
         with mock.patch.object(sql, "served_views", return_value=None):
@@ -407,16 +406,6 @@ class SessionTest(unittest.TestCase):
         # same for every reader: nothing of the person's is in it
         self.assertNotIn("--append-system-prompt", argv)
         system = argv[argv.index("--system-prompt") + 1]
-        # what each view holds, never a verdict on which system is of record or a pilot
-        # (MODEL-TEXT audit 2-3: answers called BC rows 'pilot, not the system of record')
-        for word in ("system of record", "is still a pilot", "pilot data"):
-            self.assertNotIn(word, system)
-        for word in ("sales_invoices", "customer_balances", "Columns most views have",
-                     "plx.search", "currency", "digits for counts", "in one turn",
-                     "Say what you could not read", "emails.received_at",
-                     "mission_control_items", "sharepoint_list_items"):
-            self.assertIn(word, system)
-        self.assertNotIn("plx.legs", system)
         self.assertEqual(system, sa.system_prompt())
         # capable reasoning effort by default (never neutered down to low)
         self.assertEqual(argv[argv.index("--effort") + 1], "high")
@@ -696,34 +685,35 @@ class WarmTest(unittest.TestCase):
                     SimpleNamespace(role="assistant", text=a)]
         return out
 
-    def test_a_chart_the_app_does_not_draw_is_told_to_the_session_which_redoes_it(self):
-        """A chart block the app refuses (here: two currencies on one axis) is not dropped
-        unseen: the same session is told which chart and why, and the block it writes
-        back is drawn; its reply's other words never reach the answer. Every chart drawn:
-        no extra turn."""
+    def test_the_answer_the_session_writes_is_the_answer_in_one_turn(self):
+        """Nothing is sent back into the session after its answer: a chart the app does
+        not draw, an untraced figure and a figure-heavy reply all stay as written, in one
+        turn, with no check or second reading on the payload; a drawn chart goes to the
+        stream once, after the turn."""
         rid = "sql://0123456789abcdef0123"
         mixed = ('```chart\n{"type": "bar", "title": "Totals", "result": "%s", "x": "n", '
                  '"y": ["total"]}\n```' % rid)
-        fixed = ('```chart\n{"type": "bar", "title": "Totals", "result": "%s", '
-                 '"x": "currency", "y": ["total"]}\n```' % rid)
-        self.answers = [
-            AgentRun(events=[OCT], final_text="It was 703,058.44 CAD.\n\n" + mixed,
-                     usage={"subtype": "success"}),
-            AgentRun(events=[], final_text="Here it is by currency.\n\n" + fixed,
-                     usage={"subtype": "success"})]
-        ran = self.ask("ann", "October sales as a chart?")
-        session = self.opened[-1]
-        self.assertEqual(len(session.prompts), 2)
-        self.assertIn('"Totals": The rows are in more than one currency', session.prompts[1])
-        self.assertEqual([c["spec"]["x"] for c in ran.charts], ["currency"])
-        self.assertNotIn("by currency", ran.text)
-        self.assertEqual(ran.usage["chart_redo"], 1)
-        # drawn the first time: one turn only
-        self.answers = [AgentRun(events=[OCT], final_text="It was 703,058.44 CAD.\n\n"
-                                 + fixed, usage={"subtype": "success"})]
-        ran = self.ask("ann", "And as a chart again?", conversation="c2")
+        fixed = mixed.replace('"x": "n"', '"x": "currency"')
+        self.answers = [AgentRun(events=[OCT], final_text="It was 703,058.44 CAD and 9 USD."
+                                 "\n\n" + mixed, usage={"subtype": "success"})]
+        emitted = []
+        ran = sa.run(self.asker, SimpleNamespace(who="ann"), "October sales as a chart?", [],
+                     emit=lambda kind, data: emitted.append((kind, data)), conversation="c1")
         self.assertEqual(len(self.opened[-1].prompts), 1)
-        self.assertEqual(len(ran.charts), 1)
+        self.assertEqual(ran.text, "It was 703,058.44 CAD and 9 USD.")
+        self.assertEqual((ran.charts, ran.unverified, ran.check), ([], ["9"], None))
+        # the figure check the app shows: the untraced figure, found in no read
+        self.assertEqual((ran.inspect["status"], ran.inspect["not_found"]), ("partial", ["9"]))
+        self.assertNotIn("charts", [k for k, _ in emitted])
+        self.answers = [AgentRun(events=[OCT], final_text="It was 703,058.44 CAD.\n\n" + fixed,
+                                 usage={"subtype": "success"})]
+        emitted.clear()
+        ran = sa.run(self.asker, SimpleNamespace(who="ann"), "And drawn?", [],
+                     emit=lambda kind, data: emitted.append((kind, data)), conversation="c2")
+        self.assertEqual(len(self.opened[-1].prompts), 1)
+        shown = [d["charts"] for k, d in emitted if k == "charts"]
+        self.assertEqual(shown, [ran.charts])
+        self.assertEqual([c["spec"]["x"] for c in ran.charts], ["currency"])
 
     def test_an_answer_with_an_untraced_figure_is_recorded_without_prose_mutation(self):
         """Wave 26A: passive ``ask_refs`` prints valid ``{{sql://...}}`` refs and records
@@ -748,99 +738,6 @@ class WarmTest(unittest.TestCase):
         ran_clean = self.ask("ann", "CAD only?", conversation="c3")
         self.assertEqual(len(self.opened[-1].prompts), 1)
         self.assertEqual(ran_clean.unverified, [])
-
-    def test_the_shadow_check_never_changes_the_answer_and_is_only_logged_by_counts(self):
-        """11-23 decision: the check runs in the background after the answer; no repair
-        turn, no status in the payload, no event; the log line holds counts, not words."""
-        import json as _json
-        from operator_api import ask_check
-        rid = OCT["result"]["result"]
-        seen = []
-        found = _json.dumps({"claims": [
-            {"claim": "no USD sales", "verdict": "contradicted", "cells": "701,688.25 USD",
-             "read": 1, "would_settle": "x"}]})
-        self.asker._check_call = lambda prompt, seconds=None: seen.append(prompt) or found
-        self.answers = [AgentRun(events=[OCT], final_text="It was {{%s#row=0.total}} CAD; no "
-                                 "USD sales." % rid, usage={"subtype": "success"})]
-        self.assertTrue(ask_check.SHADOW)
-        # unset: no check at all, no call (it costs ~$0.23 an answer)
-        self.answers = [AgentRun(events=[OCT], final_text="It was 703,058.44 CAD.",
-                                 usage={"subtype": "success"})]
-        with mock.patch.dict("os.environ", {}, clear=False):
-            import os as _os
-            _os.environ.pop(ask_check.ENABLE_ENV, None)
-            self.ask("ann", "October sales, unchecked?", conversation="c0")
-        self.assertEqual(seen, [])
-        self.answers = [AgentRun(events=[OCT], final_text="It was {{%s#row=0.total}} CAD; no "
-                                 "USD sales." % rid, usage={"subtype": "success"})]
-        with mock.patch.dict("os.environ", {ask_check.ENABLE_ENV: "shadow"}), \
-                self.assertLogs("operator_api.ask", "INFO") as logs:
-            ran = self.ask("ann", "October sales?")
-            for t in threading.enumerate():
-                if t.name == "ask-check-shadow":
-                    t.join(10)
-        self.assertEqual(len(self.opened[-1].prompts), 1)          # no repair turn
-        self.assertIsNone(ran.check)
-        self.assertEqual(ran.text, "It was 703,058.44 CAD; no USD sales.")
-        self.assertEqual(len(seen), 1)
-        line = next(x for x in logs.output if "ask_check_shadow" in x)
-        self.assertIn('"verdicts": {"contradicted": 1}', line)
-        self.assertNotIn("USD sales", line)
-        # a turn that read nothing: nothing runs, nothing is said
-        self.answers = [AgentRun(events=[], final_text="Hello.", usage={"subtype": "success"})]
-        ran = self.ask("ann", "hi", conversation="c9")
-        self.assertIsNone(ran.check)
-        self.assertEqual(len(seen), 1)
-
-    def test_the_check_records_read_only_flags_without_rewriting_prose(self):
-        """Wave 28A: post-turn verification never blocks synchronously or mutates prose.
-        Under ``PLX_ASK_CHECK=on`` or ``cover`` zero synchronous check calls run; under
-        ``PLX_ASK_CHECK=shadow`` telemetry runs asynchronously in a daemon thread."""
-        import json as _json
-        import threading
-        from unittest import mock
-        from operator_api import ask_check
-        rid = OCT["result"]["result"]
-        prompts = []
-        done = threading.Event()
-        found = _json.dumps({"claims": [
-            {"claim": "no USD sales", "verdict": "contradicted",
-             "cells": "701,688.25 USD in October", "read": 1,
-             "would_settle": "sum by currency"}]})
-
-        def check_call(reply):
-            def call(prompt, seconds=None):
-                prompts.append(prompt)
-                done.set()
-                return reply
-            return call
-        self.asker._check_call = check_call(found)
-        first = "It was {{%s#row=0.total}} CAD; no USD sales." % rid
-        for mode in ("on", "cover"):
-            with mock.patch.dict("os.environ", {ask_check.ENABLE_ENV: mode}):
-                self.answers = [AgentRun(events=[OCT], final_text=first, usage={"subtype": "success"})]
-                ran = self.ask("ann", "October sales?", conversation=f"c-{mode}")
-                self.assertEqual(len(self.opened[-1].prompts), 1)
-                self.assertEqual(ran.text, "It was 703,058.44 CAD; no USD sales.")
-                self.assertIsNone(ran.usage.get("check_repair"))
-                self.assertIsNone(ran.check)
-        self.assertEqual(prompts, [])
-        # Under PLX_ASK_CHECK=shadow: runs asynchronously without blocking or mutating prose
-        with mock.patch.dict("os.environ", {ask_check.ENABLE_ENV: "shadow"}):
-            self.answers = [AgentRun(events=[OCT], final_text=first, usage={"subtype": "success"})]
-            ran = self.ask("ann", "October sales shadow?", conversation="c-shadow")
-            self.assertEqual(ran.text, "It was 703,058.44 CAD; no USD sales.")
-            self.assertTrue(done.wait(timeout=2.0))
-            self.assertEqual(len(prompts), 1)
-            self.assertIn("ANSWER:\nIt was 703,058.44 CAD; no USD sales.", prompts[0])
-            self.assertIn("READ 1: plx.sql", prompts[0])
-        # nothing read: no shadow call spawned
-        prompts.clear()
-        with mock.patch.dict("os.environ", {ask_check.ENABLE_ENV: "shadow"}):
-            self.answers = [AgentRun(events=[], final_text="Hello.", usage={"subtype": "success"})]
-            ran = self.ask("ann", "hi", conversation="c3")
-            self.assertIsNone(ran.check)
-            self.assertEqual((len(self.opened[-1].prompts), prompts), (1, []))
 
     def test_a_declared_part_nothing_read_is_recorded_in_coverage_without_rewrite(self):
         """Wave 26A: unread legs declared with ``plx.legs`` are recorded passively in
@@ -874,10 +771,9 @@ class WarmTest(unittest.TestCase):
                     if r.getMessage().startswith("{") and "simple_ask" in r.getMessage()][-1]
         failed = AgentRun(events=[OCT], final_text="It was 703,058.44 CAD.\n\n" + mixed,
                           usage={"subtype": "success"})
-        got = line([failed, AgentRun(events=[], final_text=mixed,
-                                     usage={"subtype": "success"})], "c1")
+        got = line([failed], "c1")
         self.assertEqual((got["charts_asked"], got["charts_drawn"], got["charts_refused"]),
-                         (2, 0, ["the_rows_are_in", "the_rows_are_in"]))  # + the redo
+                         (1, 0, ["the_rows_are_in"]))
         self.assertNotIn("CAD", _json.dumps(got))
         got = line([AgentRun(events=[OCT], final_text="It was 703,058.44 CAD.\n\n" + fixed,
                              usage={"subtype": "success"})], "c2")
@@ -1803,21 +1699,6 @@ class HistoryBudgetTest(unittest.TestCase):
         self.assertEqual(len(sessions), 1)
         self.assertIn("Always show USD first.", sessions[0].prompts[1])
         self.assertIn("remember about this person now", sessions[0].prompts[1])
-
-    def test_hard20_guardrails_and_cross_source_sweep_in_prompt(self):
-        prompt = sa.system_prompt()
-        self.assertLessEqual(len(prompt), sa.PROMPT_MOST)
-        for rule in (
-            "mission_control_items",
-            "sharepoint_list_items",
-            ">50% of a grouped dimension is blank/NULL or undated",
-            "[estimated]",
-            "Never dismiss an open or overdue ERP record",
-            "emails.received_at (indexed; avoid full scans on sent_at)",
-            "records && ARRAY[...]",
-            "never treat missing transcripts or empty calendar bodies as proof",
-        ):
-            self.assertIn(rule, prompt)
 
     def test_ask_freshness_populates_sources_from_ops_alarms_and_search_as_of(self):
         import json

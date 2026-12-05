@@ -170,7 +170,7 @@ class CredentialsDigestAndWarmRecycleTests(unittest.TestCase):
             self.assertNotEqual(s1, s2)
             self.assertNotEqual(sc1, sc2)
 
-    def test_errored_turn_never_runs_redo_or_check_and_is_not_kept(self) -> None:
+    def test_errored_turn_is_not_kept(self) -> None:
         warm = sa.WarmSessions()
         sess = _FakeSession([
             _FakeRun("Something broke.", usage={"is_error": True, "exit_code": 1}),
@@ -182,16 +182,9 @@ class CredentialsDigestAndWarmRecycleTests(unittest.TestCase):
             _host_for=lambda s: SimpleNamespace(close=lambda: None),
             _agent_for=lambda on: SimpleNamespace(open_session=lambda h: sess),
         )
-        redo_called: list[int] = []
-        check_called: list[int] = []
         with mock.patch.object(sa, "spares_per_reader", return_value=0):
-            ran = warm.turn(
-                asker, object(), "c1", "q?", (), lambda line: None, None,
-                redo=lambda r: redo_called.append(1) or "repair",
-                check=lambda r, h: check_called.append(1) or ("check", sa.redone),
-            )
-        self.assertEqual(redo_called, [])
-        self.assertEqual(check_called, [])
+            ran = warm.turn(asker, object(), "c1", "q?", (), lambda line: None, None)
+        self.assertEqual(len(sess.prompts), 1)   # one turn: nothing sent after it
         self.assertEqual(len(warm), 0)
         self.assertEqual(sess.closed, 1)
         self.assertTrue(ran.usage["is_error"])

@@ -16,7 +16,7 @@ describe("possibly related, unconfirmed", () => {
     render(<PossiblyRelated items={[item(1, "cites PO100439, a number more than one record holds")]} leftOut={6} />);
     expect(screen.getByText(/Possibly related, unconfirmed \(1\)/)).toBeInTheDocument();
     expect(screen.getByText(/a number more than one record holds/)).toBeInTheDocument();
-    expect(screen.getByTestId("system-files-left-out")).toHaveTextContent("6 more files name it, program or log files: not shown.");
+    expect(screen.getByTestId("system-files-left-out")).toHaveTextContent("6 other files mention it (logs and program files, hidden)");
     expect(screen.getByRole("group")).not.toHaveAttribute("open");
   });
 

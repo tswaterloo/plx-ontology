@@ -6,7 +6,7 @@
   "PLX_MC": "5bf29d2ebb3714694d2276f17b909f1a6d14365a",
   "agentic-swarm": "e228067c19639975b23b44646646e506724115e6"
  },
- "registry_entries_digest": "sha256:5c45ef93a45c1b11d0b69bd15b2803a31f490b180973e6981f5bcb0132154116",
+ "registry_entries_digest": "sha256:a6bc488960e82a1426812dbdca0492e88b4e58da75390fdecad8082550f39cf2",
  "servers": {
   "plx-brain": {
    "repo": "agentic-swarm",

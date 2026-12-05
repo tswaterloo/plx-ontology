@@ -624,6 +624,26 @@
    "live_added": true
   },
   {
+   "name": "public.app_group_tasks",
+   "schema": "public",
+   "relation": "app_group_tasks",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "group_code",
+    "step_number",
+    "description",
+    "category",
+    "created_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": null,
+   "unavailable": null,
+   "live_added": true
+  },
+  {
    "name": "public.app_manufacturer",
    "schema": "public",
    "relation": "app_manufacturer",
@@ -927,6 +947,59 @@
     "id": "text",
     "updated_at": "timestamp(3) without time zone"
    }
+  },
+  {
+   "name": "public.app_product_selling_price",
+   "schema": "public",
+   "relation": "app_product_selling_price",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "product_id",
+    "price_list_code",
+    "currency",
+    "qty_unit",
+    "unit_price",
+    "created_by",
+    "updated_by",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_production_groups",
+   "schema": "public",
+   "relation": "app_production_groups",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "group_code",
+    "line_number",
+    "description",
+    "production_rate_per_min",
+    "total_operators",
+    "layout_image_url",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
   },
   {
    "name": "public.app_production_task",
@@ -3481,6 +3554,76 @@
    }
   },
   {
+   "name": "public.project",
+   "schema": "public",
+   "relation": "project",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "name",
+    "status",
+    "type",
+    "category",
+    "auditcreator",
+    "auditeditor",
+    "audittimestampcreated",
+    "audittimestampmodified",
+    "description",
+    "datestart",
+    "amount",
+    "ttformula",
+    "documentdata",
+    "timestart",
+    "idcust",
+    "projectno",
+    "projectnonumber",
+    "datestartp",
+    "bulksno",
+    "gprojectid",
+    "yearno_c",
+    "packtype",
+    "packsize",
+    "packmcqty",
+    "moq",
+    "targetprice",
+    "linetrial",
+    "samplerequirments",
+    "benchmark",
+    "keyingredients",
+    "noflylist",
+    "claims",
+    "stdrsretailers",
+    "idfp",
+    "ttprocedure",
+    "ttproceduredata",
+    "specappear",
+    "specph",
+    "specvis",
+    "specsg",
+    "specsolids",
+    "benchmarkphysical",
+    "stabilityresults",
+    "stabilityresultsdata",
+    "ilmatch",
+    "replaceableraw",
+    "tradespecific",
+    "prodcoa",
+    "prodcoadata",
+    "idnumber_c",
+    "idnumber",
+    "userincharge"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "audittimestampmodified",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
    "name": "public.raw_material",
    "schema": "public",
    "relation": "raw_material",
@@ -4021,6 +4164,160 @@
     "audittimestampmodified": "timestamp with time zone",
     "id": "integer"
    }
+  },
+  {
+   "name": "public.tier_pricing",
+   "schema": "public",
+   "relation": "tier_pricing",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "name",
+    "status",
+    "type",
+    "category",
+    "auditcreator",
+    "auditeditor",
+    "audittimestampcreated",
+    "audittimestampmodified",
+    "description",
+    "datestart",
+    "cost",
+    "document",
+    "documentdata",
+    "timestart",
+    "rawpack",
+    "idprodsupp",
+    "qty",
+    "lt",
+    "costsystem_c",
+    "eaperbox",
+    "idsupp",
+    "costperuom_c",
+    "dlt_costlanded_c"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "audittimestampmodified",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.warehouse_location",
+   "schema": "public",
+   "relation": "warehouse_location",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "name_c",
+    "status",
+    "type",
+    "category",
+    "auditcreator",
+    "auditeditor",
+    "audittimestampcreated",
+    "audittimestampmodified",
+    "description",
+    "datestart",
+    "amount",
+    "document",
+    "documentdata",
+    "timestart",
+    "asjson",
+    "aisle",
+    "bay",
+    "level",
+    "bin"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "audittimestampmodified",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.warehouse_location_product",
+   "schema": "public",
+   "relation": "warehouse_location_product",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "uom",
+    "status",
+    "type",
+    "category",
+    "auditcreator",
+    "auditeditor",
+    "audittimestampcreated",
+    "audittimestampmodified",
+    "description",
+    "datestart",
+    "qty_c",
+    "document",
+    "documentdata",
+    "timestart",
+    "idlab",
+    "idloc",
+    "itemname",
+    "locqty_c",
+    "idpack",
+    "idraw",
+    "idbulk"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "audittimestampmodified",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.warehouse_movement",
+   "schema": "public",
+   "relation": "warehouse_movement",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "uom",
+    "status",
+    "typemove",
+    "category",
+    "auditcreator",
+    "auditeditor",
+    "audittimestampcreated",
+    "audittimestampmodified",
+    "description",
+    "datestart",
+    "qty",
+    "document",
+    "documentdata",
+    "timestart",
+    "idlab",
+    "idloc",
+    "itemname",
+    "negativeqtyaux_c",
+    "count"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "audittimestampmodified",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
   },
   {
    "name": "sage.ap_aged",
@@ -14917,6 +15214,9 @@
    "public.app_department",
    "public.app_formulation",
    "public.app_formulation_ingredient",
+   "public.app_group_tasks",
+   "public.app_product_selling_price",
+   "public.app_production_groups",
    "public.app_temporary_elevation_grant",
    "public.app_temporary_elevation_request",
    "public.app_user",
@@ -14933,8 +15233,13 @@
    "public.inci_name",
    "public.inci_raw_material",
    "public.inventory_lab_test",
+   "public.project",
    "public.rawsupp",
    "public.requisition",
+   "public.tier_pricing",
+   "public.warehouse_location",
+   "public.warehouse_location_product",
+   "public.warehouse_movement",
    "sage.ap_aged",
    "sage.ap_bta",
    "sage.ap_clx",
@@ -15071,8 +15376,8 @@
    "sage.gl_srce"
   ],
   "note": "Added from a recorded live GET /v1/relations body (read-only reporting API): the relation is served live but is not in the pinned manifest.",
-  "live_served": 261,
-  "live_digest": "sha256:aad53f7be7e8f1148bdd691c8acf0a6e9a34d994996fe79b5e832adfd706c189",
+  "live_served": 269,
+  "live_digest": "sha256:0b06cab3ed2d5b25c6eecde4ea116ccaa1cce4a7952259d5f07db10ef9bc376a",
   "skipped": [
    "public.access_log",
    "public.accesslog",
@@ -15184,7 +15489,6 @@
    "public.app_grid_default",
    "public.app_grid_default_version",
    "public.app_grid_role_access",
-   "public.app_group_tasks",
    "public.app_incoming_qc_record",
    "public.app_ingredient",
    "public.app_inventory",
@@ -15235,9 +15539,7 @@
    "public.app_product_group_assignments",
    "public.app_product_line_override",
    "public.app_product_pack_spec",
-   "public.app_product_selling_price",
    "public.app_product_uom_barcode",
-   "public.app_production_groups",
    "public.app_production_vessel",
    "public.app_project",
    "public.app_project_artwork",
@@ -15435,7 +15737,6 @@
    "public.product_realized",
    "public.production_people",
    "public.productrealized",
-   "public.project",
    "public.project_actions",
    "public.project_governance_rules",
    "public.project_milestones",
@@ -15463,7 +15764,6 @@
    "public.standard_cost",
    "public.standard_cost_item",
    "public.theoretical_fgs",
-   "public.tier_pricing",
    "public.todo_audit_log",
    "public.todo_comments",
    "public.todos",
@@ -15478,9 +15778,6 @@
    "public.vl_raw",
    "public.vl_rows_raw",
    "public.vmc_events",
-   "public.warehouse_location",
-   "public.warehouse_location_product",
-   "public.warehouse_movement",
    "public.workflow_events",
    "public.workflow_runs",
    "public.workflow_schedules",

@@ -60,7 +60,7 @@ class _Recording(CitationReader):
         self.last = self.mark(handle, got, actor) if self.mark is not None else got
         return got
 
-    def originals(self, actor: Any, limit: int) -> list[dict[str, Any]]:
+    def originals(self, actor: Any, limit: int | None) -> list[dict[str, Any]]:
         return self.reader.originals(actor, limit)
 
     def original_text(self, handle: str, actor: Any) -> dict[str, Any] | None:
@@ -101,8 +101,9 @@ _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}(?::[0-9]{2
                    r"(?:\.[0-9]{1,6})?)?(?:Z|[+-][0-9]{2}:[0-9]{2}))?$")
 _ROW_FIELD = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # Unsearched captured files (text not searched) gated to be counted per plx.documents call;
-# past it the counts are lower bounds (``_captured_documents``).
-UNSEARCHED_GATE = 100
+# past it the counts are lower bounds, said "N+" (``_captured_documents``). Kept: a per-item
+# permission gate bound (each count is a gate decision, possibly a live permission re-read).
+UNSEARCHED_GATE = 500
 # A query word a captured file's name or folder path must hold to be listed by name
 # (``_name_terms``): letters or digits, this long at least.
 NAME_TERM_MIN = 2

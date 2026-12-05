@@ -129,8 +129,8 @@ function Table({ head: rawHead, rows: rawRows, caption, written = false, exportT
   const compact = head.length >= 6;
   const cellPad = compact ? "px-2.5 py-2" : "px-3 py-2.5";
   const headPad = compact
-    ? "px-2.5 py-2 text-[12px] leading-tight whitespace-normal align-bottom"
-    : "px-3 py-2.5 text-[12px] whitespace-nowrap";
+    ? "px-2.5 py-2 text-[13.5px] leading-tight whitespace-normal align-bottom"
+    : "px-3 py-2.5 text-[13.5px] whitespace-nowrap";
   const hasFooterRow = rows.length > FIRST_ROWS || !written;
   return (
     <div className="ask-table-editorial group/table relative my-4 min-w-0 max-w-full">
@@ -154,7 +154,7 @@ function Table({ head: rawHead, rows: rawRows, caption, written = false, exportT
       <div className="table-scroll max-w-full overflow-x-auto">
         <table
           data-dense={compact ? "true" : undefined}
-          className={`answer-table w-full border-collapse [overflow-wrap:normal] ${compact ? "text-[13px] leading-[1.45]" : "text-[14px] leading-[1.55]"}`}
+          className={`answer-table w-full border-collapse [overflow-wrap:normal] text-[15px] leading-[1.5]`}
         >
           {caption && <caption className="pb-2 text-left text-[12.5px] text-muted">{caption}</caption>}
           <thead>
@@ -162,7 +162,7 @@ function Table({ head: rawHead, rows: rawRows, caption, written = false, exportT
               {head.map((h, i) => (
                 <th
                   key={i}
-                  className={`${headPad} first:pl-0 last:pr-0 font-medium text-muted ${right[i] ? "text-right" : "text-left"}`}
+                  className={`${headPad} first:pl-0 last:pr-0 font-semibold text-ink-2 ${right[i] ? "text-right" : "text-left"}`}
                 >
                   {written ? <Inlines xs={inlines(h)} /> : labels[i]}
                 </th>
@@ -602,7 +602,7 @@ export function checkLine(c: NonNullable<Answer["check"]>): string {
 
 const CHART_TOKEN = /\[\[chart:(\d+)\]\]/g;
 
-const PROSE_CLASS = "ask-prose space-y-3.5 text-[15.5px] leading-[1.7] text-fg";
+const PROSE_CLASS = "ask-prose space-y-3.5 text-[16.5px] leading-[1.65] text-fg";
 
 function renderRichOrOptions(
   text: string,

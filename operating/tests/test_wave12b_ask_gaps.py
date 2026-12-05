@@ -19,7 +19,6 @@ from operating import search_whole as sw
 from operating.pg import business_views as bv
 from operating.pg import business_views_shipments as bvs
 from operator_api import ask_refs, models as m, presentation, purchasing_routes as pr
-from operator_api import record_state_tools as rst
 from operator_api.tests.test_po_lifecycle_routes import BC, PORTAL, Backend
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -68,7 +67,6 @@ class AskSqlSavePolishedTests(unittest.TestCase):
 
 class AskWindowAggregateTests(unittest.TestCase):
     def test_window_aggregates_are_not_single_row_aggregates(self):
-        self.assertIn("plx.projects", ask_refs.EVIDENCE_TOOLS)
         self.assertFalse(ask_refs.one_aggregate_row({}, {"sql": "SELECT count(*) OVER () FROM sales_orders"}))
         self.assertFalse(ask_refs.one_aggregate_row(
             {}, {"sql": "SELECT sum(value) OVER (PARTITION BY customer ORDER BY order_date) FROM sales_orders"}))
@@ -111,28 +109,6 @@ class PoCardIdentityFailClosedTests(unittest.TestCase):
             session=SimpleNamespace(principals=["box-ross"], identities=[], subject_oid=None, view_as=True),
         )
 
-    def test_state_cards_carry_canonical_handle_supplier_and_system(self):
-        ev = [{
-            "type": "tool_call",
-            "name": "plx.po_lifecycle",
-            "arguments": {"po": "100109"},
-            "result": json.dumps({
-                "ok": True,
-                "found": 1,
-                "pos": [{
-                    "po_number": "PO100109",
-                    "supplier": "Harbor Chemicals",
-                    "handle": "bc://prod/purchaseOrders/100109@v1",
-                }],
-            }),
-        }]
-        self.assertEqual(rst.state_cards(ev), [{
-            "kind": "po_lifecycle",
-            "ref": "PO100109",
-            "handle": "bc://prod/purchaseOrders/100109@v1",
-            "supplier": "Harbor Chemicals",
-            "system": "bc",
-        }])
 
     def test_lifecycle_report_fails_closed_when_canonical_handle_or_party_is_excluded(self):
         backend = Backend()

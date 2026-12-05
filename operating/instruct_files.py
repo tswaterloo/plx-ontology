@@ -43,6 +43,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 from xml.sax.saxutils import escape
 import zipfile
 from operating.card_text import mask_served
+from operating.file_measure import Placement
 from operating.file_modes import keep_private
 
 KINDS = ("docx", "xlsx", "pdf", "pptx", "csv")
@@ -296,9 +297,20 @@ def _citation_notes(c: Mapping[str, Any]) -> list[str]:
         title=str(c.get("label") or c.get("title") or ""))]
 
 
+def _drew(placed: Placement, n: int, chart: Mapping[str, Any], parts: bool) -> None:
+    """Chart ``n`` as a Word page or a slide holds it: a heatmap, coloured table or KPI
+    tiles always drawn as a table; a native chart drawn when it has a chart part."""
+    from operating import chart_ooxml as ox
+    if chart.get("kind") in ox.TABLES:
+        placed.chart(n, drawn=True, as_table=True)
+    else:
+        placed.chart(n, drawn=parts, why="" if parts else "no chart could be drawn from its rows")
+
+
 def _docx(content: str, charts: Sequence[Mapping[str, Any]] = (),
           table_notes: Mapping[int, Sequence[str]] = (),
-          citations: Sequence[Sequence[str]] = ()) -> bytes:
+          citations: Sequence[Sequence[str]] = (),
+          placed: Optional[Placement] = None) -> bytes:
     """A Word document of the content's blocks (``doc_render``: real heading styles, a
     styles part, letter pages, shaded header rows, numbers aligned, tracked changes for a
     redline's marks) with executive neutral studio styling, each chart a native Word chart
@@ -316,10 +328,13 @@ def _docx(content: str, charts: Sequence[Mapping[str, Any]] = (),
                if b[0] == "table")
     text_width = wide if land else portrait
     statements: list[list[str]] = []
+    asked = {id(c): n for n, c in enumerate(charts)}
     for block in dr.blocks(content, charts):
         if block[0] == "chart":
             body, chart_parts, chart_rels, chart_types = chart_docs.docx_chart(
                 block[1], len(relations) + 1)
+            if placed is not None:
+                _drew(placed, asked.get(id(block[1]), -1), block[1], bool(chart_parts))
             said = [ln for ln in ox.provenance(block[1]) if dr.is_statement(ln)]
             if said:
                 statements.append([str(block[1].get("title") or "Chart") + ":", *said])
@@ -627,9 +642,9 @@ def _xlsx(*a: Any, **k: Any) -> bytes:
     return doc_house._xlsx(*a, **k)
 
 
-def _deck(bk: Mapping[str, Any]) -> bytes:
+def _deck(bk: Mapping[str, Any], placed: Optional[Placement] = None) -> bytes:
     from operating import doc_house
-    return doc_house._deck(bk)
+    return doc_house._deck(bk, placed)
 
 
 def _with_cover(*a: Any, **k: Any) -> str:
@@ -644,10 +659,12 @@ def _drawn_only(chart: Mapping[str, Any]) -> dict[str, Any]:
 
 def _pdf(content: str, charts: Sequence[Mapping[str, Any]] = (),
          table_notes: Mapping[int, Sequence[str]] = (),
-         citations: Sequence[Sequence[str]] = ()) -> bytes:
+         citations: Sequence[Sequence[str]] = (),
+         placed: Optional[Placement] = None) -> bytes:
     from operating import doc_render
     try:
-        return doc_render.pdf(content, charts, table_notes=table_notes, citations=citations)
+        return doc_render.pdf(content, charts, table_notes=table_notes, citations=citations,
+                              placed=placed)
     except ImportError:
         raise FileRefused("pdf_unavailable") from None
 
@@ -684,7 +701,8 @@ def _paginate_slide_lines(slides: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _pptx(content: str, charts: Sequence[Mapping[str, Any]] = (),
           table_notes: Mapping[int, Sequence[str]] = (),
-          citations: Sequence[Sequence[str]] = ()) -> bytes:
+          citations: Sequence[Sequence[str]] = (),
+          placed: Optional[Placement] = None) -> bytes:
     """A deck: a slide per heading (its lines below it; the first lines before any heading
     a slide of their own), a slide per chart where it is placed (on its heading's slide
     when that has a few lines only), and a Markdown table a native table on its slide.
@@ -694,6 +712,7 @@ def _pptx(content: str, charts: Sequence[Mapping[str, Any]] = (),
     slides: list[dict[str, Any]] = []
     current: Optional[dict[str, Any]] = None
     last_table_slides: list[dict[str, Any]] = []
+    asked = {id(c): n for n, c in enumerate(charts)}
     for block in dr.blocks(content, charts):
         kind = block[0]
         if kind == "cite":
@@ -710,10 +729,11 @@ def _pptx(content: str, charts: Sequence[Mapping[str, Any]] = (),
                     and not current.get("table") \
                     and len(current["lines"]) <= chart_docs.CHART_SLIDE_LINES:
                 current["chart"] = chart
+                current["chart_n"] = asked.get(id(chart), -1)
                 current["title"] = current["title"] or str(chart.get("title") or "")
             else:
                 current = {"title": str(chart.get("title") or ""), "lines": [],
-                           "chart": chart}
+                           "chart": chart, "chart_n": asked.get(id(chart), -1)}
                 slides.append(current)
             continue   # the lines after it (until a heading) are that slide's too
         if kind == "heading":
@@ -759,7 +779,7 @@ def _pptx(content: str, charts: Sequence[Mapping[str, Any]] = (),
         slides.append({"title": "Sources", "lines": summary_lines or ["Statements in speaker notes."],
                        "notes": all_notes})
     slides = _paginate_slide_lines(slides)
-    raw = chart_docs.pptx(slides)
+    raw = chart_docs.pptx(slides, placed)
     return _polish_pptx_bytes(raw, max(len(slides), 1))
 
 
@@ -795,7 +815,7 @@ def make(kind: str, content: str, charts: Sequence[Mapping[str, Any]] = (),
          citations: Sequence[Mapping[str, Any]] = (),
          sheets: Sequence[Mapping[str, Any]] = (), *, title: str = "",
          figures: Sequence[Mapping[str, Any]] = (), summary: Sequence[Any] = (),
-         next_steps: Sequence[Any] = ()) -> bytes:
+         next_steps: Sequence[Any] = (), placed: Optional[Placement] = None) -> bytes:
     """The file of ``kind`` holding ``content`` (lines; a docx reads its Markdown headings,
     bullets, bold and tables; an xlsx splits Markdown sections/tables onto separate named
     tabs or reads structured ``sheets`` directly; a pptx a slide per heading), ``charts``
@@ -803,7 +823,20 @@ def make(kind: str, content: str, charts: Sequence[Mapping[str, Any]] = (),
     lines place them, ``tables`` (``table``: every row of a statement read as the person)
     where "[table N]" lines place them (the rest at the end), and ``citations`` (statements
     behind prose figures). Content of more rows than an Excel or CSV file takes is refused,
-    never cut."""
+    never cut. ``placed`` (``file_measure.Placement``) is told each chart drawn or not and
+    each table placed, as the builder of this kind did it, and what the bytes measure."""
+    data = _make(kind, content, charts, tables, citations, sheets, title=title,
+                 figures=figures, summary=summary, next_steps=next_steps, placed=placed)
+    if placed is not None:
+        placed.measure(kind, data)   # its length from the bytes, beside what was placed
+    return data
+
+
+def _make(kind: str, content: str, charts: Sequence[Mapping[str, Any]],
+          tables: Sequence[Mapping[str, Any]], citations: Sequence[Mapping[str, Any]],
+          sheets: Sequence[Mapping[str, Any]], *, title: str,
+          figures: Sequence[Mapping[str, Any]], summary: Sequence[Any],
+          next_steps: Sequence[Any], placed: Optional[Placement]) -> bytes:
     if kind not in KINDS:
         raise FileRefused("kind_unknown")
     if len(content) > MAX_CONTENT or not (content.strip() or charts or tables
@@ -831,18 +864,22 @@ def make(kind: str, content: str, charts: Sequence[Mapping[str, Any]] = (),
         raise FileRefused("table_size")
     clean_tables = [_masked_citation(t) for t in tables]
     clean_cites = [_masked_citation(c) for c in citations]
+    if placed is not None:
+        placed.expect([_masked(c) for c in charts], clean_tables)
+        for n in range(MAX_DOC_CHARTS, len(charts)):
+            placed.chart(n, drawn=False, why=f"a file holds at most {MAX_DOC_CHARTS} charts")
     if kind == "xlsx":
         cap = MAX_ROWS + sum((_int_count(t.get("count")) or 0) + 3 for t in clean_tables)
         return _xlsx(content, [_masked(c) for c in list(charts)[:MAX_DOC_CHARTS]], cap,
                      clean_tables, clean_cites, structured_sheets=sheets, title=title,
-                     figures=figures, summary=summary, next_steps=next_steps)
+                     figures=figures, summary=summary, next_steps=next_steps, placed=placed)
     if kind == "pptx" and (figures or summary or next_steps or sheets or tables):
         # a deck of figures and tables the writer handed over: designed from the model; a
         # narrative deck (headings and lines only) keeps a slide per heading (``_pptx``)
         cap = MAX_ROWS + sum((_int_count(t.get("count")) or 0) + 3 for t in clean_tables)
         return _deck(book(content, [_masked(c) for c in list(charts)[:MAX_DOC_CHARTS]], cap,
                           clean_tables, clean_cites, sheets, title=title, figures=figures,
-                          summary=summary, next_steps=next_steps))
+                          summary=summary, next_steps=next_steps, placed=placed), placed)
     checked: list[dict[str, Any]] = []
     if kind in ("docx", "pdf") and figures:
         # the figures as the model checks them against the document's own tables
@@ -851,7 +888,7 @@ def make(kind: str, content: str, charts: Sequence[Mapping[str, Any]] = (),
                        clean_tables, clean_cites, figures=figures)["figures"]
     table_notes = {i: n for i, t in enumerate(clean_tables) if (n := _table_notes(t))}
     cite_notes = [n for c in clean_cites if (n := _citation_notes(c))]
-    content, cap = _with_tables(kind, content, clean_tables, table_notes)
+    content, cap = _with_tables(kind, content, clean_tables, table_notes, placed)
     if kind in ("docx", "pdf"):
         content = _with_cover(content, title, checked, summary)
     content = mask_served(content)   # an exported file never holds a card or a secret
@@ -861,7 +898,7 @@ def make(kind: str, content: str, charts: Sequence[Mapping[str, Any]] = (),
     if kind == "csv":
         return _csv(content, charts, cap)
     return {"docx": _docx, "pdf": _pdf, "pptx": _pptx}[kind](
-        content, charts, table_notes, cite_notes)
+        content, charts, table_notes, cite_notes, placed)
 
 
 def report_of(kind: str, content: str, charts: Sequence[Mapping[str, Any]] = (),
@@ -1499,13 +1536,14 @@ def table(title: Any, columns: Sequence[Any], rows: Sequence[Sequence[Any]],
 
 
 def _with_tables(kind: str, content: str, tables: Sequence[Mapping[str, Any]],
-                 table_notes: Mapping[int, Sequence[str]] = ()
-                 ) -> tuple[str, int]:
+                 table_notes: Mapping[int, Sequence[str]] = (),
+                 placed: Optional[Placement] = None) -> tuple[str, int]:
     """``content`` with each table's lines where its "[table N]" line stands (unplaced ones
     at the end; a line naming no table dropped), and the rows an Excel or CSV file may
     then hold. A title goes above its table (a heading; in Excel a row of its own when the
     sheet holds more than the table; a CSV holds rows only). For Word, PDF and PowerPoint,
-    a table with statement provenance emits a ``[table-cite i]`` marker right below it."""
+    a table with statement provenance emits a ``[table-cite i]`` marker right below it.
+    ``placed`` is told each table placed with its rows (every row: never cut here)."""
     if not tables:
         return content, MAX_ROWS
     own = [ln for ln in content.split("\n") if ln.strip() and not _TABLE_AT.match(ln)]
@@ -1517,7 +1555,11 @@ def _with_tables(kind: str, content: str, tables: Sequence[Mapping[str, Any]],
                                                     len(tables) == 1) \
             else [title if kind == "xlsx" else f"## {title}"]
         tail = [f"[table-cite {idx}]", ""] if mark_cite and idx in table_notes else [""]
-        return head + str(t.get("lines") or "").split("\n") + tail
+        lines = str(t.get("lines") or "").split("\n")
+        if placed is not None:   # the Markdown lines placed: its header, then a line per row
+            placed.table(idx, max(sum(1 for ln in lines if ln.strip()
+                                      and not _RULE_ROW.match(ln)) - 1, 0))
+        return head + lines + tail
 
     out, used = [], set()
     for line in content.split("\n"):

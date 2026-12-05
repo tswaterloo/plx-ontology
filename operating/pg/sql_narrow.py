@@ -101,7 +101,12 @@ $narrow$"""
 
 
 def _mentions_ddl(g: str, biz: str) -> str:
+    """``mentions(view, words)``: the handles of every copy the reader may read (the
+    per-copy door view, ``comms_identity.door_rel``) whose text holds the words; over
+    ``emails`` (one row per message) ``handle = ANY(mentions('emails', ...))`` keeps a
+    message whose shown copy holds them."""
     from operating.pg import comms_search
+    from operating.pg.comms_identity import door_rel
     parts = []
     for view in ("emails", "teams_messages"):
         when = VIEWS[view]
@@ -122,7 +127,7 @@ def _mentions_ddl(g: str, biz: str) -> str:
     SELECT array_agg(x.handle) INTO cand FROM (
       SELECT b.handle FROM {biz}.{view} b WHERE b.words @@ _q
       UNION {match}) x;
-    SELECT array_agg(g.handle) INTO got FROM {g}.{view} g WHERE g.handle = ANY(cand);""")
+    SELECT array_agg(g.handle) INTO got FROM {door_rel(g, view)} g WHERE g.handle = ANY(cand);""")
     return f"""
 CREATE OR REPLACE FUNCTION {g}.mentions(v text, _q tsquery)
 RETURNS text[] LANGUAGE plpgsql STABLE SECURITY DEFINER

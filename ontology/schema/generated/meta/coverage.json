@@ -1,6 +1,6 @@
 {
  "format": "plx-ontology-skeleton-coverage/v1",
- "catalog_digest": "sha256:d66859f4b0b2379ccbef4898b20575e50bf0cacebeb2d687c1715308d7dd6a6a",
+ "catalog_digest": "sha256:41fcb4276930592c27c1db91563bd24117f112ab7347a99782e069d38b563e08",
  "catalog_evidence_mode": "upstream-manifest",
  "inputs": {
   "catalog": {
@@ -37,14 +37,14 @@
   ]
  },
  "counts": {
-  "catalog_relations": 262,
-  "served_relations": 262,
-  "bound_relations": 262,
+  "catalog_relations": 270,
+  "served_relations": 270,
+  "bound_relations": 270,
   "excluded_relations": 0,
-  "object_types": 262,
+  "object_types": 270,
   "link_types": 89,
-  "properties": 9946,
-  "not_served_types": 302
+  "properties": 10110,
+  "not_served_types": 297
  },
  "relations": {
   "public.app_access_policy_grant": {
@@ -107,6 +107,10 @@
    "object_type": "RelPublicAppFormulationIngredient",
    "binding": "gen.public.app_formulation_ingredient"
   },
+  "public.app_group_tasks": {
+   "object_type": "RelPublicAppGroupTasks",
+   "binding": "gen.public.app_group_tasks"
+  },
   "public.app_manufacturer": {
    "object_type": "RelPublicAppManufacturer",
    "binding": "gen.public.app_manufacturer"
@@ -130,6 +134,14 @@
   "public.app_product": {
    "object_type": "RelPublicAppProduct",
    "binding": "gen.public.app_product"
+  },
+  "public.app_product_selling_price": {
+   "object_type": "RelPublicAppProductSellingPrice",
+   "binding": "gen.public.app_product_selling_price"
+  },
+  "public.app_production_groups": {
+   "object_type": "RelPublicAppProductionGroups",
+   "binding": "gen.public.app_production_groups"
   },
   "public.app_production_task": {
    "object_type": "RelPublicAppProductionTask",
@@ -339,6 +351,10 @@
    "object_type": "RelPublicProduction",
    "binding": "gen.public.production"
   },
+  "public.project": {
+   "object_type": "RelPublicProject",
+   "binding": "gen.public.project"
+  },
   "public.raw_material": {
    "object_type": "RelPublicRawMaterial",
    "binding": "gen.public.raw_material"
@@ -370,6 +386,22 @@
   "public.supplier": {
    "object_type": "RelPublicSupplier",
    "binding": "gen.public.supplier"
+  },
+  "public.tier_pricing": {
+   "object_type": "RelPublicTierPricing",
+   "binding": "gen.public.tier_pricing"
+  },
+  "public.warehouse_location": {
+   "object_type": "RelPublicWarehouseLocation",
+   "binding": "gen.public.warehouse_location"
+  },
+  "public.warehouse_location_product": {
+   "object_type": "RelPublicWarehouseLocationProduct",
+   "binding": "gen.public.warehouse_location_product"
+  },
+  "public.warehouse_movement": {
+   "object_type": "RelPublicWarehouseMovement",
+   "binding": "gen.public.warehouse_movement"
   },
   "sage.ap_aged": {
    "object_type": "RelSageApAged",
@@ -1883,19 +1915,9 @@
    "upstream_name": "ProductPackSpec",
    "declared_by": "generated"
   },
-  "public.app_product_selling_price": {
-   "object_type": "RelPublicAppProductSellingPrice",
-   "upstream_name": "ProductSellingPrice",
-   "declared_by": "generated"
-  },
   "public.app_product_uom_barcode": {
    "object_type": "RelPublicAppProductUomBarcode",
    "upstream_name": "ProductUomBarcode",
-   "declared_by": "generated"
-  },
-  "public.app_production_groups": {
-   "object_type": "RelPublicAppProductionGroups",
-   "upstream_name": null,
    "declared_by": "generated"
   },
   "public.app_production_vessel": {
@@ -2503,11 +2525,6 @@
    "upstream_name": null,
    "declared_by": "generated"
   },
-  "public.project": {
-   "object_type": "RelPublicProject",
-   "upstream_name": null,
-   "declared_by": "generated"
-  },
   "public.receiptpack": {
    "object_type": "RelPublicReceiptpack",
    "upstream_name": null,
@@ -2520,16 +2537,6 @@
   },
   "public.tierpricing": {
    "object_type": "RelPublicTierpricing",
-   "upstream_name": null,
-   "declared_by": "generated"
-  },
-  "public.warehouse_location": {
-   "object_type": "RelPublicWarehouseLocation",
-   "upstream_name": null,
-   "declared_by": "generated"
-  },
-  "public.warehouse_movement": {
-   "object_type": "RelPublicWarehouseMovement",
    "upstream_name": null,
    "declared_by": "generated"
   },
@@ -3329,6 +3336,7 @@
     "public.formula",
     "public.order_entry",
     "public.packaging",
+    "public.project",
     "sage.ap_vendor",
     "sage.ar_aged",
     "sage.ar_cmm",
@@ -3382,7 +3390,8 @@
     "public.assembly_order_item",
     "public.finished_product_item",
     "public.packaging_supplier",
-    "public.receipt_packaging"
+    "public.receipt_packaging",
+    "public.warehouse_location_product"
    ],
    "note": "Curation lead only: FM_SOURCE_FK names the column, not the relation pair; add a link contract or a curated link."
   },
@@ -3426,7 +3435,8 @@
     "public.inci_raw_material",
     "public.inventory_lab_test",
     "public.raw_material_supplier",
-    "public.rawsupp"
+    "public.rawsupp",
+    "public.warehouse_location_product"
    ],
    "note": "Curation lead only: FM_SOURCE_FK names the column, not the relation pair; add a link contract or a curated link."
   },
@@ -3452,7 +3462,8 @@
     "public.finished_product_item",
     "public.formula",
     "public.formula_item",
-    "public.order_entry_item"
+    "public.order_entry_item",
+    "public.warehouse_location_product"
    ],
    "note": "Curation lead only: FM_SOURCE_FK names the column, not the relation pair; add a link contract or a curated link."
   },
@@ -3461,7 +3472,8 @@
    "column": "idfp",
    "semantic": "productId",
    "served_relations_with_column": [
-    "public.order_entry_item"
+    "public.order_entry_item",
+    "public.project"
    ],
    "note": "Curation lead only: FM_SOURCE_FK names the column, not the relation pair; add a link contract or a curated link."
   },
@@ -3509,33 +3521,34 @@
   "public.app_formulation.actual_cost_per_kg": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_formulation.target_cost_per_kg": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_manufacturing_order_line.actual_amount": "not money: the quantity of the component used, not money (devloop/CONTEXT/03-PORTAL.md section 3.8: ManufacturingOrderLine quantity = required, actual_amount = used)",
-  "public.app_manufacturing_order_line.price_packaging": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.app_pr_line_item.estimated_cost": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.app_product.average_cost": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.app_manufacturing_order_line.price_packaging": "purchasing_prices-marked decimal (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.app_pr_line_item.estimated_cost": "purchasing_prices-marked decimal (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.app_product.average_cost": "purchasing_prices-marked decimal (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_product.bulk_cost": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.app_product.total_cost": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.app_product.total_cost": "purchasing_prices-marked decimal (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.app_product_selling_price.unit_price": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_purchase_order.discount": "purchasing_prices-marked decimal (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.app_purchase_order.duties_cost": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.app_purchase_order.shipping_cost": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.app_purchase_order.duties_cost": "purchasing_prices-marked decimal (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.app_purchase_order.shipping_cost": "purchasing_prices-marked decimal (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_purchase_order.subtotal": "purchasing_prices-marked decimal (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_purchase_order.tax_amount": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_purchase_order.total_cost": "purchasing_prices-marked decimal (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_purchase_order_line.total_price": "purchasing_prices-marked decimal (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_purchase_order_line.unit_price": "purchasing_prices-marked decimal (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_receipt.amount": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.app_receipt.duties_cost": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.app_receipt.freight_cost": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.app_receipt.duties_cost": "purchasing_prices-marked decimal (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.app_receipt.freight_cost": "purchasing_prices-marked decimal (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_sales_order.subtotal": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_sales_order.tax_amount": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_sales_order.total_amount": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_sales_order_line.total_price": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_sales_order_line.unit_price": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.app_shipment.freight_cost": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.app_shipment.freight_cost": "purchasing_prices-marked decimal (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_supplier.min_order_cost": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_supplier.surcharge": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.app_supplier_product.delivery_cost": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.app_supplier_product.system_cost": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.app_supplier_product_tier.unit_cost": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.app_supplier_product.delivery_cost": "purchasing_prices-marked decimal (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.app_supplier_product.system_cost": "purchasing_prices-marked decimal (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.app_supplier_product_tier.unit_cost": "purchasing_prices-marked decimal (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.assembly_order.costoh_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.assembly_order.costpack_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.assembly_order.costunit_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
@@ -3544,7 +3557,7 @@
   "public.assembly_order.costunitraw_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.assembly_order_item.actualamount": "not money: the FM component consumption (qty_per_batch x produced units), not money (operating/source_unit_contracts.json silver-assembly-order-items-actual-amount-actual)",
   "public.assembly_order_item.costpack_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.assembly_order_item.pricepack": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.assembly_order_item.pricepack": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.batch.costingredientadj": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.batch.costrawmat_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.batch.costunit_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
@@ -3572,10 +3585,10 @@
   "public.finished_product.bulkcost_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.finished_product.costexfill": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.finished_product.subtotal_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.finished_product.sumcost_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.finished_product.sumcost_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.finished_product.sumcost_case_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.finished_product_item.costtoapply_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.finished_product_item.itemcost_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.finished_product_item.itemcost_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.finished_product_item.itemcostbox_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.finished_product_item.sumcost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.finished_product_item.sumcostbox": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
@@ -3661,36 +3674,39 @@
   "public.inventory_lab_test.costsystem": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.inventory_lab_test.systemcost_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.packaging.cost_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.packaging_supplier.costcad_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.packaging_supplier.costdelivery": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.packaging_supplier.costentry": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.packaging_supplier.costperuofm_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.packaging_supplier.costsystem_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.packaging_supplier.costsystemtext_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.packaging_supplier.datecost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.packaging_supplier.mocost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.packaging_supplier.surcharge": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.packaging_supplier.unused_currencysurcharge": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.packaging_supplier.costcad_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.packaging_supplier.costdelivery": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.packaging_supplier.costentry": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.packaging_supplier.costperuofm_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.packaging_supplier.costsystem_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.packaging_supplier.costsystemtext_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.packaging_supplier.datecost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.packaging_supplier.mocost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.packaging_supplier.surcharge": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.packaging_supplier.unused_currencysurcharge": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.production.costoh_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.raw_material.averagecost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.project.amount": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.project.targetprice": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.project.userincharge": "not money: the person in charge of the FileMaker project ('user in charge': values Vince, Test on the 2026-12-05 mirror), not a charge",
+  "public.raw_material.averagecost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.raw_material.costdelivery": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.raw_material_supplier.costdelivery": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.raw_material_supplier.costentry": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.raw_material_supplier.costentrykg_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.raw_material_supplier.costentrypo": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.raw_material_supplier.costsystem": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.raw_material_supplier.costsystem_c_copy": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.raw_material_supplier.costsystemkgpo_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.raw_material_supplier.costsystemnosurchargepo_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.raw_material_supplier.costsystempotext_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.raw_material_supplier.costsystemsurchargepo_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.raw_material_supplier.costsystemtext_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.raw_material_supplier.datecost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.raw_material_supplier.dlt_costcadnosurcharge_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.raw_material_supplier.dlt_costcadsurcharge_c_usecostsystem": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.raw_material_supplier.mocost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.raw_material_supplier.surcharge": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "public.raw_material_supplier.unused_surchargeperc_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.raw_material_supplier.costdelivery": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.raw_material_supplier.costentry": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.raw_material_supplier.costentrykg_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.raw_material_supplier.costentrypo": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.raw_material_supplier.costsystem": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.raw_material_supplier.costsystem_c_copy": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.raw_material_supplier.costsystemkgpo_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.raw_material_supplier.costsystemnosurchargepo_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.raw_material_supplier.costsystempotext_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.raw_material_supplier.costsystemsurchargepo_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.raw_material_supplier.costsystemtext_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.raw_material_supplier.datecost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.raw_material_supplier.dlt_costcadnosurcharge_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.raw_material_supplier.dlt_costcadsurcharge_c_usecostsystem": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.raw_material_supplier.mocost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.raw_material_supplier.surcharge": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.raw_material_supplier.unused_surchargeperc_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.rawsupp.costdelivery": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.rawsupp.costentry": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.rawsupp.costentrykg_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
@@ -3717,6 +3733,11 @@
   "public.supplier.surcharge": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.supplier.surchargeperc": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.supplier.tollfeephone": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.tier_pricing.cost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.tier_pricing.costperuom_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.tier_pricing.costsystem_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.tier_pricing.dlt_costlanded_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.warehouse_location.amount": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "sage.ap_aged.amtbaldueh": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "sage.ap_aged.amtbalduet": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "sage.ap_aged.amtdue1hc": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
@@ -5169,39 +5190,39 @@
   "sage.po_receipt_header.txrecvamt3": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "sage.po_receipt_header.txrecvamt4": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "sage.po_receipt_header.txrecvamt5": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.assembly_order_items.cost_packaging": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.assembly_order_items.price_packaging": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.batches.cost_materials_per_unit": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.batches.cost_overhead_per_unit": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.batches.cost_per_unit": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.batches.cost_raw_materials": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.finished_product_items.box_cost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.finished_product_items.cost_to_apply": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.finished_product_items.formula_cost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.finished_product_items.unit_cost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.finished_products.bulk_cost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.finished_products.total_cost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.manufacturing_orders.cost_overhead": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.manufacturing_orders.cost_packaging": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.manufacturing_orders.cost_per_unit": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.manufacturing_orders.cost_raw_materials": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.packaging.cost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.packaging_suppliers.cost_entry": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.packaging_suppliers.cost_system": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.production_tasks.cost_overhead": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.assembly_order_items.cost_packaging": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.assembly_order_items.price_packaging": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.batches.cost_materials_per_unit": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.batches.cost_overhead_per_unit": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.batches.cost_per_unit": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.batches.cost_raw_materials": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.finished_product_items.box_cost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.finished_product_items.cost_to_apply": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.finished_product_items.formula_cost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.finished_product_items.unit_cost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.finished_products.bulk_cost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.finished_products.total_cost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.manufacturing_orders.cost_overhead": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.manufacturing_orders.cost_packaging": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.manufacturing_orders.cost_per_unit": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.manufacturing_orders.cost_raw_materials": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.packaging.cost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.packaging_suppliers.cost_entry": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.packaging_suppliers.cost_system": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.production_tasks.cost_overhead": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "silver.purchase_order_items.total_cost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "silver.purchase_order_items.unit_cost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "silver.purchase_orders.discount": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.purchase_orders.shipping_cost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.purchase_orders.shipping_cost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "silver.purchase_orders.subtotal": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "silver.purchase_orders.tax_amount": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "silver.purchase_orders.total_cost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.raw_material_suppliers.cost_entry": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.raw_material_suppliers.cost_system": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.raw_materials.average_cost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.receipts.amount": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.suppliers.min_order_cost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
-  "silver.suppliers.surcharge": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.raw_material_suppliers.cost_entry": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.raw_material_suppliers.cost_system": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.raw_materials.average_cost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.receipts.amount": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.suppliers.min_order_cost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "silver.suppliers.surcharge": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "sage.gl_jec.jecomment": "finance+pii-marked (relation_markings)",
   "sage.gl_pjc.comment": "finance+pii-marked (relation_markings)",
   "sage.gl_pjc.reference": "finance+pii-marked (relation_markings)"
@@ -5231,15 +5252,15 @@
   "method": "Greedy over the source registry's api_route data keys against the pinned catalog: the next relation completes the most routes still incomplete (ties: most routes reading it, then name). credential_columns: the Prisma columns that store a credential (CREDENTIAL_COLUMN); an owner decides their exclusion before the relation is served; null: no Prisma model, columns unknown.",
   "routes": {
    "with_data": 777,
-   "fully_served": 58,
-   "need_unserved": 719
+   "fully_served": 61,
+   "need_unserved": 716
   },
-  "prisma_models_not_served": 245,
+  "prisma_models_not_served": 244,
   "gaps": {
    "gap-c440ac2a2bcd": "registry:portal.api_route:not_served",
    "gap-3a042fa019b4": "registry:portal.prisma_model:not_served"
   },
-  "relations_needed": 276,
+  "relations_needed": 271,
   "ranked": [
    {
     "relation": "public.app_audit_log",
@@ -5298,11 +5319,19 @@
     "credential_columns": []
    },
    {
+    "relation": "public.app_location",
+    "object_type": "RelPublicAppLocation",
+    "routes_reading": 10,
+    "routes_completed": 6,
+    "routes_completed_total": 74,
+    "credential_columns": []
+   },
+   {
     "relation": "public.app_document",
     "object_type": "RelPublicAppDocument",
     "routes_reading": 237,
     "routes_completed": 4,
-    "routes_completed_total": 72,
+    "routes_completed_total": 78,
     "credential_columns": []
    },
    {
@@ -5310,7 +5339,7 @@
     "object_type": "RelPublicAppEquipment",
     "routes_reading": 113,
     "routes_completed": 4,
-    "routes_completed_total": 76,
+    "routes_completed_total": 82,
     "credential_columns": []
    },
    {
@@ -5318,23 +5347,7 @@
     "object_type": "RelPublicAppNotification",
     "routes_reading": 66,
     "routes_completed": 4,
-    "routes_completed_total": 80,
-    "credential_columns": []
-   },
-   {
-    "relation": "public.app_location",
-    "object_type": "RelPublicAppLocation",
-    "routes_reading": 10,
-    "routes_completed": 4,
-    "routes_completed_total": 84,
-    "credential_columns": []
-   },
-   {
-    "relation": "public.app_product_selling_price",
-    "object_type": "RelPublicAppProductSellingPrice",
-    "routes_reading": 21,
-    "routes_completed": 5,
-    "routes_completed_total": 89,
+    "routes_completed_total": 86,
     "credential_columns": []
    },
    {
@@ -5342,7 +5355,7 @@
     "object_type": "RelSageIcPricp",
     "routes_reading": 32,
     "routes_completed": 4,
-    "routes_completed_total": 93,
+    "routes_completed_total": 90,
     "credential_columns": null
    },
    {
@@ -5350,7 +5363,7 @@
     "object_type": "RelPublicAppApiKey",
     "routes_reading": 5,
     "routes_completed": 4,
-    "routes_completed_total": 97,
+    "routes_completed_total": 94,
     "credential_columns": [
      "key_hash"
     ]
@@ -5359,6 +5372,14 @@
     "relation": "public.app_storage_location",
     "object_type": "RelPublicAppStorageLocation",
     "routes_reading": 232,
+    "routes_completed": 3,
+    "routes_completed_total": 97,
+    "credential_columns": []
+   },
+   {
+    "relation": "public.app_project_local",
+    "object_type": "RelPublicAppProjectLocal",
+    "routes_reading": 151,
     "routes_completed": 3,
     "routes_completed_total": 100,
     "credential_columns": []

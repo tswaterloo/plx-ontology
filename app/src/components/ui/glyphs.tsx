@@ -75,11 +75,15 @@ const SYSTEM_CODE: Record<string, [string, string, LucideIcon]> = {
   MC: ["MC", "mc", ListChecks],
   Sage: ["Sage", "sage", Calculator],
   FileMaker: ["FM", "fm", Database],
+  Calendar: ["Calendar", "mail", CalendarClock],
+  Planner: ["Planner", "mc", ClipboardCheck],
 };
 
 /** ``bare``: the system's icon only, for a line that names the system in full beside it. */
 export function SystemCode({ system, size = 18, className, bare = false }: { system: string | null | undefined; size?: number; className?: string; bare?: boolean }) {
-  const [label, key, Icon] = SYSTEM_CODE[system ?? ""] ?? [(system ?? "?").slice(0, 6), "file", FileText];
+  // a system with no short code of its own is named in full, never cut to its first letters
+  // (12-05 walk: "Calend", "Planne")
+  const [label, key, Icon] = SYSTEM_CODE[system ?? ""] ?? [(system ?? "").trim() || "Source", "file", FileText];
   return (
     <span
       className={cn(

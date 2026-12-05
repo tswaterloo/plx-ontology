@@ -699,14 +699,11 @@ class PagedRead:
             middle = (low + high + 1) // 2
             low, high = (middle, high) if self._fits(build(middle)) else (low, middle - 1)
         return build(max(low, 1) if start < total else 0)
-# Bound of the identifier lookup plx.documents reads captured SharePoint text through
-# (CaptureCaseHostTools._identifier_lookup): the current captured files it reads (the
-# store's own read-back bound). Past it the lookup is cut and an answer from it says so
-# (scan_cap). It holds no entries (they are queried from the shared lookup file); a
-# question reads at most ``LOOKUP_MATCHES`` files whose text names its identifiers (in
-# listing order), and past it the answer is cut the same way.
-LOOKUP_FILES = 100_000
-LOOKUP_MATCHES = 2_000
+# The identifier lookup plx.documents reads captured SharePoint text through
+# (CaptureCaseHostTools._identifier_lookup) lists every current captured file this reader
+# may see, and a question reads every file whose text names its identifiers: no count
+# bound (373,357 files
+# measured). What ends that read early is CAPTURED_SEARCH_SECONDS, a hang guard, said.
 
 
 class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMixin, CaseHostTools):
@@ -1063,10 +1060,9 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
         listed = {doc["citation"]: at for at, doc in enumerate(documents)}
         whole_mentions = held_mentions()
         pages = lookup.found(wanted)
-        # Past the match bound the lookup's answer is cut (scan_cap), never an absence.
-        matches_cut = len(pages) > LOOKUP_MATCHES
-        if matches_cut:
-            pages = {at: pages[at] for at in sorted(pages)[:LOOKUP_MATCHES]}
+        # Every matching file is read; a read past the hang guard is cut (scan_cap, said
+        # as not finished), never an absence.
+        matches_cut = False
         search_deadline = time.monotonic() + CAPTURED_SEARCH_SECONDS
         matching: list[tuple[str, dict[str, Any]]] = []
         for at in sorted(pages):
@@ -1110,10 +1106,10 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
         prior = _file_priors(query)
         new = sorted((pair for pair in matching if pair[0] not in listed),
                      key=lambda pair: -prior(pair[1]))
-        ungated = False
+        ungated = ungated_late = False
         for handle, document in [pair for pair in matching if pair[0] in listed] + new:
             if time.monotonic() >= search_deadline:
-                ungated = True
+                ungated = ungated_late = True
                 break
             if handle not in listed and len(found) > max(room, 0):
                 ungated = True
@@ -1163,8 +1159,10 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
         more = "+" if unchecked else ""
         if cut:
             gaps.append(_gap("unknown", "scan_cap", "capture:sharepoint",
-                             "the captured SharePoint files matching this query exceed what "
-                             "one answer holds or the scan bound; narrow the query"))
+                             "the captured SharePoint search did not finish within its time; "
+                             "files past it were not read" if matches_cut or ungated_late
+                             else "the captured SharePoint files matching this query exceed "
+                             "what one answer holds; narrow the query"))
         if over_cap:
             gaps.append(_gap("not_ingested", "content_exceeds_cap", "capture:sharepoint",
                              f"{over_cap}{more} captured SharePoint file(s) you may see are over "
@@ -1223,8 +1221,8 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
         unsearched (``text_not_read``), never read at query time. Reused while the
         reader, the audience and the capture store are unchanged (SQLite
         ``data_version``: another connection's commit makes a new one); one is held at a
-        time, and only when its every listed file's kept entry is current. Bounded by
-        ``LOOKUP_FILES`` files (a cut lookup is ``truncated``)."""
+        time, and only when its every listed file's kept entry is current. No count
+        bound: every file is listed."""
         version = store.db.execute("PRAGMA data_version").fetchone()[0]
         held = self._lookup
         same = (held is not None and held.reader == gated and held.audience is audience
@@ -1235,7 +1233,7 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
         # index's state) and the store's versions and their content (``content_stamp``)
         # are; a capture listing files again, or re-reading permissions that decide
         # nothing new for this reader, keeps it.
-        index = store.index(gated, audience, limit=LOOKUP_FILES)
+        index = store.index(gated, audience, limit=None)
         stamp = getattr(store, "content_stamp", None)
         state = (index.get("state"), stamp() if callable(stamp) else version)
         if same and index.get("state") is not None and held.state == state \
@@ -1593,13 +1591,14 @@ class _SharedLookup:
 # inside a search's own time limit. A first build takes minutes on the live capture; past
 # this wait the question lists what the store holds and says each file's text is not
 # searched yet (``STALE_INDEX``), never runs out its limit.
-FIRST_BUILD_WAIT_SECONDS = 5.0
+FIRST_BUILD_WAIT_SECONDS = 15.0
 # Hard wall-clock budget for an inline lookup bring-up during an interactive search call
 # (Wave 20F): prevents a fresh/dirty capture from blocking plx.search for 6-11 minutes;
 # partial chunks already committed stay on disk so subsequent searches converge fast.
-INTERACTIVE_SYNC_SECONDS = 4.0
-# Hard wall-clock budget for per-file resolution/gating inside _captured_documents.
-CAPTURED_SEARCH_SECONDS = 8.0
+INTERACTIVE_SYNC_SECONDS = 12.0
+# Hard wall-clock budget for per-file resolution/gating inside _captured_documents. With the
+# two waits above, 57 s at most: inside plx.search's 75 s documents leg (12-04: 4 / 5 / 8 s).
+CAPTURED_SEARCH_SECONDS = 30.0
 _LOOKUPS: dict[tuple[str, str | None, bool], _SharedLookup] = {}
 _PRIVATE_DIRS: list[str] = []
 

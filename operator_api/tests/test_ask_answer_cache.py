@@ -282,31 +282,6 @@ class RepeatHitAndWatermarkTest(unittest.TestCase):
         self.assertEqual(len(h.calls), 3)
         self.assertIn("delayed", s3.text)
 
-    def test_open_work_tracks_assist_matters_heartbeat(self):
-        h = _Harness()
-        open_work_ev = {
-            "type": "tool_call", "name": "plx.my_open_work", "is_error": False,
-            "result": {"status": "ok", "as_of": "2026-11-25T10:05:00+00:00",
-                       "matters_total": 1, "matters": [{"id": "m1", "kind": "task", "state": "open"}]},
-        }
-        h.responses = [
-            AgentRun(events=[open_work_ev], final_text="You have 1 open matter.",
-                     usage={"subtype": "success"}),
-            AgentRun(events=[open_work_ev], final_text="You now have 1 updated matter.",
-                     usage={"subtype": "success"}),
-        ]
-        r1 = h.run_ask(question="What is on my plate today?")
-        self.assertFalse(r1.cached)
-        r2 = h.run_ask(question="What is on my plate today?")
-        self.assertTrue(r2.cached)
-        self.assertEqual(len(h.calls), 1)
-        # Heartbeat moves -> invalidates
-        h.watermarks["assist:matters"] = "2026-11-25T10:10:00+00:00"
-        r3 = h.run_ask(question="What is on my plate today?")
-        self.assertFalse(r3.cached)
-        self.assertEqual(len(h.calls), 2)
-
-
 class PermissionsAndIsolationTest(unittest.TestCase):
     def test_different_reader_never_hits_another_readers_cache(self):
         h = _Harness()
@@ -504,11 +479,6 @@ class FailClosedBypassTest(unittest.TestCase):
                     "gaps": [{"reason": "timeout", "state": "failed"}],
                 },
             }], final_text="Nothing found.", usage={"subtype": "success"}),
-            # Open work tool not ok
-            AgentRun(events=[{
-                "type": "tool_call", "name": "plx.my_open_work", "is_error": False,
-                "result": {"status": "stale", "reason": "behind", "matters": []},
-            }], final_text="Store is stale.", usage={"subtype": "success"}),
         ]
         for idx, bad in enumerate(bad_runs):
             h = _Harness()
@@ -1128,43 +1098,6 @@ class SecurityAndReviewFindingsTest(unittest.TestCase):
             state["optin_fail"] = True
             self.assertIsNone(ac._read_notes_and_optin(backend, reader))
 
-        # End-to-end cache invalidation for plx.my_open_work via AnswerCache
-        open_work_ev = {
-            "type": "tool_call", "name": "plx.my_open_work", "is_error": False,
-            "result": {"status": "ok", "as_of": "2026-11-25T10:05:00+00:00",
-                       "matters_total": 1, "matters": [{"id": "m1", "kind": "task", "state": "open"}]},
-        }
-        open_work_ev_2 = {
-            **open_work_ev,
-            "result": {**open_work_ev["result"], "notes_total": 2},
-        }
-        h = _Harness()
-        h.responses = [
-            AgentRun(events=[open_work_ev], final_text="1 open matter, 1 note.",
-                     usage={"subtype": "success"}),
-            AgentRun(events=[open_work_ev_2], final_text="1 open matter, 2 notes.",
-                     usage={"subtype": "success"}),
-            AgentRun(events=[open_work_ev_2], final_text="Assist opted out.",
-                     usage={"subtype": "success"}),
-        ]
-        w1 = h.run_ask(question="What is on my plate?")
-        self.assertFalse(w1.cached)
-        w2 = h.run_ask(question="What is on my plate?")
-        self.assertTrue(w2.cached)
-        self.assertIn("assist:notes_and_optin", w2.usage["cache_sources"])
-
-        # Note added -> invalidates
-        h.watermarks["assist:notes_and_optin"] = {"notes": ["n1", "n2"], "shown": True}
-        w3 = h.run_ask(question="What is on my plate?")
-        self.assertFalse(w3.cached)
-        self.assertEqual(len(h.calls), 2)
-
-        # Opt-in toggled -> invalidates
-        h.watermarks["assist:notes_and_optin"] = {"notes": ["n1", "n2"], "shown": False}
-        w4 = h.run_ask(question="What is on my plate?")
-        self.assertFalse(w4.cached)
-        self.assertEqual(len(h.calls), 3)
-
     def test_simple_ask_calls_brief_context_lines_once(self):
         h = _Harness()
 
@@ -1207,107 +1140,6 @@ class SecurityAndReviewFindingsTest(unittest.TestCase):
         finally:
             sa.WARM = old_warm
             warm.close_all()
-
-    def test_state_and_package_read_only_tools_cache_and_invalidate(self):
-        for tool_name in (
-            "plx.po_lifecycle",
-            "plx.production",
-            "plx.projects",
-            "plx.my_work",
-            "plx.read_web_link",
-            "plx.purchase_order_package",
-            "plx.party_relationship_brief",
-            "plx.shipment_cost_package",
-            "plx.pricing_catalog_brief",
-        ):
-            self.assertIn(tool_name, ac.READ_ONLY_TOOLS)
-
-        h = _Harness()
-        h.watermarks[ac.PROJECTS_STATE_SOURCE] = [1, "2026-11-25T10:00:00Z"]
-        h.watermarks[ac.WORK_LOG_SOURCE] = [10, 10, 2, "", None]
-        h.watermarks[ac.WORK_LOG_NON_ASK_SOURCE] = [5, 5, 2, "", None]
-
-        # 1) plx.po_lifecycle caches and invalidates on view:emails
-        po_ev = {"type": "tool_call", "name": "plx.po_lifecycle", "is_error": False,
-                 "arguments": {"po": "5950"}, "result": {"ok": True, "events_status": "ok", "pos": []}}
-        h.responses = [
-            AgentRun(events=[po_ev], final_text="PO 5950 is confirmed.", usage={"subtype": "success"}),
-            AgentRun(events=[po_ev], final_text="PO 5950 delivered.", usage={"subtype": "success"}),
-        ]
-        p1 = h.run_ask(question="Where is PO 5950?")
-        p2 = h.run_ask(question="Where is PO 5950?")
-        self.assertFalse(p1.cached)
-        self.assertTrue(p2.cached)
-        self.assertIn("view:emails", p2.usage["cache_sources"])
-        self.assertIn(ac.STORE_SOURCE, p2.usage["cache_sources"])
-        # Moving view:emails invalidates plx.po_lifecycle
-        h.watermarks["view:emails"] = {"watermark": 999}
-        p3 = h.run_ask(question="Where is PO 5950?")
-        self.assertFalse(p3.cached)
-
-        # 2) plx.production caches and tracks store + matters
-        prod_ev = {"type": "tool_call", "name": "plx.production", "is_error": False,
-                   "arguments": {"section": "summary"}, "result": {"ok": True, "section": "summary"}}
-        h.responses = [AgentRun(events=[prod_ev], final_text="Production is on track.", usage={"subtype": "success"})]
-        pr1 = h.run_ask(question="How is production this week?")
-        pr2 = h.run_ask(question="How is production this week?")
-        self.assertFalse(pr1.cached)
-        self.assertTrue(pr2.cached)
-        self.assertIn(ac.MATTERS_SOURCE, pr2.usage["cache_sources"])
-
-        # 3) plx.projects caches cleanly, fails closed on unread, invalidates on projects:overlay
-        proj_ok = {"type": "tool_call", "name": "plx.projects", "is_error": False,
-                   "arguments": {}, "result": {"ok": True, "items": []}}
-        proj_partial = {"type": "tool_call", "name": "plx.projects", "is_error": False,
-                        "arguments": {}, "result": {"ok": True, "unread": ["planner"], "items": []}}
-        self.assertEqual(ac.extract_sources(SimpleNamespace(text="x", events=[proj_partial])), (None, "projects_partial"))
-        h.responses = [
-            AgentRun(events=[proj_ok], final_text="Active projects are on track.", usage={"subtype": "success"}),
-            AgentRun(events=[proj_ok], final_text="Active projects were updated.", usage={"subtype": "success"}),
-        ]
-        j1 = h.run_ask(question="What projects are active?")
-        j2 = h.run_ask(question="What projects are active?")
-        self.assertFalse(j1.cached)
-        self.assertTrue(j2.cached)
-        self.assertIn(ac.PROJECTS_STATE_SOURCE, j2.usage["cache_sources"])
-        h.watermarks[ac.PROJECTS_STATE_SOURCE] = [2, "2026-11-25T10:15:00Z"]
-        j3 = h.run_ask(question="What projects are active?")
-        self.assertFalse(j3.cached)
-
-        # 4) plx.my_work caches with reader-scoped work_log watermark; fails closed on total=None
-        mw_bad = {"type": "tool_call", "name": "plx.my_work", "is_error": False,
-                  "arguments": {"sends": True}, "result": {"events": [], "total": None}}
-        self.assertEqual(ac.extract_sources(SimpleNamespace(text="x", events=[mw_bad])), (None, "my_work_not_ok"))
-        mw_ok = {"type": "tool_call", "name": "plx.my_work", "is_error": False,
-                 "arguments": {"sends": True}, "result": {"events": [], "total": 0}}
-        h.responses = [AgentRun(events=[mw_ok], final_text="No sent emails found today.", usage={"subtype": "success"})]
-        m1 = h.run_ask(question="What emails did I send today?")
-        m2 = h.run_ask(question="What emails did I send today?")
-        self.assertFalse(m1.cached)
-        self.assertTrue(m2.cached)
-        self.assertIn(ac.WORK_LOG_NON_ASK_SOURCE, m2.usage["cache_sources"])
-
-        # 5) plx.read_web_link and Wave 12B package tools cache cleanly & respect comms scope
-        wl_ev = {"type": "tool_call", "name": "plx.read_web_link", "is_error": False,
-                 "arguments": {"url": "https://example.com"}, "result": {"ok": True, "text": "hello"}}
-        srcs, why = ac.extract_sources(SimpleNamespace(text="Summary", events=[wl_ev]))
-        self.assertEqual((srcs, why), (frozenset({ac.STORE_SOURCE}), ""))
-
-        for pkg in ("plx.purchase_order_package", "plx.party_relationship_brief",
-                    "plx.shipment_cost_package", "plx.pricing_catalog_brief"):
-            ev = {"type": "tool_call", "name": pkg, "is_error": False,
-                  "arguments": {}, "result": {"ok": True, "status": "ok"}}
-            srcs, why = ac.extract_sources(SimpleNamespace(text="Summary", events=[ev]))
-            self.assertEqual(why, "", pkg)
-            self.assertIn(ac.STORE_SOURCE, srcs, pkg)
-            if pkg != "plx.pricing_catalog_brief":
-                self.assertIn("view:emails", srcs, pkg)
-                self.assertTrue(ac.needs_comms_scope(srcs, SimpleNamespace(events=[ev])), pkg)
-            bad = {"type": "tool_call", "name": pkg, "is_error": False,
-                   "arguments": {}, "result": {"ok": False, "status": "error"}}
-            self.assertEqual(ac.extract_sources(SimpleNamespace(text="Summary", events=[bad])),
-                             (None, "package_tool_not_ok"), pkg)
-
 
 if __name__ == "__main__":
     unittest.main()

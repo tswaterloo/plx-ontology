@@ -143,7 +143,7 @@ function SectionTable({ section }: { section: ReportSection }) {
           </thead>
           <tbody>
             {rows.map((row, r) => (
-              <tr key={r} className="border-b border-border/70 even:bg-fg/[0.025]">
+              <tr key={r} className="border-b border-border/70">
                 {section.columns.map((col, c) => {
                   const cell = row[c] ?? null;
                   const text = shownCell(cell, col, places[c]);

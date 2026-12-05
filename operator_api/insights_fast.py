@@ -18,6 +18,12 @@ How (``Fast.get``): one transaction makes temporary tables under the views' own 
   the reader's own units and hidden ids);
 * any other view a statement reads: its rows as built.
 
+A comms table with a per-copy view in the Ask's schema (``comms_identity``: ``emails``,
+``meetings``) is copied under that view's name (``email_copies``, ``meeting_copies``: one row
+per mailbox copy) and its identity view's name (``emails``, ``meetings``: one row per message,
+per meeting, made from those copies by ``comms_identity.view_ddl``'s own statement), so a
+statement counts what it counts through the Ask's schema.
+
 then runs every fast built-in's own statement (the same text the live path sends to
 ``plx.sql``) and keeps the results, with the exclusion's stamp they were made under, for
 ``insights_cache.fresh_seconds()``. A result is served only while the exclusion's stamp is
@@ -80,12 +86,21 @@ def _words(sql: str) -> frozenset[str]:
 
 def views_read(sql: str) -> list[str]:
     """The business views ``sql`` names (as ``plx.sql`` lists them), the views made over
-    them (``DERIVED``) too: a name standing as a whole word, any case. The statement's
-    words are read once per statement (11-22: one regular expression per view per tile,
-    twice per dashboard stream, was half the stream's time with every tile kept)."""
+    them (``DERIVED``) and the per-copy mail and calendar views (``comms_identity.COPIES``)
+    too: a name standing as a whole word, any case. The statement's words are read once per
+    statement (11-22: one regular expression per view per tile, twice per dashboard stream,
+    was half the stream's time with every tile kept)."""
     from operating.pg import business_views as bv
+    from operating.pg.comms_identity import TABLE_OF
     words = _words(sql)
-    return sorted(v for v in (*bv.VIEWS, *DERIVED) if v.lower() in words)
+    return sorted(v for v in (*bv.VIEWS, *DERIVED, *TABLE_OF) if v.lower() in words)
+
+
+def _comms(view: str) -> bool:
+    """Whether ``view`` is a comms table's (itself, its per-copy view, or one made over them)."""
+    from operating.pg import business_comms as bc
+    from operating.pg.comms_identity import TABLE_OF
+    return view in bc.SPECS or view in DERIVED or view in TABLE_OF
 
 
 def window_days(sql: str) -> int:
@@ -103,14 +118,14 @@ def eligible(spec: Any) -> bool:
     """A built-in whose statement may be answered here: declared ``fast``, its look-back
     inside the copied window when it reads a comms table, and a people view reading only
     the comms tables and ``PEOPLE_VIEWS``."""
-    from operating.pg import business_comms as bc
     if not getattr(spec, "fast", False) or getattr(spec, "saved", False):
         return False
     views = views_read(spec.sql)
-    comms = [v for v in views if v in bc.SPECS or v in DERIVED]
+    comms = [v for v in views if _comms(v)]
     if comms and not 0 < window_days(spec.sql) <= WINDOW_DAYS:
         return False
-    if spec.person and any(v not in bc.SPECS and v not in PEOPLE_VIEWS for v in views):
+    if spec.person and any(v in DERIVED or (not _comms(v) and v not in PEOPLE_VIEWS)
+                           for v in views):
         return False
     if spec.person and any(v in DERIVED for v in views):
         return False   # findings carry message text: a company-wide view only
@@ -128,10 +143,32 @@ def serves(spec: Any, reader: Any, everyone: bool) -> bool:
 
 
 def _fast_views(specs: Sequence[Any]) -> list[str]:
-    """Every business view read by ``specs`` (including sources of ``DERIVED`` views)."""
+    """Every business view read by ``specs`` (including sources of ``DERIVED`` views), a
+    per-copy view as its table (both are made from the one copy)."""
+    from operating.pg.comms_identity import TABLE_OF
     derived = {v for s in specs for v in views_read(s.sql) if v in DERIVED}
-    return sorted({v for s in specs for v in views_read(s.sql)}
+    return sorted({TABLE_OF.get(v, v) for s in specs for v in views_read(s.sql)}
                   | {d for v in derived for d in DERIVED[v]})
+
+
+def _identity(pg: Any, name: str, shown: Sequence[str]) -> bool:
+    """Make ``name``'s per-copy temporary table (``COPIES[name]``) of the one just copied
+    under ``name``, and ``name`` itself as its identity (``comms_identity.view_ddl``'s
+    statement over it, kept as a table). False when the copy lacks a column the identity is
+    made from: no ``name`` is made (its statements are read live, never over copies)."""
+    from operating.pg import comms_identity as ci
+    copies = ci.COPIES[name]
+    pg.execute(f"DROP TABLE IF EXISTS pg_temp.{copies}")
+    pg.execute(f"ALTER TABLE pg_temp.{name} RENAME TO {copies}")
+    if any(c not in shown for c in ci.NEEDS[name]):
+        return False
+    pg.execute(f"CREATE INDEX ON pg_temp.{copies} ("
+               + ", ".join(f'"{k}"' for k in ci.KEY[name]) + ")")
+    pg.execute(f"ANALYZE pg_temp.{copies}")
+    body = ci.view_ddl(name, "pg_temp", [c for c in shown if c != "handle"],
+                       tail=()).split(" AS ", 1)[1]
+    pg.execute(f"CREATE TEMP TABLE {name} ON COMMIT DROP AS {body}")
+    return True
 
 
 def views_stamp(pg: Any, names: Sequence[str]) -> tuple[tuple[str, str], ...]:
@@ -280,6 +317,15 @@ def compute(pg: Any, specs: Sequence[Any], covered: int) -> dict[str, dict[str, 
                     pg.execute(f"CREATE INDEX ON pg_temp.{name} ("
                                + ", ".join(f'"{k}"' for k in keys) + ")")
             pg.execute(f"ANALYZE pg_temp.{name}")
+            from operating.pg.comms_identity import COPIES
+            if name in COPIES:
+                made.append(COPIES[name])
+                built[COPIES[name]] = built.get(name)
+                if _identity(pg, name, shown):
+                    pg.execute(f"ANALYZE pg_temp.{name}")
+                else:
+                    made.remove(name)
+                    big.add(name)   # read live: one row per message is not made here
         for name in sorted(derived):
             parts = [t for t in DERIVED[name] if t in made]
             # the findings are the readings' (contract C4), read through the one face the

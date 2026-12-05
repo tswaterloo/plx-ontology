@@ -16,19 +16,20 @@
 
 :root {
   --w-canvas: #ffffff;
-  --w-page: #f8f7f4;
-  --w-side: #eceae4;
-  --w-well: #f5f3ee;
-  --w-line: rgb(0 0 0 / 0.07);
-  --w-line-2: #d5d2ca;
-  --w-ink: #141923;
-  --w-ink-2: #334155;
-  --w-ink-3: #526275;
-  --w-accent: #0a62c9;
-  --w-accent-hover: #0852a9;
-  --w-accent-tint: #e8f0fc;
-  --w-select: #ecebe6;
-  --w-hover: #f6f4ef;
+  --w-page: #ffffff;
+  --w-gutter: #f3f4f6;
+  --w-side: #f3f4f6;
+  --w-well: #f4f5f7;
+  --w-line: rgb(15 23 42 / 0.09);
+  --w-line-2: #d3d8e0;
+  --w-ink: #0b0f17;
+  --w-ink-2: #1f2933;
+  --w-ink-3: #4b5563;
+  --w-accent: #0b5bd3;
+  --w-accent-hover: #0948ab;
+  --w-accent-tint: #e8eef9;
+  --w-select: #e8eef9;
+  --w-hover: #f4f5f7;
   --w-on-accent: #ffffff;
   --w-red: #b42318;
   --w-red-tint: #fdecea;
@@ -36,7 +37,7 @@
   --w-amber-tint: #fbf0dc;
   --w-green: #1b7340;
   --w-green-tint: #e5f4ea;
-  --w-blue: #0a62c9;
+  --w-blue: #0b5bd3;
   --w-blue-tint: #e8f0fc;
   --w-teal: #0f6b74;
   --w-teal-tint: #e1f3f4;
@@ -44,43 +45,40 @@
   --w-slate-tint: #eceff4;
   --w-plum: #7a3e61;
   --w-plum-tint: #f6e9f0;
-  --w-glass: rgb(255 255 255 / 0.44);
+  --w-glass: #ffffff;
   --w-scrim: rgb(20 20 28 / 0.18);
   --w-shadow-1: 0 0 0 1px rgb(0 0 0 / 0.06), 0 1px 1px rgb(0 0 0 / 0.03);
   --w-shadow-card: 0 0 0 1px rgb(0 0 0 / 0.06), 0 1px 2px rgb(0 0 0 / 0.04);
   --w-shadow-2: 0 2px 6px rgb(20 20 40 / 0.06), 0 12px 32px rgb(20 20 40 / 0.1), 0 0 0 1px rgb(20 20 40 / 0.06);
   --w-shadow-sheet: -12px 0 48px rgb(20 20 40 / 0.14), 0 0 0 1px rgb(20 20 40 / 0.06);
-  --w-chart: #0a62c9;
+  --w-chart: #0b5bd3;
   --w-chart-fill-top: rgb(10 98 201 / 0.16);
   --w-chart-fill-bottom: rgb(10 98 201 / 0);
   --w-mask: #000;
-  --w-glass-hover: rgb(255 255 255 / 0.48);
-  --w-glass-field: rgb(255 255 255 / 0.34);
-  --w-hairline: rgb(40 36 30 / 0.07);
-  --w-lift: 0 1px 2px rgb(40 36 30 / 0.08), 0 0 0 1px rgb(40 36 30 / 0.05);
-  --w-accent-underline: rgb(10 98 201 / 0.28);
+  --w-glass-hover: #f4f5f7;
+  --w-glass-field: #ffffff;
+  --w-hairline: rgb(15 23 42 / 0.09);
+  --w-lift: 0 1px 2px rgb(15 23 42 / 0.08), 0 0 0 1px rgb(15 23 42 / 0.06);
+  --w-accent-underline: rgb(11 91 211 / 0.35);
   /* the light behind the page: a cool wash from the top left, a warm one from the top right */
-  --w-wash-1: rgb(29 108 224 / 0.16);
-  --w-wash-2: rgb(236 140 64 / 0.15);
-  --w-wash-3: rgb(154 79 208 / 0.1);
-  --w-pill-shade: rgb(40 36 30 / 0.12);
-  --w-stone: #efece6;
-  --w-hairline-strong: rgb(0 0 0 / 0.1);
+  --w-pill-shade: rgb(15 23 42 / 0.12);
+  --w-stone: #f3f4f6;
+  --w-hairline-strong: #d3d8e0;
   /* Workbench Apple Liquid Glass tokens (prefixed --w-lg-* so @zakisheriff/liquid-glass's own
      --lg-* tokens stay pure). Crisp low-blur optical glass, never milky. */
-  --w-lg-tint: rgb(255 255 255 / 0.32);
-  --w-lg-tint-strong: rgb(255 255 255 / 0.46);
-  --w-lg-tint-clear: rgb(255 255 255 / 0.20);
-  --w-lg-blur: 8px;
-  --w-lg-blur-clear: 6px;
-  --w-lg-sat: 2.0;
+  --w-lg-tint: #ffffff;
+  --w-lg-tint-strong: #ffffff;
+  --w-lg-tint-clear: #ffffff;
+  --w-lg-blur: 0px;
+  --w-lg-blur-clear: 0px;
+  --w-lg-sat: 1;
   --lg-sat: 2.0;
-  --w-lg-bright: 1.04;
-  --w-side-glass: rgb(255 255 255 / 0.22);
+  --w-lg-bright: 1;
+  --w-side-glass: #f3f4f6;
   --w-edge-hi: rgb(255 255 255 / 0.96);
   --w-edge-lo: rgb(255 255 255 / 0.42);
-  --w-glass-shadow: 0 0 0 1px rgb(40 36 30 / 0.07), 0 2px 6px rgb(40 36 30 / 0.05), 0 24px 56px -16px rgb(40 36 30 / 0.24);
-  --w-side-shadow: 0 0 0 1px rgb(40 36 30 / 0.06), 0 1px 2px rgb(40 36 30 / 0.04), 0 12px 36px -10px rgb(40 36 30 / 0.16);
+  --w-glass-shadow: 0 0 0 1px rgb(15 23 42 / 0.07), 0 2px 6px rgb(15 23 42 / 0.05), 0 24px 56px -16px rgb(15 23 42 / 0.24);
+  --w-side-shadow: 0 0 0 1px rgb(15 23 42 / 0.06), 0 1px 2px rgb(15 23 42 / 0.04), 0 12px 36px -10px rgb(15 23 42 / 0.16);
   /* place colours: each part of the company keeps one hue, on its icon and nowhere it would be mistaken for a state */
   --t-home: #1d6ce0; --t-ask: #7c4ddb; --t-assist: #e0640f; --t-insights: #0e88ad; --t-docs: #5b6b86; --t-data: #4c58d6;
   --t-purchasing: #bb760b; --t-sales: #d23f86; --t-production: #a8582f; --t-quality: #10897f; --t-finance: #23884b;
@@ -99,13 +97,13 @@
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
   --ease-spring-snappy: cubic-bezier(0.34, 1.32, 0.64, 1);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", var(--font-w), system-ui, sans-serif;
-  font-size: 15px;
-  line-height: 22px;
+  font-size: 16px;
+  line-height: 24px;
   color: var(--w-ink);
   -webkit-font-smoothing: antialiased;
 }
 /* the page itself (not the dialogs and menus that also carry data-dir) */
-.w-app { background: var(--w-page); min-height: 100vh; }
+.w-app { background: var(--w-gutter); min-height: 100vh; }
 [data-dir="w"] ::selection { background: var(--w-accent-tint); }
 [data-dir="w"] :focus-visible { outline: 2px solid var(--w-accent); outline-offset: 2px; border-radius: 6px; transition-property: none; }
 [data-dir="w"] :is(button, a[href], [role="tab"], summary, tbody tr):not(:disabled) { cursor: pointer; }
@@ -114,10 +112,10 @@
 [data-dir="w"] p { text-wrap-style: pretty; }
 [data-dir="w"] .num { font-variant-numeric: tabular-nums; }
 /* type roles: 13 meta, 15 list and controls, 16 reading, 17 section, 22 page, 30 brief */
-[data-dir="w"] .t-meta { font-size: 13px; line-height: 18px; color: var(--w-ink-3); }
-[data-dir="w"] .t-read { font-size: 16px; line-height: 25px; color: var(--w-ink); }
-[data-dir="w"] .t-sec { font-size: 17px; line-height: 24px; font-weight: 600; letter-spacing: -0.012em; }
-[data-dir="w"] .t-page { font-size: 22px; line-height: 28px; font-weight: 700; letter-spacing: -0.02em; }
+[data-dir="w"] .t-meta { font-size: 14px; line-height: 20px; color: var(--w-ink-3); }
+[data-dir="w"] .t-read { font-size: 16.5px; line-height: 1.65; color: var(--w-ink); }
+[data-dir="w"] .t-sec { font-size: 18px; line-height: 26px; font-weight: 600; letter-spacing: -0.012em; }
+[data-dir="w"] .t-page { font-size: 26px; line-height: 32px; font-weight: 700; letter-spacing: -0.015em; }
 [data-dir="w"] .t-brief { font-size: 27px; line-height: 40px; font-weight: 500; letter-spacing: -0.02em; color: var(--w-ink); }
 /* controls */
 [data-dir="w"] .btn { display: inline-flex; align-items: center; gap: 8px; height: 34px; padding: 0 14px; border-radius: var(--r-control); font-size: 15px; font-weight: 550; color: var(--w-ink); background: var(--w-canvas); box-shadow: var(--w-shadow-1); transition: background-color 140ms var(--ease-out), transform 160ms var(--ease-out); }
@@ -199,7 +197,7 @@
 
 /* ---------- light and glass ---------- */
 /* the page sits in soft light, so the glass over it has something to frost */
-.w-app { background: radial-gradient(980px 420px at 8% -120px, var(--w-wash-1), transparent 70%), radial-gradient(820px 400px at 58% -160px, var(--w-wash-3), transparent 70%), radial-gradient(900px 440px at 100% -120px, var(--w-wash-2), transparent 70%), var(--w-page); background-repeat: no-repeat; }
+
 /* everything that floats: crisp optical Liquid Glass with Snell's-law refraction + bright specular rim */
 [data-dir="w"] .glass, :root[data-w] .glass { background: var(--w-lg-tint-strong); -webkit-backdrop-filter: blur(var(--w-lg-blur)) saturate(var(--w-lg-sat)) brightness(var(--w-lg-bright)); backdrop-filter: var(--lg-filter, ) blur(var(--w-lg-blur)) saturate(var(--w-lg-sat)) brightness(var(--w-lg-bright)); box-shadow: inset 0 1px 0 var(--w-edge-hi), inset 0 0 0 1px var(--w-edge-lo), var(--w-glass-shadow); }
 [data-dir="w"] .glass-clear { background: var(--w-lg-tint-clear); -webkit-backdrop-filter: blur(var(--w-lg-blur-clear)) saturate(var(--w-lg-sat)) brightness(var(--w-lg-bright)); backdrop-filter: var(--lg-filter, ) blur(var(--w-lg-blur-clear)) saturate(var(--w-lg-sat)) brightness(var(--w-lg-bright)); box-shadow: inset 0 1px 0 var(--w-edge-hi), inset 0 0 0 1px var(--w-edge-lo), var(--w-glass-shadow); }
@@ -227,7 +225,7 @@
   [data-dir="w"] :is(.side, .glass, .glass-clear), :root[data-w] .glass { background: var(--w-canvas) !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
   [data-dir="w"] .side::before { display: none; }
   [data-dir="w"] .edge-top { -webkit-backdrop-filter: none; backdrop-filter: none; }
-  .w-app { background: var(--w-page); }
+  .w-app { background: var(--w-gutter); }
 }
 @media (prefers-contrast: more) {
   [data-dir="w"] :is(.side, .glass, .glass-clear), :root[data-w] .glass { background: var(--w-canvas) !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; box-shadow: 0 0 0 1.5px var(--w-ink), var(--w-glass-shadow) !important; }
@@ -581,16 +579,7 @@
 
 /* ================= Global craft pass ================= */
 /* luminous alabaster, and a deliberate light at the top of each workspace (its own hue) */
-:root { --wash-a: rgb(255 190 130 / 0.30); --wash-b: rgb(255 220 170 / 0.26); --wash-c: rgb(250 170 150 / 0.14); }
-:root[data-area="ask"] { --wash-a: rgb(176 160 255 / 0.26); --wash-b: rgb(150 196 255 / 0.26); --wash-c: rgb(210 180 255 / 0.14); }
-:root[data-area="insights"] { --wash-a: rgb(160 210 172 / 0.30); --wash-b: rgb(196 226 186 / 0.26); --wash-c: rgb(150 200 210 / 0.14); }
-:root[data-area="data"] { --wash-a: rgb(170 196 236 / 0.24); --wash-b: rgb(206 222 240 / 0.24); --wash-c: rgb(190 200 230 / 0.12); }
-:root[data-area="meetings"] { --wash-a: rgb(255 176 160 / 0.26); --wash-b: rgb(255 214 190 / 0.24); --wash-c: rgb(250 190 200 / 0.12); }
-.w-app { background:
-  radial-gradient(1000px 440px at 10% -150px, var(--wash-a), transparent 72%),
-  radial-gradient(880px 420px at 88% -150px, var(--wash-b), transparent 72%),
-  radial-gradient(760px 360px at 50% -230px, var(--wash-c), transparent 74%),
-  var(--w-page) !important; background-repeat: no-repeat !important; }
+
 /* every figure lines up */
 [data-dir="w"], :root[data-w] body { font-variant-numeric: tabular-nums; }
 /* machined surfaces: hairline edges, tight ambient shadow, concentric radii */
@@ -631,7 +620,7 @@
 [data-dir="w"] .nav-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--w-accent); }
 [data-dir="w"] .nav-a[aria-current="page"] .nav-n { color: var(--w-ink-2); }
 /* small floating capsules: thinner glass, crisper catchlights (the big panes stay frosted) */
-[data-dir="w"] :is(.glass-clear, header[data-toolbar] > div:first-child, header[data-toolbar] > div:nth-child(2)) { box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.95), inset 0 0 0 0.5px rgb(255 255 255 / 0.7), 0 0 0 0.5px rgb(0 0 0 / 0.08), 0 8px 22px -10px rgb(40 36 30 / 0.22) !important; }
+[data-dir="w"] :is(.glass-clear, header[data-toolbar] > div:first-child, header[data-toolbar] > div:nth-child(2)) { box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.95), inset 0 0 0 0.5px rgb(255 255 255 / 0.7), 0 0 0 0.5px rgb(0 0 0 / 0.08), 0 8px 22px -10px rgb(15 23 42 / 0.22) !important; }
 /* page titles sit on the canvas at rest; the floating capsule appears once the page scrolls */
 :root:not([data-scrolled]) [data-dir="w"] #wmain header[data-toolbar] > div:first-child { background: transparent !important; box-shadow: none !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; padding: 0; }
 :root:not([data-scrolled]) [data-dir="w"] #wmain header[data-toolbar] > div:first-child > :is(span, h1) { font-size: 21px; line-height: 28px; font-weight: 650; letter-spacing: -0.022em; }
@@ -724,7 +713,7 @@
 /* Ask: the chat list steps aside while a record drawer is open, so the thread keeps its width */
 :root[data-record-open] [data-dir="w"] .ask-rail { display: none !important; }
 /* Data: the footer with totals and bulk actions stays flush at the bottom with no row bleeding under it */
-[data-dir="w"] .rl-foot { position: sticky; bottom: 0; z-index: 6; border-radius: 14px 14px 0 0; background: var(--w-lg-tint-strong); -webkit-backdrop-filter: blur(16px) saturate(1.8); backdrop-filter: blur(16px) saturate(1.8); box-shadow: inset 0 1px 0 var(--w-edge-hi), inset 0 0 0 0.5px var(--w-edge-lo), 0 -1px 0 rgb(0 0 0 / 0.06), 0 -8px 24px -14px rgb(40 36 30 / 0.22); }
+[data-dir="w"] .rl-foot { position: sticky; bottom: 0; z-index: 6; border-radius: 14px 14px 0 0; background: var(--w-lg-tint-strong); -webkit-backdrop-filter: blur(16px) saturate(1.8); backdrop-filter: blur(16px) saturate(1.8); box-shadow: inset 0 1px 0 var(--w-edge-hi), inset 0 0 0 0.5px var(--w-edge-lo), 0 -1px 0 rgb(0 0 0 / 0.06), 0 -8px 24px -14px rgb(15 23 42 / 0.22); }
 /* ghost filter controls in tables (Status, Verdict, On hold) */
 [data-dir="w"] #wmain section select:not(.pick-select) { border-color: transparent !important; background-color: rgb(0 0 0 / 0.035) !important; box-shadow: none !important; }
 /* Meetings: the Agenda / Week switch as a light segmented control */
@@ -747,18 +736,9 @@
 [data-dir="w"] .triage .pick:hover { background: rgb(0 0 0 / 0.04); }
 [data-dir="w"] .triage .pick.on { background: var(--w-accent-tint); }
 /* the light at the top of each workspace, stronger, in its own hue */
-.w-app { background:
-  radial-gradient(1200px 300px at 12% -60px, var(--wash-a), transparent 70%),
-  radial-gradient(1000px 300px at 86% -60px, var(--wash-b), transparent 70%),
-  radial-gradient(900px 260px at 50% -120px, var(--wash-c), transparent 72%),
-  var(--w-page) !important; background-repeat: no-repeat !important; }
-:root { --wash-a: rgb(255 176 112 / 0.42); --wash-b: rgb(255 214 150 / 0.4); --wash-c: rgb(255 150 120 / 0.2); }
-:root[data-area="ask"] { --wash-a: rgb(170 150 255 / 0.36); --wash-b: rgb(140 190 255 / 0.36); --wash-c: rgb(205 170 255 / 0.2); }
-:root[data-area="insights"] { --wash-a: rgb(150 210 160 / 0.42); --wash-b: rgb(190 226 176 / 0.38); --wash-c: rgb(140 200 205 / 0.2); }
-:root[data-area="data"] { --wash-a: rgb(160 190 240 / 0.34); --wash-b: rgb(200 220 245 / 0.34); --wash-c: rgb(180 196 236 / 0.18); }
-:root[data-area="meetings"] { --wash-a: rgb(255 168 150 / 0.36); --wash-b: rgb(255 210 186 / 0.34); --wash-c: rgb(250 186 200 / 0.18); }
+
 /* small floating capsules: clearer glass, crisp rim */
-[data-dir="w"] header[data-toolbar] > div:first-child, [data-dir="w"] header[data-toolbar] > div:nth-child(2), [data-dir="w"] header[data-toolbar] > button, [data-dir="w"] .page-bar :is(.page-bar-title, .page-bar-tools) { background: rgb(255 255 255 / 0.5) !important; -webkit-backdrop-filter: blur(6px) saturate(1.9) !important; backdrop-filter: blur(6px) saturate(1.9) !important; box-shadow: inset 0 1px 0 rgb(255 255 255 / 1), inset 0 -0.5px 0 rgb(255 255 255 / 0.6), inset 0 0 0 0.5px rgb(255 255 255 / 0.8), 0 0 0 0.5px rgb(0 0 0 / 0.1), 0 6px 18px -8px rgb(40 36 30 / 0.26) !important; }
+[data-dir="w"] header[data-toolbar] > div:first-child, [data-dir="w"] header[data-toolbar] > div:nth-child(2), [data-dir="w"] header[data-toolbar] > button, [data-dir="w"] .page-bar :is(.page-bar-title, .page-bar-tools) { background: rgb(255 255 255 / 0.5) !important; -webkit-backdrop-filter: blur(6px) saturate(1.9) !important; backdrop-filter: blur(6px) saturate(1.9) !important; box-shadow: inset 0 1px 0 rgb(255 255 255 / 1), inset 0 -0.5px 0 rgb(255 255 255 / 0.6), inset 0 0 0 0.5px rgb(255 255 255 / 0.8), 0 0 0 0.5px rgb(0 0 0 / 0.1), 0 6px 18px -8px rgb(15 23 42 / 0.26) !important; }
 /* at rest the page title sits on the canvas (no capsule) even with the capsule style above */
 :root:not([data-scrolled]) [data-dir="w"] #wmain header[data-toolbar] > div:first-child { background: transparent !important; box-shadow: none !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
 [data-dir="w"] .ask-main:not([data-scrolled]) header[data-toolbar] > div:first-child { background: transparent !important; box-shadow: none !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
@@ -779,7 +759,7 @@
 [data-dir="w"] .ask-result-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
 [data-dir="w"] .ask-result-seg { display: inline-flex; padding: 2px; gap: 2px; border-radius: 9px; background: var(--w-well); }
 [data-dir="w"] .ask-result-seg button { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px; border-radius: 7px; font-size: 12.5px; font-weight: 550; color: var(--w-ink-2); cursor: pointer; transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out); }
-[data-dir="w"] .ask-result-seg button[aria-pressed="true"] { background: var(--w-canvas); color: var(--w-ink); box-shadow: 0 1px 2px rgb(40 36 30 / 0.12), 0 0 0 0.5px rgb(40 36 30 / 0.08); }
+[data-dir="w"] .ask-result-seg button[aria-pressed="true"] { background: var(--w-canvas); color: var(--w-ink); box-shadow: 0 1px 2px rgb(15 23 42 / 0.12), 0 0 0 0.5px rgb(15 23 42 / 0.08); }
 [data-dir="w"] .ask-result-foot { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--w-line); }
 [data-dir="w"] .ask-result [data-testid="chart-data-table"] { border: 0; }
 /* Insights: the canvas's quiet top row */
@@ -788,28 +768,19 @@
 [data-dir="w"] .canvas-micro .micro-act:disabled { cursor: default; opacity: 0.7; }
 /* one clean alabaster canvas, edge to edge; one smooth cool tint across the full width, only in the
    top 180px (no warm blobs, no left/right patches); the scroll-edge fade only once scrolled */
-:root, :root[data-w], [data-dir="w"] { --w-page: #FAFAFB; }
-.w-app { background: linear-gradient(to bottom, rgb(224 232 245 / 0.6), rgb(234 240 248 / 0.3) 100px, rgb(250 250 251 / 0) 180px), #FAFAFB !important; background-repeat: no-repeat !important; }
-:root[data-w] body { background: #FAFAFB; }
+
+
+:root[data-w] body { background: var(--w-gutter); }
 [data-dir="w"] .edge-top { transition: opacity 160ms ease-out; }
 :root:not([data-scrolled]) [data-dir="w"] .edge-top { opacity: 0; }
 
 /* ================= Reference leap: Stripe / Amie aurora, Apple glass, Mercury type, Attio icons, Craft depth ================= */
 /* one balanced cool aurora across the full top 320px, behind the sidebar too, feathering into alabaster */
-:root { --aur-a: rgb(124 196 250 / 0.22); --aur-b: rgb(165 180 252 / 0.20); --aur-c: rgb(150 205 250 / 0.12); }
-:root[data-area="insights"] { --aur-a: rgb(120 214 190 / 0.22); --aur-b: rgb(124 196 250 / 0.19); --aur-c: rgb(150 226 210 / 0.12); }
-.w-app { background:
-  radial-gradient(120% 320px at 0% 0%, var(--aur-a), transparent 78%),
-  radial-gradient(120% 320px at 100% 0%, var(--aur-b), transparent 78%),
-  linear-gradient(to bottom, var(--aur-c), rgb(250 250 251 / 0) 320px),
-  #FAFAFB !important; background-repeat: no-repeat !important; background-attachment: scroll !important; }
+
 /* glass segmented controls: a crisp solid-white pill on a translucent track */
 [data-dir="w"] .slide-seg, [data-dir="w"] .seg { background: rgb(15 23 42 / 0.045) !important; box-shadow: inset 0 0 0 0.5px rgb(15 23 42 / 0.05) !important; }
 [data-dir="w"] .slide-pill { background: #fff !important; box-shadow: 0 1px 2px rgb(15 23 42 / 0.10), 0 0 0 0.5px rgb(15 23 42 / 0.06) !important; }
 /* Mercury / Things restraint: lighter headings, tighter tracking */
-[data-dir="w"] .hello { font-weight: 560 !important; letter-spacing: -0.025em; }
-[data-dir="w"] .t-page { font-weight: 580; letter-spacing: -0.025em; }
-[data-dir="w"] .t-sec { font-weight: 560; letter-spacing: -0.02em; }
 :root:not([data-scrolled]) [data-dir="w"] #wmain header[data-toolbar] > div:first-child > :is(span, h1) { font-weight: 580 !important; letter-spacing: -0.025em !important; }
 [data-dir="w"] header[data-toolbar] > div:first-child > :is(span, h1) { font-weight: 580; }
 /* KPI: the second currency as a quiet secondary figure */
@@ -828,7 +799,6 @@
 [data-dir="w"] .next-up { box-shadow: none !important; background: linear-gradient(180deg, color-mix(in srgb, var(--t-meetings) 8%, #fff), color-mix(in srgb, var(--t-meetings) 2%, #fff)) !important; }
 [data-dir="w"] .next-up.next-up-calm { background: var(--w-well) !important; box-shadow: inset 0 0 0 1px var(--w-line) !important; }
 /* a deeper Stripe / Mercury indigo-blue for primary actions */
-[data-dir="w"], :root[data-w] { --w-accent: #3a4bd4; --w-accent-hover: #2f3fb8; --w-accent-tint: #ebedfc; --w-accent-underline: rgb(58 75 212 / 0.28); --accent: #3a4bd4; }
 /* Insights tiles: full-width titles with a quiet bottom micro-footer (no 270px header squash or X-button overlap) */
 [data-dir="w"] .tile-kicker { margin-bottom: 2px; font-size: 10.5px; font-weight: 600; letter-spacing: 0.07em; text-transform: uppercase; color: var(--w-ink-3); }
 [data-dir="w"] section[data-testid^="insight-"] [data-testid^="verified-pill-"] { display: none !important; }
@@ -873,12 +843,12 @@
 }
 
 /* Studio shell: clean warm-pearl canvas with solid white cards and Liquid Glass sidebar & pills */
-[data-dir="w"] .w-backdrop { position: fixed; inset: 0; z-index: -2; pointer-events: none; transform: translateZ(0); contain: strict; background: #f6f5f2; }
+[data-dir="w"] .w-backdrop { position: fixed; inset: 0; z-index: -2; pointer-events: none; transform: translateZ(0); contain: strict; background: var(--w-gutter); }
 [data-dir="w"] .w-backdrop svg { display: block; width: 100%; height: 100%; }
-:root[data-shell] { background: #f6f5f2 !important; }
+:root[data-shell] { background: var(--w-gutter) !important; }
 :root[data-shell] body { background: transparent !important; }
 :root[data-shell] .w-app { background: transparent !important; }
-:root[data-shell] [data-dir="w"], :root[data-shell][data-w] { --w-ink: #0B0D14; --w-ink-2: #2C3340; --w-ink-3: #526072; --w-page: #f8f7f4; --w-canvas: #FFFFFF; }
+:root[data-shell] [data-dir="w"], :root[data-shell][data-w] { --w-page: #ffffff; --w-canvas: #ffffff; }
 :root[data-shell] .w-app::before {
   content: "";
   position: fixed;
@@ -888,7 +858,7 @@
   bottom: 10px;
   left: 256px;
   border-radius: 22px;
-  background: #f8f7f4 !important;
+  background: var(--w-page) !important;
   box-shadow:
     inset 0 1px 0 rgb(255 255 255 / 0.9),
     0 0 0 1px rgb(0 0 0 / 0.06),
@@ -1049,17 +1019,17 @@
 }
 [data-dir="w"] .ask-table-card .answer-table thead th,
 [data-dir="w"] .ask-table-editorial .answer-table thead th {
-  font-size: 12px;
-  letter-spacing: 0.01em;
+  font-size: 13.5px;
+  letter-spacing: 0;
 }
 [data-dir="w"] .ask-main .ask-frame p,
 [data-dir="w"] .ask-main .ask-frame li {
   text-wrap-style: pretty;
 }
 [data-dir="w"] .ask-main .ask-prose {
-  font-size: 15.5px;
-  line-height: 1.7;
-  letter-spacing: -0.004em;
+  font-size: 16.5px;
+  line-height: 1.65;
+  letter-spacing: 0;
 }
 [data-dir="w"] .ask-main .ask-prose strong {
   font-weight: 600;
@@ -2622,8 +2592,7 @@
 [data-dir="w"] .page-bar .page-bar-title::before,
 [data-dir="w"] .page-bar .page-bar-title::after { display: none !important; }
 /* type scale */
-[data-dir="w"] .t-page { font-size: 26px; line-height: 32px; font-weight: 650; letter-spacing: -0.02em; }
-[data-dir="w"] .card .t-sec, [data-dir="w"] .mod .t-sec { font-size: 16px; line-height: 22px; font-weight: 600; letter-spacing: -0.01em; }
+[data-dir="w"] [data-dir="w"] .card .t-sec, [data-dir="w"] .mod .t-sec { font-size: 18px; line-height: 26px; font-weight: 600; letter-spacing: -0.01em; }
 [data-dir="w"] .mod-ico { display: none; }
 /* a figure: title, the number, one plain comparison, a quiet line under the trend */
 [data-dir="w"] .kpi-body { grid-template-rows: auto auto auto minmax(36px, auto) auto; row-gap: 4px; padding: 16px 18px 14px; }
@@ -2642,9 +2611,9 @@
 [data-dir="w"] .keys-toggle { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; font-size: 13px; font-weight: 600; color: var(--w-ink-3); box-shadow: inset 0 0 0 1px var(--s-line); }
 [data-dir="w"] .keys-toggle:hover, [data-dir="w"] .keys-toggle[aria-expanded="true"] { color: var(--w-ink); background: var(--w-well); }
 [data-dir="w"] .need-failed { color: var(--w-amber); }
-/* nothing readable under 11px: the small-text utility sizes used across the app read at 11 */
-[data-dir="w"] :is(.text-\[9px\], .text-\[9\.5px\], .text-\[10px\], .text-\[10\.5px\]),
-:root[data-w] :is(.text-\[9px\], .text-\[9\.5px\], .text-\[10px\], .text-\[10\.5px\]) { font-size: 11px !important; }
+/* nothing under 12.5px; meta sizes (12 to 13.5px) read at 14px (theme v2, 12-05) */
+[data-dir="w"] :is(.text-\[9px\], .text-\[9\.5px\], .text-\[10px\], .text-\[10\.5px\], .text-\[11px\], .text-\[11\.5px\]),
+:root[data-w] :is(.text-\[9px\], .text-\[9\.5px\], .text-\[10px\], .text-\[10\.5px\], .text-\[11px\], .text-\[11\.5px\]) { font-size: 12.5px !important; }
 [data-dir="w"] .tile-kicker { font-size: 11px; }
 [data-dir="w"] .avatar.av-24, :root[data-w] .avatar.av-24 { font-size: 11px; }
 /* the same, at the shell's own scope (its :root[data-shell] rules would otherwise outrank these) */
@@ -2664,7 +2633,7 @@
 :root[data-shell] [data-dir="w"] .side.lg-glass.lg-glass--host {
   --lg-glass-shadow: 0 0 0 1px rgb(20 20 30 / 0.09);
   --lg-rim-opacity: 0;
-  background: var(--w-canvas) !important;
+  background: var(--w-side) !important;
   box-shadow: 0 0 0 1px rgb(20 20 30 / 0.09) !important;
   border-radius: var(--s-radius) !important;
 }
@@ -2684,10 +2653,229 @@
    under it; the right edge shows a soft shadow only while there is more to scroll to (no fade
    over a column, no white block on the page) */
 [data-dir="w"] { --answer-page: var(--bg); }
-:root[data-shell] [data-dir="w"] { --answer-page: #f6f5f2; }
+:root[data-shell] [data-dir="w"] { --answer-page: var(--w-page); }
 [data-dir="w"] .answer-sticky-col { background: var(--answer-page); }
 [data-dir="w"] .answer-table-scroll {
   background:
     linear-gradient(to left, var(--answer-page) 30%, transparent) right / 28px 100% no-repeat local,
     radial-gradient(farthest-side at 100% 50%, color-mix(in srgb, var(--w-ink) 12%, transparent), transparent) right / 10px 100% no-repeat scroll;
 }
+
+
+/* ================= Theme v2 (12-05): one flat, high-contrast skin. Last in the file so it decides. =================
+   Surfaces: content #fff, gutter and sidebar #f3f4f6, wells and hover #f4f5f7, selection #e8eef9.
+   Ink: #0b0f17 / #1f2933 / meta #4b5563 / accent #0b5bd3. No wash, no glass tint, no blur on content. */
+:root[data-w] body, .w-app { background: var(--w-gutter); }
+[data-dir="w"] .w-app, .w-app { background-image: none !important; }
+[data-dir="w"] .side, [data-dir="w"] .side.lg-glass { background: var(--w-side) !important; }
+[data-dir="w"] #wmain, [data-dir="w"] #wmain *:not(.home-keep, .home-keep *), [data-dir="w"] .side, [data-dir="w"] .side *, [data-dir="w"] .composer, [data-dir="w"] .ask-dock, [data-dir="w"] .ask-dock * {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+[data-dir="w"] :is(.glass, .glass-clear, .composer, .rl-foot, .rw-sticky, header[data-toolbar] > *, aside[aria-label="Details"]):not(.home-keep *) { background: var(--w-page) !important; }
+[data-dir="w"] .edge-top { display: none; }
+/* a record page's sticky bar is solid: the page scrolls under it, never shows through it */
+[data-dir="w"] [data-solid-bar] > header[data-toolbar]:not(.home-keep *),
+:root[data-shell][data-scrolled] [data-dir="w"] #wmain [data-solid-bar] > header[data-toolbar]:not(.ask-bar) { background: var(--w-page) !important; }
+[data-dir="w"] .ask-dock:not(.home-keep *) { background: var(--w-page) !important; }
+/* type */
+[data-dir="w"] :is(.text-\[12px\], .text-\[12\.5px\], .text-\[13px\], .text-\[13\.5px\]):not(th, thead *, .pill, .status-pill, .chip, kbd, .avatar, .home-keep *) { font-size: 14px; }
+[data-dir="w"] #wmain :is(td, .answer-table td):not(.home-keep *) { font-size: 15px; font-variant-numeric: tabular-nums; }
+[data-dir="w"] #wmain th:not(.home-keep *) { font-size: 13.5px; font-weight: 600; color: var(--w-ink-2); text-transform: none; letter-spacing: 0; }
+[data-dir="w"] #wmain table tbody tr:not(.home-keep *) { background: transparent; }
+[data-dir="w"] #wmain :is(h2, .section-title):not(.home-keep *) { letter-spacing: -0.01em; }
+/* Ask answers: colour and size only; row lines, no stripes */
+[data-dir="w"] .ask-main .ask-prose :is(p, li) { font-size: 16.5px; line-height: 1.65; }
+[data-dir="w"] .ask-main .ask-prose h2 { font-size: 18px; font-weight: 600; }
+[data-dir="w"] .ask-main .answer-table :is(th, td) { border-bottom: 1px solid var(--w-line); }
+[data-dir="w"] .ask-main .answer-table tbody tr:nth-child(even) { background: transparent; }
+[data-dir="w"] .ask-main [role="tablist"] button[role="tab"] { font-size: 15px; }
+
+/* Home keeps its own skin (owner, round 2): the live pre-v2 values of every colour token, read from the live page, scoped to the Home page root. */
+.home-keep {
+  --accent: #3a4bd4;
+  --accent-fg: #fff;
+  --accent-fill: #0a62c9;
+  --accent-fill-hover: #0852a9;
+  --accent-foreground: #17489f;
+  --accent-soft: #0a62c914;
+  --accent-text: #0a62c9;
+  --answer-page: #f6f5f2;
+  --aur-a: #7cc4fa38;
+  --aur-b: #a5b4fc33;
+  --aur-c: #96cdfa1f;
+  --background: #fbfbfa;
+  --bg: #fff;
+  --bg-subtle: #f5fafb;
+  --border: #0f172a12;
+  --border-strong: #28241e2b;
+  --brand-slash: #0a62c9;
+  --canvas: #f2f8fa;
+  --card: #fff;
+  --card-foreground: #1e1f24;
+  --chrome: #eaf3f5;
+  --control-border: #1113182e;
+  --cube-right: #0a62c9;
+  --destructive: #b42318;
+  --dot-late: #c83a31;
+  --dot-neutral: #6b7280;
+  --dot-ok: #1d7a4f;
+  --dot-risk: #c2781a;
+  --fg: #17181c;
+  --fg-faint: #585c66;
+  --fg-muted: #3c3f47;
+  --foreground: #1e1f24;
+  --fs-answer: 14px;
+  --fs-display: 22px;
+  --fs-stat: 17px;
+  --fs-title: 15px;
+  --hover: #0c34440c;
+  --ink-2: #4a4c54;
+  --input: #d6d6d1;
+  --late: #c83a31;
+  --late-line: #c83a312e;
+  --late-soft: #c83a310b;
+  --lh-answer: 22px;
+  --lh-display: 28px;
+  --lh-stat: 22px;
+  --lh-title: 20px;
+  --lift: 0 1px 2px #1113180a, 0 0 0 1px #11131814;
+  --list: #f2f8fa;
+  --live: #0d9488;
+  --material-thick: #ffffffd1;
+  --muted: #3c3f47;
+  --muted-foreground: #696b73;
+  --nav-on: #28241e0f;
+  --neutral: #3f4652;
+  --neutral-line: #1113181f;
+  --neutral-soft: #1113180a;
+  --new: #1d5fb8;
+  --new-line: #1d5fb82e;
+  --new-soft: #1d5fb80b;
+  --ok: #1d7a4f;
+  --ok-line: #1d7a4f2e;
+  --ok-soft: #1d7a4f0b;
+  --popover: #fff;
+  --popover-foreground: #1e1f24;
+  --primary: #1d5bd8;
+  --primary-foreground: #fff;
+  --primary-hover: #174bb4;
+  --primary-press: #133e95;
+  --raised: #fff;
+  --ring: #0a62c9;
+  --risk: #a66516;
+  --risk-line: #a665162e;
+  --risk-soft: #a665160d;
+  --row-on: #e4f1f5;
+  --rule-ink: #1113181f;
+  --scrim: #1e1f2429;
+  --secondary: #f3f3f1;
+  --secondary-foreground: #1e1f24;
+  --selected: #0a62c914;
+  --selected-strong: #0a62c9;
+  --shadow: 0 0 0 1px #11131814, 0 8px 24px -6px #1113181f;
+  --shadow-card-val: 0 1px 2px #1113180a, 0 2px 6px -2px #11131808;
+  --shadow-float: 0 0 0 .5px #1e1f2414, 0 8px 24px -8px #1e1f242e;
+  --shadow-overlay: 0 0 0 .5px #1e1f241a, 0 24px 64px -16px #1e1f2452;
+  --shadow-sm: 0 1px 2px #1113180d, 0 0 0 1px #1113180f;
+  --sidebar: #eaf3f5;
+  --spring: linear(0, .009, .035 2.1%, .141 4.4%, .723 12.9%, .938 16.7%, 1.017 20.6%, 1.043 24.4%, 1.035 28.4%, 1.007 38.3%, .998 51.8%, 1);
+  --surface: #f5f3ee;
+  --surface-2: #e2eff3;
+  --suspect: #b45622;
+  --suspect-line: #b456222e;
+  --suspect-soft: #b456220b;
+  --sys-bc: #0d9488;
+  --sys-bc-ink: #0f766e;
+  --sys-file: #5d6675;
+  --sys-file-ink: #3f4652;
+  --sys-fm: #e11d48;
+  --sys-fm-ink: #be123c;
+  --sys-mail: #0284c7;
+  --sys-mail-ink: #0369a1;
+  --sys-mc: #d97706;
+  --sys-mc-ink: #b45309;
+  --sys-portal: #0369a1;
+  --sys-portal-ink: #0369a1;
+  --sys-sage: #059669;
+  --sys-sage-ink: #047857;
+  --sys-teams: #0f766e;
+  --sys-teams-ink: #0f766e;
+  --w-accent: #3a4bd4;
+  --w-accent-hover: #2f3fb8;
+  --w-accent-tint: #ebedfc;
+  --w-accent-underline: #3a4bd447;
+  --w-amber: #8a5300;
+  --w-amber-tint: #fbf0dc;
+  --w-blue: #0a62c9;
+  --w-blue-tint: #e8f0fc;
+  --w-canvas: #fff;
+  --w-chart: #0a62c9;
+  --w-chart-fill-bottom: #0a62c900;
+  --w-chart-fill-top: #0a62c929;
+  --w-edge-hi: #fffffff5;
+  --w-edge-lo: #ffffff6b;
+  --w-glass: #ffffff70;
+  --w-glass-field: #ffffff57;
+  --w-glass-hover: #ffffff7a;
+  --w-glass-shadow: 0 0 0 1px #28241e12, 0 2px 6px #28241e0d, 0 24px 56px -16px #28241e3d;
+  --w-green: #1b7340;
+  --w-green-tint: #e5f4ea;
+  --w-hairline: #28241e12;
+  --w-hairline-strong: #0000001a;
+  --w-hover: #f6f4ef;
+  --w-ink: #0b0d14;
+  --w-ink-2: #2c3340;
+  --w-ink-3: #526072;
+  --w-lg-blur: 8px;
+  --w-lg-blur-clear: 6px;
+  --w-lg-bright: 1.04;
+  --w-lg-sat: 2;
+  --w-lg-tint: #ffffff52;
+  --w-lg-tint-clear: #fff3;
+  --w-lg-tint-strong: #ffffff75;
+  --w-lift: 0 0 0 1px #14141e17;
+  --w-line: #00000012;
+  --w-line-2: #d5d2ca;
+  --w-mask: #000;
+  --w-on-accent: #fff;
+  --w-page: #f8f7f4;
+  --w-pill-shade: #28241e1f;
+  --w-plum: #7a3e61;
+  --w-plum-tint: #f6e9f0;
+  --w-red: #b42318;
+  --w-red-tint: #fdecea;
+  --w-scrim: #0f172a47;
+  --w-select: #ecebe6;
+  --w-shadow-1: 0 0 0 1px #14141e17;
+  --w-shadow-2: 0 2px 6px #1414280f, 0 12px 32px #1414281a, 0 0 0 1px #1414280f;
+  --w-shadow-card: 0 0 0 1px #14141e17;
+  --w-shadow-sheet: -12px 0 48px #14142824, 0 0 0 1px #1414280f;
+  --w-side: #eceae4;
+  --w-side-glass: #ffffff38;
+  --w-side-shadow: 0 0 0 1px #28241e0f, 0 1px 2px #28241e0a, 0 12px 36px -10px #28241e29;
+  --w-slate: #46536a;
+  --w-slate-tint: #eceff4;
+  --w-stone: #efece6;
+  --w-teal: #0f6b74;
+  --w-teal-tint: #e1f3f4;
+  --w-wash-1: #1d6ce029;
+  --w-wash-2: #ec8c4026;
+  --w-wash-3: #9a4fd01a;
+  --w-well: #f5f3ee;
+  --wash-a: #ffb0706b;
+  --wash-b: #ffd69666;
+  --wash-c: #ff967833;
+  font-size: 15px; line-height: 22px; color: var(--w-ink);
+}
+.home-keep .t-meta { font-size: 13px; line-height: 18px; }
+.home-keep .t-read { font-size: 16px; line-height: 25px; }
+.home-keep .t-sec { font-size: 17px; line-height: 24px; font-weight: 560; letter-spacing: -0.02em; }
+.home-keep .card .t-sec, .home-keep .mod .t-sec { font-size: 16px; line-height: 22px; font-weight: 600; letter-spacing: -0.01em; }
+.home-keep .t-page { font-size: 26px; line-height: 32px; font-weight: 650; letter-spacing: -0.02em; }
+.home-keep .hello { font-weight: 560 !important; letter-spacing: -0.025em; }
+[data-dir="w"] .home-keep :is(.text-\[9px\], .text-\[9\.5px\], .text-\[10px\], .text-\[10\.5px\]) { font-size: 11px !important; }
+[data-dir="w"] .home-keep .text-\[11px\] { font-size: 11px !important; }
+[data-dir="w"] .home-keep .text-\[11\.5px\] { font-size: 11.5px !important; }
+/* Home sits on the old canvas, so the content card behind it keeps the old colour */
+:root:has(.home-keep) .w-app::before { background: #f8f7f4 !important; }

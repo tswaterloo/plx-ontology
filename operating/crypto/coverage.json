@@ -285,6 +285,7 @@
   "biz.measure_values": {"what": "aggregates: person-valued dimensions and comms topics", "via": "builder", "by": "measure_values writer tokenises person dimensions (MODEL C3, not built)", "built": false,
    "tokenise": {"dims": {"kind": "person_name", "shape": "json", "keys": ["purchaser", "salesperson", "sender", "sender_domain", "name", "topic"], "by": "measure_values writer (not built)"}},
    "keep": {"ids": ["handle"], "codes": ["measure", "period", "version"]}},
+  "biz.measure_stamps": {"keep": {"codes": ["measure", "version"]}},
   "biz.column_health": {"what": "top values, minimum and maximum of every view column (top senders, subjects)", "via": "builder", "by": "column_health builder (not built)", "built": false,
    "seal": {"top_values": {}, "max_value": {}, "min_value": {}},
    "keep": {"schema": ["column", "view"], "codes": ["kind"]}},

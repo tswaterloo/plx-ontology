@@ -330,6 +330,11 @@ class MeetingsThroughTheDoor(unittest.TestCase):
         graph.event(tcm.A_ID, "EvA5", organizer=(tcm.A, "Ann Test"),
                     attendees=[(tcm.B, "Bob Test")], start=past, online=5,
                     organizer_flag=True, subject="Carrier sync")
+        # one meeting on both calendars (one iCalendar id and start): Ann organizes it
+        for box, organizes in ((tcm.A_ID, True), (tcm.B_ID, False)):
+            graph.event(box, "EvJoint", organizer=(tcm.A, "Ann Test"),
+                        attendees=[(tcm.B, "Bob Test")], start=past,
+                        organizer_flag=organizes, subject="Joint plan")
         graph.meeting(5, "MeetingFive", ["TranscriptFive"])
         graph.vtt["TranscriptFive"] = tcm.VTT.replace("Vendor Acme", "Freightcom")
         store = cm.open_store(cls.state, tcm.audience())
@@ -395,19 +400,71 @@ class MeetingsThroughTheDoor(unittest.TestCase):
 
     def test_each_calendar_reader_sees_their_calendar_counts_exact(self):
         tcm = self.tcm
-        bob = self.sql(self.bob, "SELECT subject, mailbox FROM meetings")
+        bob = self.sql(self.bob, "SELECT subject, mailbox FROM meeting_copies")
         self.assertEqual({r[1] for r in bob}, {tcm.B_ID.lower()})
         counts: dict[str, int] = {}
         for subject, _ in bob:
             if subject and subject.startswith("Bulk "):
                 counts[subject.split()[1]] = counts.get(subject.split()[1], 0) + 1
         self.assertEqual(counts, {"1": 1, "10": 10, "60": 60})
-        ann = self.sql(self.ann, "SELECT subject, mailbox FROM meetings")
+        ann = self.sql(self.ann, "SELECT subject, mailbox FROM meeting_copies")
         self.assertEqual({r[1] for r in ann}, {tcm.A_ID.lower()})
         self.assertFalse(any((r[0] or "").startswith("Bulk ") for r in ann))
         guest = Actor("plx", frozenset({"guest:x"}), "restricted")
-        self.assertEqual(self.sql(guest, "SELECT subject FROM meetings",
-                                  me={"full": False, "ids": []}), [])
+        for view in ("meetings", "meeting_copies"):
+            self.assertEqual(self.sql(guest, f"SELECT subject FROM {view}",
+                                      me={"full": False, "ids": []}), [])
+
+    def _boxes(self, cell):
+        return json.loads(cell) if isinstance(cell, str) else list(cell)
+
+    def test_meetings_is_one_row_per_meeting_of_the_calendars_the_reader_may_read(self):
+        """``meetings`` (the Ask's) is one row per (iCalendar id, start) of the calendar
+        copies the reader's door admits (``meeting_copies``): the meeting on both calendars
+        is one row for the owner (two copies, the organizer's own), one row of one copy
+        for each calendar's reader; its handle one of the reader's own copies."""
+        tcm = self.tcm
+        a, b = tcm.A_ID.lower(), tcm.B_ID.lower()
+        q = "SELECT mailboxes, copies, from_organizer, handle FROM meetings WHERE subject = " \
+            "'Joint plan'"
+        for actor, boxes, organizer in ((self.owner, [a, b], True), (self.ann, [a], True),
+                                        (self.bob, [b], False)):
+            with self.subTest(actor=sorted(actor.principals)):
+                got = self.sql(actor, q)
+                self.assertEqual(len(got), 1, got)
+                mailboxes, copies, from_organizer, handle = got[0]
+                self.assertEqual(self._boxes(mailboxes), boxes)
+                self.assertEqual(int(copies), len(boxes))
+                self.assertIs(from_organizer, organizer)
+                mine = {r[0] for r in self.sql(actor, "SELECT handle FROM meeting_copies")}
+                self.assertIn(handle, mine)
+                self.assertEqual(len(self.sql(actor, "SELECT handle FROM meeting_copies "
+                                                     "WHERE subject = 'Joint plan'")),
+                                 len(boxes))
+        for actor in (self.owner, self.ann, self.bob, self.delegate):
+            with self.subTest(actor=sorted(actor.principals), counted=True):
+                ident = {r[0] for r in self.sql(actor, "SELECT handle FROM meetings")}
+                copies = {r[0] for r in self.sql(actor, "SELECT handle FROM meeting_copies")}
+                self.assertLessEqual(ident, copies)
+                (want,), = self.sql(actor, "SELECT count(*) FROM (SELECT DISTINCT CASE WHEN "
+                                           "nullif(ical_uid, '') IS NULL OR start_at IS NULL "
+                                           "THEN handle ELSE ical_uid || start_at::text END "
+                                           "FROM meeting_copies) d")
+                self.assertEqual(len(ident), int(want))
+
+    def test_the_excluded_person_stays_out_of_the_meeting_and_copy_views(self):
+        """No row of ``meetings`` or ``meeting_copies`` names the excluded person, nor is
+        their calendar in any row's ``mailboxes``, for any reader."""
+        x, x_id = self.tcm.X, self.tcm.X_ID.lower()
+        for actor in (self.owner, self.ann, self.bob, self.delegate):
+            with self.subTest(actor=sorted(actor.principals)):
+                for view in ("meetings", "meeting_copies"):
+                    rows = self.sql(actor, f"SELECT subject, organizer, attendees FROM {view}")
+                    self.assertNotIn(x, json.dumps(rows), view)
+                self.assertFalse(any(x_id in self._boxes(r[0]) for r in self.sql(
+                    actor, "SELECT mailboxes FROM meetings")))
+                self.assertEqual(self.sql(actor, "SELECT handle FROM meeting_copies WHERE "
+                                                 "mailbox = '%s'" % x_id), [])
 
     def test_the_excluded_never_reach_the_ai_and_freightcom_is_read_like_any(self):
         rows = self.sql(self.owner, "SELECT subject, organizer, attendees FROM meetings")

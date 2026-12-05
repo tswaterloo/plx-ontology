@@ -51,10 +51,14 @@ _ITEMS = re.compile(r"```[ \t]*items[ \t]*\n(.*?)\n[ \t]*```[ \t]*\n?", re.S | r
 _BLOCK = re.compile(r"```[ \t]*(clarify|gap)[ \t]*\n(.*?)\n[ \t]*```[ \t]*\n?", re.S | re.I)
 
 PROMPT_LINE = (
-    "- If the question has two unsettled readings with different answers, ask back with a "
-    "```clarify block: {\"question\":\"...\",\"options\":[\"...\",\"...\"]} (2-4 options). "
-    "If no source holds the core answer, say so plainly and end with a ```gap block: "
-    "{\"missing\":\"...\",\"would_live\":\"...\"} (omit ```gap when answering from partial data).")
+    "- Asking back: when the question has two readings that give different answers and nothing "
+    "in the conversation settles which, or when only the person can supply a missing input, "
+    "answer whatever does not depend on it and ask with a ```clarify block: "
+    "{\"question\":\"...\",\"options\":[\"...\",\"...\"]} (2-4 options). When the records lack "
+    "something the answer needs (a blank field, a source that is not captured, a missing "
+    "link), say so in the answer and end with one ```gap block per missing piece (at most 3): "
+    "{\"missing\":\"what is missing and how many records lack it\","
+    "\"would_live\":\"where it belongs or who can fill it in\"}.")
 
 
 def _text(value: Any, most: int) -> Optional[str]:

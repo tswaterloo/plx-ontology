@@ -61,40 +61,44 @@ def search_scope() -> tuple[str, ...] | None:
         return None
     return tuple(x for x in (p.strip() for p in raw.split(",")) if x in ALL_SOURCES)
 # one item's window: within what the client shows of one result
-# (``mcp_server_evidence.CLIENT_SHOWN_CHARS``, 48,000) even when its text is escaped as
-# JSON at the worst rate measured (a mail of quotes and line breaks: 1.67 characters a
-# character); a longer text is read on from its next offset
-OPEN_MAX_CHARS = 26000
+# (``mcp_server_evidence.CLIENT_SHOWN_CHARS``) even when its text is escaped as JSON at the
+# worst rate (quotes and line breaks: 1.8 characters a character; a mail measured 1.67); a
+# longer text is read on from its next offset. 12-04 (owner: no limits on what the Ask can
+# see; CLIENT_SHOWN_CHARS 48,000 -> 400,000): 26,000 -> 216,000
+OPEN_MAX_CHARS = 216000
 # plx.open with ``citations``: any number in one call (owner 11-23: no cap); each one's
 # window, the call's time for opening: none. What one response holds is the client's window
 # (``MANY_BYTES``): items past it come back ``not_opened`` BY THE CITATION SENT, without being
 # read, and are opened again in the next call, so every citation is reached.
 MANY_MAX = 40   # the batch the tests and a plain call use; not a limit (see above)
 MANY_MIN_WINDOW = 1000   # a window never shrinks below this for a long list: the list is cut by items instead
-MANY_CHARS = 20000
+MANY_CHARS = 160000
 # what one several-citation call's text and envelope may come to: each window is cut so
-# the windows together hold at most ``MANY_TEXT`` characters (2,500 each up to 6 items,
-# 1,250 at 12), and items past ``MANY_BYTES`` of encoded result are sent back not opened
-# (open them again) instead of the whole call failing for its size (the host's response
-# holds 48,000 bytes with its freshness note; 11-22: 8 citations at 2,500 each failed whole).
-# Measured as the host sends it: the result's JSON as a JSON string (a mail's line breaks
-# and quotes are escaped twice: 11-22 a 36,000-byte result still failed the 48,000 cap)
-# (11-23: within what the client shows of one result, CLIENT_SHOWN_CHARS)
-MANY_TEXT = 34000
-MANY_BYTES = 42000
+# the windows together hold at most ``MANY_TEXT`` characters, and items past ``MANY_BYTES``
+# of encoded result are sent back not opened (open them again) instead of the whole call
+# failing for its size (11-22: 8 citations at 2,500 each failed whole). Measured as the
+# host sends it: the result's JSON as a JSON string (a mail's line breaks and quotes are
+# escaped twice), within what the client shows of one result (CLIENT_SHOWN_CHARS).
+# 12-04 (CLIENT_SHOWN_CHARS 48,000 -> 400,000): MANY_CHARS 20,000 -> 160,000, MANY_TEXT
+# 34,000 -> 300,000, MANY_BYTES 42,000 -> 360,000
+MANY_TEXT = 300000
+MANY_BYTES = 360000
 _NEAR_WORD = re.compile(r"[^\W_]+", re.UNICODE)
 DEFAULT_LIMIT = 20
 MAX_HITS = 50   # the contract's documents maxItems (and limit maximum)
-# Hard per-source wall-clock deadlines (Wave 20F + Wave 23B): prevents a stalled SharePoint/
-# original/records leg from hanging plx.search for minutes (10s), while giving legitimate
-# graph_mail searches 20s so 11-15s mail queries succeed instead of timing out.
-SOURCE_TIMEOUT_DEFAULT_SECONDS = 10.0
-MAIL_SOURCE_TIMEOUT_DEFAULT_SECONDS = 20.0
-OUTER_TIMEOUT_DEFAULT_SECONDS = 22.0
+# Per-source wall-clock deadlines: ceilings, never waits (a healthy search returns when it is
+# done). A search finishes rather than returning partial, so the legs get 75 s
+# (SharePoint, original, Teams-only, records) and 90 s (mail), inside one 100 s outer
+# deadline; they only stop a leg that is truly stalled (HARD20 12-04 at load ~30: p90 19 s,
+# max 36 s, and 43 of 96 searches partial under the old 10 / 20 / 22 s).
+# Invariant: every inner statement limit < its leg's deadline < the outer deadline.
+SOURCE_TIMEOUT_DEFAULT_SECONDS = 75.0
+MAIL_SOURCE_TIMEOUT_DEFAULT_SECONDS = 90.0
+OUTER_TIMEOUT_DEFAULT_SECONDS = 100.0
 SOURCE_TIMEOUT_MIN_SECONDS = 0.05
 OUTER_TIMEOUT_MIN_SECONDS = 1.0
-SOURCE_TIMEOUT_MAX_SECONDS = 120.0
-OUTER_TIMEOUT_MAX_SECONDS = 120.0
+SOURCE_TIMEOUT_MAX_SECONDS = 300.0
+OUTER_TIMEOUT_MAX_SECONDS = 300.0
 
 
 def _parse_timeout_seconds(
@@ -118,8 +122,8 @@ def _parse_timeout_seconds(
 
 
 def parse_outer_timeout_seconds(raw: Any) -> float:
-    """Parse ``PLX_SEARCH_OUTER_TIMEOUT_SECONDS`` (default 22.0s, finite positive clamped
-    to ``[1.0, 120.0]``)."""
+    """Parse ``PLX_SEARCH_OUTER_TIMEOUT_SECONDS`` (default ``OUTER_TIMEOUT_DEFAULT_SECONDS``,
+    finite positive clamped to ``[OUTER_TIMEOUT_MIN_SECONDS, OUTER_TIMEOUT_MAX_SECONDS]``)."""
     return _parse_timeout_seconds(
         raw,
         OUTER_TIMEOUT_DEFAULT_SECONDS,
@@ -142,9 +146,8 @@ OUTER_TIMEOUT_SECONDS = parse_outer_timeout_seconds(
 
 
 def _leg_timeout_seconds(sources: Sequence[str], *, allow_mail: bool = True) -> float:
-    """Per-source deadline: ``MAIL_SOURCE_TIMEOUT_SECONDS`` (20s) for mail legs
-    (``graph_mail``), ``SOURCE_TIMEOUT_SECONDS`` (10s) for SharePoint, original, Teams-only,
-    and records legs."""
+    """Per-source deadline: ``MAIL_SOURCE_TIMEOUT_SECONDS`` for mail legs (``graph_mail``),
+    ``SOURCE_TIMEOUT_SECONDS`` for SharePoint, original, Teams-only, and records legs."""
     if allow_mail and "graph_mail" in sources:
         return MAIL_SOURCE_TIMEOUT_SECONDS
     return SOURCE_TIMEOUT_SECONDS
@@ -226,9 +229,10 @@ class _Leg:
     read together. ``result(timeout=...)`` enforces a hard wall-clock deadline so a
     stalled SharePoint/original/PG leg never hangs ``plx.search`` for minutes."""
 
-    def __init__(self, fn: Callable[[], Any]) -> None:
+    def __init__(self, fn: Callable[[], Any], *, deadline: float | None = None) -> None:
         import contextvars
         import threading
+        from operating.search import plug
         self._done = threading.Event()
         self._value: Any = None
         self._error: BaseException | None = None
@@ -236,9 +240,15 @@ class _Leg:
         self.timed_out = False
         ctx = contextvars.copy_context()
 
+        def bounded() -> Any:
+            # the leg's own deadline, for the waits inside it (``plug.leg_remaining``: the
+            # meaning ranking is waited for up to it, not a fixed fraction of a second)
+            with plug.leg_deadline(deadline):
+                return fn()
+
         def work() -> None:
             try:
-                self._value = ctx.run(fn)
+                self._value = ctx.run(bounded)
             except BaseException as exc:  # noqa: BLE001 - re-raised by result()
                 self._error = exc
             finally:
@@ -300,7 +310,7 @@ def _timeout_result(sources: Sequence[str], seconds: float) -> dict[str, Any]:
 
 
 # Shared outer deadline propagated from ``paged()`` to every ``run()`` inside it so
-# retries can never stack fresh 22 s budgets (Wave 26B).
+# retries can never stack fresh outer budgets (Wave 26B).
 _PAGED_DEADLINE: ContextVar[float | None] = ContextVar("plx_search_paged_deadline", default=None)
 
 
@@ -367,9 +377,9 @@ def run(call_documents: Callable[[dict[str, Any]], Any], arguments: Any,
         if wanted.get("sources") and not sources:   # only records asked, none searchable
             return _error("invalid_input", "records are searched by query words only")
         docs = sources
-    # Isolate SharePoint into its own 10s/8000ms parallel leg whenever both graph_mail and
-    # sharepoint are in comms (non-cursor, non-participant) so SharePoint strictly obeys the
-    # 10s/8000ms cap and can never cancel or stall a 11-15s graph_mail query.
+    # Isolate SharePoint into its own parallel leg (``SOURCE_TIMEOUT_SECONDS``) whenever both
+    # graph_mail and sharepoint are in comms (non-cursor, non-participant) so SharePoint
+    # strictly obeys the leg's own deadline and can never stall a slower graph_mail query.
     split_sp = (
         "graph_mail" in comms and "sharepoint" in comms
         and not isinstance(cursor, str) and not wanted.get("participant")
@@ -386,19 +396,30 @@ def run(call_documents: Callable[[dict[str, Any]], Any], arguments: Any,
         timed = list(dict.fromkeys([*all_comms, *docs, *([RECORDS] if records else [])])) or list(sources)
         return _timeout_result(timed, OUTER_TIMEOUT_SECONDS)
     got = []
-    # mail/Teams text, SharePoint files, documents and records read together in parallel.
-    comms_leg = _Leg(lambda: call_comms({**{k: v for k, v in wanted.items() if k != "sources"},
-                                         "sources": comms})) if comms else None
-    comms_sp_leg = _Leg(lambda: call_comms_sp({**{k: v for k, v in wanted.items() if k != "sources"},
-                                               "sources": comms_sp})) if comms_sp else None
-    records_leg = _Leg(lambda: _records(call_records, wanted)) if records else None
+    from operating.search import plug
+    # mail/Teams text, SharePoint files, documents and records read together in parallel; the
+    # mail and file legs share one meaning ranking (``plug.shared_rankings``), each waiting
+    # for it up to its own deadline
+    with plug.shared_rankings(all_comms):
+        comms_leg = _Leg(lambda: call_comms({**{k: v for k, v in wanted.items() if k != "sources"},
+                                             "sources": comms}),
+                         deadline=min(time.monotonic() + _leg_timeout_seconds(comms),
+                                      outer_deadline)) if comms else None
+        comms_sp_leg = _Leg(lambda: call_comms_sp({**{k: v for k, v in wanted.items() if k != "sources"},
+                                                   "sources": comms_sp}),
+                            deadline=min(time.monotonic() + SOURCE_TIMEOUT_SECONDS,
+                                         outer_deadline)) if comms_sp else None
+    records_leg = _Leg(lambda: _records(call_records, wanted),
+                       deadline=min(time.monotonic() + SOURCE_TIMEOUT_SECONDS, outer_deadline)
+                       ) if records else None
     # When searching ``sources=["sharepoint"]`` (without ``records``), also surface
     # SharePoint List items (``list_item`` in ``search.chunks`` / ``SharePointListItem``
     # in guarded ``records``) alongside SharePoint drive files.
     sp_lists = (not records and call_records is not None and "sharepoint" in sources
                 and bool(wanted.get("query")) and not wanted.get("participant")
                 and not isinstance(cursor, str))
-    sp_lists_leg = (_Leg(lambda: _sp_list_records(call_records, wanted))
+    sp_lists_leg = (_Leg(lambda: _sp_list_records(call_records, wanted),
+                         deadline=min(time.monotonic() + SOURCE_TIMEOUT_SECONDS, outer_deadline))
                     if sp_lists else None)
     spill = _spill(all_comms, wanted, cursor)
     # When ``split_sp`` already isolates SharePoint into ``comms_sp_leg``, start ``docs_leg``
@@ -895,20 +916,51 @@ def over(result: Any, fits: Callable[[dict[str, Any]], bool]) -> bool:
     return len(result.get("documents") or ()) > MAX_HITS or not fits(result)
 
 
+# a merged list cut to fit keeps up to this many hits of every source that has any before
+# the rest is filled newest first (``fair_cut``): 40 newer mails never push out 3 older files
+FAIR_PER_SOURCE = 3
+
+
+def fair_cut(docs: Sequence[Any], k: int) -> list[Any]:
+    """``k`` of ``docs`` (a merged list, newest first): each source's (``kind``'s) first
+    ``FAIR_PER_SOURCE`` hits, taken a round at a time across the sources while room is left
+    (so no source loses its only hits to another's), then the rest in list order; returned in
+    list order, so the order within a source is unchanged."""
+    if k >= len(docs):
+        return list(docs)
+    if k <= 0:
+        return []
+    by_source: dict[Any, list[int]] = {}
+    for at, d in enumerate(docs):
+        by_source.setdefault(d.get("kind") if isinstance(d, Mapping) else None, []).append(at)
+    taken: set[int] = set()
+    for turn in range(FAIR_PER_SOURCE):
+        for places in by_source.values():
+            if len(taken) >= k:
+                break
+            if turn < len(places):
+                taken.add(places[turn])
+    for at in range(len(docs)):
+        if len(taken) >= k:
+            break
+        taken.add(at)
+    return [docs[at] for at in sorted(taken)]
+
+
 def _trim_documents_in_memory(
     result: dict[str, Any],
     fits: Callable[[dict[str, Any]], bool],
 ) -> dict[str, Any]:
     """Trim ``result['documents']`` in memory via binary search so ``result`` fits
-    ``MAX_HITS`` and ``fits`` without re-running slow Postgres queries. Preserves honest
-    completeness/coverage metadata and clears stale leg cursors that no longer align with
-    the trimmed prefix."""
+    ``MAX_HITS`` and ``fits`` without re-running slow Postgres queries, every source keeping
+    its first hits (``fair_cut``). Preserves honest completeness/coverage metadata and clears
+    stale leg cursors that no longer align with the trimmed list."""
     docs = list(result.get("documents") or ())
     if len(docs) <= 1:
         return result
 
     def _build(k: int) -> dict[str, Any]:
-        kept = docs[:k]
+        kept = fair_cut(docs, k)
         comp = dict(result.get("completeness") or {})
         comp["complete"] = False
         comp["truncated"] = True
@@ -939,6 +991,12 @@ def _trim_documents_in_memory(
     return _build(1)
 
 
+# a smaller page is searched again (``paged``) only while the outer deadline leaves this many
+# times the last search's time, and at least this many seconds
+RETRY_HEADROOM_FACTOR = 1.5
+RETRY_HEADROOM_MIN_SECONDS = 4.0
+
+
 def paged(search: Callable[[dict[str, Any]], Any], arguments: Any,
           fits: Callable[[dict[str, Any]], bool], *,
           outer_deadline: float | None = None) -> Any:
@@ -963,12 +1021,12 @@ def paged(search: Callable[[dict[str, Any]], Any], arguments: Any,
         if not isinstance(asked, dict) or not over(result, fits):
             return result
         limit = asked.get("limit") if isinstance(asked.get("limit"), int) else DEFAULT_LIMIT
-        # Only re-query when the initial search was fast, had no timed-out legs, and
-        # leaves comfortable headroom under the shared outer deadline; slow or partially
-        # timed-out queries trim ``documents`` in-memory immediately instead of stacking
-        # another slow Postgres round-trip.
-        slow_cutoff = min(3.0, OUTER_TIMEOUT_SECONDS * 0.25)
-        min_retry_headroom = min(4.0, OUTER_TIMEOUT_SECONDS * 0.5)
+        # Re-query as a smaller page (its legs' cursors continue the rest: lossless) while
+        # the shared outer deadline leaves room for another search as long as the last one
+        # took (RETRY_HEADROOM_FACTOR times it, at least RETRY_HEADROOM_MIN_SECONDS); only
+        # past that, or with a timed-out leg (which would time out again), is ``documents``
+        # trimmed in memory (``result_trimmed``: its cursors cannot continue a trimmed page).
+        last_elapsed = first_elapsed
         retries = 0
         max_retries = 8
         prev_shown: int | None = None
@@ -976,9 +1034,9 @@ def paged(search: Callable[[dict[str, Any]], Any], arguments: Any,
             limit > 1
             and retries < max_retries
             and over(result, fits)
-            and first_elapsed < slow_cutoff
             and not (result.get("timed_out_sources") or ())
-            and (deadline - time.monotonic()) >= min_retry_headroom
+            and (deadline - time.monotonic()) >= max(RETRY_HEADROOM_MIN_SECONDS,
+                                                     RETRY_HEADROOM_FACTOR * last_elapsed)
         ):
             shown = max(1, len(result.get("documents") or ()))
             base = min(limit, shown)
@@ -999,8 +1057,7 @@ def paged(search: Callable[[dict[str, Any]], Any], arguments: Any,
             retries += 1
             rt0 = time.monotonic()
             result = search({**asked, "limit": limit})
-            if (time.monotonic() - rt0) >= slow_cutoff:
-                break
+            last_elapsed = time.monotonic() - rt0
         if isinstance(result, dict) and over(result, fits):
             result = _trim_documents_in_memory(result, fits)
         return _last_resort(result, fits)

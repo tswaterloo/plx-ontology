@@ -345,6 +345,10 @@ Changed:
 - Off-box restic: the backup step has no 6 h limit of its own (the unit's limit bounds it)
 - a first seed at ~2 MB/s outran it and resumes from what was indexed. Reviewed (lead): LAND.
 
+## Update 2026-12-05
+Changed:
+- Portal data step B2a: eight more Portal and FileMaker relations staff ask about (FileMaker projects, supplier price tiers, product selling prices, stock movements, bin stock and more) bound into the model with business views over them. Applied live 4:23 PM ET (served). Reviewed: LAND. [migration]
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

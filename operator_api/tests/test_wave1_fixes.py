@@ -1,14 +1,12 @@
 """Targeted regression tests for Wave 1 audit fixes:
-1. Deep Research (deep=True) runs redo & ask_cover repair (send=True) on a multi-turn session.
-2. Planner task_update resolves authoritative planId from prior / planner:* without trusting target.plan_id.
-3. Assist job pieces expose plx.make_document and screen excluded content.
-4. MeasureInfo exposes governed SQL from operating.measures.statement().
+1. Planner task_update resolves authoritative planId from prior / planner:* without trusting target.plan_id.
+2. Assist job pieces expose plx.make_document and screen excluded content.
+3. MeasureInfo exposes governed SQL from operating.measures.statement().
 """
 from __future__ import annotations
 
 import tempfile
 import unittest
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -18,7 +16,7 @@ from operating import autopilot_write as aw
 from operating import autopilot_write_adapters as wa
 from operating.session_identity import CHANNEL_CONSOLE, fixture_session
 from operating.tests.test_autopilot_write import Transport
-from operator_api import insights, simple_ask
+from operator_api import insights
 from operator_api.auth import Reader
 from operator_api.mock import MockBackend
 
@@ -32,66 +30,7 @@ def _session(who: tuple[str, str]):
                            subject_email=who[0], subject_oid=who[1])
 
 
-@dataclass
-class _FakeRan:
-    final_text: str
-    events: list[dict[str, Any]] = field(default_factory=list)
-    usage: dict[str, Any] = field(default_factory=dict)
-
-
 class Wave1FixesTest(unittest.TestCase):
-    def test_deep_research_runs_redo_and_cover_repair(self) -> None:
-        turns: list[str] = []
-        closed = {"session": False, "host": False}
-
-        class FakeSession:
-            alive = True
-
-            def turn(self, prompt: str, on_line: Any, cancel: Any, **kw: Any) -> _FakeRan:
-                turns.append(prompt)
-                if len(turns) == 1:
-                    return _FakeRan("Initial deep answer with $999,999 untraced.", [
-                        {"type": "tool_call", "name": "plx.sql", "is_error": False,
-                         "result": '{"result": "r1", "columns": ["x"], "rows": [{"cells": [10]}]}'},
-                    ])
-                return _FakeRan("Repaired deep answer with 10.")
-
-            def close(self) -> None:
-                closed["session"] = True
-
-        class FakeAgent:
-            def open_session(self, host: Any) -> FakeSession:
-                return FakeSession()
-
-        class FakeHost:
-            def close(self) -> None:
-                closed["host"] = True
-
-        check_calls: list[bool] = []
-
-        def fake_check(self_chk: Any, ran: Any, host: Any = None, send: bool = True):
-            check_calls.append(send)
-            return ("Cover repair prompt", lambda first, again: _FakeRan(
-                again.final_text, [*first.events, *again.events], first.usage))
-
-        with mock.patch.object(simple_ask, "host_for", return_value=FakeHost()), \
-                mock.patch.object(simple_ask, "agent_for", return_value=FakeAgent()), \
-                mock.patch.object(simple_ask.Checking, "hook", fake_check):
-            out = simple_ask.run(
-                asker=object(),
-                session=_session(OWNER),
-                question="Deep analysis of late POs",
-                deep=True,
-            )
-        # Wave 30D: deterministic numeric grounding gate sends 1 bounded corrective turn
-        # when an untraced substantive dollar figure ($999,999 vs 10) appears, while
-        # Checking.hook stays passive/read-only (send=False, no post-hoc prose mutation).
-        self.assertEqual(len(turns), 2)
-        self.assertEqual(check_calls, [False])  # passive read-only check (send=False)
-        self.assertTrue(closed["session"] and closed["host"])
-        self.assertIn("Repaired deep answer with 10", out.text)
-        self.assertNotIn("999,999", out.text)
-
     def test_planner_task_update_checks_authoritative_plan_not_untrusted_target(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

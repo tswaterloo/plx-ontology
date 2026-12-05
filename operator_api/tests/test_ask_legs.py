@@ -169,12 +169,6 @@ def paged_search(cursor, since="2026-11-24", sent=None):
             "result": json.dumps({"documents": [{}] * 40, "completeness": comp})}
 
 
-def open_work(next_offset, offset=None):
-    return {"type": "tool_call", "name": "plx.my_open_work",
-            "arguments": {"offset": offset} if offset is not None else {},
-            "result": json.dumps({"matters": [{}], "next_offset": next_offset})}
-
-
 class PagesNotRead(unittest.TestCase):
     """11-24: the model stopped at the first page (40 mails) and then said older mail was
     not covered; the host knows a page exists that no call took."""
@@ -188,12 +182,6 @@ class PagesNotRead(unittest.TestCase):
     def test_a_followed_page_and_a_finished_list_say_nothing(self):
         self.assertIsNone(al.more_part([paged_search("c1:abc"), paged_search(None, sent="c1:abc")]))
         self.assertIsNone(al.more_part([paged_search(None)]))
-        self.assertIsNone(al.more_part([open_work(None)]))
-
-    def test_the_open_work_list_is_read_to_its_last_page(self):
-        self.assertIn("from item 40", al.more_part([open_work(40)]))
-        self.assertIn("from item 80", al.more_part([open_work(40), open_work(80, 40)]))
-        self.assertIsNone(al.more_part([open_work(40), open_work(None, 40)]))
 
     def test_a_search_with_no_period_is_not_forced_to_the_end(self):
         # a name search over all time has no period asked: the model judges how far to read

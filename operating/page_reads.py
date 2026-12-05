@@ -31,8 +31,9 @@ import time
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from operating.measures import where_sql
+from operating.measures import flagged_sql, where_sql
 from operating.po_pilot import bc_pilot_po_sql, bc_pilot_record_sql
+from operating.pg.order_state import legacy_late_sql
 
 TOOL_NAME = "plx.page"
 FILES_STATE = "plx.reader_files_state"   # "" | gate_error | index_error: the files kind failed, said
@@ -41,6 +42,18 @@ ITEMS_GATE_MOST = 500   # handles one ``items_gate`` call decides (the caller se
 MAX_READS = 12
 MAX_ROWS = 500
 MAX_OFFSET = 20000
+
+
+def _open_po_where(alias: str) -> str:
+    """``open_purchase_orders``' rows, for the purchase-order row aliased ``alias``."""
+    from operating.governed_truth import governed_where
+    return governed_where("open_purchase_orders", alias)
+
+
+def _placed_flagged(parameter: str) -> str:
+    """The rows ``purchase_orders_placed`` counts in and flags by ``parameter`` (on by
+    default): said beside its count, never subtracted from it."""
+    return next(sql for p, sql in flagged_sql("purchase_orders_placed") if p["id"] == parameter)
 LOCK_MS = 500          # the longest a page read waits for a table lock (then: not ready)
 LIVE_FALLBACK = frozenset({"record_page", "plan_section"})   # reads whose page has a live path
 PAGE_SECONDS = 15.0     # a page read's statement limit
@@ -532,18 +545,17 @@ FIND_NEAR_SQL = (
 # naming it dated on or after that date, and no change to its own record after it was first seen.
 # The two lists are exact complements, so every order is in exactly one.
 CLOSED = "NOT (p.handle = ANY(string_to_array(%(closed)s, E'\\n')))"
-# Multi-year unclosed legacy ERP purchase orders and sales orders (e.g. 2016-2022 artifacts
-# over 365 days past their requested/order date) are folded into stale rather than polluting
-# active operational queues, while remaining searchable in Records and Ask.
+# Multi-year unclosed legacy ERP purchase orders (e.g. 2016-2022 artifacts over 365 days past
+# their requested/order date) are folded into stale rather than polluting active operational
+# queues, while remaining searchable in Records and Ask. Sales orders: the late_orders measure
+# counts only orders whose open_state is live (order_state.open_state); a table built before
+# that rule keeps the same 365-day cut (order_state.legacy_late_sql).
 LEGACY_ZOMBIE_DAYS = 365
 LEGACY_PO = (
     f"(p.days_late > {LEGACY_ZOMBIE_DAYS} "
     f"AND COALESCE(p.requested_date, p.order_date) < CURRENT_DATE - {LEGACY_ZOMBIE_DAYS})"
 )
-LEGACY_ORDER = (
-    f"(days_late > {LEGACY_ZOMBIE_DAYS} "
-    f"AND COALESCE(required_date, order_date) < CURRENT_DATE - {LEGACY_ZOMBIE_DAYS})"
-)
+LEGACY_ORDER = legacy_late_sql("sales_orders", "CURRENT_DATE", LEGACY_ZOMBIE_DAYS)
 # the part of "no sign of life" the door can read: later than the longest lead, no receipt linked,
 # no change to the order's own record after it was first seen and after its needed-by date.
 # Mail and Teams are not in the door (no person-page view of them): the API reads their content-free
@@ -626,18 +638,18 @@ QUERIES: dict[str, Query] = {
     # the open purchase orders a reader may see, late first then newest (the warm-up reads their
     # pages ahead: a first open of an order nobody opened since a refresh was 12-24 s cold)
     "open_po_list": Query(
-        "SELECT po_number, handle, withheld FROM purchase_orders WHERE status = 'open' "
-        "ORDER BY (verdict = 'late') DESC NULLS LAST, order_date DESC NULLS LAST, po_number, "
+        "SELECT po_number, handle, withheld FROM purchase_orders WHERE "
+        + where_sql("open_purchase_orders") + " ORDER BY " + where_sql("late_purchase_orders")
+        + " DESC NULLS LAST, order_date DESC NULLS LAST, po_number, "
         "handle LIMIT %(limit)s", ("limit",), MAX_ROWS),
-    # customer orders past their required date (open only, the order view's days_late),
-    # excluding multi-year unclosed legacy ERP artifacts (> 365 days)
+    # customer orders past their required date and still worked (the late_orders measure)
     "late_order_count": Query(
         "SELECT count(DISTINCT handle) AS late FROM sales_orders WHERE "
-        + where_sql("late_orders") + f" AND NOT {LEGACY_ORDER}"),
+        + where_sql("late_orders") + " AND NOT " + LEGACY_ORDER),
     "late_order_list": Query(
         "SELECT order_number, customer, customer_po, days_late, required_date, order_date, "
         "value, value_currency, salesperson, handle, withheld FROM sales_orders "
-        "WHERE " + where_sql("late_orders") + f" AND NOT {LEGACY_ORDER}"
+        "WHERE " + where_sql("late_orders") + " AND NOT " + LEGACY_ORDER +
         " ORDER BY days_late DESC, order_number, handle LIMIT %(limit)s OFFSET %(offset)s",
         ("limit", "offset"), MAX_ROWS),
     # the SQL alert rules' open alerts (``operating.pg.alerts``; the guarded ``alerts`` view
@@ -761,11 +773,14 @@ QUERIES: dict[str, Query] = {
         "SELECT name, supplier_code, codes, currency, status, blocked, supplier_type, "
         "incoterms, lead_time_days, email, phone, website, source_systems, handle, withheld "
         "FROM suppliers WHERE handle = %(handle)s", ("handle",)),
+    # the open purchase orders as ``open_purchase_orders`` counts them: a BC pilot order is a
+    # real order (12-04), listed with its ``pilot`` flag, never left out by a filter of its own
     "supplier_open_pos": Query(
         "SELECT po_number, supplier, order_date, requested_date, promised_date, verdict, "
-        "days_late, total, total_currency, purchaser, line_count, handle, withheld "
-        "FROM purchase_orders WHERE status = 'open' AND supplier_handle = %(handle)s "
-        "AND NOT " + bc_pilot_po_sql() + " "
+        "days_late, total, total_currency, purchaser, line_count, "
+        + bc_pilot_po_sql() + " AS pilot, handle, withheld "
+        "FROM purchase_orders WHERE " + where_sql("open_purchase_orders")
+        + " AND supplier_handle = %(handle)s "
         "ORDER BY requested_date NULLS LAST, po_number, handle LIMIT %(limit)s",
         ("handle", "limit"), MAX_ROWS),
     # other supplier accounts by the same name (a BC payment vendor "X (EFT)" beside the
@@ -774,26 +789,29 @@ QUERIES: dict[str, Query] = {
         "WITH me AS (SELECT " + _NAME_KEY.format(col="name") + " AS k FROM suppliers "
         "WHERE handle = %(handle)s) SELECT s.name, s.supplier_code, s.blocked, s.currency, "
         "s.source_systems, s.handle, s.withheld, "
-        "(SELECT count(*) FROM purchase_orders p WHERE p.status = 'open' AND "
-        "p.supplier_handle = s.handle AND NOT " + bc_pilot_po_sql("p") + ") AS open_pos "
+        "(SELECT count(*) FROM purchase_orders p WHERE " + _open_po_where("p")
+        + " AND p.supplier_handle = s.handle) AS open_pos "
         "FROM suppliers s, me "
         "WHERE s.handle <> %(handle)s AND me.k <> '' AND "
         + _NAME_KEY.format(col="s.name") + " = me.k ORDER BY s.name, s.handle LIMIT 10",
         ("handle",), 10),
+    # the open orders' totals and late count over the measures' own rows, the BC pilot
+    # orders counted in them said beside (``pilot``)
     "supplier_open_totals": Query(
         "SELECT total_currency AS currency, count(*) AS orders, sum(total) AS value, "
         "count(*) FILTER (WHERE total IS NULL) AS unvalued, "
-        "count(*) FILTER (WHERE " + where_sql("late_purchase_orders") + ") AS late "
-        "FROM purchase_orders WHERE status = 'open' AND supplier_handle = %(handle)s "
-        "AND NOT " + bc_pilot_po_sql() + " GROUP BY 1 ORDER BY 1 NULLS LAST", ("handle",), 64),
-    # every purchase order of the account as ``purchase_orders_placed`` counts them, its drafts
-    # and its BC pilot orders (that measure's stated exclusion) beside, so a page never counts
-    # the few its links listed
+        "count(*) FILTER (WHERE " + where_sql("late_purchase_orders") + ") AS late, "
+        "count(*) FILTER (WHERE " + bc_pilot_po_sql() + ") AS pilot "
+        "FROM purchase_orders WHERE " + where_sql("open_purchase_orders")
+        + " AND supplier_handle = %(handle)s GROUP BY 1 ORDER BY 1 NULLS LAST", ("handle",), 64),
+    # every purchase order of the account as ``purchase_orders_placed`` counts them, the BC
+    # pilot orders it counts in flagged beside (``pilot``) and its drafts beside, so a page
+    # never counts the few its links listed
     "supplier_po_count": Query(
         "SELECT count(DISTINCT handle) FILTER (WHERE " + where_sql("purchase_orders_placed")
-        + ") AS placed, count(DISTINCT handle) FILTER (WHERE status = 'draft' AND NOT "
-        + bc_pilot_po_sql() + ") AS drafts, count(DISTINCT handle) FILTER (WHERE "
-        + bc_pilot_po_sql() + ") AS pilot, count(DISTINCT handle) AS orders, "
+        + ") AS placed, count(DISTINCT handle) FILTER (WHERE status = 'draft') AS drafts, "
+        "count(DISTINCT handle) FILTER (WHERE "
+        + _placed_flagged("bc_pilot") + ") AS pilot, count(DISTINCT handle) AS orders, "
         "max(order_date) AS last_order "
         "FROM purchase_orders WHERE supplier_handle = %(handle)s", ("handle",)),
     "supplier_owed": Query(
@@ -1024,28 +1042,29 @@ QUERIES["po_signs"] = Query(
 # records a message may name them by (``po_closing.alive``)
 QUERIES["late_po_candidates"] = Query(
     "SELECT p.handle, p.requested_date, (SELECT array_agg(r.record_id) FROM records r WHERE "
-    "r.handle = p.handle) AS record_ids FROM purchase_orders p WHERE ((" + where_sql("late_purchase_orders")
+    "r.handle = p.handle) AS record_ids FROM purchase_orders p WHERE ((" + where_sql("late_purchase_orders", alias="p")
     + ") OR EXISTS (SELECT 1 FROM alerts a WHERE a.rule = 'po_late' AND a.state = 'open' "
     "AND a.handle = p.handle)) AND " + CLOSED + " AND " + STALE_CORE
     + " AND p.handle > %(after)s ORDER BY p.handle LIMIT " + str(MAX_ROWS), ("closed", "after"), MAX_ROWS)
 # (a page of MAX_ROWS handles after ``after``: ``po_closing.params`` reads on until a short page)
-# what the late count can judge, beside it: the open purchase orders (BC pilot orders and
-# orders closed here left out, as the late list leaves them), how many of them nothing dates
+# what the late count can judge, beside it: the open purchase orders as open_purchase_orders
+# counts them (BC pilot orders counted in, as the late list counts them; orders closed here
+# left out, as the late list leaves them), how many of them nothing dates
 # (no requested-by date, no supplier date in a confirmation or mail: never late, never on
 # time), how many its mail says arrived with no receipt posted, and the orders no record
 # settles as open or closed (a Sage order Sage shows open, copies that disagree)
 QUERIES["po_dating"] = Query(
-    "SELECT count(DISTINCT p.handle) FILTER (WHERE p.status = 'open') AS open, "
-    "count(DISTINCT p.handle) FILTER (WHERE p.status = 'open' AND p.verdict_reason = "
-    "'no_requested_date') AS undated, count(DISTINCT p.handle) FILTER (WHERE p.status = "
-    "'open' AND p.verdict_reason = 'delivered_no_receipt') AS delivered, "
-    "count(DISTINCT p.handle) FILTER (WHERE p.status = 'open' AND p.verdict_reason = "
+    "SELECT count(DISTINCT p.handle) FILTER (WHERE " + _open_po_where("p") + ") AS open, "
+    "count(DISTINCT p.handle) FILTER (WHERE " + _open_po_where("p") + " AND p.verdict_reason = "
+    "'no_requested_date') AS undated, count(DISTINCT p.handle) FILTER (WHERE "
+    + _open_po_where("p") + " AND p.verdict_reason = 'delivered_no_receipt') AS delivered, "
+    "count(DISTINCT p.handle) FILTER (WHERE " + _open_po_where("p") + " AND p.verdict_reason = "
     "'no_requested_date' AND (to_jsonb(p) ->> 'supplier_date_note') IS NOT NULL) AS ship_only, "
     "count(DISTINCT p.handle) FILTER (WHERE p.status = 'unknown') AS status_unknown "
-    "FROM purchase_orders p WHERE NOT " + bc_pilot_po_sql("p") + " AND " + CLOSED,
+    "FROM purchase_orders p WHERE " + CLOSED,
     ("closed",))
 QUERIES.update(_late_family("late_po", "purchase_orders p",
-                            "(" + where_sql("late_purchase_orders") + ")"))
+                            "(" + where_sql("late_purchase_orders", alias="p") + ")"))
 def _po_late_view_newer() -> str:
     """When ``purchase_orders`` was rebuilt strictly after ``po_late`` last ran (e.g. a
     midnight ET rollover before the 15-min alerts timer runs), include newly-late orders
@@ -1073,7 +1092,7 @@ QUERIES.update(_late_family(
     "((EXISTS (SELECT 1 FROM alerts a WHERE a.rule = 'po_late' AND a.state = 'open' "
     "AND a.handle = p.handle AND " + _FRESH.replace("rule", "a.rule", 1) + ") "
     "OR " + _po_late_view_newer() + ") "
-    "AND " + where_sql("late_purchase_orders") + ")"))
+    "AND " + where_sql("late_purchase_orders", alias="p") + ")"))
 
 
 class PageReadError(Exception):

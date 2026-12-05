@@ -6,9 +6,11 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import time
+import datetime as dt
 from datetime import date
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
@@ -58,6 +60,73 @@ def _dating_or_none(future: Any) -> Any:
     except page_sql.PageDoorUnavailable as exc:
         logging.getLogger(__name__).warning("late list coverage not read: %s", exc)
         return None
+
+
+_PERSON_ID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def people_named(conn: Any, schema: str, fields: Mapping[str, Any]) -> dict[str, Any]:
+    """A record's fields with every directory person id named: a value (or a JSON list's
+    item) that is the id of a person in the staff directory (``staff.person_id``, the Entra
+    object id Planner and SharePoint write in ``created_by``, ``completed_by``,
+    ``assignees``) becomes that person's name, read through the reader's own view of the
+    directory. An id the directory does not hold, or the reader may not see, stays as it is
+    (the page shows no bare id). One read for the whole record; a failed read is logged and
+    leaves the ids."""
+    out = dict(fields)
+    lists: dict[str, list[Any]] = {}
+    ids: set[str] = set()
+    for key, value in out.items():
+        if isinstance(value, str) and _PERSON_ID.match(value.strip()):
+            ids.add(value.strip().lower())
+        elif isinstance(value, str) and value.lstrip().startswith("["):
+            try:
+                items = json.loads(value)
+            except ValueError:
+                continue
+            if isinstance(items, list) and items and all(
+                    isinstance(x, str) and _PERSON_ID.match(x.strip()) for x in items):
+                lists[key] = items
+                ids.update(x.strip().lower() for x in items)
+    if not ids:
+        return out
+    from contextlib import nullcontext
+    tx_fn = getattr(conn, "transaction", None)
+    try:
+        with (tx_fn() if callable(tx_fn) else nullcontext()):
+            got = conn.execute(
+                f"SELECT lower(person_id), name FROM {schema}.staff "
+                "WHERE lower(person_id) = ANY(%(ids)s) AND name IS NOT NULL",
+                {"ids": sorted(ids)}).fetchall()
+    except Exception as exc:  # noqa: BLE001 - said; the ids stay and the page hides them
+        logging.getLogger(__name__).warning(
+            "record source: person names not read (%s: %s)", type(exc).__name__, exc)
+        return out
+    names = {str(pid): str(name) for pid, name in got if name and str(name).strip()}
+    for key, value in list(out.items()):
+        if isinstance(value, str) and value.strip().lower() in names:
+            out[key] = names[value.strip().lower()]
+    for key, items in lists.items():
+        out[key] = json.dumps([names.get(x.strip().lower(), x) for x in items])
+    return out
+
+
+def calendar_when(start: Any, end: Any, all_day: Any) -> dict[str, Any]:
+    """When an event is, as its page says it: a timed event's start and end instants; an
+    all-day event's days (``start_date``, ``end_date``: the last day it covers, inclusive,
+    ``all_day``), never instants, which a reader's zone would shift into the evening before
+    (12-05 walk: "31 Oct 8:00 PM -> 1 Nov 8:00 PM ET" for an all-day 1 Nov). Graph keeps an
+    all-day event at midnight to midnight of its days in UTC (the capture's zone), so its days
+    are the UTC dates of its start and of the moment before its end."""
+    def iso(v: Any) -> Any:
+        return v.isoformat() if hasattr(v, "isoformat") else v
+    if all_day is True and isinstance(start, dt.datetime):
+        first = start.astimezone(dt.timezone.utc).date()
+        last = first
+        if isinstance(end, dt.datetime):
+            last = max(first, (end.astimezone(dt.timezone.utc) - dt.timedelta(microseconds=1)).date())
+        return {"all_day": True, "start_date": first.isoformat(), "end_date": last.isoformat()}
+    return {"start_at": iso(start), "end_at": iso(end)}
 
 class _Unread(errors.UserFacing):
     """A list read that could not be read (``DocList.error``): answered as is, never kept
@@ -1403,14 +1472,14 @@ class ScreensMixin:
                 # Multi-VEVENT handles share one email prefix: require exact handle match only
                 row = conn.execute(
                     f"SELECT subject, start_at, end_at, organizer, attendees, location, "
-                    f"is_online, handle FROM {person_schema}.meetings "
+                    f"is_online, handle, is_all_day FROM {person_schema}.meetings "
                     "WHERE handle = %(h)s LIMIT 1",
                     {"h": handle},
                 ).fetchone()
             else:
                 row = conn.execute(
                     f"SELECT subject, start_at, end_at, organizer, attendees, location, "
-                    f"is_online, handle FROM {person_schema}.meetings "
+                    f"is_online, handle, is_all_day FROM {person_schema}.meetings "
                     "WHERE handle = %(h)s OR (handle >= %(b_at)s AND handle < %(b_hi)s) "
                     "ORDER BY (handle = %(h)s) DESC, start_at DESC NULLS LAST LIMIT 1",
                     {"h": handle, "b_at": base_at, "b_hi": base_hi},
@@ -1419,12 +1488,11 @@ class ScreensMixin:
                 return None
             return {
                 "subject": row[0],
-                "start_at": row[1].isoformat() if hasattr(row[1], "isoformat") else row[1],
-                "end_at": row[2].isoformat() if hasattr(row[2], "isoformat") else row[2],
+                **calendar_when(row[1], row[2], row[8]),
                 "organizer": row[3],
                 "attendees": list(row[4] or ()),
                 "location": row[5],
-                "is_online": bool(row[6]),
+                "online_meeting": bool(row[6]),
                 "handle": row[7],
             }
 
@@ -1701,6 +1769,7 @@ class ScreensMixin:
                         auth_codes=acct[1],
                         auth_currency=acct[2],
                     )
+            fields = people_named(conn, page_schema, fields)
             from operating.pg.generic_records import fallback_record_label
             return {
                 "type": row[0],

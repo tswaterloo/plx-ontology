@@ -2901,11 +2901,10 @@ class LiveCheckModuleTests(unittest.TestCase):
         # A live re-read that refuses every captured file.
         refused = mock.patch.object(CaptureCaseHostTools, "_live_check",
                                     lambda host, gated, view: None)
-        # The identifier lookup cut before the packet (at its file or match bound): the
-        # answer is cut, never an absence.
+        # The identifier lookup has no count bound; its read stopped before the packet by
+        # its hang guard (time): the answer is cut, never an absence.
         from operating import case_tools_host
-        files_cut = mock.patch.object(case_tools_host, "LOOKUP_FILES", 1)
-        matches_cut = mock.patch.object(case_tools_host, "LOOKUP_MATCHES", 0)
+        timed_cut = mock.patch.object(case_tools_host, "CAPTURED_SEARCH_SECONDS", 0.0)
         # Two questions: the file name carries the first one's identifier only. Without
         # the capture's page lookup the projection still lists the packet for both (its
         # name, or its indexed text holding the identifier as written: no record holds
@@ -2914,8 +2913,7 @@ class LiveCheckModuleTests(unittest.TestCase):
                 (f"packet {SCAN_PO}.pdf", unpaged, {"unpaged_mention": 2}),
                 ("packet-scan.pdf", unpaged, {"unpaged_mention": 2}),
                 ("packet-scan.pdf", refused, {"withheld": 2}),
-                ("packet-scan.pdf", files_cut, {"scan_cap": 2}),
-                ("packet-scan.pdf", matches_cut, {"scan_cap": 2})):
+                ("packet-scan.pdf", timed_cut, {"scan_cap": 2})):
             with self.subTest(expected=expected), patch:
                 report = self._run_check(name)
                 self.assertFalse(report["ok"])

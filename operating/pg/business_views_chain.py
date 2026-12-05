@@ -14,9 +14,10 @@ from collections import defaultdict
 from decimal import Decimal
 from typing import Iterator, Mapping, Sequence
 
+from operating.pg.record_class import bc_only, classify
 from operating.pg.business_views import (
-    PILOT_DOC, Cell, Reader, Rec, Row, Thing, _rep_handle, _text, fill, handle_col,
-    name_linked, party_handle, pick, pilot_binding, to_currency, to_date, to_decimal, view)
+    Cell, Reader, Rec, Row, Thing, _rep_handle, _text, fill, handle_col,
+    name_linked, party_handle, pick, to_currency, to_date, to_decimal, view)
 from operating.pg.business_views_links import (
     resolve_two_hop_po, set_col_handle, single_linked_with_marks,
 )
@@ -100,13 +101,12 @@ PO_SUPPLIER_LINK = "PurchaseOrder.ordered_from"
        ("line_count", "integer", "number of linked receipt lines (via ReceiptLine.line_of)"),
        ("total_received_qty", "numeric", "sum of received_quantity across linked receipt lines; "
         "NULL when no line states a numeric quantity"),
-       ("pilot", "boolean", PILOT_DOC),
        ("po_handle", "text", "handle of the linked purchase order (join purchase_orders on "
         "handle), when uniquely linked"),
        handle_col("supplier", f"the receipt's {RECEIPT_SUPPLIER_LINK} link (else linked PO's)")],
       reads=("Receipt", "ReceiptLine", "PurchaseOrder", "Supplier"),
       memos=("suppliers", "purchase_orders"),
-      covers=False, version=3)   # keep Receipt in generic records too so source measures keep working
+      covers=False, version=4, classed=True)   # keep Receipt in generic records too so source measures keep working
 def _receipts(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records("Receipt", RECEIPT_PROPS)
     if not recs:
@@ -196,7 +196,8 @@ def _receipts(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             if merged:
                 row.col_marks["total_received_qty"] = merged
 
-        row.values["pilot"] = all(pilot_binding(m.binding) for m in thing.members)
+        classify(row, rd, pilot=bc_only(thing.members), labels=("receipt_number", "po_number"),
+                 parties=("supplier",))
         yield row
 
 

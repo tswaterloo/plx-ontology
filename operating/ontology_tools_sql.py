@@ -59,12 +59,24 @@ from operating.ontology_tools_sql_rows import (  # noqa: F401  (re-exported)
     MAX_BYTES, SHOWN_ROWS, CELL_PAGE, cell_text, _piece, RESULTS_KEPT, RESULTS_BYTES, CELL_PATTERN,
     _CODE, _cell, _Results, RESULTS, _actor_key, _shown, _narrowed, _profiled, fit_sql_rows)
 from operating.pg import business_views as bv
+from operating import ontology_tools_sql_served as sql_served
+from operating.ontology_tools_sql_served import bulk_email_handles as _bulk_email_handles  # noqa: F401,E501
+from operating.pg.comms_identity import COPIES, copies_rel
 from operating.pg import rls
 from operating.pg import sql_views
 from operating import ontology_tools_sql_narrow as narrowing
 from operating.ontology_tools_sql_check import (  # noqa: F401  (re-exported)
     FUNCTIONS, STATEMENT_WORDS, SYNTAX, _LOCKING, _WORD, _bad, _column_list,
     _tokens, check)
+from operating import ontology_tools_sql_limits as sql_limits
+from operating.ontology_tools_sql_limits import (  # noqa: F401  (re-exported)
+    ATTACH_WAIT_FULL_SECONDS, ATTACH_WAIT_FEW_SECONDS, ATTACH_FIRST_MS, ATTACH_PAGE_SECONDS,
+    WIDEN_MS, SP_NAMES_MS, MEANING_WAIT_SECONDS, MEANING_WAIT_FLOOR, LEG_RESERVE_SECONDS,
+    ANY_WORD_RESERVE_SECONDS, RECORDS_MS, RECORDS_SUBLEG_MS, COUNT_SECONDS, SP_TEXT_MAX_MS,
+    SP_ANY_TEXT_MAX_MS, SP_MIN_MS, SP_ANY_FILES, SQL_READ_TIMEOUT_ENV,
+    SQL_READ_TIMEOUT_MS_DEFAULT, COMMS_MAIL_TIMEOUT_MS_DEFAULT, COMMS_SOURCE_TIMEOUT_MS_DEFAULT,
+    _parse_timeout_ms, _sql_read_timeout_ms, _comms_pg_timeout_ms, _leg_wait, _step_ms,
+    _limit_records, _limit)
 
 TOOL_NAME = "plx.sql"
 TOOL_NAMES = (TOOL_NAME,)
@@ -74,7 +86,7 @@ COMMS_OPEN = "plx.sql_comms_open"
 RECORDS_SEARCH = "plx.sql_records_search"   # plx.search's records leg (ontology_tools_search)
 from operating.result_rows import HELD_ROWS, DiskRefused, RowStore  # noqa: E402  (every row is kept: no cap)
 # the rows' text, measured as plx.sql writes it: the result as the client shows it stays
-# within ``mcp_server_evidence.CLIENT_SHOWN_CHARS`` (48,000) with its columns and notes; the
+# within ``mcp_server_evidence.CLIENT_SHOWN_CHARS`` with its columns and notes; the
 # rows past it are cut (``truncated``) and read with another statement (OFFSET, narrower)
 # a comms search whose every-word match finds fewer rows than this (and than its limit)
 # fills its page with rows holding some of the words and rows close in meaning
@@ -136,34 +148,6 @@ def _is_widened_bot_noise(
     return False
 
 
-def _bulk_email_handles(pg: Any, guarded: str, rows: Sequence[Any]) -> set[str]:
-    """Return the subset of email handles in ``rows`` whose guarded ``emails`` row has
-    ``is_bulk IS TRUE``. Fails open to empty set on minimal/stub views without ``is_bulk``."""
-    if pg is None:
-        return set()
-    handles = sorted({
-        r[1] for r in rows
-        if r and r[0] == "emails" and isinstance(r[1], str) and r[1]
-    })
-    if not handles:
-        return set()
-    try:
-        if hasattr(pg, "transaction"):
-            with pg.transaction():
-                got = pg.execute(
-                    f"SELECT handle FROM {guarded}.emails "
-                    "WHERE handle = ANY(%s::text[]) AND is_bulk IS TRUE",
-                    (handles,),
-                ).fetchall()
-        else:
-            got = pg.execute(
-                f"SELECT handle FROM {guarded}.emails "
-                "WHERE handle = ANY(%s::text[]) AND is_bulk IS TRUE",
-                (handles,),
-            ).fetchall()
-        return {str(r[0]) for r in got if r and r[0]}
-    except Exception:  # noqa: BLE001 - minimal test schemas may omit is_bulk
-        return set()
 # any other first page with query words also shows up to this many rows close in meaning
 # that the word match did not list ("mouth rinse": 30 label files hold both words, the
 # "Oral Rinse" mail is close in meaning)
@@ -172,14 +156,6 @@ MEANING_EXTRA = 5
 # attachment's own text holds every word that the word match did not list
 # (``_comms_attached``: "QuikPAK orders appearing" was only in a PDF's text)
 ATTACH_EXTRA = 5
-# Bounded waits for optional first-page widening passes (already started in parallel with
-# comms.words). When exact lexical hits already exist (not few), optional meaning/attachment
-# passes wait only briefly so a slow embedder/reranker or large attachment scan never adds
-# 5-10 s on top of sub-second keyword hits; explicit m1:/a1: pagination keeps full wait.
-ATTACH_WAIT_FULL_SECONDS = 1.5
-ATTACH_WAIT_FEW_SECONDS = 3.0
-MEANING_WAIT_FULL_SECONDS = 0.5
-MEANING_WAIT_FEW_SECONDS = 2.5
 # the passes beside a word search (stems, attachments, meaning rows: ``_comms_search``); a
 # meaning-rows pass holds its thread while its ranking runs, so 4 parallel searches' kept
 # the others' stems waiting. Their statements still wait for plx.sql's pool (``pool.wait``)
@@ -206,13 +182,11 @@ SAMPLE_VALUES = 6
 # BUSY_POLL_SECONDS for up to this long in one call, as a psql session waits on a lock
 BUSY_WAIT_SECONDS = 20.0
 BUSY_POLL_SECONDS = 2.0
-MEETINGS_COVERAGE_VIEWS = frozenset({"meetings", "meeting_transcripts"})
+MEETINGS_COVERAGE_VIEWS = frozenset({"meetings", "meeting_copies", "meeting_transcripts"})
 MEETINGS_COVERAGE_NOTE = (
-    "meetings and meeting_transcripts cover configured mailboxes only; uncaptured "
-    "mailboxes and unrecorded/untranscribed meetings may exist — absence of rows does "
-    "not prove no meetings or promises occurred. Note: meetings can contain multiple "
-    "rows per meeting (one per captured attendee mailbox); deduplicate by "
-    "(ical_uid, start_at) when counting distinct meetings."
+    "meetings and meeting_transcripts cover captured calendars only (mail_coverage says "
+    "whose calendar is captured) and recorded meetings only: absence of rows does not "
+    "prove no meetings or promises occurred."
 )
 SHAREPOINT_SQL_GATED_NOTE = (
     "sharepoint_files is not directly queryable via plx.sql for non-full-access staff "
@@ -220,46 +194,6 @@ SHAREPOINT_SQL_GATED_NOTE = (
     "Zero rows here does NOT mean the reader lacks SharePoint access or that no files "
     "exist — call plx.search(query=..., sources=['sharepoint']) instead."
 )
-# Hard interactive statement timeout for ``SqlTool._read`` (Wave 23B): prevents unindexed
-# ``attachments`` / ``emails`` ILIKE scans from hanging 12+ minutes while giving normal
-# interactive SQL reads plenty of headroom (default 25 s, overridable via
-# ``PLX_SQL_READ_TIMEOUT_MS``; explicit ``0`` disables).
-SQL_READ_TIMEOUT_ENV = "PLX_SQL_READ_TIMEOUT_MS"
-SQL_READ_TIMEOUT_MS_DEFAULT = 25000
-COMMS_MAIL_TIMEOUT_MS_DEFAULT = 16000
-COMMS_SOURCE_TIMEOUT_MS_DEFAULT = 8000
-
-
-def _parse_timeout_ms(raw: Any, default: int, *, min_ms: int = 100, max_ms: int = 300_000) -> int:
-    if raw is None or str(raw).strip() == "":
-        return default
-    try:
-        val = int(str(raw).strip())
-    except (TypeError, ValueError):
-        return default
-    if val == 0:
-        return 0
-    if val < 0:
-        return default
-    return max(min_ms, min(max_ms, val))
-
-
-def _sql_read_timeout_ms(environ: Mapping[str, str] = os.environ) -> int:
-    """Interactive ``SqlTool._read()`` statement timeout in milliseconds (default 25000 ms)."""
-    return _parse_timeout_ms(environ.get(SQL_READ_TIMEOUT_ENV), SQL_READ_TIMEOUT_MS_DEFAULT)
-
-
-def _comms_pg_timeout_ms(has_mail: bool, environ: Mapping[str, str] = os.environ) -> int:
-    """Per-source PG ``statement_timeout`` for ``_comms_search``: 16000 ms for ``graph_mail``
-    legs (inside ``plx.search``'s 20 s mail deadline) and 8000 ms for SharePoint/Teams-only
-    legs (inside the 10 s non-mail deadline)."""
-    if has_mail:
-        return _parse_timeout_ms(
-            environ.get("PLX_SEARCH_MAIL_PG_TIMEOUT_MS"), COMMS_MAIL_TIMEOUT_MS_DEFAULT
-        )
-    return _parse_timeout_ms(
-        environ.get("PLX_SEARCH_PG_TIMEOUT_MS"), COMMS_SOURCE_TIMEOUT_MS_DEFAULT
-    )
 
 _CONTRACT = json.loads((Path(__file__).with_name("ontology_tool_contracts.json"))
                        .read_text(encoding="utf-8"))["tools"][TOOL_NAME]
@@ -403,6 +337,7 @@ class SqlTool:
     def __init__(self, base: Any) -> None:
         self.base = base
         self._schemas: frozenset[str] | None = None
+        self._served_all = False   # every comms identity view served (``_as_served``)
 
     def call(self, name: str, arguments: Mapping[str, Any], actor: Any) -> dict[str, Any]:
         if name != TOOL_NAME:
@@ -556,10 +491,11 @@ class SqlTool:
             # the whole-text match reads today's text: never inside an answer as of then
             raise ToolError("not_ready", "mentions is not read as of a past moment",
                             "filter on the view's own columns")
-        if moment is not None:
-            # a replay of a past moment (``read_ceiling``): the views read as then
-            sql = read_ceiling.bounded_sql(sql, moment, guarded)
-        return sql
+        return self._as_served(conn, sql, moment, guarded)
+
+    def _as_served(self, conn: Any, sql: str, moment: Any, guarded: str) -> str:
+        """``ontology_tools_sql_served.as_served`` (the schema's comms layout; a ceiling)."""
+        return sql_served.as_served(self, conn, sql, moment, guarded, _lent)
 
     def _page(self, result: str, offset: Any, actor: Any, column: Any = None,
               start: Any = 0) -> dict[str, Any]:
@@ -665,10 +601,8 @@ class SqlTool:
         conn, scope = self._reader(actor)
         moment = _ceiling()
         guarded = sql_views.guarded_schema()
-        sql = check(made, schemas=self._schema_names(conn),
-                    allowed_schema="" if moment is not None else guarded)
-        if moment is not None:
-            sql = read_ceiling.bounded_sql(sql, moment, guarded)
+        sql = self._as_served(conn, check(made, schemas=self._schema_names(conn), allowed_schema=""
+                                          if moment is not None else guarded), moment, guarded)
         missing: set[str] = set()
         while True:
             try:
@@ -686,10 +620,9 @@ class SqlTool:
                 missing.add(name)
                 made, entry = measures.statement(measures.SCAN, None, args.get("days"),
                                                  unusual=True, without=frozenset(missing))
-                sql = check(made, schemas=self._schema_names(conn),
-                            allowed_schema="" if moment is not None else guarded)
-                if moment is not None:
-                    sql = read_ceiling.bounded_sql(sql, moment, guarded)
+                sql = self._as_served(conn, check(made, schemas=self._schema_names(conn),
+                                                  allowed_schema="" if moment is not None
+                                                  else guarded), moment, guarded)
         if "error" not in out:
             if "forecast" in entry:
                 return self._forecasted(out, entry)
@@ -912,6 +845,9 @@ class SqlTool:
         skip = cur[3] if cur else 0
         k = (2 * limit + 1 if files else limit + 1) + skip
         own = limit + 1 + skip   # mail and Teams rows: never refused (``search_sql``)
+        # the parts of this search not read (source, part, timed out): each a gap of the
+        # result (``_unread_gaps``), so "not read" is never "nothing found"
+        unread: list[tuple[str, str, bool]] = []
 
         def search_rows(pg: Any, q: Any, cur: Any, *, header_only: bool = False) -> Any:
             # the catalog facts and the planner's estimates in few round trips (``served``,
@@ -968,17 +904,19 @@ class SqlTool:
                 try:
                     if hasattr(pg, "transaction"):
                         with pg.transaction():
-                            pg.execute("SET LOCAL statement_timeout = '3500ms'")
+                            _limit(pg, SP_TEXT_MAX_MS)
                             b_rows = pg.execute(b_sql, params).fetchall()
                     else:
-                        pg.execute("SET LOCAL statement_timeout = '3500ms'")
+                        _limit(pg, SP_TEXT_MAX_MS)
                         b_rows = pg.execute(b_sql, params).fetchall()
                 except Exception as exc:  # noqa: BLE001 - keep fast filename hits on body timeout
-                    if type(exc).__name__ not in ("QueryCanceled", "OperationalError") and not (
-                        isinstance(exc, ToolError) and exc.code == "timeout"
-                    ):
+                    timed_out = type(exc).__name__ == "QueryCanceled" or (
+                        isinstance(exc, ToolError) and exc.code == "timeout")
+                    if not timed_out and type(exc).__name__ != "OperationalError":
                         raise
                     b_rows = []
+                    # the names' hits stand; the files' text was not read, and is said
+                    unread.append(("sharepoint", "file text", timed_out))
                 finally:
                     # Restore outer statement_timeout symmetrically on both Pass-2 success
                     # and savepoint rollback so subsequent reads in the transaction match.
@@ -1007,9 +945,8 @@ class SqlTool:
         read_at: dict[str, Any] = {}
 
         def work(pg: Any, *_: Any) -> Any:
-            # Per-source PG statement timeout for comms search (Wave 20F + Wave 23B):
-            # 16000ms for graph_mail (below 20s mail deadline so 11-15s mail queries succeed),
-            # 8000ms for SharePoint/Teams-only (below 10s deadline so SharePoint hangs stay dead).
+            # Per-source PG statement timeout for comms search (``_comms_pg_timeout_ms``),
+            # below the leg's own deadline (mail, or SharePoint/Teams-only)
             pg_timeout_ms = _comms_pg_timeout_ms("graph_mail" in wanted)
             if pg_timeout_ms > 0:
                 pg.execute(f"SET LOCAL statement_timeout = '{pg_timeout_ms}ms'")
@@ -1050,9 +987,9 @@ class SqlTool:
             # through the same views (``search_rows``); none when the stems are the words.
             # Launched lazily ONLY when comms.words returns < WIDEN_BELOW rows so >90% of
             # queries never burn a pooled connection or standby CPU on prefix-stem GIN scans.
+            # No statement limit of its own: the search's outer deadline
+            # bounds it. Files alone are searched by name and folder only.
             sp_only = wanted == {"sharepoint"}
-            pg.execute("SET LOCAL statement_timeout = '1000ms'" if sp_only
-                       else "SET LOCAL statement_timeout = '2000ms'")
             (stems,) = pg.execute("SELECT plainto_tsquery('english'::regconfig, %s)"
                                   "::text", (args["query"],)).fetchone()
             sq = cs.stem_tsquery(stems)
@@ -1078,8 +1015,12 @@ class SqlTool:
                 with phase("comms.stems"):
                     _, _, srows = self._comms_scoped(conn, settings, stemmed, actor)
                 srows, _ = self._gated_files(srows, actor, limit - len(rows), k, None)
-            except (ToolError, cs.SearchInputError):
+            except cs.SearchInputError:
+                srows = []   # no stem to search: nothing unread
+            except ToolError as exc:
                 srows = []
+                unread += [(cs.VIEWS[v][2], "words by their stem", exc.code == "timeout")
+                           for v in views]
             held = {r[1] for r in rows}
             srows = [r for r in srows if r[1] not in held][:limit - len(rows)]
             for hit in cs.hits(srows, words=words, party_=who):
@@ -1090,6 +1031,9 @@ class SqlTool:
                     "holding every word by its stem"
             rows = rows + srows
             few = len(rows) < min(limit, WIDEN_BELOW)
+        # what the leg still reads after the widening: the count of a full page
+        counted = more and cur is None and (bool(words) or who is not None)
+        after_widening = COUNT_SECONDS if counted else 0.0
         room = max(0, min(max(limit - len(rows) if few else 0,
                               MEANING_EXTRA if ranking is not None else 0),
                           HITS_MAX - len(rows)))
@@ -1104,11 +1048,14 @@ class SqlTool:
                     extra, how = self._comms_widened(
                         conn, settings, guarded, actor, views, args["query"], words, who,
                         since, until, room, {r[1] for r in rows}, ranking, few, meaning,
-                        rest=meaning_rest)
+                        rest=meaning_rest, unread=unread, after=after_widening)
                 except ToolError as exc:
-                    if exc.code != "timeout" or list(views) != ["sharepoint_files"]:
+                    if exc.code != "timeout":
                         raise
+                    # an optional widening past its time never takes the word hits with it
                     extra, how = [], None
+                    unread += [(cs.VIEWS[v][2], "items holding some words or close in "
+                                "meaning", True) for v in views]
             if "pos" in meaning_rest:
                 # rows close in meaning past the ones shown: their own stream, by cursor
                 meaning_next = cs.meaning_cursor(few, meaning_rest["pos"],
@@ -1125,12 +1072,17 @@ class SqlTool:
                         "some of the words or close in meaning, each with its match" if few else
                         f"also up to {MEANING_EXTRA} items close in meaning that the word "
                         "match did not list, each with its match")
+                if few and list(views) == ["sharepoint_files"] and len(set(
+                        w.casefold() for w in words)) > 1:
+                    says += (f" (files holding some words: the newest {SP_ANY_FILES} holding "
+                             "any of them, most words first)")
                 if meaning_next:
                     says += "; the rest of those continue by the cursor in completeness.continue"
                 if ranking is not None:
                     from operating.search import plug as _plug
-                    says += (f" (the meaning ranking names its {_plug.POOL_K} nearest "
-                             "objects: those are all it holds)")
+                    says += (f" (the meaning ranking names its {_plug.POOL_K} to "
+                             f"{_plug.SHARED_K} nearest objects across the sources searched: "
+                             "those are all it holds)")
                 searched["widened"] = "; ".join(filter(None, (searched.get("widened"), says)))
         # a participant's search: the pass needs the party ``search_rows`` resolved, so it
         # runs after the word search (as before the parallel pass), bound to that party
@@ -1145,8 +1097,9 @@ class SqlTool:
                         set(), limit + MEANING_EXTRA + 1, attach_depth)
             else:
                 try:
-                    attach_timeout = (ATTACH_WAIT_FEW_SECONDS if few
-                                      else ATTACH_WAIT_FULL_SECONDS)
+                    attach_timeout = min(
+                        ATTACH_WAIT_FEW_SECONDS if few else ATTACH_WAIT_FULL_SECONDS,
+                        _leg_wait(LEG_RESERVE_SECONDS + after_widening))
                     with phase("comms.attachments_wait"):
                         attached = attaching.result(timeout=attach_timeout)
                 except Exception:  # noqa: BLE001 - late or failed: the word page answers alone
@@ -1198,13 +1151,19 @@ class SqlTool:
         if more:
             # a run of refused files longer than a cursor skips: stopped, said, no cursor
             out["completeness"]["reason"] = "page_cap" if nxt else "withheld_run"
-            if cur is None and (words or who is not None):
+            if counted:
                 # how many matched in all (A1a), when one statement can count them
                 total = self._comms_count(conn, settings, guarded, actor, views, q, since,
                                           until, who=who)
                 if total is not None:
                     out["completeness"]["total"] = total
-        return out
+        return self._unread_gaps(out, unread)
+
+    # what a search did not read, said as gaps (``ontology_tools_sql_limits``)
+    OPTIONAL_PARTS = sql_limits.OPTIONAL_PARTS
+    _unread_gaps = staticmethod(sql_limits.unread_gaps)
+    _classify_subleg_error = staticmethod(sql_limits.classify_subleg_error)
+    _apply_subleg_gaps = staticmethod(sql_limits.apply_subleg_gaps)
 
     def _attachment_page(self, conn: Any, settings: Any, guarded: str, actor: Any,
                          args: dict[str, Any], words: Sequence[str], q: Any, since: Any,
@@ -1274,23 +1233,25 @@ class SqlTool:
                     and (files or v not in cs.SEARCH_ONLY)]
         views = self._comms_scoped(conn, settings, views_of, actor)
         rest: dict[str, Any] = {}
+        unread: list[tuple[str, str, bool]] = []
         extra, how = self._comms_widened(
             conn, settings, guarded, actor, views, args["query"], words, who, since, until,
-            limit, set(), ranking, few, None, skip=pos, rest=rest)
+            limit, set(), ranking, few, None, skip=pos, rest=rest, unread=unread)
         documents = cs.hits(extra, words=words, party_=who)
         for hit, (held, near) in zip(documents, how or []):
             hit["match"] = held
             if near is not None:
                 hit["meaning_rank"] = near
         more = "pos" in rest
-        return {"documents": documents, "searched": cs.searched(views, args, words),
-                "gaps": [],
-                "completeness": {"complete": not more, "truncated": more,
-                                 "returned": len(documents),
-                                 "next_cursor": cs.meaning_cursor(
-                                     few, rest["pos"], rest.get("words_only", False))
-                                 if more else None,
-                                 **({"reason": "meaning_continue"} if more else {})}}
+        out = {"documents": documents, "searched": cs.searched(views, args, words),
+               "gaps": [],
+               "completeness": {"complete": not more, "truncated": more,
+                                "returned": len(documents),
+                                "next_cursor": cs.meaning_cursor(
+                                    few, rest["pos"], rest.get("words_only", False))
+                                if more else None,
+                                **({"reason": "meaning_continue"} if more else {})}}
+        return self._unread_gaps(out, unread)
 
     def _attachments_blocked_by_marks(self, actor: Any, scope: Any = None) -> bool:
         """True when ``document_marks.params`` marks ``Attachment`` in ``dm_types``
@@ -1333,10 +1294,10 @@ class SqlTool:
             return []
 
         def work(pg: Any) -> list[Any]:
-            # Bound optional first-page attachment lookup so common/mid-frequency words
-            # never stall a search for 6-25 s (explicit a1: pagination keeps full budget).
+            # Bound optional first-page attachment lookup (explicit a1: pagination keeps
+            # its full budget)
             if after is None:
-                pg.execute("SET LOCAL statement_timeout = '2500ms'")
+                pg.execute(f"SET LOCAL statement_timeout = '{ATTACH_FIRST_MS}ms'")
             common = cs.walk_rows(pg, q, cs.ATTACH_COMMON_CHUNKS) > 1
             depth["common"] = common
             want = 2 * room + len(seen) + spare
@@ -1375,7 +1336,8 @@ class SqlTool:
                 # cap so an optional attachment pass on a common word never blocks a search
                 # for minutes
                 found: list[Any] = []
-                deadline = time.monotonic() + (2.5 if after is None else 10.0)
+                deadline = time.monotonic() + (ATTACH_FIRST_MS / 1000 if after is None
+                                               else ATTACH_PAGE_SECONDS)
                 while len(found) < want:
                     if time.monotonic() > deadline:
                         depth["unread"] = True
@@ -1492,17 +1454,17 @@ class SqlTool:
     def _meaning_started(self, query: str, actor: Any, wanted: set) -> Any:
         """The hybrid ranking (``operating/search``) of ``query`` over the mail (including
         email attachments), Teams and files chunks ``wanted`` names, started on a search
-        thread (the database and the models, never this reader's store or gate); None when
-        search is off."""
+        thread (the database and the models, never this reader's store or gate), or the one
+        this search call's other leg started (``plug.comms_rank``); None when search is
+        off."""
         from operating.search import plug
         if not plug.enabled():
             return None
-        kinds = [k for src, ks in (("graph_mail", ("mail", "attachment")), ("teams", ("teams",)),
-                                   ("sharepoint", ("sharepoint", "sheet_row")))
-                 if src in wanted for k in ks]
+        kinds = plug.comms_kinds(sorted(wanted))
         # not ``plug.ranked``: that records the call's ranking mode, which binds a
-        # documents cursor; this ranking is only a candidate list
-        return plug.submit_rank(self.base.policy, actor, query, kinds=kinds)
+        # documents cursor; this ranking is only a candidate list. One per search call: the
+        # mail and file legs share it (``plug.comms_rank``)
+        return plug.comms_rank(self.base.policy, actor, query, kinds)
 
     def _meaning_rows(self, conn: Any, settings: Any, guarded: str, actor: Any,
                       wanted: set, files: bool, query: str, since: Any, until: Any,
@@ -1513,9 +1475,11 @@ class SqlTool:
         ``attachments`` view) read through the same guarded views as the word search
         (``meaning_sql``, in the reader's own scope) on a connection of its own, so this runs
         beside the word passes; the caller gates the ranking (``plug._gated``) and keeps only
-        the rows of the objects that passed. No objects: no statement."""
+        the rows of the objects that passed. No objects: no statement. The ranking is waited
+        for up to the search leg's deadline (``_leg_wait``); past it, the wait's timeout is
+        raised (the caller says the ranking was not read)."""
         from operating.pg import comms_search as cs
-        raw = ranking.result()
+        raw = ranking.result(timeout=_leg_wait(LEG_RESERVE_SECONDS))
         everyone = [h["object_id"] for h in getattr(raw, "hits", None) or ()
                     if isinstance(h, Mapping) and isinstance(h.get("object_id"), str)]
         everyone = list(dict.fromkeys(everyone))   # every object the ranking names
@@ -1523,7 +1487,7 @@ class SqlTool:
             return raw, [], {}
 
         def work(pg: Any) -> tuple[list[Any], dict[str, str]]:
-            pg.execute("SET LOCAL statement_timeout = '5000ms'")
+            pg.execute(f"SET LOCAL statement_timeout = '{WIDEN_MS}ms'")
             served, _, tm = cs.served(pg, guarded, words=False)
             views = [v for v in served if cs.VIEWS[v][2] in wanted
                      and (files or v not in cs.SEARCH_ONLY)]
@@ -1547,7 +1511,9 @@ class SqlTool:
                        query: str, words: Sequence[str], who: Any, since: Any, until: Any,
                        room: int, seen: set, ranking: Any, few: bool,
                        meaning: Any = None, skip: int = 0,
-                       rest: Optional[dict[str, Any]] = None) -> tuple[list[Any], Any]:
+                       rest: Optional[dict[str, Any]] = None,
+                       unread: Optional[list[tuple[str, str, bool]]] = None,
+                       after: float = 0.0) -> tuple[list[Any], Any]:
         """Up to ``room`` more rows: the rows ``ranking`` (``_meaning_started``) ranks
         close in meaning that the word search lists on no page, and, for a query whose every-word match found ``few``, the rows
         holding any of its words (``comms_search.tsquery_any``) when there is no such
@@ -1564,53 +1530,82 @@ class SqlTool:
         stream. ``skip``: how many places of the order are already past (a continuation,
         ``_meaning_page``); ``rest`` (when given) is set to ``{"pos": n}``, the place the
         next page starts from, when rows remain past the ``room`` taken (the extras are no
-        longer cut at ``MEANING_EXTRA`` unsaid: ``comms_search.meaning_cursor``)."""
+        longer cut at ``MEANING_EXTRA`` unsaid: ``comms_search.meaning_cursor``).
+
+        The ranking is waited for at most MEANING_WAIT_SECONDS and never past the search
+        leg's deadline less what follows it (``_leg_wait``; ``after``: the seconds the caller
+        still reads after this, the count of a full page), not at all when less than
+        MEANING_WAIT_FLOOR is left; never cancelled (another leg or a next page may use it).
+        Each widening read is one step with one budget (``_step_ms``), never past the leg.
+        Not had in time, or failed: on a first page the words answer alone and ``unread``
+        (when given) is told (source, part, timed out), so the result says what was not
+        read; a continuation page (``skip``) is an error, never an empty page that says the stream ended. A files-only search
+        (``sharepoint_files`` alone) reads the any-word rows by their text too (the newest
+        ``SP_ANY_FILES``, most words held first); its text read past its time: the names
+        and folders are read instead and ``unread`` is told."""
         from operating.pg import comms_search as cs
         from operating.search import plug
         from operating.call_phases import phase
         ids: list[str] = []
         read_ahead = None   # the ranking's rows read beside the word passes
         att_map: dict[str, str] = {}
-        meaning_timeout = (None if skip > 0 else
-                           (MEANING_WAIT_FEW_SECONDS if few else MEANING_WAIT_FULL_SECONDS))
-        if meaning is not None:
+        sources = list(dict.fromkeys(cs.VIEWS[v][2] for v in views))
+        missed: Optional[str] = None   # how the ranking was not had: "timeout" / "failed"
+        if meaning is not None or ranking is not None:
+            wait = _leg_wait(LEG_RESERVE_SECONDS + after
+                             + (ANY_WORD_RESERVE_SECONDS if few and skip == 0 else 0.0))
+            if wait < MEANING_WAIT_FLOOR:
+                wait = 0.0   # no time to wait: taken only if already had
             try:
                 with phase("comms.meaning_wait"):
-                    got_meaning = meaning.result(timeout=meaning_timeout)
-                if len(got_meaning) == 3:
-                    raw, read_ahead, att_map = got_meaning
-                else:
-                    raw, read_ahead = got_meaning
+                    if meaning is not None:
+                        got_meaning = meaning.result(timeout=wait)
+                        if len(got_meaning) == 3:
+                            raw, read_ahead, att_map = got_meaning
+                        else:
+                            raw, read_ahead = got_meaning
+                    else:
+                        raw = ranking.result(timeout=wait)
+                if getattr(raw, "problem", None) not in (None, "search_no_read_policy"):
+                    missed = "failed"
                 ranked = plug._gated(self._normalize_meaning_for_gate(raw),
                                      self.base.policy, actor, self.base._item_allowed)
                 ids = [h["object_id"] for h in ranked.hits]
-            except Exception:  # noqa: BLE001 - late or failed: the words answer alone
-                meaning.cancel()
-                ranking.cancel()
+            except Exception as exc:  # noqa: BLE001 - late or failed: the words answer, said
+                if meaning is not None:
+                    meaning.cancel()   # its rows' read only: the ranking itself runs on
                 ids, read_ahead, att_map = [], None, {}
-        elif ranking is not None:
-            try:
-                with phase("comms.meaning_wait"):
-                    raw = ranking.result(timeout=meaning_timeout)
-                ranked = plug._gated(self._normalize_meaning_for_gate(raw),
-                                     self.base.policy, actor, self.base._item_allowed)
-                ids = [h["object_id"] for h in ranked.hits]
-            except Exception:  # noqa: BLE001 - late or failed: the words answer alone
-                ranking.cancel()
-                ids = []
+                missed = ("timeout" if isinstance(exc, (TimeoutError, cf.TimeoutError))
+                          else "failed")
+            if missed is not None and skip > 0:
+                raise ToolError("timeout" if missed == "timeout" else "query_failed",
+                                "the meaning ranking this cursor continues was not had "
+                                "within the search's time limit", "send the cursor again")
+            if missed is not None and unread is not None:
+                unread += [(src, "meaning ranking", missed == "timeout") for src in sources]
         if att_map and ids:
             ids = list(dict.fromkeys(att_map.get(oid, oid) for oid in ids))
-        any_q = cs.tsquery_any(query) if few and not ids else None
+        sp_only = list(views) == ["sharepoint_files"]
+        any_q = cs.tsquery_any(query) if few and (not ids or sp_only) else None
         if any_q is None and not ids:
             return [], None
         n = len(set(w.casefold() for w in words))
+        # files alone, any word: one fixed read by name, folder and text (``SP_ANY_FILES``)
+        fixed = sp_only and any_q is not None
+        by_text = [fixed]   # False once the text read ran past its time: names only
+        each_word = ([cs.tsquery(w) for w in dict.fromkeys(t.casefold() for t in words)]
+                     if fixed else [])
+        # the end (monotonic) of the read under way: one budget for all its statements
+        step: list[Optional[float]] = [None]
 
-        sp_only = list(views) == ["sharepoint_files"]
+        def step_ms() -> int:
+            """This read's per-statement cap: the files' text, their names, or any view."""
+            return (SP_ANY_TEXT_MAX_MS if sp_only and by_text[0] else SP_NAMES_MS if sp_only
+                    else WIDEN_MS)
 
         def search(pg: Any, qq: str, k: int) -> list[Any]:
             """The word search's rows for the tsquery ``qq`` through the guarded views."""
-            pg.execute("SET LOCAL statement_timeout = '1500ms'" if sp_only
-                       else "SET LOCAL statement_timeout = '5000ms'")
+            _limit(pg, step_ms(), step[0])
             _, side, tm = cs.served(pg, guarded)
             tm = "teams_messages" in views and tm
             direct, walk = cs.reads_plan(pg, qq, views, side, biz=bv.SCHEMA,
@@ -1621,7 +1616,8 @@ class SqlTool:
                                 since=since is not None, until=until is not None,
                                 cursor=False, side=frozenset(side), direct=direct,
                                 teams_members=tm, floor_from=rls.dates_views(pg, bv.SCHEMA),
-                                header_only=sp_only)
+                                header_only=sp_only and not (by_text[0] and qq == any_q))
+            _limit(pg, step_ms(), step[0])   # what is left of the step after its plan
             return pg.execute(sql, {
                 "q": qq, "party": who.value if who else None, "since": since,
                 "until": until, "c_at": None, "c_h": None, "k": k, "k_own": k,
@@ -1629,11 +1625,21 @@ class SqlTool:
                 **{n: v for one in side.values() for n, v in one.items()}}).fetchall() \
                 if sql else []
 
+        # file handle -> how many of the words it holds in its name, folder or text (``work``)
+        held_by: dict[str, int] = {}
+
         def work(pg: Any, k: int) -> Any:
             some: list[Any] = []
             listed: set[str] = set()
+            held_by.clear()
             if any_q is not None:
                 some = search(pg, any_q, k)
+                if by_text[0] and some:
+                    # the rows already read through the reader's view, by handle
+                    _limit(pg, step_ms(), step[0])
+                    held_by.update({str(h): int(c) for h, c in pg.execute(
+                        cs.file_words_sql(bv.SCHEMA),
+                        {"qs": each_word, "hs": [r[1] for r in some]}).fetchall()})
                 # the rows the word list holds (every word as typed), read by SQL as the first
                 # page reads them: they are no row of this stream, on any page (every AND
                 # match of the window is among the k newest of its own read, as it is of this
@@ -1654,6 +1660,7 @@ class SqlTool:
                         pg, guarded, bv.SCHEMA, ids)
                     att_map.update(resolved_map)
                     resolved_ids = list(dict.fromkeys(att_map.get(oid, oid) for oid in ids))
+                _limit(pg, WIDEN_MS, step[0])
                 tm = "teams_messages" in views and cs.teams_members_ready(pg, guarded)
                 sql = cs.meaning_sql(views, guarded=guarded, biz=bv.SCHEMA, party_kind=who.kind if who else None,
                                      since=since is not None, until=until is not None,
@@ -1682,14 +1689,26 @@ class SqlTool:
         # asked for: rows past ``room`` are a continuation (``rest``), never dropped, and the
         # read widens (k doubles) until ``room`` rows are taken or every view is exhausted.
         # Rows holding every word as typed (``listed``, by SQL) are the word list's, not this stream's.
-        k = skip + 3 * room + len(seen) + 1
+        # Files alone (``fixed``): one read of the newest SP_ANY_FILES, ranked by words held,
+        # the same read on every page (so a place in that order means the same row).
+        k = SP_ANY_FILES if fixed else skip + 3 * room + len(seen) + 1
         while True:
             if any_q is None and read_ahead is not None:
                 some, near, listed, bulk = work(None, k)   # nothing left to read
             else:
-                with phase("comms.widen_sql"):
-                    some, near, listed, bulk = self._comms_scoped(
-                        conn, settings, lambda pg, k=k: work(pg, k), actor)
+                step[0] = time.monotonic() + step_ms() / 1000
+                try:
+                    with phase("comms.widen_sql"):
+                        some, near, listed, bulk = self._comms_scoped(
+                            conn, settings, lambda pg, k=k: work(pg, k), actor)
+                except ToolError as exc:
+                    if not (by_text[0] and exc.code == "timeout"):
+                        raise
+                    # the files' text past its time: their names and folders instead, said
+                    by_text[0] = False
+                    if unread is not None:
+                        unread.append(("sharepoint", "file text (any word)", True))
+                    continue
                 if att_map:
                     mapped_ids = list(dict.fromkeys(att_map.get(oid, oid) for oid in ids))
                     rank = {i: pos for pos, i in enumerate(mapped_ids, start=1)}
@@ -1707,8 +1726,8 @@ class SqlTool:
             for at, row in enumerate(some):
                 if row[1] not in listed and not (row[0] == "emails" and row[1] in bulk) \
                         and not _is_widened_bot_noise(row, words=words, who=who):
-                    found.setdefault(row[1], {"row": row, "order": at,
-                                              "held": max(1, cs.words_held(row, words))})
+                    found.setdefault(row[1], {"row": row, "order": at, "held": max(
+                        1, cs.words_held(row, words), min(n, held_by.get(row[1], 0)))})
             for row in near:
                 # a row the word search matches is on this page or a later one: never here
                 # too (a full page's extra came back on the next page). Automated bot digests
@@ -1722,10 +1741,12 @@ class SqlTool:
                 got["meaning"] = min(got.get("meaning", 10 ** 6), rank[row[-1]])
             # ranked: the word match already lists rows holding every word, so the rows
             # that do not (a synonym, "Oral Rinse") come first, then the meaning rank; the
-            # any-word read alone: newest first (a stable order the stream can resume in)
+            # files' fixed any-word read: most words held first; any other any-word read
+            # alone: newest first (a stable order the stream can resume in)
             ordered = sorted(found.values(), key=(lambda f: (
                 (-(f["held"] + (1 if "meaning" in f else 0)) if few else f["held"] >= n),
-                f.get("meaning", 10 ** 6), f["order"])) if ids else (lambda f: f["order"]))
+                f.get("meaning", 10 ** 6), f["order"])) if ids or fixed
+                else (lambda f: f["order"]))
             kept: list[Any] = []
             how: list[tuple[str, Any]] = []
             more_at = None
@@ -1744,7 +1765,7 @@ class SqlTool:
                 how.append((", ".join(
                     ([f"{min(f['held'], n)} of {n} words"] if f["held"] else [])
                     + (["close in meaning"] if "meaning" in f else [])), f.get("meaning")))
-            exhausted = any_q is None or len(some) < k
+            exhausted = any_q is None or len(some) < k or fixed
             if more_at is not None and rest is not None:
                 rest["pos"] = more_at
                 rest["words_only"] = not ids
@@ -1872,7 +1893,7 @@ class SqlTool:
                 ev_id, _, ver = tail.partition("@")
                 if sep and mbx and ev_id and not ver:
                     has_meetings = pg.execute(
-                        "SELECT to_regclass(%s) IS NOT NULL", (f"{guarded}.meetings",)
+                        "SELECT to_regclass(%s) IS NOT NULL", (copies_rel(pg, guarded, "meetings"),)
                     ).fetchone()
                     if has_meetings and has_meetings[0]:
                         prefix = f"calendar-event://{mbx}/{ev_id}@"
@@ -1883,7 +1904,7 @@ class SqlTool:
                             + "%"
                         )
                         found = pg.execute(
-                            f"SELECT handle FROM {guarded}.meetings "
+                            f"SELECT handle FROM {copies_rel(pg, guarded, 'meetings')} "
                             f"WHERE handle LIKE %(pfx)s ESCAPE '\\' "
                             f"ORDER BY handle DESC LIMIT 1",
                             {"pfx": like_pat},
@@ -1997,9 +2018,13 @@ class SqlTool:
                                teams_members=tm)
             if not sql:
                 return None
-            # Optional total count when more pages follow: cap to 5 s so a broad query
-            # never stalls a search for minutes (falls back to matched=None cleanly).
-            pg.execute("SELECT set_config('statement_timeout', '5000', true)")
+            # Optional total count when more pages follow: capped at COUNT_SECONDS and the
+            # search leg's time left, so a broad query never stalls a search (no time left
+            # or past it: matched=None, said in the coverage)
+            ms = _step_ms(int(COUNT_SECONDS * 1000))
+            if ms is None:
+                return None
+            pg.execute(f"SELECT set_config('statement_timeout', '{int(ms)}', true)")
             return pg.execute(sql, {"q": q, "party": who.value if who is not None else None,
                                     "since": since, "until": until,
                                     **{n: v for one in side.values() for n, v in one.items()}}
@@ -2028,76 +2053,6 @@ class SqlTool:
                             "yet") from None
 
     # ------------------------------------------------------------------ records search
-
-    @staticmethod
-    def _classify_subleg_error(exc: BaseException, leg: str,
-                               timeouts: list[str] | None,
-                               failures: list[str] | None = None) -> None:
-        """Record a records_search sub-leg timeout or DB error instead of silently returning []."""
-        sqlstate = getattr(exc, "sqlstate", None)
-        # Missing optional table/extension/column on minimal test fixtures is not a timeout/failure.
-        if sqlstate in ("42P01", "42883", "42703"):
-            return
-        msg = (str(exc).splitlines() or [""])[0]
-        low = msg.lower()
-        name = type(exc).__name__.lower()
-        is_timeout = (
-            sqlstate == "57014"
-            or "querycanceled" in name
-            or "timeout" in name
-            or "statement timeout" in low
-            or "canceling statement" in low
-            or "timed out" in low
-            or (isinstance(exc, ToolError) and exc.code in ("timeout", "query_timeout"))
-        )
-        logging.getLogger("operating.ontology_tools_sql").warning(
-            "records_search sub-leg %s %s: %s",
-            leg, "timed out" if is_timeout else "failed", msg[:200],
-        )
-        if is_timeout:
-            if timeouts is not None and leg not in timeouts:
-                timeouts.append(leg)
-        else:
-            if failures is not None and leg not in failures:
-                failures.append(leg)
-
-    @staticmethod
-    def _apply_subleg_gaps(out: dict[str, Any], subject: str,
-                           timeouts: Sequence[str], failures: Sequence[str]) -> dict[str, Any]:
-        gaps = list(out.get("gaps") or [])
-        if timeouts:
-            legs = list(dict.fromkeys(timeouts))
-            gaps.append({
-                "state": "unknown",
-                "reason": "query_timeout",
-                "subject": subject,
-                "detail": (
-                    f"{subject} search sub-leg(s) timed out ({', '.join(legs)}); "
-                    "results may be incomplete"
-                ),
-            })
-            out["timed_out_sources"] = list(dict.fromkeys([*(out.get("timed_out_sources") or ()), subject]))
-            comp = dict(out.get("completeness") or {})
-            comp["complete"] = False
-            comp.setdefault("reason", "query_timeout")
-            out["completeness"] = comp
-        if failures:
-            legs = list(dict.fromkeys(failures))
-            gaps.append({
-                "state": "unknown",
-                "reason": "query_failed",
-                "subject": subject,
-                "detail": (
-                    f"{subject} search sub-leg(s) failed ({', '.join(legs)}); "
-                    "results may be incomplete"
-                ),
-            })
-            comp = dict(out.get("completeness") or {})
-            comp["complete"] = False
-            comp.setdefault("reason", "query_failed")
-            out["completeness"] = comp
-        out["gaps"] = gaps
-        return out
 
     def records_search(self, args: dict[str, Any], actor: Any) -> dict[str, Any]:
         """``plx.search``'s records leg (``operating.pg.records_search``): label words over
@@ -2139,7 +2094,7 @@ class SqlTool:
 
         def read(sql: str, bound: dict[str, Any]) -> Any:
             def work(pg: Any) -> Any:
-                pg.execute("SET LOCAL statement_timeout = '8000ms'")
+                pg.execute(f"SET LOCAL statement_timeout = '{_step_ms(RECORDS_MS) or SP_MIN_MS}ms'")
                 if pg.execute("SELECT to_regclass('records')").fetchone()[0] is None:
                     raise ToolError("not_served", "records are not served as a table here")
                 if "records" in door.decided["refused"]:
@@ -2289,7 +2244,7 @@ class SqlTool:
         if not positions or not types:
             return []
         sql = rs.typed_label_candidates_sql(positions, biz=bv.SCHEMA, **dated)
-        ms = 4000
+        ms = _step_ms(RECORDS_SUBLEG_MS) or SP_MIN_MS   # inside the records leg's deadline
         try:
             with _lent(conn) as pg:
                 kept = (pg.isolation_level, pg.read_only)
@@ -2315,16 +2270,16 @@ class SqlTool:
                         timeouts: list[str] | None = None,
                         failures: list[str] | None = None) -> list[dict[str, Any]]:
         """Retrieve lexical candidates from ``search.chunks`` for ``kinds`` (bounded with
-        4000 ms statement_timeout and LIMIT ``rs.CHUNK_CAP``), then strictly re-gate EVERY
-        candidate back through the reader's guarded view (``records`` via Door, ``meetings``
-        / ``attachments`` / ``sharepoint_files`` via guarded comms views + item gate).
+        ``RECORDS_SUBLEG_MS`` statement_timeout and LIMIT ``rs.CHUNK_CAP``), then strictly
+        re-gate EVERY candidate back through the reader's guarded view (``records`` via Door,
+        ``meetings`` / ``attachments`` / ``sharepoint_files`` via guarded comms views + item gate).
         Never returns raw ``search.chunks`` rows without passing the reader's Door."""
         import psycopg
         from operating.pg import records_search as rs
         query = str(bound.get("q") or "").strip()
         if room <= 0 or not query or not kinds:
             return []
-        ms = 4000
+        ms = _step_ms(RECORDS_SUBLEG_MS) or SP_MIN_MS   # inside the records leg's deadline
         try:
             with _lent(conn) as pg:
                 kept = (pg.isolation_level, pg.read_only)
@@ -2423,11 +2378,12 @@ class SqlTool:
         #    calendar audience, people exclusion, hidden docs, and ai_ok for ALL staff).
         if meeting_handles and len(out) < room:
             def read_meetings(pg: Any) -> list[Any]:
-                pg.execute("SET LOCAL statement_timeout = '4000ms'")
-                if pg.execute("SELECT to_regclass(%s)", (f"{guarded}.meetings",)).fetchone()[0] is None:
+                _limit_records(pg)
+                rel = copies_rel(pg, guarded, "meetings")
+                if pg.execute("SELECT to_regclass(%s)", (rel,)).fetchone()[0] is None:
                     return []
                 return pg.execute(
-                    rs.meetings_by_handles_sql(guarded, **dated),
+                    rs.meetings_by_handles_sql(guarded, **dated, rel=rel),
                     {**bound, "hs": meeting_handles, "k": room - len(out) + len(taken)},
                 ).fetchall()
             try:
@@ -2448,10 +2404,11 @@ class SqlTool:
         #    and received_date drive both date filtering and hit dates) and dm_types parity.
         if att_oids and len(out) < room and not self._attachments_blocked_by_marks(actor, scope):
             def read_atts(pg: Any) -> list[Any]:
-                pg.execute("SET LOCAL statement_timeout = '4000ms'")
+                _limit_records(pg)
                 if pg.execute("SELECT to_regclass(%s)", (f"{guarded}.attachments",)).fetchone()[0] is None:
                     return []
-                if pg.execute("SELECT to_regclass(%s)", (f"{guarded}.emails",)).fetchone()[0] is None:
+                mail = copies_rel(pg, guarded, "emails")
+                if pg.execute("SELECT to_regclass(%s)", (mail,)).fetchone()[0] is None:
                     return []
                 where = ["ba.object_ids[1] = ANY(%(ids)s::text[])"]
                 if dated["since"]:
@@ -2463,7 +2420,7 @@ class SqlTool:
                     f"ba.object_ids[1] "
                     f"FROM {bv.SCHEMA}.attachments ba "
                     f"JOIN {guarded}.attachments ga ON ga.handle = ba.handle "
-                    f"JOIN {guarded}.emails pe ON pe.handle = split_part(ga.handle, '#attachment=', 1) "
+                    f"JOIN {mail} pe ON pe.handle = split_part(ga.handle, '#attachment=', 1) "
                     f"WHERE " + " AND ".join(where) + " LIMIT %(k)s",
                     {**bound, "ids": att_oids, "k": room - len(out) + len(taken)},
                 ).fetchall()
@@ -2500,7 +2457,7 @@ class SqlTool:
             sp_settings = {**get_comms_settings(), bc.FILES_SETTING: bc.FILES_SEARCH}
 
             def read_sp(pg: Any) -> list[Any]:
-                pg.execute("SET LOCAL statement_timeout = '4000ms'")
+                _limit_records(pg)
                 if pg.execute("SELECT to_regclass(%s)", (f"{guarded}.sharepoint_files",)).fetchone()[0] is None:
                     return []
                 where = ["bf.object_ids[1] = ANY(%(ids)s::text[])", "bf.ai_ok"]
@@ -2561,7 +2518,7 @@ class SqlTool:
         query = str(bound.get("q") or "")
         if room <= 0 or not query:
             return []
-        ms = 4000   # bounded under SOURCE_TIMEOUT_SECONDS so PG cancels cleanly
+        ms = _step_ms(RECORDS_SUBLEG_MS) or SP_MIN_MS   # inside the records leg's deadline
         try:
             with _lent(conn) as pg:
                 kept = (pg.isolation_level, pg.read_only)
@@ -2604,7 +2561,7 @@ class SqlTool:
         from operating.pg import records_search as rs
         if room <= 0 or not words:
             return []
-        ms = 4000   # bounded under SOURCE_TIMEOUT_SECONDS so PG cancels cleanly
+        ms = _step_ms(RECORDS_SUBLEG_MS) or SP_MIN_MS   # inside the records leg's deadline
         handles: list[str] = []
         try:
             with _lent(conn) as pg:
@@ -2660,7 +2617,7 @@ class SqlTool:
         query = str(bound.get("q") or "")
         if room <= 0 or sum(ch.isalnum() for ch in query) < rs.CLOSE_MIN_LETTERS:
             return []
-        ms = 4000   # bounded under SOURCE_TIMEOUT_SECONDS so PG cancels cleanly
+        ms = _step_ms(RECORDS_SUBLEG_MS) or SP_MIN_MS   # inside the records leg's deadline
         try:
             with _lent(conn) as pg:
                 kept = (pg.isolation_level, pg.read_only)
@@ -2702,7 +2659,7 @@ class SqlTool:
         if not positions:
             return None
         sql = rs.candidates_sql(positions, biz=bv.SCHEMA, whole=whole, **dated)
-        ms = 4000   # bounded under SOURCE_TIMEOUT_SECONDS so PG cancels cleanly
+        ms = _step_ms(RECORDS_SUBLEG_MS) or SP_MIN_MS   # inside the records leg's deadline
         try:
             with _lent(conn) as pg:
                 kept = (pg.isolation_level, pg.read_only)
@@ -3037,6 +2994,12 @@ class SqlTool:
                 except Exception:  # noqa: BLE001 - heavy view sample timed out; keep schema & health
                     rows = []
                 health = self._health(pg, what)
+                if what in COPIES and health.get("columns"):
+                    # the health measured is the stored table's, one row per copy: the Ask's
+                    # identity view (one row per message / meeting) has no copy-level column
+                    shown = set(doc["views"][what]["columns"])
+                    health = {**health, "columns": [c for c in health["columns"]
+                                                    if c.get("column") in shown]}
                 if v.fill:
                     # a mail / Teams / files view holds millions of rows: its commonest values and
                     # count are never sampled live (``describe emails`` timed out at 10 s), they
@@ -4242,8 +4205,9 @@ def _built(pg: Any, views: list[str]) -> str | None:
     """When the oldest view read was built (the views are rebuilt every 30 minutes)."""
     if not views:
         return None
+    from operating.pg.comms_identity import TABLE_OF   # a per-copy view: its table's build
     got = pg.execute("SELECT min(built_at) FROM view_state WHERE view = ANY(%s)",
-                     (views,)).fetchone()
+                     ([TABLE_OF.get(v, v) for v in views],)).fetchone()
     return got[0] if got else None
 
 

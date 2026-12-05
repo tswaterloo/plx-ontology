@@ -54,6 +54,8 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from operating.pg import party_keys
+from operating.pg.order_state import last_activity, open_state, settle_days_of
+from operating.pg.record_class import CLASS_COLS, CLASS_INHERIT, bc_only, classed_rows, classify
 
 SERVED_SCHEMA = "biz"   # migration 0041's schema, the one Ask reads when nothing else is set
 
@@ -1025,6 +1027,9 @@ class View:
     # False for a view that reads no ontology links (e.g. ``staff``): link-only change_feed
     # rows (``kind = 'l'``) on its read types do not dirty it
     reads_links: bool = True
+    # True for a business record view: every row carries the one record class
+    # (``CLASS_COLS``, ``classify``), and the named test lists are part of its print
+    classed: bool = False
 
     def col(self, name: str) -> Col | None:
         return next((c for c in self.cols if c.name == name), None)
@@ -1045,19 +1050,26 @@ SYSTEMS_DOC = ("the systems holding a copy of this row, sorted and comma separat
 
 def view(name: str, doc: str, cols: Sequence[tuple[str, str, str]], reads: Sequence[str],
          memos: Sequence[str] = (), covers: bool = True,
-         version: int = 1, reads_links: bool = True) -> Callable[[Callable], Callable]:
+         version: int = 1, reads_links: bool = True,
+         classed: bool = False) -> Callable[[Callable], Callable]:
+    """Register a view. ``classed``: a business record view; its rows carry the record
+    class columns (``CLASS_COLS``, set by ``classify`` or copied from a head row), added
+    before ``source_systems``."""
     def wrap(fn: Callable) -> Callable:
         made: list[Col] = []
-        for cname, kind, cdoc in cols:
+        for cname, kind, cdoc in (*cols, *(CLASS_COLS if classed else ())):
             made.append(Col(cname, kind, cdoc))
             if kind == "money":
                 made.append(Col(cname + "_currency", "currency",
                                 f"ISO currency of {cname}; sums never mix currencies"))
         made.append(Col(SYSTEMS_COL, "text", SYSTEMS_DOC))
-        VIEWS[name] = View(name, doc, made, fn, tuple(reads), tuple(memos), covers=covers,
-                           version=version, reads_links=reads_links)
-        return fn
+        build = classed_rows(name, fn) if classed else fn
+        VIEWS[name] = View(name, doc, made, build, tuple(reads), tuple(memos), covers=covers,
+                           version=version, reads_links=reads_links, classed=classed)
+        return build
     return wrap
+
+
 
 
 def aging_bucket(due: dt.date | None, as_of: dt.date) -> tuple[int | None, str | None]:
@@ -1230,7 +1242,7 @@ def doc_type_doc(kinds: Mapping[str, str], money: str) -> str:
        ("as_of", "date", "the day the aging was computed"), CHAIN_COL,
        handle_col("customer", f"the document's {AR_OPEN}.customer link")],
       reads=(AR_OPEN, "Customer"), memos=("customers", "chains", "ar_open"),
-      covers=False, version=2)   # the open documents only: every AR document stays in records
+      covers=False, version=3, classed=True)   # the open documents only: every AR document stays in records
 def _customer_balances(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     docs, things, chains, owner = ar_open_docs(rd)
     for oid in sorted(docs):
@@ -1263,6 +1275,8 @@ def _customer_balances(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             fill(row, thing, "order_number", "idorder")
         fill(row, thing, "customer_po", "idcustpo")
         add_chain(row, customer_link(row, thing, owner, things, ORDER_RECORD_SYSTEM), chains)
+        classify(row, rd, pilot=bc_only(thing.members),
+                 labels=("document_number", "order_number", "customer_po"), parties=("customer",))
         yield row
 
 
@@ -1469,12 +1483,6 @@ def money_of(row: Row, thing: Thing, column: str, prop: str,
     money(row, column, cell, rec, cur)
 
 
-def pilot_binding(binding: str) -> bool:
-    """A BC record of a kind BC holds as pilot data (Sage is the system of record)."""
-    return (binding or "").startswith(("bc.", "portal.bc_"))
-
-
-PILOT_DOC = "true: a Business Central record (its rows are in this view; filter on pilot)"
 INVOICE_PROPS = ("invoice_number", "bc_number", "order_number", "customer_number",
                  "customer_po", "status", "invoice_date", "due_date", "subtotal", "total_tax",
                  "total_amount", "remaining_amount", "currency", "exchange_rate",
@@ -1482,7 +1490,8 @@ INVOICE_PROPS = ("invoice_number", "bc_number", "order_number", "customer_number
 
 
 @view("sales_invoices", "Every customer invoice once, Sage first; Business Central invoices "
-      "carry pilot = true. "
+      "carry pilot = true; every row carries its record_class (a test invoice is left out "
+      "of this view at build, so none reads test here). "
       "Each amount in the invoice's own currency; total includes tax, subtotal is before tax.",
       [("invoice_number", "text", "invoice number"),
        ("customer", "text", "customer name (the billed customer)"),
@@ -1500,9 +1509,6 @@ INVOICE_PROPS = ("invoice_number", "bc_number", "order_number", "customer_number
         "now: customer_balances)"),
         ("exchange_rate", "numeric", "Sage: home currency (CAD) per one unit of the invoice's "
          "currency, as the invoice states it (1 for a CAD invoice); BC states none"),
-        ("pilot", "boolean", PILOT_DOC),
-        ("is_test", "boolean", "true when the invoice or customer matches operating.test_records "
-         "(test/placeholder invoices are excluded from sales_invoices and revenue by default)"),
         CHAIN_COL,
         ("order_handle", "text", "the sales_orders row this invoice bills (join sales_orders on "
          "handle), resolved via SalesInvoice.bills / SalesInvoice.posted_for_order"),
@@ -1511,7 +1517,7 @@ INVOICE_PROPS = ("invoice_number", "bc_number", "order_number", "customer_number
          "billed order's Shipment.ships link when unambiguous"),
         handle_col("customer", "the invoice's SalesInvoice.billed_to link")],
       reads=("SalesInvoice", "Customer", "SalesOrder", "Shipment", "SalesInvoiceLine"),
-      memos=("customers", "chains", "invoices"), version=3)
+      memos=("customers", "chains", "invoices"), version=4, classed=True)
 def _sales_invoices(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     seen: set[int] = set()
     for row in invoice_heads(rd).values():
@@ -1557,12 +1563,10 @@ def _resolve_invoice_order(
 
 
 def _invoice_heads(rd: Reader, *, include_test: bool = False) -> dict[str, Row]:
-    from operating import test_records as _tr
     recs = rd.records("SalesInvoice", INVOICE_PROPS)
     customers, things = customer_things(rd)
     billed = rd.linked("SalesInvoice.billed_to", recs, customers)
     chains = customer_chains(rd)
-    named_tests = _tr.listed(None)
 
     # Lightweight shell reads for SalesOrder and Shipment clusters so every invoice carries
     # canonical order_handle (SalesInvoice.bills / posted_for_order -> biz.sales_orders.handle)
@@ -1616,20 +1620,17 @@ def _invoice_heads(rd: Reader, *, include_test: bool = False) -> dict[str, Row]:
         fill(row, thing, "due_date", "due_date", to_date)
         fill(row, thing, "order_number", "order_number")
         fill(row, thing, "customer_po", "customer_po")
-        is_test_row = _tr.is_test(
-            [row.values.get("invoice_number"), row.values.get("order_number"),
-             row.values.get("customer_po")],
-            named=named_tests,
-            parties=[row.values.get("customer")],
-        )
-        if is_test_row and not include_test:
+        # the one record class; a test invoice is not one of this view's rows (as before
+        # record_class: thirty-odd invoice reads filter pilot alone and count every row
+        # else, so it stays out at build; its own record page still reads it)
+        if classify(row, rd, pilot=bc_only(thing.members),
+                    labels=("invoice_number", "order_number", "customer_po"),
+                    parties=("customer",)) == "test" and not include_test:
             continue
-        row.values["is_test"] = is_test_row
         fill(row, thing, "status", "status")
         for column, prop in (("subtotal", "subtotal"), ("tax", "total_tax"),
                              ("total", "total_amount"), ("remaining", "remaining_amount")):
             money_of(row, thing, column, prop)
-        row.values["pilot"] = all(pilot_binding(r.binding) for r in thing.members)
         order_thing, order_lmarks = _resolve_invoice_order(thing, bills, posted_for, so_by_id)
         if order_thing is not None:
             row.values["order_handle"] = _rep_handle(order_thing.rep)
@@ -1972,10 +1973,6 @@ def line_economics(rec: Rec, fx: Rate | None = None,
        ("margin_basis", "text", "same_currency or cost_converted_at_invoice_rate (margin "
         "stated); cost_in_other_currency (no usable invoice rate), cost_unknown or "
         "revenue_unknown (margin unstated)"),
-       ("pilot", "boolean", PILOT_DOC + " (BC-only pilot invoices are excluded from the "
-        "governed revenue/margin measures by default; filter pilot IS NOT TRUE to match)"),
-       ("is_test", "boolean", "the invoice's is_test flag (test/placeholder invoices are "
-        "excluded from sales_invoice_lines and revenue by default)"),
        ("invoice_handle", "text", "the sales_invoices row it is a line of (join "
         "sales_invoices on handle), through its SalesInvoiceLine.line_of link"),
        ("customer_code", "text", "the invoice's customer_code (sales_invoices)"),
@@ -1984,7 +1981,7 @@ def line_economics(rec: Rec, fx: Rate | None = None,
        handle_col("product", "its line's item link: the key to join products on (item_code "
                   "is the code the line states, which the product row may carry differently)")],
       reads=("SalesInvoiceLine", "SalesInvoice", "Customer", "Product"),
-      memos=("customers", "chains", "invoices", "products"), version=3)
+      memos=("customers", "chains", "invoices", "products"), version=4, classed=True)
 def _sales_invoice_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     heads = invoice_heads(rd)
     recs = rd.records("SalesInvoiceLine", INVOICE_LINE_PROPS)
@@ -2019,9 +2016,10 @@ def _sales_invoice_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         if head is None:
             continue
         row = Row(thing)
-        row.inherit(head, ((c, c) for c in ("invoice_number", "invoice_date", "customer",
-                                             "customer_chain", "pilot", "is_test",
-                                             "customer_handle", "customer_code")))
+        # a line is of its invoice's class (``CLASS_INHERIT``)
+        row.inherit(head, (*((c, c) for c in ("invoice_number", "invoice_date", "customer",
+                                              "customer_chain", "customer_handle",
+                                              "customer_code")), *CLASS_INHERIT))
         row.marks |= {m for _i, m in ends}
         row.values["invoice_handle"] = head.handle
         product = name_linked(row, [e for r in thing.members for e in item_of.get(r.object_id, ())],
@@ -2132,6 +2130,9 @@ class Order:
     outstanding: Decimal | None = None    # sum of the lines' stated quantity still to ship
     ordered_on: dt.date | None = None     # the earliest order date any copy states
     last_invoice: dt.date | None = None   # the newest date of an invoice billing it
+    # every day the records show work on it (``_activity``): its order dates, the dates of
+    # the invoices billing it and of the shipments shipping it (settled links)
+    activity: tuple[dt.date, ...] = ()
 
 
 def order_currency(group: Sequence[Rec], invoices: Sequence[Rec], customer: Thing | None
@@ -2184,11 +2185,18 @@ def _sales_orders_model(rd: Reader) -> dict[str, Any]:
     fulfilled: dict[str, bool] = {}
     fulfil_read: dict[str, set[str]] = defaultdict(set)
     followed: dict[str, set[str]] = defaultdict(set)   # order record -> link markings
+    shipped_by: dict[str, set[str]] = defaultdict(set)   # order record -> settled shipments
     for a, b, m, lt, tier in rd.link_rows(so.FULFILLED_LINKS, None):
         if b in found and a in held_from[lt.split(".", 1)[0]]:
             fulfilled[b] = fulfilled.get(b, False) or tier in settled
             fulfil_read[b].add(a)
             followed[b].add(m or "[]")
+            if lt.startswith("Shipment.") and tier in settled:
+                shipped_by[b].add(a)
+    # the day each shipment went out: work on the order it ships (``_activity``)
+    ship_days = ({oid: to_date(c.value) for oid, rec in rd.records("Shipment", ("ship_date",))
+                  .items() if (c := rec.cell("ship_date")) is not None}
+                 if shipped_by else {})
     lines_of: dict[str, set[str]] = defaultdict(set)
     for a, b, m, _lt, tier in rd.link_rows([so.LINE_OF], None):
         if b in found and a in line_ids and tier in settled:
@@ -2326,7 +2334,8 @@ def _sales_orders_model(rd: Reader) -> dict[str, Any]:
                             if carrier else [], found.get(carrier) if carrier else None, read,
                             marks, basis, order_kind, of_record.code, of_record.basis,
                             _cite_of(of_record.row))
-        _activity(orders[top], group, props, lines, invoices, invoices_of)
+        _activity(orders[top], group, props, lines, invoices, invoices_of,
+                  [ship_days.get(sh) for m in group for sh in shipped_by.get(m, ())])
     # Build connected components of solid cross-system twin clusters (verified/reviewed/
     # corroborated SalesOrder.same_record_as, SalesOrder.erp_order, SalesOrder.bc_posted_as)
     # so any copy (Sage, Portal, FileMaker, BC) surfaces all linked systems and twin copies.
@@ -2355,17 +2364,22 @@ def _sales_orders_model(rd: Reader) -> dict[str, Any]:
             gmarks = set().union(*(twin_marks.get(m, set()) for m in members))
             for top in members:
                 solid_twins[top] = ([m for m in members if m != top], gmarks)
-    return {"orders": orders, "lines": lines, "settle_days": _settle_days(orders.values()),
+    return {"orders": orders, "lines": lines, "settle_days": settle_days_of(orders.values()),
             "solid_twins": solid_twins,
             "member_states": {oid: st.cls for oid, st in state.items()}}
 
 
 def _activity(order: "Order", group: Sequence[str], props: Mapping[str, Any],
               lines: Mapping[str, Rec], invoices: Mapping[str, Rec],
-              invoices_of: Mapping[str, set[str]]) -> None:
+              invoices_of: Mapping[str, set[str]],
+              shipped: Iterable[dt.date | None] = ()) -> None:
     """What the records state of an order's progress, for ``open_state``: the quantity its
-    lines still owe (only when EVERY line states one), the day it was ordered and the newest
-    invoice billing it."""
+    lines still owe (only when EVERY line states one), the day it was ordered, the newest
+    invoice billing it, and every day the records show work on it (``Order.activity``: its
+    order dates, its invoices' and its shipments' dates). A record's last-modified stamp is
+    no activity (a migration or a bulk edit touches hundreds of orders on one day), nor is
+    a line's planned shipment date; mail is not read here (a message's date would carry the
+    message's permission class into the order's state)."""
     stated = [lines[ln].cell("outstanding_quantity") for ln in order.lines if ln in lines]
     owed = [to_decimal(c.value) if c is not None else None for c in stated]
     order.outstanding = sum(owed, Decimal(0)) if owed and None not in owed else None
@@ -2375,41 +2389,7 @@ def _activity(order: "Order", group: Sequence[str], props: Mapping[str, Any],
               for i in invoices_of.get(m, ()) if i in invoices
               and invoices[i].cell("invoice_date") is not None]
     order.last_invoice = max((d for d in billed if d), default=None)
-
-
-SETTLE_MIN_ORDERS = 200      # closed orders needed before their pace says anything
-SETTLE_SHARE = 0.99          # the share of closed orders that were fully invoiced within it
-SETTLE_FLOOR_DAYS = 30
-
-
-def _settle_days(orders: Iterable["Order"]) -> int | None:
-    """How long closed orders take: the days from order to last invoice that
-    ``SETTLE_SHARE`` of the closed orders that state both were done within (measured on the
-    served data 11-23: 121 days for 72.8k closed Sage orders). None under
-    ``SETTLE_MIN_ORDERS`` such orders: no pace, so no order is called stale."""
-    spans = sorted((o.last_invoice - o.ordered_on).days for o in orders
-                   if o.status == "closed" and o.last_invoice and o.ordered_on
-                   and o.last_invoice >= o.ordered_on)
-    if len(spans) < SETTLE_MIN_ORDERS:
-        return None
-    return max(SETTLE_FLOOR_DAYS, spans[min(len(spans) - 1, int(len(spans) * SETTLE_SHARE))])
-
-
-def open_state(order: "Order", days_late: int | None, as_of: dt.date,
-               settle_days: int | None) -> str | None:
-    """Whether an open order is still going: ``nothing_outstanding`` (every line states
-    nothing left to ship: the header is open, the goods are not owed), ``stale`` (past its
-    required date by more than closed orders take to finish and nothing ordered or invoiced
-    within that time: nobody is working it) or ``live``. Not open: None."""
-    if order.status != "open":
-        return None
-    if order.outstanding is not None and order.outstanding <= 0:
-        return "nothing_outstanding"
-    if settle_days is not None and days_late is not None and days_late > settle_days:
-        last = max((d for d in (order.ordered_on, order.last_invoice) if d), default=None)
-        if last is None or (as_of - last).days > settle_days:
-            return "stale"
-    return "live"
+    order.activity = tuple(sorted({d for d in (*days, *billed, *shipped) if d}))
 
 
 _ORDER_NUMBER_PREFIX_RX = re.compile(r"^(?:OR|SO|DSO)\d+", re.IGNORECASE)
@@ -2451,6 +2431,8 @@ def _order_row(rd: Reader, order: Order, things: Mapping[str, Thing],
     _fill_order_customer_code(row, thing, customer)
     row.values["of_record"] = any(system_of(r.binding) == ORDER_RECORD_SYSTEM
                                   for r in thing.members)
+    classify(row, rd, pilot=bc_only(thing.members), labels=("order_number", "customer_po"),
+             parties=("customer",))
     return row
 
 
@@ -2519,18 +2501,25 @@ def _order_covers(orders: Mapping[str, Order], things: Mapping[str, Thing],
        ("days_late", "integer", "as_of - required_date in days, for status open orders "
         "with a required_date; above 0 is late, 0 or less not yet due; empty when the "
         "order is not open or has no required_date"),
-       ("open_state", "text", "for an open order: live (counted late when days_late is above "
-        "0), nothing_outstanding (every line states nothing left to ship: the header is open, "
-        "nothing is owed), stale (past its required date by more than settle_days and "
-        "nothing ordered or invoiced within settle_days: nobody is working it) or "
-        "copy_of_record (held only outside Sage and the very order of record of the same "
-        "customer and customer PO, one of each: the order of record is the one counted). "
-        "Empty when the order is not open. Only live orders are counted late"),
+       ("open_state", "text", "for an open order: live (still going: counted open, and late "
+        "when days_late is above 0), stale (neither last_activity nor its required_date "
+        "within settle_days, or no dated activity and no required date at all: nobody is "
+        "working it; decided the same way whether or not it has a required date), "
+        "nothing_outstanding (every line states nothing left to ship: the header is open, "
+        "nothing is owed) or copy_of_record (held only outside Sage and the very order of "
+        "record of the same customer and customer PO, one of each: the order of record is "
+        "the one counted). Empty when the order is not open. Only live orders are counted "
+        "open or late; an undated order is never live by default (see undated)"),
+       ("undated", "boolean", "for an open order: true when it has no usable required date "
+        "(required_date empty: required_date_note says why), so it can never be late and its "
+        "open_state is decided by its activity alone; false when it has one; empty when the "
+        "order is not open"),
        ("settle_days", "integer", "the days within which 99% of closed orders were fully "
         "invoiced after their order date (the build's own measure of all closed orders that "
-        "state both; empty when too few do): the line between late and stale"),
-       ("last_activity", "date", "the newest of the order date and the date of an invoice "
-        "billing the order"),
+        "state both; empty when too few do): the line between live and stale"),
+       ("last_activity", "date", "the newest day (up to as_of) the records show work on the "
+        "order: its order date, the date of an invoice billing it or of a shipment shipping "
+        "it (record edit stamps are not work)"),
        ("value", "money", "the order's value (see value_basis)"),
        ("value_basis", "text", "source_total (its own total), invoices (sum of the invoices "
         "billing it, before tax) or order_lines (sum of its lines)"),
@@ -2539,8 +2528,6 @@ def _order_covers(orders: Mapping[str, Order], things: Mapping[str, Thing],
        ("line_count", "integer", "order lines (of the copy that holds them)"),
        ("as_of", "date", "the day days_late was computed"),
        ("of_record", "boolean", OF_RECORD_DOC),
-       ("is_test", "boolean", "true when the order or its customer matches operating.test_records "
-        "(e.g. Test Customer, UAT-*, TEST); excluded from revenue/sales measures by default"),
        ("linked_systems", "text", "comma-separated sorted list of every system holding this "
         "order or a solid-linked (verified/reviewed/corroborated) cross-system twin copy "
         "(e.g. 'filemaker,portal,sage')"),
@@ -2551,7 +2538,7 @@ def _order_covers(orders: Mapping[str, Order], things: Mapping[str, Thing],
        CHAIN_COL,
        handle_col("customer", f"the order's {ORDER_LINK} link")],
       reads=("SalesOrder", "SalesOrderLine", "SalesInvoice", "Shipment", "Customer"),
-      memos=("customers", "sales_orders", "chains"), version=4)
+      memos=("customers", "sales_orders", "chains"), version=5, classed=True)
 def _sales_orders(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     rows = list(_sales_order_rows(rd, as_of))
     mark_copies(rows)
@@ -2588,7 +2575,6 @@ def mark_copies(rows: Sequence[Row]) -> None:
 def _sales_order_rows(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from operating import order_cover
     from operating import sales_order_status as so
-    from operating import test_records as _tr
     model = sales_orders_model(rd)
     customers, things = customer_things(rd)
     found = {r.object_id: r for o in model["orders"].values() for r in o.thing.members}
@@ -2597,7 +2583,6 @@ def _sales_order_rows(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     covering = order_cover.covered_by(cover)
     solid_twins = model.get("solid_twins") or {}
     member_states = model.get("member_states") or {}
-    named_tests = _tr.listed(None)
 
     def number(top: str) -> str:
         cell, _ = pick(model["orders"][top].thing, "order_number")
@@ -2651,11 +2636,12 @@ def _sales_order_rows(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         row.values["status_basis"], row.values["order_type"] = order.basis, order.order_type
         row.values["days_late"] = (as_of - day).days if day and order.status == "open" else None
         row.derive("days_late", row, "required_date")
-        row.values["open_state"] = open_state(order, row.values["days_late"], as_of,
-                                              model["settle_days"])
+        row.values["open_state"] = open_state(
+            order, day if order.status == "open" else None, as_of, model["settle_days"])
+        # (as before, the state carries the row's class only: a measure filters on it)
+        row.values["undated"] = (day is None) if order.status == "open" else None
         row.values["settle_days"] = model["settle_days"]
-        row.values["last_activity"] = max((d for d in (order.ordered_on, order.last_invoice)
-                                           if d), default=None)
+        row.values["last_activity"] = last_activity(order, as_of)
         value = order.value
         if value is not None and value.amount is not None:
             row.values["value"] = cents(value.amount)
@@ -2682,11 +2668,6 @@ def _sales_order_rows(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             fill(row, thing, "salesperson", "sage_salesperson_code")
         row.values["line_count"] = len(order.lines)
         row.values["as_of"] = as_of
-        row.values["is_test"] = _tr.is_test(
-            [row.values.get("order_number"), row.values.get("customer_po")],
-            named=named_tests,
-            parties=[row.values.get("customer")],
-        )
         all_sys = set(row.systems)
         peer_parts: list[str] = []
         rep_sys = system_of(thing.rep.binding)
@@ -2798,7 +2779,7 @@ def _money_of_record(row: Row, column: str, cell: Cell | None, rec: Rec | None,
                   "on (item_code is also canonicalized from this linked product; raw ERP code "
                   "stays in source_item_code)")],
       reads=("SalesOrderLine", "SalesOrder", "Product", "Customer"),
-      memos=("customers", "sales_orders", "products", "chains"), version=5)
+      memos=("customers", "sales_orders", "products", "chains"), version=6, classed=True)
 def _sales_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from operating import order_value as ov
     model = sales_orders_model(rd)
@@ -2829,9 +2810,10 @@ def _sales_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             rec = lines[ln]
             lthing = Thing([rec])
             row = Row(lthing)
-            row.inherit(head, ((c, c) for c in ("order_number", "customer_po", "customer",
-                                                "customer_chain", "of_record", "customer_handle",
-                                                "customer_code")))
+            row.inherit(head, (*((c, c) for c in ("order_number", "customer_po", "customer",
+                                                  "customer_chain", "of_record",
+                                                  "customer_handle", "customer_code")),
+                               *CLASS_INHERIT))
             row.values["order_handle"] = head.handle
             row.values["order_status"] = order.status
             row.read(odate[0], "order_date", to_date(odate[0].value) if odate[0] else None,
@@ -2915,7 +2897,7 @@ def _register_submodules() -> None:
     """Import every business-view submodule once its prerequisites have finished loading so
     importing any submodule or running ``python3 -m operating.pg.business_views`` in any
     order never fails with a circular-import error."""
-    global _registering, _supply, _ar, _shipments, _chain, _chain_extra, _production, _work, _staff, _comms, _parties
+    global _registering, _supply, _ar, _shipments, _chain, _chain_extra, _production, _operations, _work, _staff, _comms, _parties
     if _registering:
         return
     _registering = True
@@ -2945,6 +2927,10 @@ def _register_submodules() -> None:
         # raw-material specs, R&D samples (the Portal relations served since 2026-12-04)
         from operating.pg import business_views_production as _production  # noqa: E402,F401
         if "rd_samples" not in VIEWS:
+            return
+        # projects, selling prices, warehouse scans and bin stock (step B2a's relations)
+        from operating.pg import business_views_operations as _operations  # noqa: E402,F401
+        if "bin_stock" not in VIEWS:
             return
         # first-class SharePoint list items & Mission Control / Planner work items (Wave 26B)
         from operating.pg import business_views_work as _work  # noqa: E402,F401
@@ -3110,6 +3096,10 @@ def _refresh_locked(dsn: str, meta: Any, schema: Any, when: dt.date, force: bool
     tracked = vs.ready(meta, SCHEMA)
     prints = {n: code.fingerprint(v) for n, v in VIEWS.items()} if tracked else {}
     out: dict[str, Any] = {}
+    guarded = _guarded_views()   # the Ask's comms views as this code reads them (``follow``)
+    layout = guarded.follow_reported(dsn, schema) if guarded is not None else None
+    if layout:
+        out["layout"] = layout
     failures: dict[str, str] = {}
     attempted: list[str] = []
     remade: list[str] = []   # views whose rows were made again: their health is measured

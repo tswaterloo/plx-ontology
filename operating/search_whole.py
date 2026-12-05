@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from operating import limits
+from operating import open_refs
 from operating import ontology_tools_search as search
 
 PREFIX = "g1:"            # a continuation of a gathered list (``Gathered``)
@@ -411,7 +412,8 @@ def counts(hits: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     for hit in hits:
         kind = str(hit.get("kind") or "unknown")
         kinds[kind] += 1
-        months[str(hit.get("date") or "")[:7] or "undated"] += 1
+        # by the month the hit is shown dated in (New York: ``open_refs.local_time``)
+        months[str(open_refs.local_time(hit.get("date")) or "")[:7] or "undated"] += 1
         if hit.get("direction"):
             direction[str(hit["direction"])] += 1
         raw_c = hit.get("copies")

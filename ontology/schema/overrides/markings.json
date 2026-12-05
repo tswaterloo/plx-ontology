@@ -18,7 +18,7 @@
    "held_with": [
     "finance"
    ],
-   "description": "Decided 2026-10-27: purchasing staff may see purchase-order line prices: the unit price, the line amount, the discount, the PO total and the supplier's quoted price (its order confirmation or proforma invoice) on purchase orders and their lines, in BC, the Portal and FileMaker. These columns and properties carry purchasing_prices instead of finance; the host config grants it to purchasing principals (marking_grants), and every holder of finance holds it too (held_with, ontology/store_ddl.py MARKING_HELD_WITH). Everything else keeps finance: PO header freight and duty estimates and tax, receipts' freight and duty actuals, Sage AP charges, purchase invoices, margins, GL, AP/AR balances, sales prices and costing.",
+   "description": "Decided 2026-10-27: purchasing staff may see purchase-order line prices: the unit price, the line amount, the discount, the PO total and the supplier's quoted price (its order confirmation or proforma invoice) on purchase orders and their lines, in BC, the Portal and FileMaker. Widened by 2026-12-04 (Stefan, QA/QC: 'why can't he see supply costs') into the supply-cost marking every staff reader holds (operating/ontology_host.py STAFF_MARKINGS): besides PO prices and totals, raw-material and packaging purchase prices and unit and average costs (Product), supplier price lists and quotes (SupplierItem costs and tariff, the Portal supplier price tiers, FileMaker and silver supplier cost columns), landed and freight costs (PO freight and duty estimates, receipt freight and duty actuals, BC receipt line unit costs, shipment freight), BOM and formula costing and standard costs (product components, assembly order packaging prices, FileMaker and silver batch, manufacturing order and finished-product costing) and requisition estimates. These columns and properties carry purchasing_prices instead of finance; every holder of finance holds it too (held_with, ontology/store_ddl.py MARKING_HELD_WITH). Everything else keeps finance: payroll and pay, bank accounts, GL/P&L/cash, Sage AP and AR (and the recorded AP charges landed cost reads), purchase and sales invoices, AR balances and credit, sales prices, quotes to customers and margins, item ledger values. Freight bills and forwarder quotes keep finance for now: their amounts are marked in ontology/schema/document_fields.json, a build step's code, so moving them re-runs the document_fields step (a step migration of its own).",
    "columns": [
     {
      "relation": "public.app_purchase_order",
@@ -109,6 +109,376 @@
      "relation": "silver.purchase_order_items",
      "column": "total_cost",
      "reason": "the silver PO line amount"
+    },
+    {
+     "relation": "public.app_product",
+     "column": "average_cost",
+     "reason": "the Portal product average unit cost (Product.average_cost reads it)"
+    },
+    {
+     "relation": "public.app_product",
+     "column": "total_cost",
+     "reason": "the Portal product total (standard) cost (Product.total_cost reads it)"
+    },
+    {
+     "relation": "public.raw_material",
+     "column": "averagecost",
+     "reason": "the FileMaker raw material average cost (Product.average_cost reads it)"
+    },
+    {
+     "relation": "public.finished_product",
+     "column": "sumcost_c",
+     "reason": "the FileMaker finished product cost roll-up (Product.total_cost reads it)"
+    },
+    {
+     "relation": "public.finished_product_item",
+     "column": "itemcost_c",
+     "reason": "the FileMaker finished product component cost: BOM costing (ProductComponent.item_cost reads it)"
+    },
+    {
+     "relation": "public.assembly_order_item",
+     "column": "pricepack",
+     "reason": "the FileMaker assembly order packaging price (AssemblyOrderComponent.pack_price reads it)"
+    },
+    {
+     "relation": "public.app_manufacturing_order_line",
+     "column": "price_packaging",
+     "reason": "the Portal manufacturing order line packaging price (AssemblyOrderComponent.pack_price reads it)"
+    },
+    {
+     "relation": "public.app_shipment",
+     "column": "freight_cost",
+     "reason": "shipment freight (Shipment.freight_cost reads it)"
+    },
+    {
+     "relation": "public.app_purchase_order",
+     "column": "shipping_cost",
+     "reason": "the PO freight estimate (PurchaseOrder.shipping_cost_estimate reads it)"
+    },
+    {
+     "relation": "public.app_purchase_order",
+     "column": "duties_cost",
+     "reason": "the PO duty estimate (PurchaseOrder.duties_cost_estimate reads it)"
+    },
+    {
+     "relation": "public.app_receipt",
+     "column": "freight_cost",
+     "reason": "the receipt freight actual (Receipt.freight_cost_actual reads it)"
+    },
+    {
+     "relation": "public.app_receipt",
+     "column": "duties_cost",
+     "reason": "the receipt duty and brokerage actual (Receipt.duties_cost_actual reads it)"
+    },
+    {
+     "relation": "public.app_pr_line_item",
+     "column": "estimated_cost",
+     "reason": "the requisition line cost estimate (PurchaseRequisitionLine.estimated_cost reads it)"
+    },
+    {
+     "relation": "public.app_supplier_product",
+     "column": "system_cost",
+     "reason": "the supplier price list system cost (SupplierItem.system_cost_per_kg reads it)"
+    },
+    {
+     "relation": "public.app_supplier_product",
+     "column": "delivery_cost",
+     "reason": "the supplier price list delivery cost"
+    },
+    {
+     "relation": "public.app_supplier_product_tier",
+     "column": "unit_cost",
+     "reason": "the supplier price list quantity tier unit cost"
+    },
+    {
+     "relation": "public.raw_material_supplier",
+     "column": "costdelivery",
+     "reason": "the FileMaker raw material supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.raw_material_supplier",
+     "column": "costentry",
+     "reason": "the FileMaker raw material supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.raw_material_supplier",
+     "column": "costentrykg_c",
+     "reason": "the FileMaker raw material supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.raw_material_supplier",
+     "column": "costentrypo",
+     "reason": "the FileMaker raw material supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.raw_material_supplier",
+     "column": "costsystem",
+     "reason": "the FileMaker raw material supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.raw_material_supplier",
+     "column": "costsystem_c_copy",
+     "reason": "the FileMaker raw material supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.raw_material_supplier",
+     "column": "costsystemkgpo_c",
+     "reason": "the FileMaker raw material supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.raw_material_supplier",
+     "column": "costsystemnosurchargepo_c",
+     "reason": "the FileMaker raw material supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.raw_material_supplier",
+     "column": "costsystempotext_c",
+     "reason": "the FileMaker raw material supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.raw_material_supplier",
+     "column": "costsystemsurchargepo_c",
+     "reason": "the FileMaker raw material supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.raw_material_supplier",
+     "column": "costsystemtext_c",
+     "reason": "the FileMaker raw material supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.raw_material_supplier",
+     "column": "datecost",
+     "reason": "the FileMaker raw material supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.raw_material_supplier",
+     "column": "dlt_costcadnosurcharge_c",
+     "reason": "the FileMaker raw material supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.raw_material_supplier",
+     "column": "dlt_costcadsurcharge_c_usecostsystem",
+     "reason": "the FileMaker raw material supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.raw_material_supplier",
+     "column": "mocost",
+     "reason": "the FileMaker raw material supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.raw_material_supplier",
+     "column": "surcharge",
+     "reason": "the FileMaker raw material supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.raw_material_supplier",
+     "column": "unused_surchargeperc_c",
+     "reason": "the FileMaker raw material supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.packaging_supplier",
+     "column": "costcad_c",
+     "reason": "the FileMaker packaging supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.packaging_supplier",
+     "column": "costdelivery",
+     "reason": "the FileMaker packaging supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.packaging_supplier",
+     "column": "costentry",
+     "reason": "the FileMaker packaging supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.packaging_supplier",
+     "column": "costperuofm_c",
+     "reason": "the FileMaker packaging supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.packaging_supplier",
+     "column": "costsystem_c",
+     "reason": "the FileMaker packaging supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.packaging_supplier",
+     "column": "costsystemtext_c",
+     "reason": "the FileMaker packaging supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.packaging_supplier",
+     "column": "datecost",
+     "reason": "the FileMaker packaging supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.packaging_supplier",
+     "column": "mocost",
+     "reason": "the FileMaker packaging supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.packaging_supplier",
+     "column": "surcharge",
+     "reason": "the FileMaker packaging supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "public.packaging_supplier",
+     "column": "unused_currencysurcharge",
+     "reason": "the FileMaker packaging supplier price list (cost, surcharge, delivery and minimum order cost)"
+    },
+    {
+     "relation": "silver.assembly_order_items",
+     "column": "cost_packaging",
+     "reason": "the silver assembly order packaging cost and price"
+    },
+    {
+     "relation": "silver.assembly_order_items",
+     "column": "price_packaging",
+     "reason": "the silver assembly order packaging cost and price"
+    },
+    {
+     "relation": "silver.batches",
+     "column": "cost_materials_per_unit",
+     "reason": "the silver batch costing (materials, overhead, per unit)"
+    },
+    {
+     "relation": "silver.batches",
+     "column": "cost_overhead_per_unit",
+     "reason": "the silver batch costing (materials, overhead, per unit)"
+    },
+    {
+     "relation": "silver.batches",
+     "column": "cost_per_unit",
+     "reason": "the silver batch costing (materials, overhead, per unit)"
+    },
+    {
+     "relation": "silver.batches",
+     "column": "cost_raw_materials",
+     "reason": "the silver batch costing (materials, overhead, per unit)"
+    },
+    {
+     "relation": "silver.finished_product_items",
+     "column": "box_cost",
+     "reason": "the silver finished product component (BOM) costing"
+    },
+    {
+     "relation": "silver.finished_product_items",
+     "column": "cost_to_apply",
+     "reason": "the silver finished product component (BOM) costing"
+    },
+    {
+     "relation": "silver.finished_product_items",
+     "column": "formula_cost",
+     "reason": "the silver finished product component (BOM) costing"
+    },
+    {
+     "relation": "silver.finished_product_items",
+     "column": "unit_cost",
+     "reason": "the silver finished product component (BOM) costing"
+    },
+    {
+     "relation": "silver.finished_products",
+     "column": "bulk_cost",
+     "reason": "the silver finished product bulk and total (standard) cost"
+    },
+    {
+     "relation": "silver.finished_products",
+     "column": "total_cost",
+     "reason": "the silver finished product bulk and total (standard) cost"
+    },
+    {
+     "relation": "silver.manufacturing_orders",
+     "column": "cost_overhead",
+     "reason": "the silver manufacturing order costing"
+    },
+    {
+     "relation": "silver.manufacturing_orders",
+     "column": "cost_packaging",
+     "reason": "the silver manufacturing order costing"
+    },
+    {
+     "relation": "silver.manufacturing_orders",
+     "column": "cost_per_unit",
+     "reason": "the silver manufacturing order costing"
+    },
+    {
+     "relation": "silver.manufacturing_orders",
+     "column": "cost_raw_materials",
+     "reason": "the silver manufacturing order costing"
+    },
+    {
+     "relation": "silver.packaging",
+     "column": "cost",
+     "reason": "the silver packaging cost"
+    },
+    {
+     "relation": "silver.packaging_suppliers",
+     "column": "cost_entry",
+     "reason": "the silver packaging supplier price list"
+    },
+    {
+     "relation": "silver.packaging_suppliers",
+     "column": "cost_system",
+     "reason": "the silver packaging supplier price list"
+    },
+    {
+     "relation": "silver.production_tasks",
+     "column": "cost_overhead",
+     "reason": "the silver production task overhead cost"
+    },
+    {
+     "relation": "silver.purchase_orders",
+     "column": "shipping_cost",
+     "reason": "the silver PO freight estimate"
+    },
+    {
+     "relation": "silver.raw_material_suppliers",
+     "column": "cost_entry",
+     "reason": "the silver raw material supplier price list"
+    },
+    {
+     "relation": "silver.raw_material_suppliers",
+     "column": "cost_system",
+     "reason": "the silver raw material supplier price list"
+    },
+    {
+     "relation": "silver.raw_materials",
+     "column": "average_cost",
+     "reason": "the silver raw material average cost"
+    },
+    {
+     "relation": "silver.receipts",
+     "column": "amount",
+     "reason": "the silver receipt amount"
+    },
+    {
+     "relation": "silver.suppliers",
+     "column": "min_order_cost",
+     "reason": "the silver supplier's minimum order cost and surcharge"
+    },
+    {
+     "relation": "silver.suppliers",
+     "column": "surcharge",
+     "reason": "the silver supplier's minimum order cost and surcharge"
+    },
+    {
+     "relation": "public.tier_pricing",
+     "column": "cost",
+     "reason": "the supplier's cost of a FileMaker price tier (a supplier price list)"
+    },
+    {
+     "relation": "public.tier_pricing",
+     "column": "costsystem_c",
+     "reason": "FileMaker's computed system cost of the price tier"
+    },
+    {
+     "relation": "public.tier_pricing",
+     "column": "costperuom_c",
+     "reason": "FileMaker's computed cost per unit of the price tier"
+    },
+    {
+     "relation": "public.tier_pricing",
+     "column": "dlt_costlanded_c",
+     "reason": "FileMaker's computed landed cost of the price tier"
     }
    ],
    "properties": [
@@ -159,6 +529,70 @@
     {
      "object_type": "SupplierConfirmation",
      "property": "line_promises"
+    },
+    {
+     "object_type": "Product",
+     "property": "average_cost"
+    },
+    {
+     "object_type": "Product",
+     "property": "total_cost"
+    },
+    {
+     "object_type": "Product",
+     "property": "bc_unit_cost"
+    },
+    {
+     "object_type": "ProductComponent",
+     "property": "item_cost"
+    },
+    {
+     "object_type": "AssemblyOrderComponent",
+     "property": "pack_price"
+    },
+    {
+     "object_type": "Shipment",
+     "property": "freight_cost"
+    },
+    {
+     "object_type": "PurchaseOrder",
+     "property": "shipping_cost_estimate"
+    },
+    {
+     "object_type": "PurchaseOrder",
+     "property": "duties_cost_estimate"
+    },
+    {
+     "object_type": "Receipt",
+     "property": "freight_cost_actual"
+    },
+    {
+     "object_type": "Receipt",
+     "property": "duties_cost_actual"
+    },
+    {
+     "object_type": "ReceiptLine",
+     "property": "bc_unit_cost"
+    },
+    {
+     "object_type": "PurchaseRequisition",
+     "property": "total_amount"
+    },
+    {
+     "object_type": "PurchaseRequisitionLine",
+     "property": "estimated_cost"
+    },
+    {
+     "object_type": "SupplierItem",
+     "property": "system_cost_per_kg"
+    },
+    {
+     "object_type": "SupplierItem",
+     "property": "entry_cost"
+    },
+    {
+     "object_type": "SupplierItem",
+     "property": "tariff_rate"
     }
    ],
    "raw_columns": [
@@ -223,6 +657,11 @@
      "relation": "public.assembly_order_item",
      "column": "actualamount",
      "reason": "the FM component consumption (qty_per_batch x produced units), not money (operating/source_unit_contracts.json silver-assembly-order-items-actual-amount-actual)"
+    },
+    {
+     "relation": "public.project",
+     "column": "userincharge",
+     "reason": "the person in charge of the FileMaker project ('user in charge': values Vince, Test on the 2026-12-05 mirror), not a charge"
     }
    ]
   }

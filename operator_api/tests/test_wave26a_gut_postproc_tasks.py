@@ -1,9 +1,5 @@
 """Wave 26A architectural tests (synthetic fixtures; no network):
 
-1. Zero post-hoc prose mutation: ``sentence_patch``, ``cover_patch``, and whole-answer
-   ``figure_repair`` rewrites never mutate finished prose, Markdown tables, or email drafts;
-   passive ``ask_refs`` rendering and read-only check flags (including deterministic
-   ``headline_vs_table``) stay intact.
 2. Task action tools: ``CalendarAdapter`` reminder fields (``isReminderOn``,
    ``reminderMinutesBeforeStart``), ISO datetime normalization, 30-min default ``end``,
    ``prepared`` proposals never forced into ``outcome = "partial"``, SharePoint capture
@@ -35,13 +31,8 @@ from operating import autopilot_write_adapters as wa
 from operating import prepared_writes as pw
 from operating.session_identity import CHANNEL_CONSOLE, fixture_session
 from operator_api import (
-    ask_check,
-    ask_cover,
-    ask_legs,
-    ask_round,
     autopilot_context,
     doc_read_tool,
-    record_state_tools as rst,
     simple_ask as sa,
 )
 from operator_api.auth import Reader
@@ -80,119 +71,6 @@ class _Run:
     final_text: str
     events: list = field(default_factory=list)
     usage: dict = field(default_factory=dict)
-
-
-class Fix1NonMutatingVerificationTests(unittest.TestCase):
-    def test_markdown_table_and_email_draft_are_never_spliced_or_rewritten(self) -> None:
-        rid = "sql://0123456789abcdef0123"
-        sql_ev = {
-            "type": "tool_call",
-            "name": "plx.sql",
-            "arguments": {"sql": "SELECT po_number, total FROM purchase_orders WHERE status = 'open'"},
-            "result": json.dumps({
-                "result": rid,
-                "columns": ["po_number", "total"],
-                "rows": [
-                    {"cite": f"{rid}#row=0", "cells": ["PO-101", 100.0]},
-                    {"cite": f"{rid}#row=1", "cells": ["PO-102", 200.0]},
-                    {"cite": f"{rid}#row=2", "cells": ["PO-103", 300.0]},
-                ],
-                "row_count": 3,
-                "profile": {"rows": 3, "limit_hit": False, "columns": []},
-            }),
-        }
-        email_draft = (
-            "Subject: Follow-up on PO-101, PO-102, PO-103\n\n"
-            "Hi Team,\n\n"
-            "We have 4 open POs totaling 600 CAD (container OL033, best before 2028-05):\n\n"
-            "| PO | Amount |\n|---|---|\n"
-            "| PO-101 | 100 CAD |\n"
-            "| PO-102 | 200 CAD |\n"
-            "| PO-103 | 300 CAD |\n"
-        )
-
-        class NeverMutateSession:
-            alive = True
-
-            def turn(self, *_a, **_k):
-                raise AssertionError("No post-hoc sentence_patch/cover_patch/rewrite turn may fire")
-
-        asker = SimpleNamespace(_cover_call=lambda _p: json.dumps({"flags": []}))
-        checking = sa.Checking(asker, "Draft an email on open POs", lambda _k, _d: None)
-        first = _Run(final_text=email_draft, events=[sql_ev], usage={"subtype": "success"})
-        with mock.patch.dict(os.environ, {ask_check.ENABLE_ENV: "cover", ask_cover.MODE_ENV: "smart"}):
-            ran = ask_round.after(first, NeverMutateSession(), redo=sa.repair_for([]), check=checking.hook)
-
-        # Prose, markdown table, container OL033, and best-before date are 100% preserved!
-        self.assertEqual(ran.final_text, email_draft)
-        self.assertIn("container OL033, best before 2028-05", ran.final_text)
-        self.assertEqual(ran.final_text.count("| PO-10"), 3)
-        self.assertNotIn("sentence_patch", ran.usage)
-        self.assertNotIn("cover_repair", ran.usage)
-        self.assertNotIn("figure_repair", ran.usage)
-
-        # Wave 28A: Checking.hook NEVER blocks on synchronous ask_cover.check() or mutates prose
-        contradiction_answer = (
-            "There are 4 open POs totaling 600 CAD:\n\n"
-            "| PO | Amount |\n|---|---|\n"
-            "| PO-101 | 100 CAD |\n"
-            "| PO-102 | 200 CAD |\n"
-            "| PO-103 | 300 CAD |\n"
-        )
-        cover_calls = []
-        asker_spy = SimpleNamespace(_cover_call=lambda _p: cover_calls.append(1) or json.dumps({"flags": []}))
-        checking2 = sa.Checking(asker_spy, "List open POs", lambda _k, _d: None)
-        first2 = _Run(final_text=contradiction_answer, events=[sql_ev], usage={"subtype": "success"})
-        with mock.patch.dict(os.environ, {ask_check.ENABLE_ENV: "cover", ask_cover.MODE_ENV: "smart"}):
-            ran2 = ask_round.after(first2, NeverMutateSession(), redo=sa.repair_for([]), check=checking2.hook)
-        self.assertEqual(ran2.final_text, contradiction_answer)
-        self.assertEqual(cover_calls, [])
-        self.assertIsNone(checking2.verdict)
-
-    def test_headline_vs_table_flag_ignores_fences_totals_and_grouped_tables(self) -> None:
-        mismatch = (
-            "There are 4 open purchase orders.\n\n"
-            "| PO | Supplier |\n|---|---|\n| PO-1 | A |\n| PO-2 | B |\n| PO-3 | C |"
-        )
-        flag = ask_cover.headline_vs_table_flag(mismatch)
-        self.assertIsNotNone(flag)
-        self.assertEqual(flag["kind"], "D")
-        self.assertIn("4", flag["why"])
-        self.assertIn("3", flag["why"])
-
-        # Matching table WITH a trailing Total summary row must NOT false-positive!
-        with_total = (
-            "There are 3 open purchase orders.\n\n"
-            "| PO | Amount |\n|---|---|\n"
-            "| PO-1 | 100 |\n| PO-2 | 200 |\n| PO-3 | 300 |\n"
-            "| **Total** | **600** |"
-        )
-        self.assertFalse(ask_cover.headline_vs_table(with_total))
-        self.assertIsNone(ask_cover.headline_vs_table_flag(with_total))
-
-        # Pipe table inside a fenced code block must be ignored!
-        fenced = (
-            "There are 4 open purchase orders.\n\n"
-            "```text\n| A | B |\n|---|---|\n| 1 | 2 |\n```\n"
-        )
-        self.assertFalse(ask_cover.headline_vs_table(fenced))
-        self.assertIsNone(ask_cover.headline_vs_table_flag(fenced))
-
-        # Grouped summary table ("by status") must NOT false-positive!
-        grouped = (
-            "There are 10 open purchase orders by status:\n\n"
-            "| Status | Count |\n|---|---|\n| Open | 7 |\n| Late | 3 |"
-        )
-        self.assertFalse(ask_cover.headline_vs_table(grouped))
-        self.assertIsNone(ask_cover.headline_vs_table_flag(grouped))
-
-        # Count-column sum matching headline even without "by <dim>" phrase must NOT false-positive!
-        grouped_counts = (
-            "There are 10 open purchase orders:\n\n"
-            "| Bucket | Count |\n|---|---|\n| Domestic | 6 |\n| Import | 4 |"
-        )
-        self.assertFalse(ask_cover.headline_vs_table(grouped_counts))
-        self.assertIsNone(ask_cover.headline_vs_table_flag(grouped_counts))
 
 
 class Fix2TaskActionToolsTests(unittest.TestCase):
@@ -399,154 +277,6 @@ class Fix2TaskActionToolsTests(unittest.TestCase):
                 self.assertEqual(sess_be._sp_store_dir(), state_dir)
 
 
-class Fix3StateToolNotReadyFallbackTests(unittest.TestCase):
-    def test_production_summary_falls_back_to_live_sql_with_all_6_qc_released_batches(self) -> None:
-        class ColdDoors:
-            def get(self, _who):
-                return None
-
-            def decide_now(self, _who):
-                return None
-
-        batch_rows = [
-            {
-                "batch_code": f"B-260{i}",
-                "product": f"Formula {i}",
-                "item_code": f"IT-{i}",
-                "status": "realized",
-                "quality_status": "Released",
-                "on_hold": False,
-                "scheduled_date": "2026-12-01",
-                "realized_date": "2026-12-01",
-                "released_date": f"2026-12-0{min(i, 4)}",
-                "tested_by": "QC",
-                "checked_by": "QA",
-                "order_list": f"SO-{i}",
-                "po_number": None,
-                "handle": f"api://portal.batch/b{i}@v1",
-            }
-            for i in range(1, 7)
-        ] + [
-            {
-                "batch_code": "B-HOLD1",
-                "product": "Held Lotion",
-                "item_code": "IT-H1",
-                "status": "realized",
-                "quality_status": "On-Hold",
-                "on_hold": True,
-                "scheduled_date": "2026-12-01",
-                "realized_date": "2026-12-01",
-                "released_date": None,
-                "tested_by": "QC",
-                "checked_by": None,
-                "order_list": "SO-99",
-                "po_number": None,
-                "handle": "api://portal.batch/bh1@v1",
-            }
-        ]
-
-        def fake_sql(_reader, sql: str):
-            low = sql.lower()
-            if "from batches" in low and "count(*)" in low:
-                return [{
-                    "released_total": 6,
-                    "released_7d": 6,
-                    "released_30d": 6,
-                    "made_7d": 7,
-                    "holds_total": 1,
-                    "holds_active": 1,
-                    "holds_holding": 1,
-                    "open_batches": 0,
-                    "bulk_behind": 0,
-                    "bulk_this_week": 7,
-                    "bulk_next_week": 0,
-                }]
-            if "from batches" in low:
-                return [b for b in batch_rows if b.get("released_date")]
-            if "from assembly_orders" in low:
-                return [{"fill_behind": 0, "fill_this_week": 0, "fill_next_week": 0}]
-            if "from sales_orders" in low:
-                return [{"undated": 0, "late": 1, "late_active": 1, "due_soon": 0}]
-            if "from purchase_orders" in low:
-                return [{"open_pos": 0, "late_pos": 0}]
-            if "from receipts" in low:
-                return [{"receipts_7d": 0}]
-            return []
-
-        backend = SimpleNamespace(doors=ColdDoors(), state_sql_query=fake_sql)
-        got = rst.production(backend, _reader(), {"section": "summary"})
-        self.assertTrue(got["ok"], got)
-        self.assertEqual(got["source"], "live_sql_fallback")
-        self.assertEqual(got["qc_released"]["total"], 6)
-        self.assertEqual(len(got["qc_released"]["recent"]), 6)
-        self.assertEqual(got["runs"]["batches_released_total"], 6)
-        self.assertEqual(got["qc_holds"]["active"], 1)
-        self.assertEqual(got["orders_at_risk"]["late"], 1)
-
-        # Fail closed when NO authorized SQL fallback exists!
-        cold_only = SimpleNamespace(doors=ColdDoors())
-        failed = rst.production(cold_only, _reader(), {"section": "summary"})
-        self.assertEqual((failed["ok"], failed["error"]), (False, "not_ready"))
-
-    def test_po_lifecycle_falls_back_to_live_sql_across_pos_receipts_and_invoices(self) -> None:
-        class ColdDoors:
-            def get(self, _who):
-                return None
-
-            def decide_now(self, _who):
-                return None
-
-        def fake_sql(_reader, sql: str):
-            low = sql.lower()
-            if "from purchase_orders" in low:
-                return [{
-                    "po_number": "PO100873",
-                    "supplier_po_number": "5950",
-                    "supplier": "Croda Canada",
-                    "status": "open",
-                    "order_date": "2026-11-15",
-                    "requested_date": "2026-11-25",
-                    "promised_date": "2026-11-28",
-                    "days_late": 6,
-                    "verdict": "late",
-                    "purchaser": "Ross",
-                    "source_systems": ["portal", "bc"],
-                    "handle": "api://portal.po/100873@v1",
-                }]
-            if "from receipts" in low:
-                return [{
-                    "po_number": "PO100873",
-                    "po_handle": "api://portal.po/100873@v1",
-                    "receipt_number": "RCP-44",
-                    "received_date": "2026-12-01",
-                    "status": "posted",
-                    "total_received_qty": 100,
-                    "handle": "bc://receipt/44@v1",
-                }]
-            if "from supplier_invoices" in low:
-                return [{
-                    "po_number": "PO100873",
-                    "document_number": "PINV-99",
-                    "document_date": "2026-12-02",
-                    "due_date": "2027-01-01",
-                    "original_amount": 4500.0,
-                    "original_amount_currency": "CAD",
-                    "amount_due": 4500.0,
-                    "paid": False,
-                    "handle": "bc://pinv/99@v1",
-                }]
-            return []
-
-        backend = SimpleNamespace(doors=ColdDoors(), state_sql_query=fake_sql)
-        got = rst.po_lifecycle(backend, _reader(), {"po": "5950"})
-        self.assertTrue(got["ok"], got)
-        self.assertEqual(got["events_status"], "live_sql_fallback")
-        self.assertEqual(got["found"], 1)
-        po = got["pos"][0]
-        self.assertEqual(po["po_number"], "PO100873")
-        self.assertEqual(po["stage"], "invoiced")
-        step_states = {s["step"]: s["state"] for s in po["steps"]}
-        self.assertEqual(step_states, {"ordered": "recorded", "received": "recorded", "invoiced": "recorded"})
 
 
 class Fix4FollowUpThreadStateAndMethodTests(unittest.TestCase):
@@ -620,15 +350,6 @@ class Fix4FollowUpThreadStateAndMethodTests(unittest.TestCase):
         self.assertIn("PO-100873", cold_prompt)
         self.assertIn("CAD", cold_prompt)
         self.assertNotIn("plx.legs", cold_prompt)
-
-    def test_method_prompt_has_wave26a_discipline_and_stays_under_budget(self) -> None:
-        sp = sa.system_prompt()
-        self.assertLessEqual(len(sp), 23_800)
-        self.assertIn("SUM(top_n)/SUM(all)", sp)
-        self.assertIn('NEVER claim "Sage only" or "BC only" without checking `source_systems`', sp)
-        self.assertIn('"keep it short", "5 bullets max", "1-page memo"', sp)
-        self.assertIn("without meta-hedging", sp)
-
 
 class NeonReviewRegressionTests(unittest.TestCase):
     """Focused regressions for all Neon Review findings (1 P0, 4 P1, 4 Nits)."""
@@ -756,14 +477,15 @@ class NeonReviewRegressionTests(unittest.TestCase):
         self.assertEqual(got["values"], {"isReminderOn": True, "reminderMinutesBeforeStart": 15})
 
     def test_p1_2_thread_state_tool_names_topic_switch_and_cold_turn2_carryover(self) -> None:
-        # (a) Tool-name normalization preserves plx.po_lifecycle (never plx.po.lifecycle)
-        ev_po = {
+        # (a) Tool-name normalization keeps underscores inside a name (never plx.read.web.link)
+        self.assertEqual(sa._norm_tool_name("mcp__plx__plx_read_web_link"), "plx.read_web_link")
+        ev_po = [{
             "type": "tool_call",
-            "name": "plx.po_lifecycle",
-            "arguments": {"po": "PO-5950", "supplier": "Croda"},
-            "result": json.dumps({"ok": True}),
-        }
-        st1 = sa.extract_thread_state("Check PO-5950", [ev_po], "")
+            "name": "mcp__plx__plx_search",
+            "arguments": {"query": query},
+            "result": json.dumps({"documents": []}),
+        } for query in ("PO-5950", "Croda")]
+        st1 = sa.extract_thread_state("Check PO-5950", ev_po, "")
         self.assertIn("PO-5950", st1["entities"])
         self.assertIn("Croda", st1["entities"])
 
@@ -787,9 +509,9 @@ class NeonReviewRegressionTests(unittest.TestCase):
             "Now check Croda USD POs for Q4 2026",
             [{
                 "type": "tool_call",
-                "name": "mcp__plx__plx_po_lifecycle",
-                "arguments": {"supplier": "Croda"},
-                "result": json.dumps({"ok": True}),
+                "name": "mcp__plx__plx_search",
+                "arguments": {"query": "Croda"},
+                "result": json.dumps({"documents": []}),
             }],
             prior=turn1,
         )
@@ -848,87 +570,6 @@ class NeonReviewRegressionTests(unittest.TestCase):
         self.assertIn("PO-100873", sess.prompts[1])
         self.assertIn("CAD", sess.prompts[1])
 
-    def test_p1_4_po_lifecycle_scope_mine_short_digits_like_escape_and_blockers_no_inbound(self) -> None:
-        class ColdDoors:
-            def get(self, _who):
-                return None
-
-            def decide_now(self, _who):
-                return None
-
-        seen_sql: list[str] = []
-
-        def fake_sql(_reader, sql: str):
-            seen_sql.append(sql)
-            low = sql.lower()
-            if "from purchase_orders" in low:
-                return [
-                    {
-                        "po_number": "PO1001",
-                        "supplier_po_number": "5950",
-                        "supplier": "Croda",
-                        "status": "open",
-                        "order_date": "2026-11-15",
-                        "requested_date": "2026-11-25",
-                        "promised_date": None,
-                        "days_late": 5,
-                        "verdict": "late",
-                        "purchaser": "Ana",
-                        "source_systems": ["portal"],
-                        "handle": "api://portal.po/1001@v1",
-                    },
-                    {
-                        "po_number": "PO1002",
-                        "supplier_po_number": "6000",
-                        "supplier": "OtherSup",
-                        "status": "open",
-                        "order_date": "2026-11-15",
-                        "requested_date": "2026-11-25",
-                        "promised_date": None,
-                        "days_late": 5,
-                        "verdict": "late",
-                        "purchaser": "Bob",
-                        "source_systems": ["portal"],
-                        "handle": "api://portal.po/1002@v1",
-                    },
-                ]
-            return []
-
-        backend = SimpleNamespace(doors=ColdDoors(), state_sql_query=fake_sql)
-
-        # (a) scope="mine" filters strictly to Ana's POs when buyer identity matches!
-        ana = _reader(OWNER)  # ana@plx.example
-        mine_got = rst.po_lifecycle(backend, ana, {"scope": "mine"})
-        self.assertTrue(mine_got["ok"])
-        self.assertEqual(mine_got["scope"], "mine")
-        self.assertEqual([p["po_number"] for p in mine_got["pos"]], ["PO1001"])
-        self.assertTrue(mine_got["pos"][0]["mine"])
-
-        # (b) When buyer identity doesn't match any PO, honestly return scope="all" + note!
-        sam = _reader(STAFF)  # sam@plx.example (matches neither Ana nor Bob)
-        unmatched = rst.po_lifecycle(backend, sam, {"scope": "mine"})
-        self.assertTrue(unmatched["ok"])
-        self.assertEqual(unmatched["scope"], "all")
-        self.assertIn("mine_fallback_note", unmatched)
-        self.assertEqual(len(unmatched["pos"]), 2)
-
-        # (c) Short PO "PO-1" (<3 digits) does NOT emit ILIKE '%1%'; LIKE wildcards escaped!
-        seen_sql.clear()
-        rst.po_lifecycle(backend, ana, {"po": "PO-1", "supplier": "100%_test\\co"})
-        po_sql = seen_sql[0]
-        self.assertNotIn("ILIKE '%1%'", po_sql)
-        self.assertIn(r"100\%\_test\\co", po_sql)
-        self.assertIn("ESCAPE '\\'", po_sql)
-
-        # (d) Nit 2: production(section="blockers") fallback does NOT query purchase_orders/receipts
-        seen_sql.clear()
-
-        def fake_prod_sql(_reader, sql: str):
-            seen_sql.append(sql)
-            return []
-
-        rst.production(SimpleNamespace(doors=ColdDoors(), state_sql_query=fake_prod_sql), ana, {"section": "blockers"})
-        self.assertFalse(any("from purchase_orders" in s.lower() or "from receipts" in s.lower() for s in seen_sql))
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 // Source: the production structure (a structure-only dump restored into a
 // throwaway cluster), which equals operating/pg/migrations plus
 // PRODUCTION_ONLY_INDEXES in tools/gen_prisma.py.
-// Migrations: sha256 9d5c11c22f1cccc5fc1e5d97589aa9dda59c4e7d61c6fc05817cbed56e2cfab5 (operating/pg/migrations).
+// Migrations: sha256 54c08e2f8f3d980ec0f6dc801ed51569071444633754daee298287a7159e3392 (operating/pg/migrations).
 // The Workbench does not use Prisma Client: this file describes the database for
 // readers who know Prisma. Reads go through operating/ (docs/data-model.md).
 //
@@ -10,10 +10,15 @@
 //   ontology.link_cite_value(p_cite jsonb) -> TABLE(value text, version text)
 //   ontology.link_keys(p_link_type text) -> TABLE(link_id text, link_type text, from_object text, to_object text, tier text, binding_kind text, markings text, feature text, compare text, identifier_kind text, outcome text, from_field text, from_handle text, from_value text, to_field text, to_handle text, to_value text, matched_value text)
 //   ontology.link_marks_bump() -> trigger
+//   ontology.link_marks_carried() -> bigint
 //   ontology.link_marks_counter() -> text
+//   ontology.link_marks_ensure_dirty_triggers() -> integer
 //   ontology.link_marks_ensure_triggers() -> integer
 //   ontology.link_marks_generation() -> text
 //   ontology.link_marks_leaf_set() -> SETOF oid
+//   ontology.link_marks_note_all() -> trigger
+//   ontology.link_marks_note_types() -> trigger
+//   ontology.link_marks_note_unattributed() -> void
 //   ontology.link_marks_stale(why text) -> void
 //   ontology.link_marks_vouched(schemes text[]) -> boolean
 //   ontology.link_span_value(p_value text, p_span jsonb) -> text
@@ -48,6 +53,7 @@
 //   ontology.applied_owned_seq_seq
 //   ontology.change_cycles_cycle_id_seq
 //   ontology.change_feed_seq_seq
+//   ontology.link_marks_dirty_seq_seq
 //   ontology.link_rows_row_no
 //   ontology.link_skeletons_id
 //   ontology.link_texts_id
@@ -271,7 +277,21 @@ model link_marks_build {
   why          String?
   kept_at      DateTime? @db.Timestamptz(6)
   seconds      Float?
+  mode         String?
+  touched      Int?
+  full_why     String?
+  dirty_upto   BigInt?
 
+  @@schema("ontology")
+}
+
+model link_marks_dirty {
+  seq       BigInt              @id @default(autoincrement())
+  link_type String?
+  xid       Unsupported("xid8") @default(dbgenerated("pg_current_xact_id()"))
+  noted_at  DateTime            @default(now()) @db.Timestamptz(6)
+
+  @@index([xid], map: "link_marks_dirty_xid")
   @@schema("ontology")
 }
 
@@ -287,6 +307,8 @@ model link_marks_state {
   counter      String?
   built_at     DateTime? @db.Timestamptz(6)
   why          String?
+  basis        String?
+  leaves       String?
 
   @@schema("ontology")
 }
@@ -308,6 +330,10 @@ model link_marks_write_slots {
 /// index not expressible in Prisma: CREATE INDEX link_rows_lead_from ON ONLY ontology.link_rows USING btree (from_object, link_id COLLATE "C") WHERE ((tier = 'lead'::text) AND (superseded_at IS NULL))
 /// index not expressible in Prisma: CREATE INDEX link_rows_odd_slots ON ONLY ontology.link_rows USING gin ((slots[1:ek])) WHERE (evidence_id IS NOT NULL)
 /// trigger: CREATE TRIGGER link_marks_bump AFTER INSERT OR DELETE OR UPDATE OR TRUNCATE ON ontology.link_rows FOR EACH STATEMENT EXECUTE FUNCTION ontology.link_marks_bump()
+/// trigger: CREATE TRIGGER link_marks_dirty_del AFTER DELETE ON ontology.link_rows REFERENCING OLD TABLE AS lm_old FOR EACH STATEMENT EXECUTE FUNCTION ontology.link_marks_note_types()
+/// trigger: CREATE TRIGGER link_marks_dirty_ins AFTER INSERT ON ontology.link_rows REFERENCING NEW TABLE AS lm_new FOR EACH STATEMENT EXECUTE FUNCTION ontology.link_marks_note_types()
+/// trigger: CREATE TRIGGER link_marks_dirty_trunc AFTER TRUNCATE ON ontology.link_rows FOR EACH STATEMENT EXECUTE FUNCTION ontology.link_marks_note_all()
+/// trigger: CREATE TRIGGER link_marks_dirty_upd AFTER UPDATE ON ontology.link_rows REFERENCING OLD TABLE AS lm_old NEW TABLE AS lm_new FOR EACH STATEMENT EXECUTE FUNCTION ontology.link_marks_note_types()
 /// Relations below are logical (relationMode "prisma"): the database declares no foreign key and does not enforce them.
 model link_rows {
   link_id           String
@@ -352,6 +378,7 @@ model link_rows {
 /// index not expressible in Prisma: CREATE INDEX link_rows_default_0_from_object_to_object_link_type_idx ON ontology.link_rows_default_0 USING btree (from_object) INCLUDE (to_object, link_type) WHERE (tier = 'contradicted'::text)
 /// index not expressible in Prisma: CREATE INDEX link_rows_odd_slots_d0 ON ontology.link_rows_default_0 USING gin ((slots[1:ek])) WHERE (evidence_id IS NOT NULL)
 /// trigger: CREATE TRIGGER link_marks_bump AFTER INSERT OR DELETE OR UPDATE OR TRUNCATE ON ontology.link_rows_default_0 FOR EACH STATEMENT EXECUTE FUNCTION ontology.link_marks_bump()
+/// trigger: CREATE TRIGGER link_marks_dirty_leaf AFTER INSERT OR DELETE OR UPDATE OR TRUNCATE ON ontology.link_rows_default_0 FOR EACH STATEMENT EXECUTE FUNCTION ontology.link_marks_note_all()
 model link_rows_default_0 {
   link_id          String
   link_type        String

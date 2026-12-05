@@ -11,11 +11,12 @@ import json
 from collections import defaultdict
 from typing import Any, Iterator, Mapping, Sequence
 
+from operating.pg.record_class import bc_only, classify
 from operating.pg.business_views import (
-    BUSINESS_SCHEMES, IDENTITY_TIERS, NEVER_AUTHORITY_LINEAGES, PILOT_DOC, SOLID_TIERS,
+    BUSINESS_SCHEMES, IDENTITY_TIERS, NEVER_AUTHORITY_LINEAGES, SOLID_TIERS,
     Cell, Reader, Rec, Row, Thing, _binds, _marks, _marks_size, _rep_handle, _text,
     binding_rank, customer_things, fill, money, name_linked, party_handle, pick,
-    pilot_binding, to_date, unique_things, view)
+    to_date, unique_things, view)
 from operating.pg.business_views_chain import (
     LOT_PRODUCT_LINK, LOT_QC_RL_LINK, PO_SUPPLIER_LINK, _fill_num, _single_linked, lot_things,
 )
@@ -186,14 +187,13 @@ RECEIPT_PO_LINK = "Receipt.receives"
        ("lot_number", "text", "lot number (linked Lot, else supplier_lot_number)"),
        ("lab_id", "text", "QC lab identifier (FileMaker lab_id)"),
        ("expiry_date", "date", "expiry date as stated"),
-       ("pilot", "boolean", PILOT_DOC),
        ("receipt_handle", "text", "handle of linked receipt (join receipts on handle)"),
        ("po_handle", "text", "handle of linked purchase order (join purchase_orders on handle)"),
        ("product_handle", "text", "handle of linked item (join products on handle)"),
        ("lot_handle", "text", "handle of linked lot (join lots on handle)")],
       reads=("ReceiptLine", "Receipt", "PurchaseOrderLine", "PurchaseOrder", "Product", "Lot"),
       memos=("products", "lots", "purchase_orders"),
-      covers=False, version=4)
+      covers=False, version=5, classed=True)
 def _receipt_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records("ReceiptLine", RECEIPT_LINE_PROPS)
     if not recs:
@@ -329,7 +329,7 @@ def _receipt_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
 
         fill(row, thing, "lab_id", "lab_id")
         fill(row, thing, "expiry_date", "expiry_date", to_date)
-        row.values["pilot"] = all(pilot_binding(m.binding) for m in thing.members)
+        classify(row, rd, pilot=bc_only(thing.members), labels=("receipt_number", "po_number"))
         yield row
 
 

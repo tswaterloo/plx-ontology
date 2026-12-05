@@ -122,8 +122,9 @@ export function cleanMessageText(text: string): string {
     .replace(/<cid:[^\s>]*/gi, "")
     .replace(/<mailto:[^>\s]+>/gi, "");
 
-  // Deduplicate "https://example.com<https://...>"
-  out = out.replace(/(\bhttps?:\/\/\S+?|\bwww\.\S+?)\s*<https?:\/\/[^>\s]*>/gi, (_m, shown: string) => shown);
+  // Deduplicate "https://example.com<https://...>": the bracketed copy (often a SafeLink) goes,
+  // also when the stored text ends inside it with no closing bracket (12-05: a run link printed twice)
+  out = out.replace(/(\bhttps?:\/\/\S+?|\bwww\.\S+?)\s*<https?:\/\/[^>\s]*(?:>|(?=\s|$))/gi, (_m, shown: string) => shown);
 
   // Unwrap angle-bracketed Outlook SafeLinks
   out = out.replace(

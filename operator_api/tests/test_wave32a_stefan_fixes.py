@@ -1,4 +1,4 @@
-"""Wave 32A unit tests: leaked grounding opener guard, SharePoint SQL 0-rows note,
+"""Wave 32A unit tests: SharePoint SQL 0-rows note,
 Portal batch / BC product / FileMaker / SQL calculation links, and team_view PG alerts.
 
 SYNTHETIC fixtures only. Evidence label: ``isolated-fixture``."""
@@ -13,94 +13,15 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import quote
 
-from operating.agent_session import AgentRun
 from operating import ontology_tools_sql as ots
 from operating.pg import alerts as pg_alerts
-from operator_api import ask_evidence, portal_ids, simple_ask as sa, source_links
+from operator_api import ask_evidence, portal_ids, source_links
 from operator_api.team_view import TeamViewMixin
 
 
 _BC_COMPANY = "fbd2ba74-f148-f111-b476-7ced8db443c4"
 _BC_ENV = {"PLX_BC_WEB_URL": "https://businesscentral.dynamics.com/t/Production?company=Default"}
 _PORTAL_ENV = {"PLX_PORTAL_WEB_URL": "https://portal.example"}
-
-
-def _sql_event(
-    rows: list[list[object]],
-    *,
-    columns: list[str] | None = None,
-    sql: str = "SELECT customer, total FROM sales_invoice_lines",
-    rid: str = "sql://0123456789abcdef0123",
-) -> dict:
-    cols = columns or ["customer", "total"]
-    return {
-        "type": "tool_call",
-        "name": "plx.sql",
-        "is_error": False,
-        "arguments": {"sql": sql},
-        "result": json.dumps({
-            "result": rid,
-            "columns": cols,
-            "rows": [{"cite": f"{rid}#row={i}", "cells": r} for i, r in enumerate(rows)],
-            "row_count": len(rows),
-            "profile": {"rows": len(rows), "exact": True},
-            "truncated": False,
-        }),
-    }
-
-
-class GroundingOpenerGuardTests(unittest.TestCase):
-    """The corrective turn's reply replaces the answer only through its marked final answer:
-    talk about the check (pilot 12-04: "I rechecked both figures and both are correct.") never
-    reaches the reader, whatever its words."""
-
-    def _gate_with(self, reply: str):
-        ev = _sql_event([["Alpha", "70000.00"], ["Beta", "75200.00"]])
-        prompts: list[str] = []
-
-        class _Session:
-            alive = True
-
-            def turn(self, prompt: str, on_line, cancel=None, **kw):
-                prompts.append(prompt)
-                ev2 = _sql_event(
-                    [["145200.00"]],
-                    columns=["total"],
-                    sql="SELECT SUM(total) AS total FROM sales_invoice_lines",
-                    rid="sql://33333333333333333333",
-                )
-                return AgentRun(events=[ev2], final_text=reply, usage={"subtype": "success"})
-
-        bad_ran = AgentRun(
-            events=[ev],
-            final_text="Combined total is 145,230.50 CAD.",
-            usage={"subtype": "success"},
-        )
-        return sa.numeric_grounding_for(asked=())(bad_ran, _Session()), prompts
-
-    def test_only_the_marked_answer_replaces_the_shown_answer(self) -> None:
-        for talk in ("I rechecked both figures and both are correct.",
-                     "Both numbers hold up after a direct count.",
-                     "Sure! Here is the corrected version:"):
-            with self.subTest(talk=talk):
-                out, prompts = self._gate_with(
-                    f"{talk}\n\n<final_answer>\nA direct count gives 145,200.00 CAD.\n</final_answer>\nDone.")
-                self.assertEqual(len(prompts), 1)
-                self.assertIn(sa.FINAL_ANSWER_OPEN, prompts[0])
-                self.assertEqual(out.final_text, "A direct count gives 145,200.00 CAD.")
-                self.assertEqual(out.usage["numeric_grounding_retry"], 1)
-
-    def test_a_reply_without_a_marked_answer_keeps_the_first_answer(self) -> None:
-        for reply in ("I rechecked both figures and both are correct. A direct count gives 145,200.00 CAD.",
-                      "<final_answer>   </final_answer>",
-                      "<final_answer>A direct count gives 145,200.00 CAD.",
-                      ""):
-            with self.subTest(reply=reply):
-                out, _ = self._gate_with(reply)
-                self.assertEqual(out.final_text, "Combined total is 145,230.50 CAD.")
-                if reply:
-                    self.assertTrue(out.usage.get("numeric_grounding_unmarked"))
-                    self.assertEqual(out.usage["numeric_grounding_retry"], 1)   # never asked twice
 
 
 class SharePointSqlZeroRowsNoteTests(unittest.TestCase):

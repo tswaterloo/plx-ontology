@@ -894,6 +894,495 @@
    ]
   },
   {
+   "id": "RelPublicAppGroupTasks",
+   "description": "Crew layout step: one numbered operator step of a crew layout (category Packaging, Rotation, ...). Generated raw type: one record of the Portal reporting-API relation public.app_group_tasks. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
+   "availability": {
+    "state": "served"
+   },
+   "bindings": [
+    {
+     "id": "gen.public.app_group_tasks",
+     "source": "portal_api",
+     "relation": "public.app_group_tasks",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "gold_native_staging"
+     },
+     "evidence": [
+      {
+       "kind": "live_trace",
+       "ref": "live GET /v1/relations@2026-12-04",
+       "note": "public.app_group_tasks is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+      },
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ],
+     "note": "Lineage is the unconfirmed per-schema default; curated bindings add row-level lineage rules."
+    }
+   ],
+   "properties": [
+    {
+     "name": "id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_group_tasks",
+       "path": "id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "group_code",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_group_tasks",
+       "path": "group_code",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "step_number",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_group_tasks",
+       "path": "step_number",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "description",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_group_tasks",
+       "path": "description",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "category",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_group_tasks",
+       "path": "category",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "created_at",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_group_tasks",
+       "path": "created_at",
+       "parser": "as_is"
+      }
+     ]
+    }
+   ],
+   "identity_keys": [
+    {
+     "name": "source_key",
+     "properties": [
+      "id"
+     ],
+     "tier": "lead",
+     "unique": false,
+     "scope": "within_binding",
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ]
+    }
+   ],
+   "evidence": [
+    {
+     "kind": "live_trace",
+     "ref": "live GET /v1/relations@2026-12-04",
+     "note": "public.app_group_tasks is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+    }
+   ],
+   "display": [
+    "group_code",
+    "step_number"
+   ]
+  },
+  {
+   "id": "RelPublicAppProductSellingPrice",
+   "description": "Product selling price: a selling price of a Portal product on one Sage price list (price_list_code, e.g. BV01, DIST, BRANDS, CG01), in its currency and pricing unit (qty_unit: EA, CSE, DZ, ...): the unit price; the Portal copies these rows from Sage's price list (created_by sage-copy). Generated raw type: one record of the Portal reporting-API relation public.app_product_selling_price. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
+   "availability": {
+    "state": "served"
+   },
+   "bindings": [
+    {
+     "id": "gen.public.app_product_selling_price",
+     "source": "portal_api",
+     "relation": "public.app_product_selling_price",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "gold_native_staging"
+     },
+     "evidence": [
+      {
+       "kind": "live_trace",
+       "ref": "live GET /v1/relations@2026-12-04",
+       "note": "public.app_product_selling_price is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+      },
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ],
+     "note": "Lineage is the unconfirmed per-schema default; curated bindings add row-level lineage rules."
+    }
+   ],
+   "properties": [
+    {
+     "name": "id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_product_selling_price",
+       "path": "id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "product_id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_product_selling_price",
+       "path": "product_id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "price_list_code",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_product_selling_price",
+       "path": "price_list_code",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "currency",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_product_selling_price",
+       "path": "currency",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "qty_unit",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_product_selling_price",
+       "path": "qty_unit",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "unit_price",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_product_selling_price",
+       "path": "unit_price",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "finance"
+     ]
+    },
+    {
+     "name": "created_by",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_product_selling_price",
+       "path": "created_by",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "updated_by",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_product_selling_price",
+       "path": "updated_by",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "created_at",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_product_selling_price",
+       "path": "created_at",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "updated_at",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_product_selling_price",
+       "path": "updated_at",
+       "parser": "as_is"
+      }
+     ]
+    }
+   ],
+   "identity_keys": [
+    {
+     "name": "source_key",
+     "properties": [
+      "id"
+     ],
+     "tier": "lead",
+     "unique": false,
+     "scope": "within_binding",
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ]
+    }
+   ],
+   "evidence": [
+    {
+     "kind": "live_trace",
+     "ref": "live GET /v1/relations@2026-12-04",
+     "note": "public.app_product_selling_price is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+    }
+   ],
+   "display": [
+    "price_list_code",
+    "currency",
+    "qty_unit"
+   ]
+  },
+  {
+   "id": "RelPublicAppProductionGroups",
+   "description": "Production line crew layout: a Portal crew layout (group code such as D309) for one production line: the number of operators, the line's rate per minute and what each operator does. Generated raw type: one record of the Portal reporting-API relation public.app_production_groups. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
+   "availability": {
+    "state": "served"
+   },
+   "bindings": [
+    {
+     "id": "gen.public.app_production_groups",
+     "source": "portal_api",
+     "relation": "public.app_production_groups",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "gold_native_staging"
+     },
+     "evidence": [
+      {
+       "kind": "live_trace",
+       "ref": "live GET /v1/relations@2026-12-04",
+       "note": "public.app_production_groups is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+      },
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ],
+     "note": "Lineage is the unconfirmed per-schema default; curated bindings add row-level lineage rules."
+    }
+   ],
+   "properties": [
+    {
+     "name": "id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_production_groups",
+       "path": "id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "group_code",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_production_groups",
+       "path": "group_code",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "line_number",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_production_groups",
+       "path": "line_number",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "description",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_production_groups",
+       "path": "description",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "production_rate_per_min",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_production_groups",
+       "path": "production_rate_per_min",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "total_operators",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_production_groups",
+       "path": "total_operators",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "layout_image_url",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_production_groups",
+       "path": "layout_image_url",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "created_at",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_production_groups",
+       "path": "created_at",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "updated_at",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_production_groups",
+       "path": "updated_at",
+       "parser": "as_is"
+      }
+     ]
+    }
+   ],
+   "identity_keys": [
+    {
+     "name": "source_key",
+     "properties": [
+      "id"
+     ],
+     "tier": "lead",
+     "unique": false,
+     "scope": "within_binding",
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ]
+    }
+   ],
+   "evidence": [
+    {
+     "kind": "live_trace",
+     "ref": "live GET /v1/relations@2026-12-04",
+     "note": "public.app_production_groups is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+    }
+   ],
+   "display": [
+    "group_code",
+    "line_number"
+   ]
+  },
+  {
    "id": "RelPublicBulkFormula",
    "description": "R&D formula sample: a FileMaker R&D formula and sample record of a bulk product: the sample's readings with R&D's comments on each, the specifications set, why it was made. Generated raw type: one record of the Portal reporting-API relation public.bulk_formula. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
    "availability": {
@@ -6987,6 +7476,665 @@
    ]
   },
   {
+   "id": "RelPublicProject",
+   "description": "Product development project: a FileMaker product development project (project number PD-YY-NNNN) for a customer: its stage (status: Created, Pre-quote, Project Development, Quote Approved, Closed), type (new product, tech transfer, brief), the brief (packaging type and size, case quantity, MOQ, target price, claims, key ingredients, no-fly list, retailer standards, benchmark), the specifications set for it (appearance, pH, viscosity, specific gravity, solids), who created and last changed it and who is in charge; the Portal's app_project rows (fm-proj-<id>) are its migrated copies. Generated raw type: one record of the Portal reporting-API relation public.project. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
+   "availability": {
+    "state": "served"
+   },
+   "bindings": [
+    {
+     "id": "gen.public.project",
+     "source": "portal_api",
+     "relation": "public.project",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "fm_bronze"
+     },
+     "evidence": [
+      {
+       "kind": "live_trace",
+       "ref": "live GET /v1/relations@2026-12-04",
+       "note": "public.project is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+      },
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ],
+     "note": "Lineage is the unconfirmed per-schema default; curated bindings add row-level lineage rules."
+    }
+   ],
+   "properties": [
+    {
+     "name": "id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "name",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "name",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "status",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "status",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "type",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "type",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "category",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "category",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditcreator",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "auditcreator",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditeditor",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "auditeditor",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampcreated",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "audittimestampcreated",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampmodified",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "audittimestampmodified",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "description",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "description",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "datestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "datestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "amount",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "amount",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "finance"
+     ]
+    },
+    {
+     "name": "ttformula",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "ttformula",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "documentdata",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "documentdata",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "timestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "timestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idcust",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "idcust",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "projectno",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "projectno",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "projectnonumber",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "projectnonumber",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "datestartp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "datestartp",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "bulksno",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "bulksno",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "gprojectid",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "gprojectid",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "yearno_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "yearno_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "packtype",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "packtype",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "packsize",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "packsize",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "packmcqty",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "packmcqty",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "moq",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "moq",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "targetprice",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "targetprice",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "finance"
+     ]
+    },
+    {
+     "name": "linetrial",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "linetrial",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "samplerequirments",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "samplerequirments",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "benchmark",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "benchmark",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "keyingredients",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "keyingredients",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "noflylist",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "noflylist",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "claims",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "claims",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "stdrsretailers",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "stdrsretailers",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idfp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "idfp",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "ttprocedure",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "ttprocedure",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "ttproceduredata",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "ttproceduredata",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "specappear",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "specappear",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "specph",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "specph",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "specvis",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "specvis",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "specsg",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "specsg",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "specsolids",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "specsolids",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "benchmarkphysical",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "benchmarkphysical",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "stabilityresults",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "stabilityresults",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "stabilityresultsdata",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "stabilityresultsdata",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "ilmatch",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "ilmatch",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "replaceableraw",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "replaceableraw",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "tradespecific",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "tradespecific",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "prodcoa",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "prodcoa",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "prodcoadata",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "prodcoadata",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idnumber_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "idnumber_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idnumber",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "idnumber",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "userincharge",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.project",
+       "path": "userincharge",
+       "parser": "as_is"
+      }
+     ]
+    }
+   ],
+   "identity_keys": [
+    {
+     "name": "source_key",
+     "properties": [
+      "id"
+     ],
+     "tier": "lead",
+     "unique": false,
+     "scope": "within_binding",
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ]
+    }
+   ],
+   "evidence": [
+    {
+     "kind": "live_trace",
+     "ref": "live GET /v1/relations@2026-12-04",
+     "note": "public.project is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+    }
+   ],
+   "display": [
+    "projectno",
+    "name"
+   ]
+  },
+  {
    "id": "RelPublicRawsupp",
    "description": "Raw material supplier spec: a raw material as one supplier supplies it in FileMaker, with the specifications QC tests its lots against (appearance, pH, specific gravity, viscosity, solids, melting point, further tests). Generated raw type: one record of the Portal reporting-API relation public.rawsupp. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
    "availability": {
@@ -8560,6 +9708,1247 @@
    "display": [
     "idraw",
     "idsupplier"
+   ]
+  },
+  {
+   "id": "RelPublicTierPricing",
+   "description": "Supplier price tier: a FileMaker price tier of a raw material or packaging item as one supplier sells it (rawpack raw or pack): the unit it is bought in (name: KG, Pail, ...), the tier quantity, the supplier's cost, FileMaker's computed system, per-unit and landed costs, units per box and the lead time. Generated raw type: one record of the Portal reporting-API relation public.tier_pricing. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
+   "availability": {
+    "state": "served"
+   },
+   "bindings": [
+    {
+     "id": "gen.public.tier_pricing",
+     "source": "portal_api",
+     "relation": "public.tier_pricing",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "fm_bronze"
+     },
+     "evidence": [
+      {
+       "kind": "live_trace",
+       "ref": "live GET /v1/relations@2026-12-04",
+       "note": "public.tier_pricing is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+      },
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ],
+     "note": "Lineage is the unconfirmed per-schema default; curated bindings add row-level lineage rules."
+    }
+   ],
+   "properties": [
+    {
+     "name": "id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "name",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "name",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "status",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "status",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "type",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "type",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "category",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "category",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditcreator",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "auditcreator",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditeditor",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "auditeditor",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampcreated",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "audittimestampcreated",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampmodified",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "audittimestampmodified",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "description",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "description",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "datestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "datestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "cost",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "cost",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "purchasing_prices"
+     ]
+    },
+    {
+     "name": "document",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "document",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "documentdata",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "documentdata",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "timestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "timestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "rawpack",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "rawpack",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idprodsupp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "idprodsupp",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "qty",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "qty",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "lt",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "lt",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "costsystem_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "costsystem_c",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "purchasing_prices"
+     ]
+    },
+    {
+     "name": "eaperbox",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "eaperbox",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idsupp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "idsupp",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "costperuom_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "costperuom_c",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "purchasing_prices"
+     ]
+    },
+    {
+     "name": "dlt_costlanded_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.tier_pricing",
+       "path": "dlt_costlanded_c",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "purchasing_prices"
+     ]
+    }
+   ],
+   "identity_keys": [
+    {
+     "name": "source_key",
+     "properties": [
+      "id"
+     ],
+     "tier": "lead",
+     "unique": false,
+     "scope": "within_binding",
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ]
+    }
+   ],
+   "evidence": [
+    {
+     "kind": "live_trace",
+     "ref": "live GET /v1/relations@2026-12-04",
+     "note": "public.tier_pricing is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+    }
+   ],
+   "display": [
+    "idprodsupp",
+    "qty"
+   ]
+  },
+  {
+   "id": "RelPublicWarehouseLocation",
+   "description": "Warehouse bin: a FileMaker warehouse bin, named aisle-bay-level-bin (e.g. A17-B02), with its aisle, bay, level and bin. Generated raw type: one record of the Portal reporting-API relation public.warehouse_location. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
+   "availability": {
+    "state": "served"
+   },
+   "bindings": [
+    {
+     "id": "gen.public.warehouse_location",
+     "source": "portal_api",
+     "relation": "public.warehouse_location",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "fm_bronze"
+     },
+     "evidence": [
+      {
+       "kind": "live_trace",
+       "ref": "live GET /v1/relations@2026-12-04",
+       "note": "public.warehouse_location is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+      },
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ],
+     "note": "Lineage is the unconfirmed per-schema default; curated bindings add row-level lineage rules."
+    }
+   ],
+   "properties": [
+    {
+     "name": "id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location",
+       "path": "id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "name_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location",
+       "path": "name_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "status",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location",
+       "path": "status",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "type",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location",
+       "path": "type",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "category",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location",
+       "path": "category",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditcreator",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location",
+       "path": "auditcreator",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditeditor",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location",
+       "path": "auditeditor",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampcreated",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location",
+       "path": "audittimestampcreated",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampmodified",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location",
+       "path": "audittimestampmodified",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "description",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location",
+       "path": "description",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "datestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location",
+       "path": "datestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "amount",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location",
+       "path": "amount",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "finance"
+     ]
+    },
+    {
+     "name": "document",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location",
+       "path": "document",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "documentdata",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location",
+       "path": "documentdata",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "timestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location",
+       "path": "timestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "asjson",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location",
+       "path": "asjson",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "aisle",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location",
+       "path": "aisle",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "bay",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location",
+       "path": "bay",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "level",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location",
+       "path": "level",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "bin",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location",
+       "path": "bin",
+       "parser": "as_is"
+      }
+     ]
+    }
+   ],
+   "identity_keys": [
+    {
+     "name": "source_key",
+     "properties": [
+      "id"
+     ],
+     "tier": "lead",
+     "unique": false,
+     "scope": "within_binding",
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ]
+    }
+   ],
+   "evidence": [
+    {
+     "kind": "live_trace",
+     "ref": "live GET /v1/relations@2026-12-04",
+     "note": "public.warehouse_location is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+    }
+   ],
+   "display": [
+    "name_c"
+   ]
+  },
+  {
+   "id": "RelPublicWarehouseLocationProduct",
+   "description": "Bin stock line: a lab-ID lot FileMaker places in a bin: the bin, the lot (raw lab id, packaging P- id or bulk batch code), the raw material, packaging or bulk item it is, the quantity there now as FileMaker counts it (qty_c, 0 once the lot has left) and FileMaker's 'n at bin' summary of where the lot sits. Generated raw type: one record of the Portal reporting-API relation public.warehouse_location_product. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
+   "availability": {
+    "state": "served"
+   },
+   "bindings": [
+    {
+     "id": "gen.public.warehouse_location_product",
+     "source": "portal_api",
+     "relation": "public.warehouse_location_product",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "fm_bronze"
+     },
+     "evidence": [
+      {
+       "kind": "live_trace",
+       "ref": "live GET /v1/relations@2026-12-04",
+       "note": "public.warehouse_location_product is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+      },
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ],
+     "note": "Lineage is the unconfirmed per-schema default; curated bindings add row-level lineage rules."
+    }
+   ],
+   "properties": [
+    {
+     "name": "id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "uom",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "uom",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "status",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "status",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "type",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "type",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "category",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "category",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditcreator",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "auditcreator",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditeditor",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "auditeditor",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampcreated",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "audittimestampcreated",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampmodified",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "audittimestampmodified",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "description",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "description",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "datestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "datestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "qty_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "qty_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "document",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "document",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "documentdata",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "documentdata",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "timestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "timestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idlab",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "idlab",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idloc",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "idloc",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "itemname",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "itemname",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "locqty_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "locqty_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idpack",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "idpack",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idraw",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "idraw",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idbulk",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_location_product",
+       "path": "idbulk",
+       "parser": "as_is"
+      }
+     ]
+    }
+   ],
+   "identity_keys": [
+    {
+     "name": "source_key",
+     "properties": [
+      "id"
+     ],
+     "tier": "lead",
+     "unique": false,
+     "scope": "within_binding",
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ]
+    }
+   ],
+   "evidence": [
+    {
+     "kind": "live_trace",
+     "ref": "live GET /v1/relations@2026-12-04",
+     "note": "public.warehouse_location_product is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+    }
+   ],
+   "display": [
+    "idlab",
+    "idloc"
+   ]
+  },
+  {
+   "id": "RelPublicWarehouseMovement",
+   "description": "Warehouse stock movement: one FileMaker warehouse scan of a lab-ID lot (a raw lab id such as 25153-7, a packaging id such as P-01865, or a bulk batch code) into or out of a bin: the move (typemove: Put Away, Pick, Pick and Put Away, binTransfer, Cycle Count, Delete for Cycle Count), the category (Raw, Pack, Bulk, FP), the bin, the quantity as scanned (negative out), who and when. Generated raw type: one record of the Portal reporting-API relation public.warehouse_movement. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
+   "availability": {
+    "state": "served"
+   },
+   "bindings": [
+    {
+     "id": "gen.public.warehouse_movement",
+     "source": "portal_api",
+     "relation": "public.warehouse_movement",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "fm_bronze"
+     },
+     "evidence": [
+      {
+       "kind": "live_trace",
+       "ref": "live GET /v1/relations@2026-12-04",
+       "note": "public.warehouse_movement is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+      },
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ],
+     "note": "Lineage is the unconfirmed per-schema default; curated bindings add row-level lineage rules."
+    }
+   ],
+   "properties": [
+    {
+     "name": "id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_movement",
+       "path": "id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "uom",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_movement",
+       "path": "uom",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "status",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_movement",
+       "path": "status",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "typemove",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_movement",
+       "path": "typemove",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "category",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_movement",
+       "path": "category",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditcreator",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_movement",
+       "path": "auditcreator",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditeditor",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_movement",
+       "path": "auditeditor",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampcreated",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_movement",
+       "path": "audittimestampcreated",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampmodified",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_movement",
+       "path": "audittimestampmodified",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "description",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_movement",
+       "path": "description",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "datestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_movement",
+       "path": "datestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "qty",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_movement",
+       "path": "qty",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "document",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_movement",
+       "path": "document",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "documentdata",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_movement",
+       "path": "documentdata",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "timestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_movement",
+       "path": "timestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idlab",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_movement",
+       "path": "idlab",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idloc",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_movement",
+       "path": "idloc",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "itemname",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_movement",
+       "path": "itemname",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "negativeqtyaux_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_movement",
+       "path": "negativeqtyaux_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "count",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.warehouse_movement",
+       "path": "count",
+       "parser": "as_is"
+      }
+     ]
+    }
+   ],
+   "identity_keys": [
+    {
+     "name": "source_key",
+     "properties": [
+      "id"
+     ],
+     "tier": "lead",
+     "unique": false,
+     "scope": "within_binding",
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ]
+    }
+   ],
+   "evidence": [
+    {
+     "kind": "live_trace",
+     "ref": "live GET /v1/relations@2026-12-04",
+     "note": "public.warehouse_movement is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+    }
+   ],
+   "display": [
+    "typemove",
+    "idlab",
+    "idloc"
    ]
   }
  ],

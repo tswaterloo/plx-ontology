@@ -63,6 +63,7 @@ LIVE_BIZ_SCHEMA: dict[str, set[str]] = {
         "measure", "version", "dims", "period", "access_class", "col_class",
         "n", "sum", "as_of", "handle",
     },
+    "measure_stamps": {"measure", "version", "as_of"},
 }
 
 VALID_ALERT_RULES: frozenset[str] = frozenset({

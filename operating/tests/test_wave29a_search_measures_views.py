@@ -940,11 +940,17 @@ class MeasuresDisjointWaterfallTests(unittest.TestCase):
     def test_parameter_order_puts_specific_exclusions_before_catchalls(self) -> None:
         all_m = ms.measures()
         open_ids = [p["id"] for p in ms.parameters_of(all_m["open_orders"])]
-        self.assertEqual(open_ids, ["copy_of_record", "order_entry_forms", "not_live"])
+        # 12-05: test records are a stated bucket (record_class), the last; an undated live
+        # order is counted and flagged (undated), never left out, as a BC pilot order is
+        # (bc_pilot, record_class = 'pilot')
+        self.assertEqual(open_ids, ["copy_of_record", "order_entry_forms", "not_live",
+                                    "test_records", "undated", "bc_pilot"])
         booked_ids = [p["id"] for p in ms.parameters_of(all_m["orders_booked"])]
-        self.assertEqual(booked_ids, ["order_entry_forms", "not_in_sage"])
+        self.assertEqual(booked_ids, ["order_entry_forms", "not_in_sage", "test_records",
+                                      "bc_pilot"])
         late_ids = [p["id"] for p in ms.parameters_of(all_m["late_orders"])]
-        self.assertEqual(late_ids, ["order_entry_forms", "not_live"])
+        self.assertEqual(late_ids, ["copy_of_record", "order_entry_forms", "not_live",
+                                    "test_records", "bc_pilot"])
 
         # Waterfall predicates: bucket 0 negates nothing; bucket 1 negates only bucket 0;
         # bucket 2 negates buckets 0 and 1.
@@ -974,6 +980,7 @@ class MeasuresDisjointWaterfallTests(unittest.TestCase):
         # Synthetic sales_orders table covering EVERY overlap combination + NULLs
         rows_data = [
             # (handle, status, order_type, of_record, is_test, open_state, source_systems, days_late, order_date)
+            # record_class is read from is_test below (the view sets both from one rule)
             ("h1",  "open",   "order", True,  False, "live",                "sage",        0,   "2026-11-20"),
             ("h2",  "open",   "order", True,  False, "live",                "portal,sage", 10,  "2026-11-21"),
             ("h3",  "open",   "order", False, False, "live",                "portal",      5,   "2026-11-22"),
@@ -990,7 +997,8 @@ class MeasuresDisjointWaterfallTests(unittest.TestCase):
             ("h10", "open",   "order", True,  False, "nothing_outstanding", "sage",        50,  "2026-11-29"),
             # NULL open_state / source_systems / order_type (SQL 3-valued NULL safety)
             ("h11", "open",   None,    True,  None,  None,                  None,          1,   "2026-11-29"),
-            # Outside base_where: quote, test, closed, of_record IS NULL
+            # Outside base_where: quote, closed, of_record IS NULL; h13 is a test record (its
+            # own stated bucket since 12-05, record_class = 'test')
             ("h12", "open",   "quote", True,  False, "live",                "sage",        10,  "2026-11-20"),
             ("h13", "open",   "order", True,  True,  "live",                "sage",        10,  "2026-11-20"),
             ("h14", "closed", "order", True,  False, None,                  "sage",        None, "2026-11-20"),
@@ -1008,20 +1016,22 @@ class MeasuresDisjointWaterfallTests(unittest.TestCase):
                     open_state text,
                     source_systems text,
                     days_late integer,
-                    order_date date
+                    order_date date,
+                    record_class text
                 )
             """)
             for r in rows_data:
                 pg.execute(
-                    "INSERT INTO sales_orders VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::date)",
-                    r,
+                    "INSERT INTO sales_orders VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::date,%s)",
+                    (*r, "test" if r[4] else "real"),
                 )
 
             for mid, kwargs, param_sets in (
                 (
                     "open_orders",
                     {},
-                    [{}, {"copy_of_record": True}, {"order_entry_forms": True}, {"not_live": True}],
+                    [{}, {"copy_of_record": True}, {"order_entry_forms": True}, {"not_live": True},
+                     {"test_records": True}],
                 ),
                 (
                     "late_orders",
@@ -1083,6 +1093,7 @@ class MeasuresDisjointWaterfallTests(unittest.TestCase):
                             self.assertEqual(buckets["copy_of_record"], {"h5", "h6"})
                             self.assertEqual(buckets["order_entry_forms"], {"h7", "h8"})
                             self.assertEqual(buckets["not_live"], {"h9", "h10"})
+                            self.assertEqual(buckets["test_records"], {"h13"})
                             self.assertEqual(buckets["__included__"], {"h1", "h2", "h3", "h4", "h11"})
                         if mid == "orders_booked" and not params:
                             self.assertEqual(buckets["order_entry_forms"], {"h6", "h7", "h8"})

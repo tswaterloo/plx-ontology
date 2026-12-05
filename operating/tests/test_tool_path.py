@@ -12,7 +12,7 @@ class EveryRow(unittest.TestCase):
 
     def test_a_result_past_the_held_rows_is_kept_whole_on_disk_and_read_in_pages(self):
         from operating.result_rows import RowStore
-        from operating.ontology_tools_sql_rows import _shown
+        from operating.ontology_tools_sql_rows import SHOWN_ROWS, _shown
         for n in (1, 10, 60, 4000):    # N = 1/10/60: no row lost or doubled; 4000 spills
             store = RowStore(held=50)
             store.extend((i, f"p{i}") for i in range(n))
@@ -22,9 +22,10 @@ class EveryRow(unittest.TestCase):
             self.assertEqual(store[n - 1], [n - 1, f"p{n - 1}"])
             shown, cut, _ = _shown("sql://x", ["a", "b"], store, 0)
             self.assertEqual(shown[0]["cite"], "sql://x#row=0")
-            self.assertEqual(shown[-1]["cite"] == f"sql://x#row={n - 1}", n <= 200 and not cut)
+            self.assertEqual(shown[-1]["cite"] == f"sql://x#row={n - 1}",
+                             n <= SHOWN_ROWS and not cut)
             # the next page starts where the first stopped
-            if cut or n > 200:
+            if cut or n > SHOWN_ROWS:
                 more, _, _ = _shown("sql://x", ["a", "b"], store, len(shown))
                 self.assertEqual(more[0]["cite"], f"sql://x#row={len(shown)}")
             store.close()
@@ -68,7 +69,7 @@ class NoCutOffs(unittest.TestCase):
         on = {call_limits.LIMITS_ENV: "on"}
         for name in ("plx.sql", "plx.search", "plx.open", "plx.sql_comms_search",
                      "plx.sql_comms_open", "plx.sql_records_search", "plx.legs",
-                     "plx.read_document", "plx.insight", "plx.prepare_write"):
+                     "plx.read_document", "plx.prepare_write"):
             self.assertIsNone(call_limits.limit_for(name, on), name)
         self.assertIsNotNone(call_limits.limit_for("plx.investigate", on))   # others keep theirs
 

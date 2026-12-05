@@ -323,10 +323,11 @@ class InvestigateActualsTest(unittest.TestCase):
         self.assertIn("landed_actuals_unreadable", world._gap_reasons(broken))
 
     def test_a_withheld_receipt_actual_is_named_withheld_never_absent(self):
-        """PO100904's receipt records freight 250 and duty 40; a reader without the finance
-        marking must not be told the receipt records none (routed to the warehouse)."""
-        no_finance = [m for m in store_ddl.MARKINGS if m != "finance"]
-        result = self.investigate("PO100904", self.table(None, markings=no_finance))
+        """PO100904's receipt records freight 250 and duty 40; a reader without the supply-cost
+        marking (nor finance) must not be told the receipt records none (routed to the
+        warehouse)."""
+        neither = [m for m in store_ddl.MARKINGS if m not in ("finance", "purchasing_prices")]
+        result = self.investigate("PO100904", self.table(None, markings=neither))
         gaps = {g["reason"]: g for g in result["gaps"]}
         self.assertIn("receipt_actual_withheld", gaps, sorted(gaps))
         self.assertNotIn("receipt_actual_not_recorded", gaps)

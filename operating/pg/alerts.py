@@ -18,7 +18,10 @@ same door as every business table (ARCH-FINAL-1117 sections 6, 16, 17).
   is never for AI) and ``col_classes`` (the col_class ids of those rows in ``table``).
 * The runner (``run``) executes each rule in its own transaction inside Postgres: the
   current rows go to a temp table, a row new or back -> ``open`` (``since`` from the rule
-  or now), a row still there -> keeps its ``since``, an open row gone -> ``resolved``.
+  or now), a row still there -> keeps its ``since`` and is written only when it changed (an
+  open alert's ``last_seen`` is its rule's last ok run, ``alert_runs.ok_at``, kept on the row
+  when it resolves: a rewrite each run was 6.5M updates for 26.9k rows, WAL the standbys are
+  sent), an open row gone -> ``resolved``.
   A rule whose tables are missing or whose statement fails is ``blocked``/``failed`` in
   ``alert_runs`` and leaves its alerts exactly as they were: an unrun rule never resolves
   anything. No record is loaded into Python; memory is Postgres's.
@@ -43,10 +46,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from operating.governed_truth import late_po_where
+from operating.governed_truth import governed_where, late_po_where
 from operating.measures import where_sql as measure_where
 from operating.pg import business_views as bv
-from operating.po_pilot import bc_pilot_po_sql
+from operating.pg.order_state import legacy_late_sql, rebuilt_sql, stale_sql
 from operating.pg.people_excluded import internal_domains
 
 KINDS_FILE = Path(__file__).resolve().parents[1] / "alert_kinds.json"
@@ -168,17 +171,15 @@ STATE_MINIMUM = 10                     # source_defaults.MINIMUM
 # was never cleared in its old system (batches made in 2017-2019 still read On-Hold), and
 # nobody decides a release for stock that old. It stays readable on the batch itself.
 HOLD_STALE_DAYS = 365
-# Open purchase orders and sales orders older than this (multi-year unclosed legacy ERP
-# headers from 2016-2022) are historic ERP artifacts rather than active operational alerts.
-# They stay searchable in Records and Ask, never screaming thousands of days overdue.
+# Open purchase orders older than this (multi-year unclosed legacy ERP headers from
+# 2016-2022) are historic ERP artifacts rather than active operational alerts. They stay
+# searchable in Records and Ask, never screaming thousands of days overdue. A sales order
+# needs no such age cut: whether it is still worked is the order view's own open_state
+# (``order_state.open_state``), which every customer-order rule already requires live.
 LEGACY_STALE_DAYS = 365
 LEGACY_ORDER_ALERT_NAMES = frozenset({
     "po_late",
     "po_undated",
-    "customer_order_late",
-    "customer_order_open_long",
-    "customer_order_slower_than_usual",
-    "customer_order_at_risk",
 })
 # Replies older than 14 days are stale noise in Home Alerts and Needs-you; keep the
 # reply-owed window to 14 days so 2-month-old emails do not clog today's alerts.
@@ -323,11 +324,12 @@ def is_legacy_stale_order_alert(
     now: Any = None,
     max_days: int = LEGACY_STALE_DAYS,
 ) -> bool:
-    """True when an open order or purchase-order alert is a multi-year legacy ERP artifact
-    (strictly older than ``max_days`` days, default 365)."""
+    """True when a purchase-order alert is a multi-year legacy ERP artifact (strictly older
+    than ``max_days`` days, default 365). A customer-order alert never is: it fires only
+    while the order view's open_state is live, the one test of an order still worked."""
     r = str(rule or "").strip().lower()
     k = str(kind or "").strip().lower()
-    if r not in LEGACY_ORDER_ALERT_NAMES and k not in ("late_po", "customer_order_late", "customer_order_slower"):
+    if r not in LEGACY_ORDER_ALERT_NAMES and k != "late_po":
         return False
     if days is not None and days > max_days:
         return True
@@ -439,17 +441,17 @@ LATE_PO = Rule(
     "'is', r.days_late, CASE WHEN r.days_late = 1 THEN 'day' ELSE 'days' END, "
     "'past its requested date of', to_char(r.requested_date, 'Mon DD, YYYY') || '.'), "
     "(r.requested_date + 1)::timestamptz, " + ONE + " "
-    "FROM {s}.purchase_orders r WHERE " + measure_where("late_purchase_orders")
+    "FROM {s}.purchase_orders r WHERE " + measure_where("late_purchase_orders", alias="r")
     + " AND r.days_late > {p[grace]}"
     " AND NOT (r.days_late > {p[stale]} AND COALESCE(r.requested_date, r.order_date) < {p[day]}::date - {p[stale]})",
     "the PO is received, closed or cancelled, or its date moves (its verdict is no longer late)",
-    "measure late_purchase_orders (operating/measures.json; its stated exclusion: Business "
-    "Central pilot orders)",
+    "measure late_purchase_orders (operating/measures.json; Business Central pilot orders "
+    "count, flagged, as its bc_pilot parameter says)",
     shows=("po_number", "supplier", "days_late", "requested_date"),
     params={"grace": LATE_GRACE_DAYS, "stale": LEGACY_STALE_DAYS},
     measure="late_purchase_orders",
     skips="SELECT 'legacy_stale', count(*) FROM {s}.purchase_orders r WHERE "
-    + measure_where("late_purchase_orders")
+    + measure_where("late_purchase_orders", alias="r")
     + " AND r.days_late > {p[stale]} AND COALESCE(r.requested_date, r.order_date) < {p[day]}::date - {p[stale]} "
     "HAVING count(*) > 0")
 
@@ -465,9 +467,9 @@ DUE_PO = Rule(
     "concat_ws(' ', " + _po_label_sql("r") + ", 'from', coalesce(r.supplier, 'an unnamed supplier'), "
     "'is due today and the supplier has not confirmed a date.'), "
     "r.requested_date::timestamptz, " + ONE + " "
-    "FROM {s}.purchase_orders r WHERE r.status = 'open' AND r.verdict IS DISTINCT FROM 'late' "
-    "AND r.requested_date = {p[day]}::date AND r.promised_date IS NULL "
-    "AND NOT " + bc_pilot_po_sql("r"),
+    "FROM {s}.purchase_orders r WHERE " + governed_where("open_purchase_orders", "r")
+    + " AND r.verdict IS DISTINCT FROM 'late' "
+    "AND r.requested_date = {p[day]}::date AND r.promised_date IS NULL",
     "the day passes (late, if still open: po_late), the supplier confirms a date, or the PO is "
     "received, closed or cancelled",
     "proactive_purchasing late_or_unconfirmed_po, not late yet (briefing po_due)",
@@ -488,9 +490,10 @@ UNDATED_PO = Rule(
     "'ordered', to_char(r.order_date, 'Mon DD, YYYY'), "
     "'is open with no due date recorded, so it is never counted late.'), "
     "r.order_date::timestamptz, " + ONE + " "
-    "FROM {s}.purchase_orders r WHERE r.status = 'open' AND r.verdict = 'unknown' "
+    "FROM {s}.purchase_orders r WHERE " + governed_where("open_purchase_orders", "r")
+    + " AND r.verdict = 'unknown' "
     "AND r.verdict_reason = 'no_requested_date' "
-    "AND r.order_date >= {p[day]}::date - {p[active]} AND NOT " + bc_pilot_po_sql("r"),
+    "AND r.order_date >= {p[day]}::date - {p[active]}",
     "a requested-by, promised or lead-time date is recorded, or the PO is received, closed "
     "or cancelled",
     "proactive_engine_purchasing undated_po (po_undated)",
@@ -604,7 +607,7 @@ ETA_SLIPPED = Rule(
     "ARRAY[r.col_class]::integer[] || coalesce(array_agg(DISTINCT s.lcc::integer) "
     "FILTER (WHERE s.lcc IS NOT NULL), '{{}}'::integer[]), ARRAY[r.handle]::text[] "
     "FROM s JOIN {s}.purchase_orders r ON r.handle = s.po "
-    "WHERE r.status = 'open' AND NOT " + bc_pilot_po_sql("r") + " AND (r.order_date IS NULL OR (r.order_date <> s.was "
+    "WHERE " + governed_where("open_purchase_orders", "r") + " AND (r.order_date IS NULL OR (r.order_date <> s.was "
     "AND r.order_date <> s.now)) GROUP BY r.handle, s.property, r.po_number, r.supplier, "
     "r.purchaser, r.access_class, r.ai_ok, r.col_class",
     "the PO is received, closed or cancelled, or the change leaves the 14-day window",
@@ -636,7 +639,7 @@ VENDOR_NO_REPLY = Rule(
     "purchase_orders", ("purchase_orders", "emails"),
     "WITH named AS (SELECT DISTINCT p.handle AS po, e.thread FROM {s}.emails e "
     "JOIN {s}.purchase_orders p ON p.handle = ANY(e.records) "
-    "WHERE p.status = 'open' AND NOT " + bc_pilot_po_sql("p") + " AND e.thread IS NOT NULL "
+    "WHERE " + governed_where("open_purchase_orders", "p") + " AND e.thread IS NOT NULL "
     "AND e.excluded IS NOT TRUE "
     "AND coalesce(p.po_number, '') !~* '^(?:draft|tmp|temp)\\b' "
     "AND NOT EXISTS (SELECT 1 FROM {s}.purchase_orders d WHERE d.status = 'draft' "
@@ -732,8 +735,8 @@ _AT_RISK_WITH = ("WITH " + ", ".join((
         "FROM hit h JOIN {s}.sales_orders r ON r.handle = h.ord "
         "WHERE r.status = 'open' AND r.order_type IS DISTINCT FROM 'quote' "
         "AND coalesce(to_jsonb(r) ->> 'open_state', 'live') = 'live' "
-        "AND r.required_date IS NOT NULL AND h.material > r.required_date "
-        "AND coalesce(greatest(r.order_date, r.required_date), r.required_date) >= {p[day]}::date - {p[stale]} "
+        "AND r.required_date IS NOT NULL AND h.material > r.required_date AND (" + rebuilt_sql("r")
+        + " OR coalesce(greatest(r.order_date, r.required_date), r.required_date) >= {p[day]}::date - {p[stale]}) "
         "GROUP BY r.handle, r.order_number, r.customer, r.salesperson, r.access_class, r.ai_ok, "
         "r.col_class, r.required_date)")) + " ")
 
@@ -755,18 +758,18 @@ AT_RISK = Rule(
     "the late PO is received or no longer late, or the order ships or its required date moves",
     "impact_chain (customer_order_at_risk, firm chains)",
     shows=("order_number", "customer", "required_date"),
+    # stale: the legacy cut of the late PO side (as po_late); the order side is its open_state
     params={"firm": list(FIRM_TIERS), "stale": LEGACY_STALE_DAYS},
     side=("{s}.lineage", "ontology.links"),
     also_objects=_AT_RISK_WITH + "SELECT DISTINCT h.ord, o FROM hit h JOIN risk x ON x.handle = h.ord "
     "JOIN {s}.lineage lg ON lg.view = 'purchase_orders' AND lg.handle = h.po "
     "CROSS JOIN LATERAL unnest(lg.object_ids || lg.read_ids) o WHERE o IS NOT NULL")
 
-# A late customer order is current work only while the order is live (the old engine's
-# active population, ``active_population``): a business date of it (its order day, its
-# required day, or the newest invoice billing it: the activity Sage records) within
-# ACTIVE_DAYS of the day judged. Measured on served data 11-18: 29 of 55 open past-due
-# orders of record had no date or invoice within 180 days (open in Sage since 2018-2026,
-# 211-3159 days "late": stale headers, not late deliveries). An order whose lines all state
+# A late customer order is current work only while the order is live: the view's one
+# ``open_state`` (``order_state``, read by ``stale_sql`` on either layout: no order, invoice or shipment activity and
+# no required date within the time closed orders take is stale, dated or not), never an age
+# rule of this module's own (11-18: 29 of 55 open past-due orders of record were stale Sage
+# headers open since 2018-2026, not late deliveries; the view now says so). An order whose lines all state
 # nothing outstanding (and none states something) has shipped without a closing record
 # (5 of the rest: Sage states 0 outstanding on every line), and one an invoice bills with
 # no line stating anything outstanding has shipped too (8: the old engine closes an order
@@ -819,11 +822,7 @@ def _order_judged(which: str) -> str:
         "WHEN r.of_record IS FALSE AND r.systems <@ {p[retiring]} AND (touch.touched IS NULL "
         "OR touch.touched < {p[day]}::date - {p[active]}) THEN 'retiring_source_untouched' "
         "WHEN r.handle IN (SELECT handle FROM twin) THEN 'copy_of_order_of_record' "
-        "WHEN greatest(r.order_date, r.required_date) < {p[day]}::date - {p[stale]} THEN 'historic' "
-        "WHEN greatest(r.order_date, r.required_date, inv.last_invoice) "
-        "< {p[day]}::date - {p[active]} THEN 'historic' "
-        "WHEN greatest(r.order_date, r.required_date, inv.last_invoice) IS NULL "
-        "AND r.of_record IS FALSE THEN 'undated_copy' "
+        "WHEN " + stale_sql("r", "inv.last_invoice") + " THEN 'stale' "
         "WHEN coalesce(ln.owed, 0) = 0 AND coalesce(ln.done, 0) > 0 THEN 'nothing_outstanding' "
         "WHEN coalesce(ln.owed, 0) = 0 AND inv.last_invoice IS NOT NULL THEN 'invoiced' "
         "END AS skip, ARRAY(SELECT DISTINCT c FROM unnest(ARRAY[r.access_class] "
@@ -873,7 +872,7 @@ SLOWER_ORDER = Rule(
     "An open customer order later than its customer's orders usually are: past its required "
     "date by more days than 75% of the customer's dated orders of the last two years were "
     "at their first invoice (with fewer than 10, every customer's), and never under 3 days; "
-    "still live: dated or invoiced within the last 180 days, and something still "
+    "still live (the order view's open_state: worked within the time closed orders take), and something still "
     "outstanding (a line owed, or no invoice and no line saying nothing is owed).",
     "sales_orders", ("sales_orders", "sales_invoices", "sales_order_lines"),
     _ORDER_JUDGED + _SLACK +
@@ -889,8 +888,8 @@ SLOWER_ORDER = Rule(
     "(r.required_date + r.allowed + 1)::timestamptz, r.access_class, "
     "ARRAY(SELECT DISTINCT c FROM unnest(r.all_needs) c), r.all_ai, "
     "ARRAY[r.col_class]::integer[], ARRAY[r.handle]::text[] FROM k r WHERE r.slack IS NOT NULL AND r.days_late > r.allowed",
-    "the order ships, closes or is cancelled, its required date moves, or it goes 180 days "
-    "with no date or invoice",
+    "the order ships, closes or is cancelled, its required date moves, or it turns stale "
+    "(no order, invoice or shipment activity for longer than closed orders take)",
     "late_customer_order (customer_order_late) with active_population.inactive_reason, judged against this customer's usual slack",
     shows=("order_number", "customer", "days_late", "required_date"),
     params={"grace": LATE_GRACE_DAYS, **_ORDER_PARAMS, "share": SLACK_SHARE,
@@ -904,8 +903,9 @@ SLOWER_ORDER = Rule(
 LATE_ORDER = Rule(
     "customer_order_late", "customer_order_late",
     "An open customer order past its required date and still going: the orders the "
-    "measure late_orders counts, excluding multi-year unclosed legacy ERP artifacts (>365 days) "
-    "and an order its invoices already bill in full (90% of its value, in its currency).",
+    "measure late_orders counts (an order nobody has worked for longer than closed orders "
+    "take is stale there, never late), excluding an order its invoices already bill in full "
+    "(90% of its value, in its currency).",
     "sales_orders", ("sales_orders", "sales_invoices"),
     "SELECT r.handle, '', coalesce(r.salesperson, ''), false, NULL::text, "
     "concat_ws(' ', 'Order', coalesce(r.order_number, 'with no order number'), 'for', "
@@ -915,9 +915,8 @@ LATE_ORDER = Rule(
     "(r.required_date + 1)::timestamptz, r.access_class, "
     "ARRAY(SELECT DISTINCT c FROM unnest(ARRAY[r.access_class]) c WHERE c IS NOT NULL), "
     "r.ai_ok, ARRAY[r.col_class]::integer[], ARRAY[r.handle]::text[] "
-    "FROM {s}.sales_orders r WHERE " + measure_where("late_orders").replace(
-        "to_jsonb(sales_orders)", "to_jsonb(r)")
-    + " AND NOT (r.days_late > {p[stale]} AND COALESCE(r.required_date, r.order_date) < {p[day]}::date - {p[stale]})"
+    "FROM {s}.sales_orders r WHERE " + measure_where("late_orders", alias="r")
+    + " AND NOT " + legacy_late_sql("r", "{p[day]}::date", "{p[stale]}") +
     # billed is shipped: invoices of the order's own currency covering {p[billed]} of its value (any
     # invoice when the order carries no value) mean it is not waiting on us (12-02: 5 of 12 sampled
     # "late" orders were already invoiced in full, still open in Sage)
@@ -929,12 +928,8 @@ LATE_ORDER = Rule(
     "(nothing left to ship, or no work on it for longer than closed orders take)",
     "measure late_orders (operating/measures.json)",
     shows=("order_number", "customer", "days_late", "required_date"),
-    params={"stale": LEGACY_STALE_DAYS, "billed": "0.90"},
-    measure="late_orders",
-    skips="SELECT 'legacy_stale', count(*) FROM {s}.sales_orders r WHERE "
-    + measure_where("late_orders").replace("to_jsonb(sales_orders)", "to_jsonb(r)")
-    + " AND r.days_late > {p[stale]} AND COALESCE(r.required_date, r.order_date) < {p[day]}::date - {p[stale]} "
-    "HAVING count(*) > 0")
+    params={"billed": "0.90", "stale": LEGACY_STALE_DAYS},
+    measure="late_orders")
 
 # Open longer than usual: an order with no promised date is never "late", so an ASAP order
 # is not silently dropped: past the customer's own usual order-to-first-invoice time (its
@@ -981,8 +976,8 @@ OPEN_LONG = Rule(
     "(r.order_date + r.usual + 1)::timestamptz, r.access_class, "
     "ARRAY(SELECT DISTINCT c FROM unnest(r.all_needs) c), r.all_ai, "
     "ARRAY[r.col_class]::integer[], ARRAY[r.handle]::text[] FROM k r WHERE r.usual IS NOT NULL AND r.age > r.usual",
-    "the order ships, closes or is cancelled, gets a promised date, or goes 180 days with no "
-    "date or invoice",
+    "the order ships, closes or is cancelled, gets a promised date, or turns stale (no "
+    "order, invoice or shipment activity for longer than closed orders take)",
     "none (new; the late-order rule's live tests, decision 2026-11-18)",
     shows=("order_number", "customer", "order_date"),
     params={"grace": LATE_GRACE_DAYS, **_ORDER_PARAMS, "share": USUAL_SHARE,
@@ -1181,16 +1176,15 @@ CUSTOMER_PRICE_DROP = Rule(
 # currencies. A value of 0 is unknown too (``proactive_ceo._positive``: a header zeroed once
 # invoiced, nothing pricing it; 11-18 parity: two customers fired on such an order, one of
 # them with nothing else in its recent window). Each counted by reason (``skips``).
-# A stale open order (open, no order day, required day or invoice billing it within
-# ACTIVE_DAYS: the late-order rule's 'historic') is not demand:
+# A stale open order (``order_state.stale_sql``: the view's open_state, the old cuts on a
+# table built before it; nobody has worked it for longer than closed orders take) is not demand:
 # such headers sit open in Sage for months uninvoiced and would swell the
 # usual level (11-18: one customer's baseline was 94% two such orders). Counted per order.
 _DEMAND_JUDGED = (
     "WITH a AS (SELECT r.customer_handle AS cust, r.value_currency AS cur, r.value, r.status, "
     "r.order_date AS day, r.access_class, r.ai_ok, r.col_class, r.handle, r.status = 'open' AND "
-    "greatest(r.order_date, r.required_date, (SELECT max(i.invoice_date) FROM "
-    "{s}.sales_invoices i WHERE i.order_number = r.order_number AND i.invoice_date <= "
-    "{p[day]}::date)) < {p[day]}::date - {p[active]} AS stale FROM {s}.sales_orders r "
+    + stale_sql("r", "(SELECT max(i.invoice_date) FROM {s}.sales_invoices i WHERE i.order_number = "
+                "r.order_number AND i.invoice_date <= {p[day]}::date)") + " AS stale FROM {s}.sales_orders r "
     "WHERE r.customer_handle IS NOT NULL AND r.status IN ('open', 'closed', 'unknown') "
     "AND r.of_record IS NOT FALSE AND coalesce(r.order_type, 'order') <> 'quote' "
     "AND r.order_date > {p[day]}::date - {p[recent]} - {p[base]} "
@@ -1245,7 +1239,7 @@ DEMAND_DROP = Rule(
     params={"recent": DEMAND_RECENT_DAYS, "base": DEMAND_BASELINE_DAYS,
             "min_orders": DEMAND_MIN_ORDERS, "share": DEMAND_DROP_SHARE,
             "min_base": DEMAND_MIN_BASELINE, "min_drop": DEMAND_MIN_DROP,
-            "current": SOURCE_CURRENT_DAYS, "active": ACTIVE_DAYS},
+            "current": SOURCE_CURRENT_DAYS, "active": ACTIVE_DAYS, "stale": LEGACY_STALE_DAYS},
     skips=_DEMAND_JUDGED + "z AS (SELECT 1) SELECT skip, count(*) FROM unjudged "
     "WHERE skip IS NOT NULL GROUP BY 1 UNION ALL SELECT 'stale_open_order', count(*) "
     "FROM a WHERE stale HAVING count(*) > 0")
@@ -1610,6 +1604,12 @@ def _missing(conn: Any, s: str, tables: Sequence[str], side: Sequence[str] = ())
             if conn.execute("SELECT to_regclass(%s)", (n,)).fetchone()[0] is None]
 
 
+# what an upsert writes on an alert besides its times and state: an open alert whose columns
+# all equal what the run made is neither written nor locked (each is WAL sent to the standbys)
+_SAME = ("kind", "record_table", "private", "mailbox", "why", "access_class", "needs", "col_needs",
+         "units", "ai_ok", "shows", "record_shows", "source_table", "sources", "objects")
+
+
 def run_rule(conn: Any, rule: Rule, s: str, day: str) -> dict[str, Any]:
     """One rule, one transaction (``conn`` autocommit off): current rows -> upsert -> resolve
     the open rows no longer found. Blocked (a table missing) or failed: nothing changes."""
@@ -1637,6 +1637,7 @@ def run_rule(conn: Any, rule: Rule, s: str, day: str) -> dict[str, Any]:
                 "ALTER COLUMN topic SET DATA TYPE text USING coalesce(topic, ''), "
                 "ALTER COLUMN concerns SET DATA TYPE text USING coalesce(concerns, '')")
             src_table = rule.cols_of or rule.table
+            same = lambda t: ", ".join(f"{t}.{c}" for c in _SAME)   # noqa: E731
             if not rule.comms:
                 # every object the record's and the source rows' lineage names (own, read,
                 # per column): the page view hides the alert the moment one is excluded
@@ -1665,13 +1666,20 @@ def run_rule(conn: Any, rule: Rule, s: str, day: str) -> dict[str, Any]:
                 f"INSERT INTO {s}.alerts AS a (rule, kind, record_table, handle, topic, concerns, "
                 "private, mailbox, why, since, first_seen, last_seen, state, resolved_at, "
                 "access_class, needs, col_needs, units, ai_ok, shows, record_shows, source_table, "
-                "sources, objects) SELECT %s, %s, %s, handle, topic, "
-                "concerns, coalesce(private, false), mailbox, why, coalesce(since, now()), now(), "
-                "now(), 'open', NULL, access_class, coalesce(needs, CASE WHEN access_class IS "
-                "NULL THEN '{}' ELSE ARRAY[access_class] END), coalesce(col_needs, '{}'), "
-                "units, coalesce(ai_ok, false), %s::text[], %s::text[], %s, sources, "
-                + ("NULL::text[]" if rule.comms else "objects") + " FROM al_now "
-                "ON CONFLICT (rule, handle, topic, concerns) DO UPDATE SET "
+                "sources, objects) SELECT x.* FROM (SELECT %s::text AS rule, %s::text AS kind, "
+                "%s::text AS record_table, handle, topic, concerns, coalesce(private, false) AS "
+                "private, mailbox, why, coalesce(since, now()), now(), now(), 'open', "
+                "NULL::timestamptz, access_class, coalesce(needs, CASE WHEN access_class IS "
+                "NULL THEN '{}' ELSE ARRAY[access_class] END) AS needs, coalesce(col_needs, "
+                "'{}') AS col_needs, units, coalesce(ai_ok, false) AS ai_ok, %s::text[] AS "
+                "shows, %s::text[] AS record_shows, %s::text AS source_table, sources, "
+                + ("NULL::text[]" if rule.comms else "objects") + " AS objects FROM al_now) x "
+                # an open alert already as made is left out: ON CONFLICT would lock it (WAL);
+                # compared as text, so a smallint and an integer of one value are equal
+                f"WHERE NOT EXISTS (SELECT 1 FROM {s}.alerts o WHERE o.rule = x.rule AND "
+                "o.handle = x.handle AND o.topic = x.topic AND o.concerns = x.concerns AND "
+                "o.state = 'open' AND ROW(" + same("o") + ")::text = ROW(" + same("x")
+                + ")::text) ON CONFLICT (rule, handle, topic, concerns) DO UPDATE SET "
                 "kind = EXCLUDED.kind, record_table = EXCLUDED.record_table, "
                 "private = EXCLUDED.private, mailbox = EXCLUDED.mailbox, why = EXCLUDED.why, "
                 "since = CASE WHEN a.state = 'open' THEN a.since ELSE EXCLUDED.since END, "
@@ -1681,22 +1689,25 @@ def run_rule(conn: Any, rule: Rule, s: str, day: str) -> dict[str, Any]:
                 "col_needs = EXCLUDED.col_needs, units = EXCLUDED.units, ai_ok = EXCLUDED.ai_ok, "
                 "shows = EXCLUDED.shows, record_shows = EXCLUDED.record_shows, "
                 "source_table = EXCLUDED.source_table, sources = EXCLUDED.sources, "
-                "objects = EXCLUDED.objects "
+                "objects = EXCLUDED.objects WHERE a.state <> 'open' OR (" + same("a") + ") IS "
+                "DISTINCT FROM (" + same("EXCLUDED") + ") "
                 "RETURNING (xmax = 0) OR a.first_seen = now()",
-                (rule.name, rule.kind, rule.table, list(rule.shown_cols),
-                 list(rule.record_shows if rule.cols_of and rule.cols_of != rule.table
-                      else rule.shows), src_table)).fetchall()
-            resolved = conn.execute(
-                f"UPDATE {s}.alerts a SET state = 'resolved', resolved_at = now() "
-                "WHERE a.rule = %s AND a.state = 'open' AND NOT EXISTS (SELECT 1 FROM al_now n "
-                "WHERE n.handle = a.handle AND n.topic = a.topic AND n.concerns = a.concerns)",
-                (rule.name,)).rowcount
+                (rule.name, rule.kind, rule.table, list(rule.shown_cols), list(rule.record_shows
+                 if rule.cols_of and rule.cols_of != rule.table else rule.shows), src_table)
+            ).fetchall()
+            resolved = conn.execute(   # last seen in the rule's last ok run (unwritten since)
+                f"UPDATE {s}.alerts a SET state = 'resolved', resolved_at = now(), last_seen = "
+                f"greatest(a.last_seen, (SELECT r.ok_at FROM {s}.alert_runs r WHERE r.rule = "
+                "a.rule)) WHERE a.rule = %s AND a.state = 'open' AND NOT EXISTS (SELECT 1 FROM "
+                "al_now n WHERE n.handle = a.handle AND n.topic = a.topic AND n.concerns = "
+                "a.concerns)", (rule.name,)).rowcount
             conn.execute(f"DELETE FROM {s}.alerts WHERE rule = %s AND state = 'resolved' AND "
                          f"resolved_at < now() - interval '{int(KEEP_RESOLVED_DAYS)} days'",
                          (rule.name,))
+            now_open = conn.execute("SELECT count(*) FROM al_now").fetchone()[0]
             skipped = ({str(k): int(n) for k, n in conn.execute(
                 rule_sql(rule, s, day, rule.skips)).fetchall()} if rule.skips else None)
-        out = {"rule": rule.name, "status": "ok", "open": len(opened),
+        out = {"rule": rule.name, "status": "ok", "open": now_open,
                "opened": sum(1 for (new,) in opened if new), "resolved": resolved,
                "skipped": skipped}
     except Exception as exc:   # noqa: BLE001 - recorded; the rule's alerts stay as they were
@@ -1900,62 +1911,10 @@ def read(conn: Any, *, classes: Sequence[int], units: Sequence[int] = (),
 
 
 # --------------------------------------------------------------------------- parity
-# The old engine's gap kinds each rule replaces (its ``ported`` detector's output).
-OLD_KINDS: dict[str, tuple[str, ...]] = {
-    "po_late": ("late_po", "po_late"), "customer_order_late": ("late_customer_order",),
-    "lot_on_hold": ("lot_on_hold",), "price_below_cost": ("price_below_cost",),
-    "price_below_typical": ("price_below_typical",),
-    "customer_price_drop": ("customer_price_drop",),
-    "customer_demand_drop": ("customer_demand_drop",)}
-
-
-def parity(conn: Any, inbox: str | Path, names: Sequence[str] | None = None, *,
-           schema: str | None = None, day: str | None = None, sample: int = 40
-           ) -> dict[str, dict[str, Any]]:
-    """Record-level parity of each rule against the old engine's open gaps (the gap inbox,
-    opened read-only): every old gap object -> the row of the rule's table holding it
-    (``lineage``), compared with the rule's current handles. READ ONLY on both sides (the
-    rule's SELECT runs in a read-only transaction; nothing is written). A gap object no
-    row holds is counted (``old_not_in_model``), never matched by guess."""
-    import sqlite3
-    s = _schema(schema)
-    when = day or bv.today().isoformat()
-    unknown = sorted(set(names or ()) - set(OLD_KINDS))
-    if unknown:
-        raise ValueError(f"no old kinds for: {', '.join(unknown)}")
-    db = sqlite3.connect(f"file:{Path(inbox)}?mode=ro", uri=True)
-    out: dict[str, dict[str, Any]] = {}
-    try:
-        for name in names or list(OLD_KINDS):
-            rule, kinds = RULES[name], OLD_KINDS[name]
-            old = sorted({o for (o,) in db.execute(
-                "SELECT object_id FROM gaps WHERE state = 'open' AND kind IN (%s)"
-                % ",".join("?" * len(kinds)), kinds)})
-            started = time.monotonic()
-            with conn.transaction():
-                conn.execute("SET TRANSACTION READ ONLY")
-                conn.execute(f"SET LOCAL statement_timeout = {int(RULE_STATEMENT_MS)}")
-                cols = COMMS_COLS if rule.comms else OUT_COLS
-                new = {h for (h,) in conn.execute(
-                    "SELECT DISTINCT q.handle FROM (" + rule_sql(rule, s, when) + ") AS q("
-                    + ", ".join(cols) + ")").fetchall()}
-                secs = round(time.monotonic() - started, 2)
-                held = dict(conn.execute(
-                    f"SELECT o, l.handle FROM {s}.lineage l, unnest(l.object_ids) o "
-                    "WHERE l.view = %s AND o = ANY(%s)", (rule.table, old)).fetchall())
-                skipped = ({str(k): int(n) for k, n in conn.execute(
-                    rule_sql(rule, s, when, rule.skips)).fetchall()} if rule.skips else None)
-            old_h = {held[o] for o in old if o in held}
-            out[name] = {"seconds": secs, "new": len(new), "old_open": len(old),
-                         "old_in_model": len(old_h),
-                         "old_not_in_model": sum(1 for o in old if o not in held),
-                         "both": len(new & old_h), "new_only": len(new - old_h),
-                         "old_only": len(old_h - new), "skipped": skipped,
-                         "new_only_handles": sorted(new - old_h)[:sample],
-                         "old_only_handles": sorted(old_h - new)[:sample]}
-    finally:
-        db.close()
-    return out
+def parity(*args: Any, **kwargs: Any) -> dict[str, dict[str, Any]]:
+    """Record-level parity of each rule against the old engine (``alerts_parity.parity``)."""
+    from operating.pg.alerts_parity import parity as against_old
+    return against_old(*args, **kwargs)
 
 
 def describe() -> list[dict[str, Any]]:

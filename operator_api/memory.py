@@ -1832,8 +1832,12 @@ class Memory:
             return out
         out.append(asked)
         clarify = answer.get("clarify") or {}
+        # the answer's own words with each host-printed table or card as its caption
+        # (``ask_show.placeholders``, before any cut): memory is read back to a model, which
+        # never gets a record's cells as if the assistant had said them
+        from .ask_show import placeholders
         said = ("Asked back: " + finance_free(clarify.get("question"))) if clarify else \
-            finance_free(answer.get("direct_answer"))[:ANSWER_CHARS]
+            finance_free(placeholders(str(answer.get("direct_answer") or "")))[:ANSWER_CHARS]
         if answer.get("outcome") != "answered" and said and not clarify:
             said = OPEN_MARK + said
         gaps = [finance_free(f"{n.get('what')}") for n in answer.get("not_found") or ()

@@ -36,7 +36,7 @@ const ORDER: RegExp[] = [
   /^(?:vendorname|buyfromvendorname|vendor|suppliername|supplier|customername|selltocustomername|customer|displayname|name)$/,
   /^(?:total|totalamount|totalamountincludingtax|totalamountexcludingtax|totalcost|amount|amountincludingtax|grandtotal|subtotal|balance|price|unitprice|unitcost|directunitcost)$/,
   /^(?:currency|currencycode)$/,
-  /^(?:orderdate|documentdate|postingdate|duedate|requestedreceiptdate|expectedreceiptdate|promisedreceiptdate|datereceived|receiveddate|shipmentdate|invoicedate|dategenerated|createdat)$/,
+  /^(?:when|orderdate|documentdate|postingdate|duedate|requestedreceiptdate|expectedreceiptdate|promisedreceiptdate|datereceived|receiveddate|shipmentdate|invoicedate|dategenerated|createdat)$/,
   /^(?:description|itemdescription|quantity|qty|unitofmeasurecode|unitofmeasure|uom)$/,
 ];
 const MONEY = /(?:total|amount|cost|price|balance)/;

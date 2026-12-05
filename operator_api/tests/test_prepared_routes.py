@@ -463,6 +463,9 @@ class PreparedRoutes(unittest.TestCase):
             "The report must be prepared by the client and reviewed by the lead. Notes"
         ).split())
         self.assertEqual(copy["size"], len(data))
+        # what the edited copy holds, measured from its bytes, and the note that says so
+        self.assertEqual(copy["made"], {"words": 14, "not_measured": ["pages"]})
+        self.assertIn("edited_copy.made is what the file holds", got["note"])
         self.assertIsNone(b._uploads().file(sam.key, file_id))
         self.assertEqual(len(self.fake.calls), calls)   # nothing written to SharePoint
         listed = assistant_tools.documents([
@@ -478,6 +481,7 @@ class PreparedRoutes(unittest.TestCase):
         self.assertTrue(plain["prepared_id"])
         self.assertEqual(plain["edited_copy"]["name"], "notes (edited).txt")
         self.assertEqual(plain["edited_copy"]["kind"], "txt")
+        self.assertEqual(plain["edited_copy"]["made"], {"words": 4})
 
     def test_an_attached_file_is_kept_as_the_persons_own_and_edited_into_a_copy(self):
         """An attached Word/PowerPoint file is kept for the person who attached it (the
@@ -590,6 +594,8 @@ class PreparedRoutes(unittest.TestCase):
         self.assertEqual(slide["diff"], [{"field": "slide 1", "before": "On-time delivery: 97%",
                                           "after": "On-time delivery: 91%"}])
         self.assertEqual(slide["edited_copy"]["kind"], "pptx")
+        self.assertEqual(slide["edited_copy"]["made"], {"slides": 1})
+        self.assertIn("edited_copy.made is what the file holds", slide["note"])
         # a price and the total it moves change together on one copy, or not at all
         quote = docx("Item 2: 25 x 14.20 = 355.00", "Total: 1,255.00")
         v2 = docx("1. Parties. PLX and Acme agree.",
@@ -803,9 +809,9 @@ class PreparedRoutes(unittest.TestCase):
 
     def test_the_ask_holds_every_tool_and_hands_the_desks_drafts_over_itself(self):
         """Every typed line is the Ask's (no text router): its tools are the reader's
-        write, memory, template, document and work-log tools and ``plx.hand_off``, the
-        model's own way to give a line to the drafting desk; a hand-off call marks the
-        answer for the desk (a route part), a failed one does not."""
+        write, memory, template and document tools and ``plx.hand_off``, the model's own
+        way to give a line to the drafting desk; a hand-off call marks the answer for the
+        desk (a route part), a failed one does not. No work-log or open-work tool (12-04)."""
         from operator_api import assistant_tools as at
         from operator_api import work_log as wl
         b = self.backend
@@ -814,12 +820,13 @@ class PreparedRoutes(unittest.TestCase):
         tools = {t.spec["name"]: t for t in simple_ask.write_tools(b, reader)}
         self.assertEqual(sorted(tools),
                          ["plx.edit_document", "plx.hand_off", "plx.make_document",
-                          "plx.my_open_work", "plx.prepare_write", "plx.quote",
+                          "plx.prepare_write", "plx.quote",
                           "plx.read_document", "plx.read_web_link", "plx.remember",
                           "plx.template"])
-        # the app gives the backend its work log (``create_app``): then plx.my_work too
+        # the app gives the backend its work log (``create_app``): still no work-log tool
         b.work_log = wl.WorkLog(None, guard=lambda: None)
-        self.assertIn("plx.my_work", {t.spec["name"] for t in simple_ask.write_tools(b, reader)})
+        self.assertEqual(sorted(t.spec["name"] for t in simple_ask.write_tools(b, reader)),
+                         sorted(tools))
         self.assertEqual(tools["plx.hand_off"].call({})["handed_off"], True)
         call = {"type": "tool_call", "name": "mcp__plx__plx_hand_off", "result": "{}"}
         self.assertTrue(at.handed_off([call]))

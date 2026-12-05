@@ -242,13 +242,19 @@ def fingerprint(v: Any) -> str:
     """The print of one ``business_views.View`` (speed specs P4): its declared ``version``
     (bumped by hand when its rows can change: ``tests/test_view_versions.py`` refuses an
     output change without a bump), its name, columns and kinds, hidden columns, reads, the
-    common door columns and the door's contract version. Never source text: a comment, a
-    docstring, a refactor or an ops guard moves nothing."""
+    common door columns and the door's contract version; for a business record view
+    (``classed``) also the named test-record lists' print (``test_records.list_version``).
+    Never source text: a comment, a docstring, a refactor or an ops guard moves nothing."""
     from operating.pg import business_views as bv
     shape = {"name": v.name, "version": int(getattr(v, "version", 1)),
              "cols": [(c.name, c.kind) for c in v.cols], "internal": [list(x) for x in v.internal],
              "reads": list(v.reads), "listed": v.listed, "covers": v.covers,
              "common": [list(x) for x in bv.COMMON], "door": DOOR_VERSION}
+    if getattr(v, "classed", False):
+        # a business record view's rows carry the record class, which reads the named
+        # test-record lists: a list change rebuilds it (only these views' prints move)
+        from operating import test_records
+        shape["test_records"] = test_records.list_version()
     return STYLE + hashlib.sha256(json.dumps(shape, sort_keys=True).encode("utf-8")
                                   ).hexdigest()[:29]
 

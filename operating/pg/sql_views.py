@@ -65,6 +65,8 @@ INTERNAL = ("object_ids", "audience_keys", "rec_marks", "col_marks", "cites")
 # most this long; the step gives way (its transaction rolled back) and is tried again
 LOCK_TIMEOUT_MS = 2000
 LOCK_TRIES = 90
+# the business view the capture coverage view reads (the reader's own org chart)
+STAFF = "staff"
 SHOWN_COMMON = (("handle", "text", "the row's record handle (cite it)"),
                 ("withheld", "text[]", "columns of this row whose value you may not read "
                                        "(they read NULL)"))
@@ -185,10 +187,14 @@ def _remake_attachments(write: Any, schema: str | None) -> None:
 def drop(write: Any, name: str, schema: str | None = None) -> None:
     # a row-level policy over the table (``operating.pg.rls``: the comms text sidecar's)
     # would block the swap's DROP of the old table; ``make`` puts it back
-    from operating.pg import rls
+    from operating.pg import comms_identity, rls
     rls.unfollow(write, schema or bv.SCHEMA, name)
     _drop_dependents(write, name, schema)
     write.execute(f"DROP VIEW IF EXISTS {guarded_schema(schema)}.{name}")
+    if name in comms_identity.COPIES:   # the Ask's per-copy view of the table (its identity
+        # view, ``name`` itself, went above)
+        write.execute(f"DROP VIEW IF EXISTS {guarded_schema(schema)}."
+                      f"{comms_identity.COPIES[name]}")
     if write.execute("SELECT to_regnamespace(%s)", (person_schema(schema),)
                      ).fetchone()[0] is not None:
         write.execute(f"DROP VIEW IF EXISTS {person_schema(schema)}.{name}")
@@ -199,11 +205,13 @@ def drop(write: Any, name: str, schema: str | None = None) -> None:
 def _drop_sealed(write: Any, name: str, schema: str | None) -> None:
     """The stored-value layers of a comms view (``business_comms.opened_layers``, made only
     while the comms switch is not off): they read the table, so a swap drops them too."""
+    from operating.pg import comms_identity
     from operating.pg.business_comms import SEALED_SUFFIX
     for dst in (guarded_schema(schema), person_schema(schema)):
         if write.execute("SELECT to_regnamespace(%s)", (dst + SEALED_SUFFIX,)
                          ).fetchone()[0] is not None:
-            write.execute(f"DROP VIEW IF EXISTS {dst}{SEALED_SUFFIX}.{name}")
+            write.execute(f"DROP VIEW IF EXISTS {dst}{SEALED_SUFFIX}."
+                          f"{comms_identity.door_view(dst, name)}")
 
 
 def create(write: Any, v: bv.View, schema: str | None = None, *, follow: bool = True) -> None:
@@ -233,17 +241,34 @@ def make(write: Any, v: bv.View, schema: str | None = None, *,
         # the findings view reads the guarded mail and Teams views: dropped before one of
         # them is made again (it would block the DROP) and made again after, in this same
         # transaction, so no reader sees it missing
+        from operating.pg import comms_identity
         findings = v.name in comms_findings.SOURCES
         mail = v.name == "emails"
         links = v.name in teams_file_links.SOURCES   # Teams message -> shared file view
-        from operating.pg import write_stamp
+        identity = v.name in comms_identity.COPIES   # the Ask's one row per message/meeting
+        from operating.pg import comms_ranks, write_stamp
         business_comms.ensure_unit_op(write)   # the operator the view's unit rule reads
+        if identity:   # what the identity view decides its representatives by (a swap
+            comms_ranks.ensure(write, v.name, src)   # staged it: then nothing to do)
         # the write stamp shown where the table has it (the train's): the candidate watermark
         stamp = write_stamp.stamped(write, f"{src}.{v.name}")
-        remade = put(write, f"{dst}.{v.name}", business_comms.view_ddl(v, src, dst, stamp=stamp),
+        # the door view of the table: in the Ask's schema the per-copy view of an identity
+        # table goes by its copies name, its identity view (made over it) by the table's
+        door_name = comms_identity.door_view(dst, v.name)
+        remade = put(write, f"{dst}.{door_name}",
+                     business_comms.view_ddl(v, src, dst, stamp=stamp, name=door_name),
                      before=(lambda: _drop_dependents(write, v.name, schema))
-                     if findings or links or mail else None)
+                     if findings or links or mail or identity else None)
         made |= remade
+        if identity:
+            made |= put(write, f"{dst}.{v.name}", comms_identity.view_ddl(
+                v.name, dst, [c.name for c in v.cols],
+                probe=comms_identity.table_probe(v.name, src, dst),
+                ranks=comms_identity.side_probe(v.name, src, dst),
+                stamp=write_stamp.WRITE_STAMP if stamp else None))
+            _grant(write, COMMS_READERS, f"SELECT ON {dst}.{door_name}")
+            _grant(write, (ROLE,), f"SELECT ON {dst}.{door_name}")
+            _coverage(write, schema)
         if links and (remade or write.execute(
                 "SELECT to_regclass(%s) IS NULL",
                 (f"{dst}.{teams_file_links.VIEW}",)).fetchone()[0]):
@@ -266,7 +291,11 @@ def make(write: Any, v: bv.View, schema: str | None = None, *,
         drop(write, v.name, schema)   # an old-shape table: no view (fail closed)
         return None
     else:
-        made |= put(write, f"{dst}.{v.name}", door.view_ddl(write, v, src, dst))
+        made |= put(write, f"{dst}.{v.name}", door.view_ddl(write, v, src, dst),
+                    before=(lambda: _drop_dependents(write, v.name, schema))
+                    if v.name == STAFF else None)
+        if v.name == STAFF:   # the coverage view reads the reader's own org chart
+            _coverage(write, schema)
         page = page_schema(schema)
         if write.execute("SELECT to_regnamespace(%s)", (page,)).fetchone()[0] is not None:
             # migration 0043 applied: a person's pages read this one (no ai_ok)
@@ -297,9 +326,12 @@ def _drop_one(write: Any, name: str) -> None:
 
 def _drop_dependents(write: Any, name: str, schema: str | None) -> None:
     """The views reading a guarded communications view (the findings view, the Teams
-    message -> file view) are dropped before it is (they would block the DROP) and made
-    again by ``create`` in the same transaction."""
-    from operating.pg import comms_findings, teams_file_links
+    message -> file view, the Ask's identity view over a per-copy view) or the guarded
+    ``staff`` view (the capture coverage view) are dropped before it is (they would block
+    the DROP) and made again by ``create`` in the same transaction."""
+    from operating.pg import capture_coverage, comms_findings, comms_identity, teams_file_links
+    if name == STAFF:
+        capture_coverage.drop_view(write, schema)
     if name == "emails":   # an attachment is readable only where its message is
         _drop_attachments(write, schema)
     if name in comms_findings.SOURCES:
@@ -309,6 +341,27 @@ def _drop_dependents(write: Any, name: str, schema: str | None) -> None:
         purchasing_events.drop_view(write, schema)
     if name in teams_file_links.SOURCES:
         teams_file_links.drop_view(write, schema)
+    if name in comms_identity.COPIES:
+        # the Ask's identity view reads the per-copy view: dropped before it is made again
+        # (last: an install from before the identity views had the views above read the
+        # table's door view under this name), with the stored-value layer of that old view
+        from operating.pg.business_comms import SEALED_SUFFIX
+        _drop_one(write, f"{guarded_schema(schema)}.{name}")
+        if write.execute("SELECT to_regnamespace(%s)", (guarded_schema(schema) + SEALED_SUFFIX,)
+                         ).fetchone()[0] is not None:
+            write.execute(f"DROP VIEW IF EXISTS {guarded_schema(schema)}{SEALED_SUFFIX}.{name}")
+
+
+def _coverage(write: Any, schema: str | None) -> None:
+    """The capture coverage view (``capture_coverage``) once its table and the views it
+    reads are there; its failure never fails a swap (without it plx.sql reads no coverage:
+    fail closed)."""
+    from operating.pg import capture_coverage
+    try:
+        with write.transaction():
+            capture_coverage.make_view(write, schema)
+    except Exception as exc:  # noqa: BLE001 - no coverage view; the swap goes on
+        print(f"capture coverage view not made: {type(exc).__name__}", file=sys.stderr)
 
 
 def _links(write: Any, schema: str | None) -> None:
@@ -371,7 +424,7 @@ def install(dsn: str, schema: str | None = None) -> list[str]:
     run; then ``InstallFailed`` names every failed step (a non-zero exit: never a
     half-made install reported as done)."""
     import psycopg
-    from operating.pg import door, generic_views
+    from operating.pg import comms_ranks, door, generic_views
     src = schema or bv.SCHEMA
     made: list[str] = []
     failed: list[str] = []
@@ -380,7 +433,7 @@ def install(dsn: str, schema: str | None = None) -> list[str]:
         try:
             return short(write, work, what)
         except (psycopg.Error, RuntimeError) as exc:
-            failed.append(f"{what}: {type(exc).__name__}: {str(exc).strip()[:200]}")
+            failed.append(f"{what}: {type(exc).__name__}: {str(exc).strip()}")
             return None
 
     with psycopg.connect(dsn, autocommit=True) as write:
@@ -404,12 +457,20 @@ def install(dsn: str, schema: str | None = None) -> list[str]:
                 # (seconds over the lineage) and needs no lock a reader of the view holds
                 step(write, lambda w, name=name: door.follow(w, src, name),
                      f"{src}.{name} follow")
+                if name in comms_ranks.SIDE:   # its outranked copies, outside the view's lock
+                    step(write, lambda w, name=name: comms_ranks.ensure(w, name, src),
+                         f"{src}.{comms_ranks.SIDE[name]}")
             if step(write, lambda w, v=v: make(w, v, schema), f"{dst}.{name}") is not None:
                 made.append(f"{dst}.{name}")
         # the generic door (``generic_views``): the catalog, and records/record_links
         # once ``generic_records`` built them
         made += generic_views.make_views(write, schema,
                                          step=lambda f, what: step(write, f, what))
+        # whose mail and calendars are captured (``capture_coverage``: its table and the
+        # views it reads made above)
+        from operating.pg import capture_coverage
+        if step(write, lambda w: capture_coverage.make_view(w, schema), f"{dst}.mail_coverage"):
+            made.append(f"{dst}.{capture_coverage.VIEW}")
         # plx.sql's index lookups over the communications views (``sql_narrow``)
         from operating.pg import sql_narrow
         if step(write, lambda w: sql_narrow.install(w, schema), f"{dst} narrow/mentions"):
@@ -427,13 +488,102 @@ def install(dsn: str, schema: str | None = None) -> list[str]:
     return made
 
 
+def follow(dsn: str, schema: str | None = None) -> list[str]:
+    """The Ask's communications layout (``comms_identity``: a per-copy view under its copies
+    name, the table's own name its one row per message or meeting; ``mail_coverage``) made
+    where the guarded schema does not serve it yet, by ``install``'s own steps for those
+    tables (the views and their dependents, the coverage view, the narrowing functions over
+    the copies; the tables and their door decisions are not touched), and a schema that serves
+    it is a no-op (two catalog reads). The views are code: a release that reads them serves
+    before anything makes them, so this runs right after a release's restart (``plx-release``)
+    and at every ``business_views`` refresh; until it has, the code reads the per-copy
+    views under their old names and refuses the identity views as not ready
+    (``comms_identity.served``). ``InstallFailed`` names a step that failed."""
+    import psycopg
+    from operating.pg import capture_coverage, comms_identity, comms_ranks, sql_narrow
+    src, dst = schema or bv.SCHEMA, guarded_schema(schema)
+    made: list[str] = []
+    failed: list[str] = []
+
+    def step(write: Any, work: Callable[[Any], Any], what: str) -> Any:
+        try:
+            return short(write, work, what)
+        except (psycopg.Error, RuntimeError) as exc:
+            failed.append(f"{what}: {type(exc).__name__}: {str(exc).strip()}")
+            return None
+
+    with psycopg.connect(dsn, autocommit=True) as write:
+        if write.execute("SELECT to_regnamespace(%s)", (dst,)).fetchone()[0] is None:
+            return []   # no guarded schema: ``install`` makes it
+        comms_identity.forget()
+        have = comms_identity.served(write, dst)
+        for name in comms_identity.COPIES:
+            # a table whose views an install made before this layout (none: ``install``'s)
+            if name in have or write.execute(
+                    "SELECT to_regclass(%s) IS NULL OR to_regclass(%s) IS NULL",
+                    (f"{src}.{name}", f"{dst}.{name}")).fetchone()[0]:
+                continue
+            # the table and its door decisions are unchanged: its outranked copies (a scan
+            # of the table, under no view's lock), then its views
+            step(write, lambda w, name=name: comms_ranks.ensure(w, name, src),
+                 f"{src}.{comms_ranks.SIDE[name]}")
+            if step(write, lambda w, name=name: make(w, bv.VIEWS[name], schema),
+                    f"{dst}.{name}") is not None:
+                made.append(f"{dst}.{name}")
+        if (made or have) and write.execute(
+                "SELECT to_regclass(%s) IS NULL", (f"{dst}.{capture_coverage.VIEW}",)
+                ).fetchone()[0] and step(
+                write, lambda w: capture_coverage.make_view(w, schema), f"{dst}.mail_coverage"):
+            made.append(f"{dst}.{capture_coverage.VIEW}")
+        if made and step(write, lambda w: sql_narrow.install(w, schema),
+                         f"{dst} narrow/mentions"):
+            made.append(f"{dst}.narrow, {dst}.mentions")
+    if failed:
+        raise InstallFailed("; ".join(failed))
+    return made
+
+
+def follow_reported(dsn: str, schema: str | None = None) -> dict[str, Any] | None:
+    """``follow`` for a refresh: what it made, or why it failed (reported in the refresh's
+    output and never the refresh's failure: the code refuses the views it lacks meanwhile);
+    None when there was nothing to make."""
+    import psycopg
+    try:
+        made = follow(dsn, schema)
+    except (psycopg.Error, RuntimeError) as exc:
+        return {"failed": f"{type(exc).__name__}: {str(exc).strip()}"}
+    return {"made": made} if made else None
+
+
+BUSY = 75   # ``follow``'s exit status while a refresh runs (the refresh follows itself)
+
+
+def follow_alone(dsn: str, schema: str | None = None) -> list[str] | None:
+    """``follow`` outside a refresh (``plx-release`` after a restart): under the refresh's
+    own lock, so the two never make the same views at once; None when a refresh holds it
+    (that refresh, or the next one within its timer's half hour, follows)."""
+    import psycopg
+    with psycopg.connect(dsn, autocommit=True) as meta:
+        if not meta.execute("SELECT pg_try_advisory_lock(%s)", (bv.REFRESH_LOCK,)).fetchone()[0]:
+            return None
+        try:
+            return follow(dsn, schema)
+        finally:
+            meta.execute("SELECT pg_advisory_unlock(%s)", (bv.REFRESH_LOCK,))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python3 -m operating.pg.sql_views")
-    ap.add_argument("command", choices=("install",))
+    ap.add_argument("command", choices=("install", "follow"))
     ap.add_argument("--dsn")
     args = ap.parse_args(argv)
     from operating.pg import config
-    for name in install(args.dsn or config.dsn()):
+    dsn = args.dsn or config.dsn()
+    made = install(dsn) if args.command == "install" else follow_alone(dsn)
+    if made is None:
+        print("a business views refresh is running: it makes them", file=sys.stderr)
+        return BUSY
+    for name in made:
         print(name)
     return 0
 

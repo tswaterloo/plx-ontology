@@ -5256,6 +5256,59 @@ export type components = {
             type: string;
         };
         /**
+         * AnswerBlock
+         * @description A table or record card the host printed in an Ask answer from a query result the
+         *     session read (``ask_show``), never written by the model: kept here whole and printed
+         *     as markdown at its place in ``direct_answer``.
+         */
+        AnswerBlock: {
+            /**
+             * Caption
+             * @description What it holds, as the answer says it (rows shown of how many, or the record's kind).
+             */
+            caption: string;
+            /** Columns */
+            columns: string[];
+            /**
+             * Complete
+             * @description Every row of it is printed.
+             */
+            complete: boolean;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "table" | "record";
+            /** Notes */
+            notes?: string[];
+            /**
+             * @description A record card: the record page's own summary of it, read as this reader.
+             * @default null
+             */
+            record: components["schemas"]["RecordSummary"] | null;
+            /**
+             * Result
+             * @description The query result it was printed from (sql://<id>).
+             */
+            result: string;
+            /**
+             * Rows
+             * @description Every row as printed (an empty cell says what it means in words).
+             */
+            rows: string[][];
+            /**
+             * Shown
+             * @description Rows printed.
+             */
+            shown: number;
+            /**
+             * Total
+             * @description Rows the result (or the rows its key names) holds; null: not known.
+             * @default null
+             */
+            total: number | null;
+        };
+        /**
          * AnswerCheck
          * @description One call with no tools checked the answer against what the session read before it
          *     was shown (Ask plan A4): checked (nothing wrong), repaired (sent back once and written
@@ -5382,6 +5435,11 @@ export type components = {
              * @description The question's attachments: what was read and what was not, and why.
              */
             attachments?: components["schemas"]["AskAttachmentNote"][];
+            /**
+             * Blocks
+             * @description The tables and record cards the host printed in the answer from its query results (also printed at their place in direct_answer).
+             */
+            blocks?: components["schemas"]["AnswerBlock"][];
             /**
              * Charts
              * @description Charts the answer draws (any kind of operator_api.charts), each from the rows of one query result the session read (never numbers the model wrote).
@@ -9926,6 +9984,32 @@ export type components = {
         ChartsEvent: {
             /** Charts */
             charts?: components["schemas"]["AskChart"][];
+        };
+        /**
+         * CitationValues
+         * @description A receipt's or supplier invoice's stored values (its ``receipts`` /
+         *     ``supplier_invoices`` row): quantities and amounts as decimal strings, each amount in its
+         *     own currency, never parsed from the citation's snippet.
+         */
+        CitationValues: {
+            /** Amount */
+            amount?: string | null;
+            /** Amount Due */
+            amount_due?: string | null;
+            /** Currency */
+            currency?: string | null;
+            /** Due Currency */
+            due_currency?: string | null;
+            /** Due Date */
+            due_date?: string | null;
+            /** Number */
+            number?: string | null;
+            /** Paid */
+            paid?: boolean | null;
+            /** Payment */
+            payment?: ("paid" | "credit_applied" | "open" | "credit" | "unpaid") | null;
+            /** Quantity */
+            quantity?: string | null;
         };
         /**
          * CitedProfile
@@ -17048,6 +17132,7 @@ export type components = {
             snippet?: string | null;
             /** System */
             system?: string | null;
+            values?: components["schemas"]["CitationValues"] | null;
         };
         /** PurchasingPipelineException */
         PurchasingPipelineException: {
@@ -19419,7 +19504,7 @@ export type components = {
             orders_total?: number | null;
             /**
              * Pilot
-             * @description Business Central pilot purchase orders of the account (test and migration orders), left out of orders_total and drafts and said here.
+             * @description Business Central pilot purchase orders placed with the account: real orders, counted inside orders_total (never added to it) and said here.
              */
             pilot?: number | null;
         };

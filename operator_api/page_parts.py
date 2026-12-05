@@ -1619,12 +1619,46 @@ def _schema_links() -> dict[str, tuple[str, str, str, str]]:
             for k, v in links.items() if isinstance(v, Mapping)}
 
 
+@functools.lru_cache(maxsize=1)
+def _bc_entity_types() -> dict[str, str]:
+    """generated BC type id -> its Business Central entity type (``RelBcItemCategories`` ->
+    ``itemCategory``), from the schema's binding relation and the pinned BC metadata; empty
+    (logged) when either cannot be read."""
+    import json
+    try:
+        from ontology.schema import META_DIR, load_schema
+        sets = json.loads((Path(META_DIR) / "bc_metadata.json").read_text(encoding="utf-8"))["entity_sets"]
+        out: dict[str, str] = {}
+        for tid, spec in load_schema().object_types.items():
+            for b in spec.get("bindings") or ():
+                if b.get("source") == "bc" and str(b.get("id", "")).startswith("gen.bc."):
+                    et = (sets.get(b.get("relation")) or {}).get("entity_type")
+                    if et:
+                        out[tid] = str(et)
+        return out
+    except Exception as exc:  # noqa: BLE001 - said; such types keep no business name
+        log.warning("BC entity types not read: %s", type(exc).__name__)
+        return {}
+
+
+def bc_type_label(kind: str) -> str | None:
+    """A generated Business Central type's name in words: its BC entity type
+    (``RelBcItemCategories`` -> "Item category", ``RelBcUnitsOfMeasure`` -> "Unit of
+    measure"), never its table code ("Rel bc item categories"); None for any other type."""
+    et = _bc_entity_types().get(kind)
+    if not et:
+        return None
+    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", et).lower()
+    return words[:1].upper() + words[1:]
+
+
 def raw_type_label(kind: str) -> str | None:
     """A raw Portal, FileMaker or Sage type's declared business name (``RelSageArIbh`` ->
-    ``AR invoice entry``), else None: the page never shows a table code as a heading."""
+    ``AR invoice entry``), or a generated BC type's entity name (``bc_type_label``), else
+    None: the page never shows a table code as a heading."""
     from ontology.raw_business import label_of
     try:
-        label = label_of(kind)
+        label = label_of(kind) or bc_type_label(kind)
     except Exception:  # noqa: BLE001 - an unreadable declaration names nothing
         return None
     # "Portal silver supplier": the data layer's name is no business word
@@ -1668,6 +1702,53 @@ def _display_names(view: Any, objects: Iterable[Mapping[str, Any]]) -> dict[str,
             if isinstance(value, Mapping) and value.get("property") == "name":
                 from operating.pg.business_views import name_and_hint
                 text = name_and_hint(clean_text(plain(value.get("value"))))[0]
+                if text:
+                    out[oid] = text
+                break
+    return out
+
+
+# A record's own name, for a type that declares no display (generated BC tables): the first of
+# these properties its type has.
+_NAME_PROPERTIES = ("display_name", "name", "description", "code")
+
+
+@functools.lru_cache(maxsize=1)
+def _schema_name_properties() -> dict[str, str]:
+    """type -> the property naming its records, for the types that declare no display."""
+    from ontology.schema import load_schema
+    out: dict[str, str] = {}
+    for t, spec in load_schema().object_types.items():
+        if spec.get("display"):
+            continue
+        have = {str(p.get("name")) for p in spec.get("properties") or () if isinstance(p, Mapping)}
+        pick = next((p for p in _NAME_PROPERTIES if p in have), None)
+        if pick:
+            out[t] = pick
+    return out
+
+
+def _own_names(view: Any, items: Iterable[Mapping[str, Any]]) -> dict[str, str]:
+    """object id -> its own name, for the listed records with no display whose type declares
+    none ("Rel bc item categories" said nothing; its record is "Raw Material"), read as this
+    reader (``plx.object`` with that one property) in the request's own thread. A name the
+    reader may not read is not shown; a read that fails is logged and the record keeps its
+    kind as its label."""
+    props = _schema_name_properties()
+    out: dict[str, str] = {}
+    for o in items:
+        oid, kind = o.get("object_id"), str(o.get("object_type") or "")
+        if not isinstance(oid, str) or plain(o.get("display")) or kind not in props:
+            continue
+        prop = props[kind]
+        try:
+            got = view._call("plx.object", {"object_id": oid, "properties": [prop]})
+        except Exception as exc:  # noqa: BLE001 - said; the record keeps its kind as its label
+            log.info("own name of %s not read: %s", oid, type(exc).__name__)
+            continue
+        for value in (got or {}).get("values") or () if isinstance(got, Mapping) else ():
+            if isinstance(value, Mapping) and value.get("property") == prop:
+                text = clean_text(plain(value.get("value")))
                 if text:
                     out[oid] = text
                 break
@@ -1896,14 +1977,18 @@ def source_records(view: Any, handle: str) -> m.SourceRecords:
     (type, name and link) are one with ``repeats``."""
     got = view.cited_by(handle)   # KeyError: not this reader's source
     items = [i for i in got.get("records") or () if isinstance(i, Mapping)]
+    own_names = _own_names(view, items)
     own = [plain(i.get("display")) for i in items if i.get("how") != "linked"]
     out: list[m.SourceRecord] = []
     seen: dict[tuple[str, str, str], int] = {}
     for item in items:
         kind = str(item.get("object_type") or "Record")
         link = item.get("link_type")
-        label = presentation.record_label(plain(item.get("display")), kind, item["object_id"])
         raw = raw_type_label(kind)
+        # a record with no name of its own is named by its business kind, never its table code
+        label = presentation.record_label(
+            plain(item.get("display")) or own_names.get(item["object_id"]) or raw, kind,
+            item["object_id"])
         linked = item.get("how") == "linked"
         # a system table's link kind reads as its code ("Rel sage ar pjd sales invoice"): its
         # business type says what it is

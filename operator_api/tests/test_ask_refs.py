@@ -1,6 +1,6 @@
 """Answers by reference (Ask plan A2, ``operator_api.ask_refs``): the host prints the figures
 the model takes from plx.sql results; a reference that does not resolve and a typed figure
-no result holds are listed for the one repair. Replays the HARD20 hand-arithmetic facts."""
+no result holds are listed under the answer. Replays the HARD20 hand-arithmetic facts."""
 import datetime as dt
 import json
 import unittest
@@ -55,7 +55,7 @@ class Refs(unittest.TestCase):
     def test_a_reference_that_does_not_resolve_is_listed_with_why(self):
         got = render(f"{{{{{A}#row=9.total}}}} {{{{count({B})}}}} {{{{{A}#row=0.nope}}}} "
                      f"{{{{sum({A}.supplier)}}}} {{{{1 / 0}}}} {{{{sum({A}.total, USD)}}}}")
-        self.assertEqual(got.text.split(), ["[?]"] * 6)
+        self.assertEqual(got.text, " ".join([r.UNRESOLVED] * 6))
         why = " | ".join(got.bad)
         for part in ("was not shown to you", "not a result you got", "no column nope",
                      "not summed", "division by zero", "no USD sum"):
@@ -87,7 +87,7 @@ class Refs(unittest.TestCase):
             got = render(f"{{{{count({B})}}}} open purchase orders are late; "
                          f"{{{{{B}#row=0.value}}}} by the measure", [event])
             if refused:
-                self.assertTrue(got.text.startswith("[?]"), event["input"])
+                self.assertTrue(got.text.startswith(r.UNRESOLVED), event["input"])
                 self.assertIn("cite the cell that holds the count", got.bad[0])
                 self.assertTrue(got.text.endswith("4 by the measure"))
             else:
@@ -103,7 +103,8 @@ class Refs(unittest.TestCase):
         got = render(f"{{{{count({A})}}}} late; {{{{excluded({A}, bc_only)}}}} more held "
                      f"only in Business Central; {{{{excluded({A}, nope)}}}}",
                      [dict(LATE, result=json.dumps(late))])
-        self.assertEqual(got.text, "2 late; 3 more held only in Business Central; [?]")
+        self.assertEqual(got.text, "2 late; 3 more held only in Business Central; "
+                                   + r.UNRESOLVED)
         self.assertIn("no count for that exclusion", got.bad[0])
 
     def test_a_partial_profile_prints_no_whole_result_figure(self):
@@ -117,14 +118,14 @@ class Refs(unittest.TestCase):
                                                      "distinct": 4}]})
         for f in ("sum", "min", "max", "nulls", "distinct"):
             got = render(f"Total {{{{{f}({B}.v)}}}}", [part])
-            self.assertEqual(got.text, "Total [?]", f)
+            self.assertEqual(got.text, "Total " + r.UNRESOLVED, f)
             self.assertIn("first 5,000 rows", got.bad[0])
         self.assertIn("exact row count is not known", render(f"{{{{count({B})}}}}", [part]).bad[0])
 
     def test_a_figure_past_the_decimal_context_is_refused_not_raised(self):
         big = sql(B, ["v"], [["1" + "0" * 40]], {"rows": 1, "columns": [{"column": "v", "max": "1" + "0" * 40}]})
         got = render(f"{{{{max({B}.v) | 2}}}}", [big])
-        self.assertEqual(got.text, "[?]")
+        self.assertEqual(got.text, r.UNRESOLVED)
 
     def test_money_in_several_currencies_must_name_one(self):
         two = sql(B, ["v", "c"], [["1", "CAD"], ["2", "USD"]], {"rows": 2, "columns": [
@@ -200,6 +201,34 @@ class ToolsPrintReferences(unittest.TestCase):
         self.assertEqual(bad["error"], r.REF_REFUSED)
         self.assertIn(B, bad["references"][0])
         self.assertEqual(len(calls), 1)   # the tool itself was never called for the hole
+
+    def test_a_draft_s_words_are_polished_and_its_printed_values_stay_exact(self):
+        """A reminder email to a supplier (``plx.prepare_write`` mail): the model's words
+        in what a person reads are polished piece by piece as an answer's are, the number
+        after a printed count read with it; every printed cell is exactly as stored; the
+        inputs a system acts on (a status to set, a find text, an address) are untouched."""
+        cell = "Customer_x0020_Name PENDING_APPROVAL 1 item(s)"
+        rows = sql(B, ["k", "n", "note"], [["1", "2", cell]],
+                   {"rows": 1, "exact": True,
+                    "columns": [{"column": "k", "distinct": 1, "nulls": 0}]})
+        tool, calls = self.tool()
+        words = "Open_x0020_Orders: {{%s[k=1].n}} item(s) PENDING_APPROVAL, see {{%s[k=1].note}}"
+        ok = tool.call({"system": "mail", "operation": "send_email", "reason": words % (B, B),
+                        "change": {"to": ["ann__lee@example.test"], "subject": words % (B, B),
+                                   "body": ["Dear {{supplier_name}}, " + words % (B, B)],
+                                   "status": "PENDING_APPROVAL {{%s[k=1].n}}" % B},
+                        "find": "2 item(s) {{%s[k=1].note}}" % B}, [rows])
+        self.assertEqual(ok, {"ok": True})
+        made = calls[0]
+        want = "Open Orders: 2 items pending approval, see " + cell
+        self.assertEqual(made["reason"], want)
+        self.assertEqual(made["change"]["subject"], want)
+        self.assertEqual(made["change"]["body"], ["Dear {{supplier_name}}, " + want])
+        # what a system matches or sets: references printed, nothing else rewritten
+        self.assertEqual(made["change"]["status"], "PENDING_APPROVAL 2")
+        self.assertEqual(made["find"], "2 item(s) " + cell)
+        self.assertEqual(made["change"]["to"], ["ann__lee@example.test"])
+        self.assertEqual(made["operation"], "send_email")
 
     def test_a_table_of_1_10_60_rows_prints_in_one_pass(self):
         """1/10/60 rows: the session's results are read once per call (one pass over the
@@ -409,7 +438,7 @@ class Form(unittest.TestCase):
         self.assertEqual(got.text, "| CAD sales | +13.2% | 29.6% |")
 
     def test_fenced_svg_org_chart_coordinates_produce_zero_false_untraced_figures(self):
-        from operator_api import ask_inspect, ask_refs
+        from operator_api import ask_refs
         ev = sql(B, ["dept", "headcount"], [["Operations", 24], ["Sales", 11]],
                  {"rows": 2, "exact": True, "columns": [
                      {"column": "headcount", "nulls": 0, "distinct": 2, "sum": "35"},
@@ -437,13 +466,11 @@ class Form(unittest.TestCase):
             f"({{{{{B}#row=0.headcount}}}}) and Sales ({{{{{B}#row=1.headcount}}}}).\n\n"
             "```svg\n" + "\n".join(svg_lines) + "\n```\n"
         )
-        got = ask_inspect.filter_untraced(render(answer, events=[ev]), [ev])
+        got = render(answer, events=[ev])
         self.assertEqual(got.bad, [])
         self.assertEqual(got.untraced, [])
         self.assertIn('viewBox="0 0 960 540"', got.text)
         self.assertIn("The organization spans 35 staff across Operations (24) and Sales (11).", got.text)
-        self.assertEqual(ask_refs.overprecise_currency_amounts(got.text), [])
-        self.assertEqual(ask_refs.mixed_currency_bare_dollars(got.text), [])
         # ask_refs.sentence_spans must ignore all lines inside the fenced SVG block
         sent_texts = [got.text[a:b] for a, b in ask_refs.sentence_spans(got.text)]
         self.assertFalse(any("<rect" in s or "viewBox" in s for s in sent_texts))

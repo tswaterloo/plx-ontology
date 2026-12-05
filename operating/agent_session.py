@@ -64,7 +64,9 @@ UNPINNED = ("This question carries no time pin: answer from the sources as they 
             "stand now.")
 
 
-MAX_RESULT_CHARS = 200_000
+MAX_RESULT_CHARS = 1_000_000   # a result kept in a run's events (12-04: 200,000 cut a whole-page read)
+
+from operating.mcp_server_evidence import sized  # noqa: E402  (one definition, the host's too)
 
 
 # The Workbench's final-answer gate as an MCP client reaches it (plx.case_get answer mode,
@@ -370,6 +372,16 @@ def repeated_result(result: Mapping[str, Any]) -> dict[str, Any]:
         told.get("tool"), told.get("limit_seconds"))}], "isError": True}
 
 
+def _close_quietly(stream: Any) -> None:
+    """Close a host pipe end; one already closed or broken is left as it is."""
+    if stream is None:
+        return
+    try:
+        stream.close()
+    except (OSError, ValueError):
+        pass
+
+
 def _host_process(server: Sequence[str], env: Mapping[str, str] | None, cwd: str | None, *,
                   own_group: bool) -> subprocess.Popen:
     """The host's MCP server for one gate (stdio pipes; ``own_group``: its own process
@@ -462,10 +474,7 @@ def _local_content(value: Any) -> list[dict[str, Any]]:
 # the 40/70-read "synthesize your answer now" notes were removed, they cut research short).
 LOOP_GUARD_TOOLS = frozenset({
     "plx.sql", "plx.search", "plx.open", "plx.read_document", "plx.read_web_link",
-    "plx.purchase_order_package", "plx.party_relationship_brief",
-    "plx.shipment_cost_package", "plx.pricing_catalog_brief",
     "plx.find", "plx.query", "plx.object", "plx.around", "plx.documents", "plx.read",
-    "plx.my_work", "plx.my_open_work", "plx.insight",
 })
 LOOP_EMPTY_STREAK = 4
 LOOP_REPEAT_TARGET = 6
@@ -850,10 +859,11 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
                     kept[cache_key] = json.loads(json.dumps(result))
         if message.get("id") in listing and isinstance(result, dict):
             listing.discard(message["id"])
-            result["tools"] = [tool for tool in result.get("tools") or []
-                               if isinstance(tool, Mapping) and tool.get("name") in allowed
-                               and tool.get("name") not in local] + [
-                dict(tool.spec) for tool in local.values()]
+            result["tools"] = [sized(tool) for tool in [
+                *(tool for tool in result.get("tools") or []
+                  if isinstance(tool, Mapping) and tool.get("name") in allowed
+                  and tool.get("name") not in local),
+                *(dict(tool.spec) for tool in local.values())]]
             if question is not None and not told:
                 told.append(True)
                 notice: dict[str, Any] = {"question": question.strip()[:ASKED_QUESTION_CHARS]}
@@ -1389,6 +1399,8 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
         _kill_group(child)
         code = child.wait()
     relay.join(timeout=HOST_EXIT_SECONDS if at_end is not None else None)
+    if reader is None and not relay.is_alive():
+        _close_quietly(child.stdout)   # read to its end: never left to the collector
     return code
 
 
@@ -1448,6 +1460,8 @@ class EarlyStart:
                 self.queue.put(line)
         except (OSError, ValueError):
             pass
+        finally:
+            _close_quietly(self.child.stdout)   # the reader owns the host's stdout to its end
         self.queue.put(None)
 
     def lines(self) -> Iterable[str]:
@@ -1976,6 +1990,8 @@ class HostGate:
                     pass
                 _kill_group(self._child)
                 self._child.wait()
+                if self._early is None:   # an early start's reader closes it at its end
+                    _close_quietly(self._child.stdout)
 
     def _serve_client(self, allowed: list[str], command: list[str], env: dict[str, str],
                       cwd: Any, log: Path, timing: Path | None, budget: Any,

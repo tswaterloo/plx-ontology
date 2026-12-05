@@ -11,7 +11,7 @@ PO100109 is both a BC PO (Croda Canada Ltd) and a Portal PO (Charles Tennant & C
 * A mark naming nothing the session read lists nothing (fail closed).
 * A record whose number a record of another party holds too is in Evidence only when the
   answer names its party (or marks/references it); each kept one says the other exists. A
-  PO step's record (a receipt) is that PO's, so it follows its PO.
+  record of that PO (its receipt, carrying the PO's number and party) follows its PO.
 
 SYNTHETIC events and handles (the shapes the tools return). Evidence label:
 ``isolated-fixture``.
@@ -36,6 +36,7 @@ PORTAL_PO = "api://public.app_purchase_order/%7B%22id%22%3A%22cmunelin7d84f3f86e
 RECEIPT = "api://public.receipt/%7B%22id%22%3A3761%7D@v1"
 RID_MAIL = "sql://" + "a" * 20
 RID_PO = "sql://" + "b" * 20
+RID_OTHER = "sql://" + "d" * 20
 
 
 def events(mail_rows: int = 2):
@@ -43,11 +44,14 @@ def events(mail_rows: int = 2):
               "shannon@croda.com", f"Attached the Prop 65 statement {i}.",
               MAIL if i == 0 else f"{MAIL2[:-3]}{i:04d}@v2"] for i in range(mail_rows)]
     return [
-        {"name": "plx.po_lifecycle", "result": json.dumps({"ok": True, "pos": [{
-            "po_number": "PO100109", "supplier": "Charles Tennant & Co", "handle": PORTAL_PO,
-            "order_date": "2026-05-14",
-            "steps": [{"step": "received", "sources": [
-                {"handle": RECEIPT, "title": "Receipt of 2026-07-06", "date": "2026-07-06"}]}]}]})},
+        # the other party's PO with the same number, and its receipt (rows of their views)
+        {"name": "plx.sql", "result": json.dumps({
+            "result": RID_OTHER, "views": ["purchase_orders", "receipts"],
+            "columns": ["handle", "po_number", "supplier", "order_date"],
+            "rows": [{"cite": f"{RID_OTHER}#row=0",
+                      "cells": [PORTAL_PO, "PO100109", "Charles Tennant & Co", "2026-05-14"]},
+                     {"cite": f"{RID_OTHER}#row=1",
+                      "cells": [RECEIPT, "PO100109", "Charles Tennant & Co", "2026-07-06"]}]})},
         {"name": "plx.sql", "result": json.dumps({
             "result": RID_PO, "views": ["purchase_orders"],
             "columns": ["handle", "po_number", "supplier", "order_date"],
@@ -78,7 +82,7 @@ class SourceMarks(unittest.TestCase):
         self.assertEqual(bad, [])
         rendered = ask_refs.render(written, events())
         self.assertEqual(ask_refs.patches(written, rendered, events()), [])
-        self.assertIsNone(ask_refs.repair_message(rendered))
+        self.assertEqual((rendered.bad, rendered.untraced), ([], []))
 
     def test_every_marked_message_is_in_evidence_as_the_source_of_its_statement(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -143,9 +147,10 @@ class SharedNumbers(unittest.TestCase):
 
     def test_one_suppliers_names_in_two_systems_are_not_two_parties(self) -> None:
         evs = events()
-        lifecycle = json.loads(evs[0]["result"])
-        lifecycle["pos"][0]["supplier"] = "Croda Inc."
-        evs[0] = {**evs[0], "result": json.dumps(lifecycle)}
+        other = json.loads(evs[0]["result"])
+        for row in other["rows"]:
+            row["cells"][2] = "Croda Inc."
+        evs[0] = {**evs[0], "result": json.dumps(other)}
         got = items_for("Croda's PO100109 is open.", evs)
         handles = {it["handle"] for it in got}
         self.assertTrue({BC_PO, PORTAL_PO, RECEIPT} <= handles)

@@ -877,16 +877,15 @@ class InstructMixin(ia.InstructAssistMixin):
                           citations: Sequence[Mapping[str, Any]] = (),
                           sheets: Sequence[Mapping[str, Any]] = (),
                           figures: Sequence[Mapping[str, Any]] = (),
-                          summary: Sequence[str] = (),
-                          next_steps: Sequence[str] = ()) -> m.InstructDocument:
+                          summary: Sequence[str] = (), next_steps: Sequence[str] = (),
+                          placed: Optional[files.Placement] = None) -> m.InstructDocument:
+        """The file made and kept for the reader (``placed``: what it holds, ``file_measure``)."""
         from .feedback import clean
         kind = doc["kind"]
         raw = str(doc.get("content") or "")
         def _clean_text(value: Any, limit: int = 0) -> str:
             text = "" if value is None else str(value)
-            if not text:
-                return ""
-            return clean(text, guard, limit or max(len(text), 1)) or ""
+            return (clean(text, guard, limit or len(text)) or "") if text else ""
 
         # the file's words as drafts' are: no excluded person's address or object id and
         # no secret-looking string in the bytes anyone downloads or uploads (ACT-008);
@@ -922,11 +921,12 @@ class InstructMixin(ia.InstructAssistMixin):
         try:
             data = files.make(kind, content, charts, tables, citations=clean_cites,
                               sheets=clean_sheets, title=title, figures=clean_figures,
-                              summary=clean_summary, next_steps=clean_steps)
+                              summary=clean_summary, next_steps=clean_steps, placed=placed)
         except files.FileRefused as refused:
             if refused.code != "pdf_unavailable":
                 raise _refuse("no_draft") from None
-            kind, data = "docx", files.make("docx", content, charts, tables, citations=clean_cites)
+            kind, data = "docx", files.make("docx", content, charts, tables,
+                                            citations=clean_cites, placed=placed)
         # the report page's model of the same inputs (``report_model``): one reading for
         # the workbook and the page
         report = files.report_of(kind, content, charts, tables, citations=clean_cites,

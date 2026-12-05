@@ -1016,8 +1016,19 @@ class Build(unittest.TestCase):
         self.assertTrue(hn._is_legacy_zombie_po(zombie_po, now=NOW))
         self.assertFalse(hn._is_legacy_zombie_po(recent_po, now=NOW))
 
-        # Legacy > 365d PO/sales order alert is also dropped by the Home alert filter.
+        # Legacy > 365d PO alert is also dropped by the Home alert filter.
         zombie_alert = SimpleNamespace(
+            event_type="po_late",
+            alert_kind="late_po",
+            summary="PO PO-2018 from OldSup is 2,900 days past its requested date.",
+            subject_label="PO-2018",
+            label="Late purchase order",
+            since="2018-05-02T00:00:00Z",
+        )
+        self.assertTrue(hn._filtered_reply_alert_item(zombie_alert))
+        # A late customer order is never dropped by its age here: its rule fires only while
+        # the order view's open_state is live (an old order invoiced last month is late work)
+        worked_order_alert = SimpleNamespace(
             event_type="customer_order_late",
             alert_kind="customer_order_late",
             summary="Order SO-2020 is 2,100 days past its required date.",
@@ -1025,7 +1036,7 @@ class Build(unittest.TestCase):
             label="Late order",
             since="2020-06-01T00:00:00Z",
         )
-        self.assertTrue(hn._filtered_reply_alert_item(zombie_alert))
+        self.assertFalse(hn._filtered_reply_alert_item(worked_order_alert))
 
         # Stale legacy Planner zombies (>180d undated), >365d old tasks, and >120d undated waits
         old_planner = {

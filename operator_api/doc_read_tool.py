@@ -62,14 +62,17 @@ _IMAGE_MIME_MAGIC = (
     (b"GIF89a", "image/gif"),
 )
 _NO_OCR_IMAGE_NOTE = "Image attached for visual inspection (no printed text detected by OCR)"
-# Batch plx.read_document caps (Wave 20F): read up to 6 citations/refs in one call
-# (e.g. all PDF/workbook attachments on an email) under one bounded output budget
-# (<= 38 KB serialized JSON so Claude Code never truncates the response to a disk stub),
-# running the exact same per-citation ACL + egress gate on every ref.
-BATCH_MAX = 6
-BATCH_TOTAL_CHARS = 24_000
+# Batch plx.read_document (Wave 20F): several citations/refs in one call (e.g. all
+# PDF/workbook attachments on an email) under one output budget, running the exact same
+# per-citation ACL + egress gate on every ref. The budget is what the client shows the model
+# of one result (``mcp_server_evidence.CLIENT_SHOWN_CHARS``, 400,000 since 12-04; it was
+# sized to the old 48,000: 24,000 characters over 6 files, 38 KB a call, so a 120,000-
+# character window came back cut to a third). A file longer than its share reads on by
+# offset; nothing is dropped.
+BATCH_MAX = 24
+BATCH_TOTAL_CHARS = 300_000
 BATCH_MIN_DOC_CHARS = 1500
-BATCH_MAX_BYTES = 38_000
+BATCH_MAX_BYTES = 360_000
 SINGLE_MAX_BYTES = BATCH_MAX_BYTES
 
 SPEC = {
@@ -794,8 +797,10 @@ def _trim_single_metadata(out: dict[str, Any], target_bytes: int) -> None:
 
 
 def _fit_archive_bytes(out: dict[str, Any], members: list[dict[str, Any]],
-                       lines: list[str], max_bytes: int = SINGLE_MAX_BYTES) -> dict[str, Any]:
+                       lines: list[str], max_bytes: Optional[int] = None) -> dict[str, Any]:
     """Enforce ``<= max_bytes`` UTF-8 JSON bytes on single-citation zip ``_archive`` listings."""
+    if max_bytes is None:
+        max_bytes = SINGLE_MAX_BYTES   # read at call time
     if _json_bytes(out) <= max_bytes:
         return out
     base = dict(out)
@@ -846,11 +851,13 @@ def _fit_archive_bytes(out: dict[str, Any], members: list[dict[str, Any]],
 
 
 def _fit_table_bytes(out: dict[str, Any], *, skip: int, total_rows: int,
-                     max_bytes: int = SINGLE_MAX_BYTES) -> dict[str, Any]:
+                     max_bytes: Optional[int] = None) -> dict[str, Any]:
     """Enforce ``<= max_bytes`` UTF-8 JSON bytes on single-citation ``table: true``
     responses by trimming oversized metadata if needed, slicing ``rows`` cleanly, and
     setting ``next_skip = skip + len(shown)`` and ``more = True`` (never emitting
     ``next_skip == skip``)."""
+    if max_bytes is None:
+        max_bytes = SINGLE_MAX_BYTES   # read at call time
     if _json_bytes(out) <= max_bytes:
         return out
     base = dict(out)
@@ -937,10 +944,12 @@ def _fit_table_bytes(out: dict[str, Any], *, skip: int, total_rows: int,
 
 
 def _fit_query_bytes(out: dict[str, Any], row_lines: list[str], *, skip: int, matched: int,
-                     max_bytes: int = SINGLE_MAX_BYTES) -> dict[str, Any]:
+                     max_bytes: Optional[int] = None) -> dict[str, Any]:
     """Enforce ``<= max_bytes`` UTF-8 JSON bytes on single-citation ``where``/``sum``
     responses by trimming oversized metadata if needed, slicing displayed row lines cleanly,
     and setting ``next_skip`` + ``more = bool(remaining > 0)`` (never ``next_skip == skip``)."""
+    if max_bytes is None:
+        max_bytes = SINGLE_MAX_BYTES   # read at call time
     base = dict(out)
 
     def make(lines: list[str], *, allow_more: bool = True) -> dict[str, Any]:
@@ -1003,10 +1012,12 @@ def _fit_query_bytes(out: dict[str, Any], row_lines: list[str], *, skip: int, ma
 
 
 def _fit_find_bytes(out: dict[str, Any], *, skip: int, matched_total: int,
-                    max_bytes: int = SINGLE_MAX_BYTES) -> dict[str, Any]:
+                    max_bytes: Optional[int] = None) -> dict[str, Any]:
     """Enforce ``<= max_bytes`` UTF-8 JSON bytes on single-citation ``find`` responses,
     keeping ``matches`` and ``content.untrusted_text`` strictly in sync with ``next_skip``
     and ``more = bool(remaining > 0)`` (never emitting ``next_skip == skip``)."""
+    if max_bytes is None:
+        max_bytes = SINGLE_MAX_BYTES   # read at call time
     if _json_bytes(out) <= max_bytes:
         return out
     base = dict(out)
@@ -1064,11 +1075,13 @@ def _fit_find_bytes(out: dict[str, Any], *, skip: int, matched_total: int,
     return base
 
 
-def _fit_window_bytes(out: dict[str, Any], max_bytes: int = SINGLE_MAX_BYTES) -> dict[str, Any]:
+def _fit_window_bytes(out: dict[str, Any], max_bytes: Optional[int] = None) -> dict[str, Any]:
     """Enforce ``<= max_bytes`` UTF-8 JSON bytes on single-citation plain window reads
     (e.g. multi-byte UTF-8 or huge outlines), excluding any binary ``_image_block``.
     Trims oversized ``outline``/metadata FIRST so a huge outline never produces
     ``returned=0, next_offset=offset``."""
+    if max_bytes is None:
+        max_bytes = SINGLE_MAX_BYTES   # read at call time
     if _measured_single(out) <= max_bytes:
         return out
     out = dict(out)

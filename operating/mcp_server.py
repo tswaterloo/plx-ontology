@@ -75,7 +75,7 @@ from .mcp_server_evidence import (
     _drop_changed, _evidence_items, _evidence_scope, _ItemPermissions, _one_generation,
     _UNKEPT_NOTE_BYTES, _unkept_reason, CALLS_PER_MINUTE, DEFAULT_ORIGINAL_TEXT_CHARS,
     EVIDENCE_META_KEY, MAX_LINE_BYTES, MAX_ORIGINAL_TEXT_CHARS, MAX_RESULT_BYTES,
-    ASK_RESULT_BYTES, ASK_RESULT_TOOLS, CLIENT_SHOWN_CHARS,
+    ASK_RESULT_BYTES, ASK_RESULT_TOOLS, CLIENT_SHOWN_CHARS, sized,
     MAX_RETURNED_COUNTS, MAX_RETURNED_CURRENCIES, MAX_RETURNED_HANDLES, MAX_ROW_COLUMNS,
     PERMISSION_READ_FLOOR, PERMISSION_READ_TIMEOUT, PROTOCOL_VERSION, RECENT_REQUEST_IDS)
 from .mcp_server_catalog import (
@@ -1137,7 +1137,10 @@ class MCPServer(CallsMixin, CaseMixin):
         if method == "tools/list":
             if params.get("cursor") not in (None, ""):
                 return _error(request_id, -32602, "Invalid cursor")
-            return _result(request_id, {"tools": list(self.tools)})
+            # an Ask read tool's result may be longer than the client shows by default
+            return _result(request_id, {"tools": [
+                sized(tool) if tool.get("name") in ASK_RESULT_TOOLS else tool
+                for tool in self.tools]})
         if method == "tools/call":
             name = params.get("name")
             arguments = params.get("arguments", {})

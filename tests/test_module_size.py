@@ -21,7 +21,6 @@ PINNED = {"integrations/document_understanding.py", "ontology/document_fields.py
           "ontology/mentions.py", "ontology/project.py", "ontology/store.py"}
 OVER_LIMIT = {
     "operator_api/tests/test_last_good_page.py": 2050,
-    "operator_api/tests/test_insights.py": 2100,
     "operator_api/simple_ask.py": 3850,
     "operator_api/page_sql.py": 3050,
     "operator_api/memory.py": 2150,

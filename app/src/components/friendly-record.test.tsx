@@ -114,7 +114,9 @@ describe("one page per record", () => {
     render(<FriendlyRecord kind="po" />);
     expect(await screen.findByTestId("door-instant-view")).toBeInTheDocument();
     expect(screen.getByTestId("object-title")).toHaveTextContent("PO100523");
-    expect(screen.getByTestId("door-enriching")).toBeInTheDocument();
+    // a PO paints as its document at once: receipts and invoices say they are being read, never the old loading card
+    expect(screen.getByTestId("po-receipts")).toHaveTextContent("Reading receipts…");
+    expect(screen.queryByTestId("door-enriching")).toBeNull();
   });
 });
 

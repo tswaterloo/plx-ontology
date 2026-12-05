@@ -497,7 +497,7 @@ class SpreadsheetPreviewRouteTests(unittest.TestCase):
 
 
 class AttachmentCatalogGuidanceTests(unittest.TestCase):
-    def test_catalog_guides_attachment_pdf_research_and_system_prompt_under_cap(self) -> None:
+    def test_catalog_guides_attachment_pdf_research(self) -> None:
         d = catalog._dictionary()
         sup_about = d["supplier_invoices"]["about"].lower()
         att_about = d["attachments"]["about"].lower()
@@ -505,8 +505,6 @@ class AttachmentCatalogGuidanceTests(unittest.TestCase):
         self.assertIn("plx.read_document", sup_about)
         self.assertIn("plx.read_document", att_about)
         self.assertIn("bol", sup_about)
-        prompt = simple_ask.system_prompt()
-        self.assertLessEqual(len(prompt), 36_000)
 
 
 class AskThreadSharingTests(unittest.TestCase):

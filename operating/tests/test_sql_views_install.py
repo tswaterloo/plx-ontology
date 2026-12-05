@@ -210,8 +210,11 @@ class InstallOnLiveStore(unittest.TestCase):
             comms = comms_findings.present(c, self.dst)
         self.assertTrue(comms, "the fixture builds no guarded mail/Teams view")
         self._install()
+        from operating.pg.comms_identity import door_rel
         findings = f"{self.dst}.{comms_findings.VIEW}"
-        changed = f"{self.dst}.{comms[0]}"
+        # the per-copy door view the findings read (the Ask's mail is one row per message,
+        # made over it and remade with it)
+        changed = door_rel(self.dst, comms[0])
         with self.connect() as c:
             self.assertIsNotNone(c.execute("SELECT to_regclass(%s)", (findings,)).fetchone()[0])
             old = c.execute("SELECT to_regclass(%s)::oid", (changed,)).fetchone()[0]
@@ -221,11 +224,58 @@ class InstallOnLiveStore(unittest.TestCase):
             self.assertNotEqual(
                 c.execute("SELECT to_regclass(%s)::oid", (changed,)).fetchone()[0], old)
             self.assertIn(changed, sql_views._refs(c, findings))
+            if changed != f"{self.dst}.{comms[0]}":   # the identity view made again over it
+                refs = sql_views._refs(c, f"{self.dst}.{comms[0]}")
+                # of the guarded views it reads the new copy view alone (the stored table
+                # and its outranked copies only to look a row's other copies up)
+                self.assertEqual([r for r in refs if r.startswith(f"{self.dst}.")], [changed])
+                self.assertIn(f"{bv.SCHEMA}.{comms[0]}", refs)
             # the findings view gone (a failed findings step): an unchanged install makes it
             c.execute(f"DROP VIEW {findings}")
         self._install()
         with self.connect() as c:
             self.assertIsNotNone(c.execute("SELECT to_regclass(%s)", (findings,)).fetchone()[0])
+
+    def test_follow_makes_the_comms_layout_a_release_reads_before_its_views_exist(self):
+        """A release whose code reads one row per message serves over a schema an older
+        install made (one per-copy view under the table's own name, no outranked copies):
+        a copies name reads that view meanwhile, and ``follow`` (run after the release's
+        restart and at every refresh) makes the per-copy view, the outranked copies and the
+        identity view, then has nothing left to do."""
+        from operating.pg import comms_identity as ci, comms_ranks
+        with self.connect() as c:
+            built = [t for t in ci.COPIES if c.execute(
+                "SELECT to_regclass(%s)", (f"{bv.SCHEMA}.{t}",)).fetchone()[0]]
+        self.assertTrue(built, "the fixture builds no mail or meetings table")
+        ci.forget()
+        self.addCleanup(ci.forget)
+        self.addCleanup(self._install)
+        with self.connect() as c:
+            want = {t: c.execute(f"SELECT count(*) FROM {bv.SCHEMA}.{t}").fetchone()[0]
+                    for t in built}
+            for t in built:   # back to the layout before this one
+                c.execute(f"DROP VIEW {self.dst}.{t}")
+                c.execute(f"ALTER VIEW {self.dst}.{ci.COPIES[t]} RENAME TO {t}")
+                c.execute(f"DROP TABLE {bv.SCHEMA}.{comms_ranks.SIDE[t]}")
+            self.assertEqual(ci.served(c, self.dst), frozenset())
+            for t in built:
+                sql = ci.per_copy_layout(f"SELECT count(*) FROM {ci.COPIES[t]}", self.dst,
+                                         frozenset())
+                self.assertEqual(c.execute(sql).fetchone()[0],
+                                 c.execute(f"SELECT count(*) FROM {self.dst}.{t}").fetchone()[0])
+        made = sql_views.follow(self.dsn)
+        for t in built:
+            self.assertIn(f"{self.dst}.{t}", made)
+        with self.connect() as c:
+            ci.forget()
+            self.assertEqual(ci.served(c, self.dst), frozenset(built))
+            for t in built:
+                self.assertTrue(comms_ranks.has(c, t))
+                self.assertIsNotNone(c.execute("SELECT to_regclass(%s)", (
+                    f"{self.dst}.{ci.COPIES[t]}",)).fetchone()[0])
+                self.assertEqual(c.execute(f"SELECT count(*) FROM {bv.SCHEMA}.{t}").fetchone()[0],
+                                 want[t])   # the tables themselves untouched
+        self.assertEqual(sql_views.follow(self.dsn), [])
 
     def test_changed_mail_view_keeps_the_attachments_view_reading_it(self):
         """The attachments view reads the guarded mail view (an attachment is readable only

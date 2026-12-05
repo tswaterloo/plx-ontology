@@ -12,11 +12,12 @@ import datetime as dt
 from collections import defaultdict
 from typing import Iterator
 
+from operating.pg.record_class import bc_only, classify
 from operating.pg.business_views import (
-    CARRIED_FROM_COVER, CHAIN_COL, ORDER_LINK, ORDER_RECORD_SYSTEM, PARTY_MERGE, PILOT_DOC,
+    CARRIED_FROM_COVER, CHAIN_COL, ORDER_LINK, ORDER_RECORD_SYSTEM, PARTY_MERGE,
     Reader, Row, Thing, _fill_order_customer_code, _rep_handle, _text, add_chain,
     code_from_party, customer_chains, customer_link, customer_things, fill, handle_col,
-    money, pick, pilot_binding, to_date, to_decimal, view)
+    money, pick, to_date, to_decimal, view)
 
 SHIPMENT_PROPS = (
     "shipment_number", "sage_shipment_number", "bc_number",
@@ -58,13 +59,12 @@ SHIPMENT_CUSTOMER_LINK = "Shipment.shipped_to"
         ("customer_code", "text", "customer's ERP code (from the linked sales order or "
          "billed/shipped customer's Sage/ERP account code)"),
         CHAIN_COL,
-        ("pilot", "boolean", PILOT_DOC),
         ("order_handle", "text", "handle of the linked sales order (join sales_orders on "
          "handle), when linked"),
         handle_col("customer", f"the shipment's {SHIPMENT_CUSTOMER_LINK} link")],
       reads=("Shipment", "SalesOrder", "Customer"),
       memos=("customers", "chains"),
-      covers=False, version=2)   # keep Shipment in generic records too so source measures keep working
+      covers=False, version=3, classed=True)   # keep Shipment in generic records too so source measures keep working
 def _shipments(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from operating import order_cover
     from operating import po_status
@@ -218,14 +218,14 @@ def _shipments(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             row.values["days_late"] = None
             row.values["on_time"] = None
 
-        row.values["pilot"] = all(pilot_binding(m.binding) for m in thing.members)
-
         # Customer: Shipment.shipped_to first, else linked order's customer
         cust = customer_link(row, thing, shipped_to, cthings, ORDER_RECORD_SYSTEM)
         if cust is None and order_thing is not None:
             cust = customer_link(row, order_thing, so_ordered_by, cthings, ORDER_RECORD_SYSTEM)
         _fill_order_customer_code(row, order_thing, cust)
         add_chain(row, cust, chains)
+        classify(row, rd, pilot=bc_only(thing.members),
+                 labels=("shipment_number", "order_number", "customer_po"), parties=("customer",))
         yield row
 
 

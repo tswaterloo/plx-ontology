@@ -151,17 +151,19 @@ class CommittedFilesTests(unittest.TestCase):
         # migration, every new relation but the six production/QC ones (the rest are bound
         # by the next migration, rehearsed and sized on its own; step B1 binds eight more:
         # FileMaker's formula, formula_item, formula_procedure, batch_item, requisition,
-        # inci_name, inci_raw_material, document_raw_supplier): the
+        # inci_name, inci_raw_material, document_raw_supplier; step B2a eight more: project,
+        # tier_pricing, app_product_selling_price, warehouse_location, warehouse_movement,
+        # warehouse_location_product, app_production_groups, app_group_tasks): the
         # catalog's names, columns and keys reproduce the recorded digest of that read, so
         # a relation dropped, added or changed by hand fails here.
         block = self.catalog["live_added"]
         skipped = set(block["skipped"])
         read = [r for r in self.catalog["relations"] if r["name"] not in skipped]
         self.assertEqual(block["as_of"], "2026-12-04")
-        self.assertEqual(block["live_served"], 261)
+        self.assertEqual(block["live_served"], 269)
         self.assertEqual(len(read), block["live_served"])
         self.assertEqual(gen.served_structure_digest(read), block["live_digest"])
-        self.assertEqual(len(self.added), 158)
+        self.assertEqual(len(self.added), 166)
         reserved = json.loads((sr.ROOT / "ontology/schema/overrides/names.json")
                               .read_text("utf-8"))["sources"]["portal_api"]
         self.assertEqual(set(reserved) & {r["name"] for r in self.catalog["relations"]}, set())

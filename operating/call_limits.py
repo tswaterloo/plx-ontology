@@ -69,15 +69,13 @@ LIMITS = {
     "plx.business": 25.0,
 }
 # a tool not listed in LIMITS has none (owner 11-23: the Ask's tools - plx.sql, plx.search, plx.open,
-# plx.read_document, plx.legs, plx.insight, the write tools - never had a listed limit and a
+# plx.read_document, plx.legs, the write tools - never had a listed limit and a
 # default of 45 s stopped them; the limits stay only for the older agents' tools above)
 # never limited: the answer gate, and the Ask's evidence reads (no cut-offs: a read the Ask sends runs to its end and returns what it found). plx.open and
 # plx.search call plx.read / plx.documents in process and the host's internal comms and
 # records reads under them: those internal names are exempt too (plx.read, plx.documents and
 # plx.find, which other agents call themselves, keep their limits).
 EXEMPT = frozenset({"plx.case_get", "plx.sql", "plx.search", "plx.open",
-                    "plx.purchase_order_package", "plx.party_relationship_brief",
-                    "plx.shipment_cost_package", "plx.pricing_catalog_brief",
                     "plx.sql_comms_search", "plx.sql_comms_open", "plx.sql_records_search"})
 # plx.investigate's own budget stops between primitives: room left for its last one.
 INVESTIGATE_MARGIN = 8.0

@@ -359,9 +359,13 @@ def chunk_candidates_sql(*, since: bool = False, until: bool = False) -> str:
     )
 
 
-def meetings_by_handles_sql(guarded: str, *, since: bool, until: bool) -> str:
-    """The reader's guarded ``meetings`` rows among candidate ``calendar-event://`` handles
-    ``hs``, in candidate order, at most ``%(k)s``. Enforces the full ``meetings`` comms Door."""
+def meetings_by_handles_sql(guarded: str, *, since: bool, until: bool,
+                            rel: str | None = None) -> str:
+    """The reader's guarded meeting copies (one row per calendar copy: the handles are
+    copies'; ``rel``: that view as the schema serves it now, ``comms_identity.copies_rel``,
+    else its copies name) among candidate ``calendar-event://`` handles ``hs``, in candidate
+    order, at most ``%(k)s``. Enforces the full ``meetings`` comms Door."""
+    from operating.pg.comms_identity import door_rel
     if not re.fullmatch(r"[a-z_][a-z0-9_]*", guarded):
         raise SearchInputError("not a schema name")
     where = ["handle = ANY(%(hs)s::text[])"]
@@ -371,7 +375,7 @@ def meetings_by_handles_sql(guarded: str, *, since: bool, until: bool) -> str:
         where.append("start_date <= %(until)s::date")
     return (
         f"SELECT handle, subject, organizer, start_at, start_date "
-        f"FROM {guarded}.meetings WHERE " + " AND ".join(where)
+        f"FROM {rel or door_rel(guarded, 'meetings')} WHERE " + " AND ".join(where)
         + " ORDER BY array_position(%(hs)s::text[], handle), handle LIMIT %(k)s"
     )
 

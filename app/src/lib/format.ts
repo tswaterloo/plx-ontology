@@ -430,7 +430,7 @@ export function fieldLabel(key: string): string {
 
 /** Keys, hashes and plumbing of a captured record: never shown as a business field. */
 const INTERNAL_KEY =
-  /(?:^|\.)(?:@odata\.\w+|id|uuid|guid|etag|digest|lineage|kind|source|id_type|change_key|content_sha256|body_sha256|sha256|conversation_id|internet_message_id|parent_folder_id|mailbox|mailbox_upn|authentication_results|body_preview|body_truncated|body_status|original_url|last_seen\w*|lastModifiedDateTime|last_modified|lastModified|systemModifiedAt|systemCreatedAt|recorded_at|superseded_at|native_key|binding|external_id|line_count)$|(?:Id|_id|_ids|Ids|Guid|_sha256|_hash)$|^(?:row\.)?custom_fields\.(?:fmId|fmGeneratedPoId|source)$/;
+  /(?:^|\.)(?:@odata\.\w+|id|uuid|guid|etag|e_tag|digest|lineage|kind|source|id_type|change_key|content_sha256|body_sha256|sha256|conversation_id|internet_message_id|parent_folder_id|mailbox|mailbox_upn|authentication_results|body_preview|body_truncated|body_status|original_url|last_seen\w*|lastModifiedDateTime|last_modified|lastModified|systemModifiedAt|systemCreatedAt|recorded_at|superseded_at|native_key|binding|external_id|line_count)$|(?:Id|_id|_ids|Ids|Guid|_sha256|_hash)$|^(?:row\.)?custom_fields\.(?:fmId|fmGeneratedPoId|source)$/;
 
 export function isInternalField(key: string): boolean {
   return INTERNAL_KEY.test(key);
@@ -608,8 +608,9 @@ export function fieldValue(key: string, value: string): string {
   if (/(?:^|\.)(?:currency|currencyCode|currency_code)$/i.test(key)) return currencyCode(v);
   if (isUnsetDate(v)) return "Not set";
   if (/^\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+(?:Z|[+-]\d{2}:?\d{2})?)?$/.test(v)) return v.length > 10 ? formatDateTime(v) : formatDate(v);
-  if (v === "true") return "yes";
-  if (v === "false") return "no";
+  // a yes/no field reads as a word in sentence case, never the raw value ("Is online no")
+  if (/^(?:true|yes)$/i.test(v)) return "Yes";
+  if (/^(?:false|no)$/i.test(v)) return "No";
   return v;
 }
 
@@ -651,6 +652,8 @@ function kindOf(name: string): string | null {
 /** The kind of record a source handle points at ("bc://…/purchaseOrders/…" -> "Purchase order"), or null. */
 export function recordKind(handle: string | null | undefined, label?: string | null): string | null {
   const h = handle ?? "";
+  // a SharePoint list's row is a list item, whatever its list (the server labels it "Document")
+  if (h.startsWith("sharepoint-list://")) return "SharePoint list item";
   let names: string[] = [];
   if (h.startsWith("bc://")) names = h.slice(5).split(/[/@?]/);
   else if (h.startsWith("api://")) {

@@ -51,6 +51,21 @@ class _PipelineModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class CitationValues(_PipelineModel):
+    """A receipt's or supplier invoice's stored values (its ``receipts`` /
+    ``supplier_invoices`` row): quantities and amounts as decimal strings, each amount in its
+    own currency, never parsed from the citation's snippet."""
+    number: Optional[str] = None
+    quantity: Optional[str] = None
+    amount: Optional[str] = None
+    currency: Optional[str] = None
+    amount_due: Optional[str] = None
+    due_currency: Optional[str] = None
+    paid: Optional[bool] = None
+    due_date: Optional[str] = None
+    payment: Optional[Literal["paid", "credit_applied", "open", "credit", "unpaid"]] = None
+
+
 class PurchasingEvidenceCitation(_PipelineModel):
     kind: str
     handle: str
@@ -59,6 +74,7 @@ class PurchasingEvidenceCitation(_PipelineModel):
     snippet: Optional[str] = None
     system: Optional[str] = None
     open_url: str
+    values: Optional[CitationValues] = None
 
 
 class PurchasingActionDraft(_PipelineModel):
@@ -144,6 +160,7 @@ def _serialize_citation(cite: Any, po_number: str) -> PurchasingEvidenceCitation
         snippet=cite.snippet,
         system=cite.system,
         open_url=_citation_url(cite.kind, cite.handle, po_number),
+        values=CitationValues(**got) if (got := getattr(cite, "values", None)) else None,
     )
 
 

@@ -1,5 +1,6 @@
-"""Wave 23B tests: per-source plx.search timeout tuning (20s mail / 10s sharepoint+original),
-per-source comms PG statement_timeout (16000ms mail / 8000ms non-mail), and hard interactive
+"""Wave 23B tests: per-source plx.search timeout tuning (a longer mail leg than the
+sharepoint/original leg), per-source comms PG statement_timeout (each inside its own leg, the
+mail one the longer), and hard interactive
 SqlTool._read() statement_timeout (25000ms default, PLX_SQL_READ_TIMEOUT_MS override)."""
 from __future__ import annotations
 
@@ -14,15 +15,18 @@ from operating.ontology_tools_identity import ToolError
 
 
 class PerSourceSearchTimeoutTests(unittest.TestCase):
-    def test_default_budgets_give_mail_20s_and_sharepoint_original_10s(self) -> None:
-        self.assertEqual(ots.SOURCE_TIMEOUT_SECONDS, 10.0)
-        self.assertEqual(ots.MAIL_SOURCE_TIMEOUT_SECONDS, 20.0)
-        self.assertEqual(ots._leg_timeout_seconds(["graph_mail"]), 20.0)
-        self.assertEqual(ots._leg_timeout_seconds(["graph_mail", "teams"]), 20.0)
-        self.assertEqual(ots._leg_timeout_seconds(["sharepoint"]), 10.0)
-        self.assertEqual(ots._leg_timeout_seconds(["sharepoint", "original"]), 10.0)
-        self.assertEqual(ots._leg_timeout_seconds(["records"]), 10.0)
-        self.assertEqual(ots._leg_timeout_seconds(["graph_mail", "sharepoint"], allow_mail=False), 10.0)
+    def test_default_budgets_give_mail_the_longer_leg_and_both_fit_the_outer_deadline(self) -> None:
+        source, mail = ots.SOURCE_TIMEOUT_SECONDS, ots.MAIL_SOURCE_TIMEOUT_SECONDS
+        self.assertLess(source, mail)
+        self.assertLess(mail, ots.OUTER_TIMEOUT_SECONDS)
+        self.assertLessEqual(ots.OUTER_TIMEOUT_SECONDS, ots.OUTER_TIMEOUT_MAX_SECONDS)
+        self.assertLessEqual(mail, ots.SOURCE_TIMEOUT_MAX_SECONDS)
+        self.assertEqual(ots._leg_timeout_seconds(["graph_mail"]), mail)
+        self.assertEqual(ots._leg_timeout_seconds(["graph_mail", "teams"]), mail)
+        self.assertEqual(ots._leg_timeout_seconds(["sharepoint"]), source)
+        self.assertEqual(ots._leg_timeout_seconds(["sharepoint", "original"]), source)
+        self.assertEqual(ots._leg_timeout_seconds(["records"]), source)
+        self.assertEqual(ots._leg_timeout_seconds(["graph_mail", "sharepoint"], allow_mail=False), source)
 
     def test_slow_mail_succeeds_while_hung_sharepoint_times_out_at_shorter_budget(self) -> None:
         release = threading.Event()
@@ -65,10 +69,10 @@ class PerSourceSearchTimeoutTests(unittest.TestCase):
         self.assertEqual(ots._parse_timeout_seconds("0.001", 10.0), ots.SOURCE_TIMEOUT_MIN_SECONDS)
         self.assertEqual(ots._parse_timeout_seconds("15.5", 10.0), 15.5)
 
-    def test_p1_6_default_all_sources_isolates_sharepoint_on_10s_budget_from_mail_20s_budget(self) -> None:
+    def test_p1_6_default_all_sources_isolates_sharepoint_on_its_budget_from_the_mail_budget(self) -> None:
         """Full-reader default search (sources=None): SharePoint runs in its own isolated
-        10s/8000ms comms leg so a stalled SharePoint scan times out cleanly without cancelling
-        or stalling a slow graph_mail search on the 20s/16000ms budget."""
+        comms leg so a stalled SharePoint scan times out cleanly without cancelling or stalling
+        a slow graph_mail search on the longer mail budget."""
         release = threading.Event()
         self.addCleanup(release.set)
         seen_comms_sources: list[list[str]] = []
@@ -77,7 +81,7 @@ class PerSourceSearchTimeoutTests(unittest.TestCase):
             srcs = list(arguments.get("sources") or ())
             seen_comms_sources.append(srcs)
             if srcs == ["sharepoint"]:
-                # SharePoint stalls past the 10s (0.12s patched) budget
+                # SharePoint stalls past its (0.12s patched) budget
                 release.wait(30)
                 return {"documents": [], "searched": {"sources": ["sharepoint"]},
                         "completeness": {"complete": True, "truncated": False}}
@@ -112,13 +116,17 @@ class PerSourceSearchTimeoutTests(unittest.TestCase):
         self.assertEqual(got["searched"].get("words"), ["batch", "release"])
         self.assertEqual(got["searched"].get("since"), "2026-11-01")
         self.assertEqual(got["searched"].get("data_as_of"), {"read_from": "standby", "as_of": "2026-12-03T12:00:00Z"})
-        # Matching PG budgets: 16000ms for graph_mail+teams leg, 8000ms for isolated sharepoint leg
-        self.assertEqual(sqlt._comms_pg_timeout_ms("graph_mail" in ["graph_mail", "teams"], {}), 16000)
-        self.assertEqual(sqlt._comms_pg_timeout_ms("graph_mail" in ["sharepoint"], {}), 8000)
+        # Matching PG budgets: the mail leg's statement the longer, each inside its own leg
+        self.assertEqual(sqlt._comms_pg_timeout_ms("graph_mail" in ["graph_mail", "teams"], {}),
+                         sqlt.COMMS_MAIL_TIMEOUT_MS_DEFAULT)
+        self.assertEqual(sqlt._comms_pg_timeout_ms("graph_mail" in ["sharepoint"], {}),
+                         sqlt.COMMS_SOURCE_TIMEOUT_MS_DEFAULT)
 
-    def test_comms_pg_timeout_is_16000ms_for_mail_and_8000ms_for_non_mail(self) -> None:
-        self.assertEqual(sqlt._comms_pg_timeout_ms(True, {}), 16000)
-        self.assertEqual(sqlt._comms_pg_timeout_ms(False, {}), 8000)
+    def test_comms_pg_timeout_sits_inside_its_leg_and_mail_is_the_longer(self) -> None:
+        mail_ms, source_ms = sqlt._comms_pg_timeout_ms(True, {}), sqlt._comms_pg_timeout_ms(False, {})
+        self.assertLess(source_ms, mail_ms)
+        self.assertLess(mail_ms, ots.MAIL_SOURCE_TIMEOUT_SECONDS * 1000)
+        self.assertLess(source_ms, ots.SOURCE_TIMEOUT_SECONDS * 1000)
         self.assertEqual(sqlt._comms_pg_timeout_ms(True, {"PLX_SEARCH_MAIL_PG_TIMEOUT_MS": "18000"}), 18000)
         self.assertEqual(sqlt._comms_pg_timeout_ms(False, {"PLX_SEARCH_PG_TIMEOUT_MS": "7500"}), 7500)
 

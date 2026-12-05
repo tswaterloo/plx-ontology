@@ -15,6 +15,7 @@ to the ranking it pages (``Ranked.mode``): a change mid-pagination is an error.
 from __future__ import annotations
 
 import concurrent.futures as cf
+import dataclasses
 import datetime as dt
 import hashlib
 import json
@@ -42,7 +43,12 @@ RANK_WAIT_S = 20.0
 # fields they were cut from): plx.find quotes a hit from those fields of its store text
 # alone, never from every chunk of the object (AUD-11: 205 s a free-text find).
 HIT_CHUNKS = 3
-_POOL = cf.ThreadPoolExecutor(max_workers=4, thread_name_prefix="plx-search")
+# Search threads per Ask host: a turn runs up to about 8 searches at once, each one meaning
+# ranking (shared by its mail and file legs, ``comms_rank``) and at most one documents
+# prefetch; the threads wait on the database and the model service, not this CPU (4 starved:
+# 12-04, a ranking queued behind the others past its search's wait).
+RANK_THREADS = 16
+_POOL = cf.ThreadPoolExecutor(max_workers=RANK_THREADS, thread_name_prefix="plx-search")
 # An as_known_at this close to now is "now" (a cursor pins the first page's time).
 NOW_TOLERANCE = dt.timedelta(minutes=15)
 # A ranking is reused for the same reader and query this long (a next page, a repeated
@@ -158,7 +164,6 @@ def _deferred(_actor: Any, _handle: str) -> bool:
 
 def _ranked_now(policy: Any, actor: Any, query: str, *,
                 kinds: Sequence[str] | None = None, k: int = POOL_K) -> Ranked:
-    import dataclasses
     from operating.search.config import load_weights
     from operating.search.core import search
     try:
@@ -235,7 +240,7 @@ QUEUE_LOG_MS = 100
 
 
 def submit_rank(policy: Any, actor: Any, query: str, *,
-                kinds: Sequence[str] | None = None) -> Any:
+                kinds: Sequence[str] | None = None, k: int = POOL_K) -> Any:
     """``_rank`` on a search thread (the documents leg's prefetch, the mail and Teams leg's
     meaning ranking): a Future. Its wait for a free thread (the pool is per Ask host, and
     a turn's parallel searches each start one or two rankings) is logged when it is
@@ -248,8 +253,143 @@ def submit_rank(policy: Any, actor: Any, query: str, *,
         if waited >= QUEUE_LOG_MS:
             logging.getLogger(__name__).info("search_rank_queue %s", json.dumps(
                 {"waited_ms": waited, "threads": _POOL._max_workers}))
-        return _rank(policy, actor, query, kinds=kinds)
+        return _rank(policy, actor, query, kinds=kinds, k=k)
     return _POOL.submit(run)
+
+
+# the chunk kinds each comms source's meaning ranking reads (``comms_rank``)
+COMMS_KINDS = {"graph_mail": ("mail", "attachment"), "teams": ("teams",),
+               "sharepoint": ("sharepoint", "sheet_row")}
+# the objects a ranking shared by several comms legs names (``core.MAX_K``): each leg keeps
+# its own kinds' share of it, near the POOL_K it ranked alone. Kept: the depth of a
+# nearest-neighbour ranking (the model's own top-k), not a count of matches; every word
+# match is read and paged by cursor beside it
+SHARED_K = 100
+# the remaining time of the search leg this thread serves (``ontology_tools_search._Leg``,
+# a monotonic instant): what a meaning wait may use (``leg_remaining``)
+_LEG_DEADLINE: ContextVar[float | None] = ContextVar("plx_search_leg_deadline", default=None)
+# one search call's shared meaning rankings (``shared_rankings``)
+_SHARED: ContextVar[dict[str, Any] | None] = ContextVar("plx_search_shared", default=None)
+
+
+def comms_kinds(sources: Sequence[str]) -> list[str]:
+    """The chunk kinds the meaning ranking of the comms ``sources`` reads, in one order."""
+    return [k for src, ks in COMMS_KINDS.items() if src in sources for k in ks]
+
+
+@contextmanager
+def leg_deadline(at: float | None) -> Iterator[None]:
+    """The search leg run inside this block ends by ``at`` (monotonic; None: unknown)."""
+    token = _LEG_DEADLINE.set(at)
+    try:
+        yield
+    finally:
+        _LEG_DEADLINE.reset(token)
+
+
+def leg_remaining() -> float | None:
+    """Seconds left of this thread's search leg (``leg_deadline``); None outside a leg."""
+    at = _LEG_DEADLINE.get()
+    return None if at is None else at - time.monotonic()
+
+
+@contextmanager
+def shared_rankings(sources: Sequence[str]) -> Iterator[None]:
+    """One search call over the comms ``sources``: the legs started inside this block (each
+    on its own thread, this context copied) share ONE meaning ranking per reader and query
+    (``comms_rank``), over every kind those sources read, instead of one each."""
+    token = _SHARED.set({"kinds": tuple(comms_kinds(sources)), "lock": threading.Lock(),
+                         "started": {}})
+    try:
+        yield
+    finally:
+        _SHARED.reset(token)
+
+
+def only_kinds(result: Any, kinds: Sequence[str]) -> Any:
+    """``result`` (a ``Ranked``) with only the hits of ``kinds`` (a hit naming no kind is
+    kept), in its own order: one leg's part of a shared ranking."""
+    hits = getattr(result, "hits", None)
+    if not isinstance(result, Ranked) or not hits:
+        return result
+    wanted = set(kinds)
+    return dataclasses.replace(result, hits=[
+        h for h in hits if not isinstance(h, Mapping) or h.get("kind") is None
+        or h.get("kind") in wanted])
+
+
+class KindsOf:
+    """A ranking's future seen by one leg (``only_kinds``). Never cancelled: another leg,
+    a next page or a repeated search may still use the ranking (a queued one cancelled
+    never ran)."""
+
+    def __init__(self, future: Any, kinds: Sequence[str]) -> None:
+        self.future, self.kinds = future, tuple(kinds)
+
+    def result(self, timeout: float | None = None) -> Any:
+        return only_kinds(self.future.result(timeout=timeout), self.kinds)
+
+    def done(self) -> bool:
+        return self.future.done()
+
+    def cancel(self) -> bool:
+        return False
+
+
+def _recent_wider(policy: Any, actor: Any, query: str, kinds: Sequence[str]) -> Ranked | None:
+    """The newest kept ranking (``_RECENT``) of this policy, reader and query over every
+    kind of ``kinds`` and more (a shared one, ``comms_rank``), under the same settings;
+    None when there is none."""
+    env = (os.environ.get("PLX_PG_DSN"), os.environ.get("PLX_SEARCH_WEIGHTS"),
+           os.environ.get("PLX_RERANK"), os.environ.get("PLX_SEARCH_BQ"),
+           os.environ.get("PLX_SEARCH_KINDS"))
+    wanted = set(kinds)
+    now = time.monotonic()
+    best: tuple[float, Ranked] | None = None
+    with _RECENT_LOCK:
+        for key, (made, _policy, ranking) in _RECENT.items():
+            try:
+                same = (key[0] == id(policy) and key[1] == actor and key[2] == query
+                        and tuple(key[5:]) == env)
+            # guard-ok: a kept key that cannot be compared with this reader is not its ranking
+            except Exception:  # noqa: BLE001 - a reader that cannot be compared: not this one
+                same = False
+            if same and set(key[3]) > wanted and now - made <= REUSE_SECONDS \
+                    and (best is None or made > best[0]):
+                best = (made, ranking)
+    return None if best is None else best[1]
+
+
+def comms_rank(policy: Any, actor: Any, query: str, kinds: Sequence[str]) -> Any:
+    """The meaning ranking of ``query`` over ``kinds`` for a comms leg: a Future-like.
+    Inside ``shared_rankings`` the call's one ranking over every kind its legs read (started
+    by the first leg to ask, ``SHARED_K`` objects when it covers more than one leg's kinds),
+    seen through ``only_kinds``; elsewhere (a next page of a widened stream) the shared
+    ranking a search kept (``_recent_wider``), so the page continues the order the first
+    page showed; else this leg's own ranking (``submit_rank``)."""
+    scope = _SHARED.get()
+    try:
+        hash(actor)
+    except TypeError:
+        scope = None   # an unhashable reader is never shared
+    if scope is not None and set(kinds) <= set(scope["kinds"]):
+        if set(kinds) == set(scope["kinds"]):
+            key = (id(policy), actor, query, tuple(scope["kinds"]), POOL_K)
+        else:
+            key = (id(policy), actor, query, tuple(scope["kinds"]), SHARED_K)
+        with scope["lock"]:
+            future = scope["started"].get(key)
+            if future is None:
+                future = scope["started"][key] = submit_rank(
+                    policy, actor, query, kinds=list(scope["kinds"]), k=key[4])
+        return KindsOf(future, kinds) if key[4] == SHARED_K else future
+    if scope is None:
+        wider = _recent_wider(policy, actor, query, kinds)
+        if wider is not None:
+            done: cf.Future = cf.Future()
+            done.set_result(wider)
+            return KindsOf(done, kinds)
+    return submit_rank(policy, actor, query, kinds=kinds)
 
 
 def ranked(policy: Any, actor: Any, item_gate: Any, query: str, *,

@@ -34,9 +34,8 @@ or any person it names is excluded (or undecided inside the company's domains) i
 written, and a row is re-checked against the guard on every read. Text is cleaned as the
 feedback store cleans it (no secret-looking string, no excluded person's id or address).
 
-**Memory.** ``recall`` reads one person's log for a window, a record or words: the Ask's
-``plx.my_work`` tool (``assistant_tools``), whose arguments the model fills from the
-question; no text here decides what a question is about.
+**Memory.** ``recall`` reads one person's log for a window, a record or words (the
+memory-recall eval reads it); no text here decides what a question is about.
 
 Stored at ``<state>/work-log/work-log.sqlite`` (``PLX_WORK_LOG_DIR`` overrides; memory
 without a state directory), 0600 in a 0700 folder.
@@ -1394,14 +1393,13 @@ def resume(thread: str, events: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     return {"href": href, "turns": turns}
 
 
-# ---- memory: the Ask's plx.my_work ---------------------------------------------------------
+# ---- memory: one person's own log ---------------------------------------------------------
 
 def recall(store: WorkLog, reader_key: str, *, since: Optional[str] = None,
            until: Optional[str] = None, words: Optional[str] = None,
            kind: Optional[str] = None, sends: bool = False, open_loops: bool = False,
            limit: int = 12) -> dict[str, Any]:
-    """The reader's own events, newest first, as the Ask's ``plx.my_work`` asks for them
-    (the model reads the question and fills these; nothing here parses it): ``since`` /
+    """The reader's own events, newest first (nothing here parses a question): ``since`` /
     ``until`` ISO times, ``words`` a record number or words the entries name, ``kind`` one
     of ``KINDS``, ``sends`` only messages that went out, ``open_loops`` only those still
     waiting for a reply. ``total`` None: the exclusion cannot decide (nothing shown)."""
@@ -1548,7 +1546,10 @@ class Notes:
         if seq is not None and not MACHINE_ASK.get() and not service:
             raw_preview = str(data.get("direct_answer") or data.get("summary")
                               or data.get("answer") or data.get("markdown") or "")
-            preview = raw_preview[:400]  # guard-ok: bounded answer excerpt for background auto-titler
+            # the titler is a model: the host's tables and cards go as their captions
+            # (``ask_show.placeholders``), never a record's cells as the answer's words
+            from .ask_show import placeholders
+            preview = placeholders(raw_preview)[:400]  # guard-ok: bounded answer excerpt for background auto-titler
             self.store.schedule_auto_title(
                 reader.key, thread, str(data.get("question") or ""), preview)
 

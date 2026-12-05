@@ -53,7 +53,6 @@ from operating import ontology_tools_search as ots
 from operating import open_refs
 from operating.ontology_tools_sql import SqlTool
 from operating.search import document_marks as dm
-from operator_api import ask_cover as ac
 from operator_api import assist_routes
 from operator_api import autopilot_context as apc
 from operator_api import home_needs
@@ -61,9 +60,9 @@ from operator_api import source_links
 
 
 class Invariant01AntiPuntGateTests(unittest.TestCase):
-    """Invariant 1: anti-punt gate catches every lazy phrasing even if cover LLM fails."""
+    """Invariant 1: the shared anti-punt helper catches every lazy phrasing."""
 
-    def test_catches_all_lazy_punt_phrasings_in_ask_and_shared_helper(self) -> None:
+    def test_catches_all_lazy_punt_phrasings_in_the_shared_helper(self) -> None:
         punts = [
             "The brokerage fee is likely in the attached PDFs, which I didn't open.",
             "Her reply included an attachment I haven't opened yet.",
@@ -76,21 +75,6 @@ class Invariant01AntiPuntGateTests(unittest.TestCase):
         for text in punts:
             with self.subTest(text=text):
                 self.assertTrue(ct.find_punt_phrases(text), text)
-                flags = ac.punt_flags(text)
-                self.assertEqual(len(flags), 1, text)
-                self.assertEqual(flags[0]["kind"], "A")
-                needs, reason = ac.needs_sync_check(text, [])
-                self.assertTrue(needs, text)
-                self.assertEqual(reason, "unopened_files_punt")
-
-    def test_cover_check_enforces_punt_flags_when_llm_empty_or_none(self) -> None:
-        draft = "Matched 3 shipments. Breakdown is in the attached PDFs, which I didn't open."
-        got_empty = ac.check(object(), "q?", draft, [], call=lambda _p: '{"flags": []}')
-        self.assertEqual(got_empty.status, "checked")
-        self.assertEqual(len(got_empty.flags), 1)
-        got_none = ac.check(object(), "q?", draft, [], call=lambda _p: None)
-        self.assertEqual(got_none.status, "checked")
-        self.assertEqual(len(got_none.flags), 1)
 
     def test_no_false_positives_on_actually_opened_files(self) -> None:
         clean = (
@@ -98,7 +82,6 @@ class Invariant01AntiPuntGateTests(unittest.TestCase):
             "Brokerage totaled 412.50 CAD across shipment SH-1002 and SH-1004."
         )
         self.assertEqual(ct.find_punt_phrases(clean), [])
-        self.assertEqual(ac.punt_flags(clean), [])
 
 
 class Invariant02EmailAttachmentsAclAndRefsTests(unittest.TestCase):

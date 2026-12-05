@@ -28,8 +28,13 @@ def health(path: Path = HEALTH, source: Path = SOURCE_HEALTH) -> dict[str, dict[
 
 
 def key_of(m: Mapping[str, Any]) -> str:
-    """Where measure ``m``'s columns are measured: its view, or its own source."""
-    return f"source:{m['id']}" if m.get("source") else m["view"]
+    """Where measure ``m``'s columns are measured: its view, or its own source. A per-copy
+    mail or calendar view (``email_copies``, ``meeting_copies``) is its stored table, which
+    column health measures (one row per copy, the same grain)."""
+    if m.get("source"):
+        return f"source:{m['id']}"
+    from operating.pg.comms_identity import TABLE_OF
+    return TABLE_OF.get(m["view"], m["view"])
 
 
 def problems(m: Mapping[str, Any], got: Mapping[str, Mapping[str, Mapping[str, Any]]]

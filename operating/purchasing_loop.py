@@ -99,6 +99,7 @@ class EvidenceCitation:
     date: Optional[str] = None
     snippet: Optional[str] = None
     system: Optional[str] = None
+    values: Optional[dict[str, Any]] = None  # a receipt's/supplier invoice's stored values (number, quantity; amount, currency, amount_due, due_currency, paid, due_date, payment)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1127,7 +1128,7 @@ def evaluate_po_lifecycle(
             label=f"Receipt {rec_no}",
             date=rec_day.isoformat() if rec_day else None,
             snippet=f"qty={rec_qty}" if rec_qty is not None else None,
-            system="bc" if rec.get("pilot") else "erp",
+            system="bc" if rec.get("pilot") else "erp", values={"number": _clean_text(rec.get("receipt_number")) or None, "quantity": str(rec_qty) if rec_qty is not None else None},
         )
         receipt_citations.append(rc)
         all_citations.append(rc)
@@ -1156,6 +1157,7 @@ def evaluate_po_lifecycle(
         paid_flag = inv.get("paid")
         due_day = _parse_date(inv.get("due_date"))
         snip_parts: list[str] = []
+        due_ccy = _clean_text(inv.get("amount_due_currency") or orig_ccy) or None
         if orig_amt is not None:
             snip_parts.append(f"amount={orig_amt}" + (f" {orig_ccy}" if orig_ccy else ""))
         if paid_flag is True or (
@@ -1163,27 +1165,30 @@ def evaluate_po_lifecycle(
             and amt_due is not None and amt_due == Decimal("0")
             and orig_dec is not None and orig_dec > Decimal("0")
         ):
+            payment = "paid"
             snip_parts.append("paid in full (amount_due=0)")
         elif orig_dec is not None and orig_dec < Decimal("0") and amt_due is not None and amt_due == Decimal("0"):
+            payment = "credit_applied"
             snip_parts.append("credit applied (amount_due=0)")
         elif amt_due is not None and amt_due > Decimal("0"):
-            due_ccy = _clean_text(inv.get("amount_due_currency") or orig_ccy)
-            due_str = f"open, {amt_due}" + (f" {due_ccy}" if due_ccy else "") + " due"
-            if due_day is not None:
-                due_str += f", due {due_day.isoformat()}"
-            snip_parts.append(due_str)
+            payment = "open"
+            snip_parts.append(f"open, {amt_due}" + (f" {due_ccy}" if due_ccy else "") + " due" + (f", due {due_day.isoformat()}" if due_day is not None else ""))
         elif amt_due is not None and amt_due < Decimal("0"):
-            due_ccy = _clean_text(inv.get("amount_due_currency") or orig_ccy)
+            payment = "credit"
             snip_parts.append(f"credit, {amt_due}" + (f" {due_ccy}" if due_ccy else ""))
-        elif paid_flag is False:
-            snip_parts.append("unpaid")
+        else:
+            payment = "unpaid" if paid_flag is False else ""
+            snip_parts.extend(["unpaid"] if paid_flag is False else [])
+        values = {"number": _clean_text(inv.get("document_number")) or None, "amount": str(orig_dec) if orig_dec is not None else None,
+                   "currency": orig_ccy or None, "amount_due": str(amt_due) if amt_due is not None else None, "due_currency": due_ccy,
+                   "paid": paid_flag if isinstance(paid_flag, bool) else None, "due_date": due_day.isoformat() if due_day else None, "payment": payment or None}
         ic = EvidenceCitation(
             kind="supplier_invoice",
             handle=_clean_text(inv.get("handle") or f"invoice:{inv_no}"),
             label=f"Supplier Invoice {inv_no}",
             date=inv_day.isoformat() if inv_day else None,
             snippet="; ".join(snip_parts) if snip_parts else None,
-            system="bc" if inv.get("pilot") else "sage",
+            system="bc" if inv.get("pilot") else "sage", values=values,
         )
         invoice_citations.append(ic)
         all_citations.append(ic)
@@ -1767,8 +1772,9 @@ def load_purchasing_loop_from_pg(
 ) -> PurchasingLoopReport:
     """Load the reader's POs (a page of them), every receipt and AP invoice of each and the
     steps its mail states, from the caller's guarded schema only (never raw ``biz`` /
-    ``ontology``, never around the door). A pilot record (BC sandbox test) is no real PO and
-    is left out, said in its own list (``purchase_orders.pilot``)."""
+    ``ontology``, never around the door). A BC pilot order is a real order (convention
+    ``pilot``): listed and counted like any other, as ``open_purchase_orders`` counts it,
+    and flagged on its row (``pilot``)."""
     schema = validate_guarded_schema(guarded_schema)
     if limit < 1:
         raise ValueError("limit must be >= 1")
@@ -1780,8 +1786,7 @@ def load_purchasing_loop_from_pg(
 
     count_cur = pg.execute(
         f"SELECT count(*) AS total FROM {schema}.purchase_orders "
-        "WHERE (status = 'open' OR (status = 'closed' AND order_date >= %s)) "
-        "AND pilot IS NOT TRUE",
+        "WHERE (status = 'open' OR (status = 'closed' AND order_date >= %s))",
         (cutoff,),
     )
     count_row = count_cur.fetchone()
@@ -1794,14 +1799,12 @@ def load_purchasing_loop_from_pg(
         f"order_date, requested_date, promised_date, status, source_systems, pilot "
         f"FROM {schema}.purchase_orders "
         "WHERE (status = 'open' OR (status = 'closed' AND order_date >= %s)) "
-        "AND pilot IS NOT TRUE "
         "ORDER BY requested_date NULLS LAST, order_date DESC NULLS LAST, handle "
         "LIMIT %s OFFSET %s",
         f"SELECT handle, po_number, supplier_po_number, supplier, supplier_handle, "
         f"order_date, requested_date, promised_date, status, source_systems, pilot "
         f"FROM {schema}.purchase_orders "
         "WHERE (status = 'open' OR (status = 'closed' AND order_date >= %s)) "
-        "AND pilot IS NOT TRUE "
         "ORDER BY requested_date NULLS LAST, order_date DESC NULLS LAST, handle "
         "LIMIT %s OFFSET %s",
         (cutoff, limit + 1, offset),

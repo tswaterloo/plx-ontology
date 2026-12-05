@@ -196,6 +196,37 @@ class RowsSliceTests(unittest.TestCase):
                      "l:PurchaseOrder.ordered_from|t.gold_po|t.supplier|fk"):
             self.assertIn(unit, out["units"]["affected"])
 
+    def test_a_widened_marking_rewrites_its_units_and_no_step_reads_them_again(self):
+        # finance -> purchasing_prices (every finance holder holds it): the line's units
+        # are rewritten with the new markings, but the pegging step reading the lines does
+        # not run again (its links keep the old, stricter markings); a narrowing, or a
+        # widening beside another change of the same rows, still runs it
+        from ontology.schema_migrate import diff
+        from ontology.tests.test_projection import compiled_schema
+
+        def schema(marks, extra=None):
+            doc = self._domain()
+            line = next(t for t in doc["object_types"] if t["id"] == "PurchaseOrderLine")
+            next(p for p in line["properties"] if p["name"] == "unit_cost")["markings"] = marks
+            if extra:
+                line["properties"].append(extra)
+            return compiled_schema(doc)
+
+        present = ["supply_pegging"]
+        fin, buy = schema(["finance"]), schema(["purchasing_prices"])
+        wide = diff(fin, buy, present=present)
+        self.assertEqual(wide["refused"], [])
+        self.assertIn("b:t.gold_line", wide["units"]["affected"])
+        self.assertEqual(wide["units"]["remarked"], wide["units"]["affected"])
+        self.assertEqual(wide["steps_required"], {})
+        probe = {"name": "line_probe", "value_type": "text", "sources": [
+            {"binding": "t.gold_line", "path": "purchase_order_id", "parser": "trim"}]}
+        for narrow in (diff(buy, fin, present=present),
+                       diff(fin, schema(["finance", "pii"]), present=present),
+                       diff(fin, schema(["purchasing_prices"], probe), present=present)):
+            self.assertNotIn("b:t.gold_line", narrow["units"]["remarked"])
+            self.assertIn("step_input_changed:supply_pegging:PurchaseOrderLine", narrow["refused"])
+
 
 if __name__ == "__main__":
     unittest.main()

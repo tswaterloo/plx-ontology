@@ -177,6 +177,34 @@
      }
     ]
    },
+   "public.app_group_tasks": {
+    "decision": "extends",
+    "label": "Crew layout step",
+    "about": "one numbered operator step of a crew layout (category Packaging, Rotation, ...)",
+    "extends": "RelPublicAppProductionGroups",
+    "display": [
+     "group_code",
+     "step_number"
+    ],
+    "text": [
+     "description"
+    ],
+    "joins": [
+     {
+      "name": "crew_layout",
+      "to_binding": "gen.public.app_production_groups",
+      "pairs": [
+       {
+        "from": "group_code",
+        "to": "group_code",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the crew layout the step belongs to"
+     }
+    ]
+   },
    "public.app_manufacturer": {
     "decision": "links",
     "label": "Portal manufacturer",
@@ -184,6 +212,44 @@
     "links_to": "Supplier",
     "display": [
      "id"
+    ]
+   },
+   "public.app_product_selling_price": {
+    "decision": "extends",
+    "label": "Product selling price",
+    "about": "a selling price of a Portal product on one Sage price list (price_list_code, e.g. BV01, DIST, BRANDS, CG01), in its currency and pricing unit (qty_unit: EA, CSE, DZ, ...): the unit price; the Portal copies these rows from Sage's price list (created_by sage-copy)",
+    "extends": "Product",
+    "display": [
+     "price_list_code",
+     "currency",
+     "qty_unit"
+    ],
+    "joins": [
+     {
+      "name": "product",
+      "to_binding": "portal.app_product",
+      "pairs": [
+       {
+        "from": "product_id",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the product the price is for"
+     }
+    ]
+   },
+   "public.app_production_groups": {
+    "decision": "type",
+    "label": "Production line crew layout",
+    "about": "a Portal crew layout (group code such as D309) for one production line: the number of operators, the line's rate per minute and what each operator does",
+    "display": [
+     "group_code",
+     "line_number"
+    ],
+    "text": [
+     "description"
     ]
    },
    "public.app_production_task": {
@@ -568,6 +634,51 @@
      }
     ]
    },
+   "public.project": {
+    "decision": "type",
+    "label": "Product development project",
+    "about": "a FileMaker product development project (project number PD-YY-NNNN) for a customer: its stage (status: Created, Pre-quote, Project Development, Quote Approved, Closed), type (new product, tech transfer, brief), the brief (packaging type and size, case quantity, MOQ, target price, claims, key ingredients, no-fly list, retailer standards, benchmark), the specifications set for it (appearance, pH, viscosity, specific gravity, solids), who created and last changed it and who is in charge; the Portal's app_project rows (fm-proj-<id>) are its migrated copies",
+    "display": [
+     "projectno",
+     "name"
+    ],
+    "text": [
+     "description",
+     "keyingredients",
+     "claims",
+     "benchmark",
+     "noflylist",
+     "samplerequirments"
+    ],
+    "joins": [
+     {
+      "name": "customer",
+      "to_binding": "portal.fm_customer",
+      "pairs": [
+       {
+        "from": "idcust",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the customer the project is for"
+     },
+     {
+      "name": "finished_product",
+      "to_binding": "portal.fm_finished_product",
+      "pairs": [
+       {
+        "from": "idfp",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the finished product the project became, when it names one"
+     }
+    ]
+   },
    "public.rawsupp": {
     "decision": "extends",
     "label": "Raw material supplier spec",
@@ -657,6 +768,263 @@
       ],
       "tier": "verified",
       "why": "the supplier asked"
+     }
+    ]
+   },
+   "public.tier_pricing": {
+    "decision": "extends",
+    "label": "Supplier price tier",
+    "about": "a FileMaker price tier of a raw material or packaging item as one supplier sells it (rawpack raw or pack): the unit it is bought in (name: KG, Pail, ...), the tier quantity, the supplier's cost, FileMaker's computed system, per-unit and landed costs, units per box and the lead time",
+    "extends": "SupplierItem",
+    "display": [
+     "idprodsupp",
+     "qty"
+    ],
+    "joins": [
+     {
+      "name": "raw_supplier_item",
+      "to_binding": "portal.fm_raw_material_supplier",
+      "pairs": [
+       {
+        "from": "idprodsupp",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the raw material as this supplier supplies it (raw tiers only: a pack tier's id is a packaging-supplier id)",
+      "where": [
+       {
+        "path": "rawpack",
+        "op": "in",
+        "value": [
+         "raw"
+        ]
+       }
+      ]
+     },
+     {
+      "name": "pack_supplier_item",
+      "to_binding": "portal.fm_packaging_supplier",
+      "pairs": [
+       {
+        "from": "idprodsupp",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the packaging item as this supplier supplies it (pack tiers only)",
+      "where": [
+       {
+        "path": "rawpack",
+        "op": "in",
+        "value": [
+         "pack"
+        ]
+       }
+      ]
+     },
+     {
+      "name": "supplier",
+      "to_binding": "portal.fm_supplier",
+      "pairs": [
+       {
+        "from": "idsupp",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the supplier quoting the tier"
+     }
+    ]
+   },
+   "public.warehouse_location": {
+    "decision": "type",
+    "label": "Warehouse bin",
+    "about": "a FileMaker warehouse bin, named aisle-bay-level-bin (e.g. A17-B02), with its aisle, bay, level and bin",
+    "display": [
+     "name_c"
+    ]
+   },
+   "public.warehouse_location_product": {
+    "decision": "type",
+    "label": "Bin stock line",
+    "about": "a lab-ID lot FileMaker places in a bin: the bin, the lot (raw lab id, packaging P- id or bulk batch code), the raw material, packaging or bulk item it is, the quantity there now as FileMaker counts it (qty_c, 0 once the lot has left) and FileMaker's 'n at bin' summary of where the lot sits",
+    "display": [
+     "idlab",
+     "idloc"
+    ],
+    "joins": [
+     {
+      "name": "bin",
+      "to_binding": "gen.public.warehouse_location",
+      "pairs": [
+       {
+        "from": "idloc",
+        "to": "name_c",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the bin the lot sits in"
+     },
+     {
+      "name": "raw_material",
+      "to_binding": "portal.fm_raw_material",
+      "pairs": [
+       {
+        "from": "idraw",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the raw material, for a raw lot"
+     },
+     {
+      "name": "packaging",
+      "to_binding": "portal.fm_packaging",
+      "pairs": [
+       {
+        "from": "idpack",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the packaging item, for a packaging lot"
+     },
+     {
+      "name": "bulk_product",
+      "to_binding": "portal.fm_bulk_product",
+      "pairs": [
+       {
+        "from": "idbulk",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the bulk product, for a bulk lot"
+     },
+     {
+      "name": "raw_lot",
+      "to_binding": "portal.fm_receipt_raw_material",
+      "pairs": [
+       {
+        "from": "idlab",
+        "to": "idlabid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the raw-material receipt line that received the lab-ID lot (Raw lots only; a lab id two receipt lines hold links neither)",
+      "where": [
+       {
+        "path": "category",
+        "op": "in",
+        "value": [
+         "Raw"
+        ]
+       }
+      ],
+      "unique_target": true
+     },
+     {
+      "name": "bulk_batch",
+      "to_binding": "portal.fm_batch",
+      "pairs": [
+       {
+        "from": "idlab",
+        "to": "namebatch_c",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the batch the bulk lot is (Bulk lots only)",
+      "where": [
+       {
+        "path": "category",
+        "op": "in",
+        "value": [
+         "Bulk"
+        ]
+       }
+      ],
+      "unique_target": true
+     }
+    ]
+   },
+   "public.warehouse_movement": {
+    "decision": "type",
+    "label": "Warehouse stock movement",
+    "about": "one FileMaker warehouse scan of a lab-ID lot (a raw lab id such as 25153-7, a packaging id such as P-01865, or a bulk batch code) into or out of a bin: the move (typemove: Put Away, Pick, Pick and Put Away, binTransfer, Cycle Count, Delete for Cycle Count), the category (Raw, Pack, Bulk, FP), the bin, the quantity as scanned (negative out), who and when",
+    "display": [
+     "typemove",
+     "idlab",
+     "idloc"
+    ],
+    "joins": [
+     {
+      "name": "bin",
+      "to_binding": "gen.public.warehouse_location",
+      "pairs": [
+       {
+        "from": "idloc",
+        "to": "name_c",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the bin the lot moved into or out of"
+     },
+     {
+      "name": "raw_lot",
+      "to_binding": "portal.fm_receipt_raw_material",
+      "pairs": [
+       {
+        "from": "idlab",
+        "to": "idlabid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the raw-material receipt line that received the lab-ID lot (Raw moves only; a lab id two receipt lines hold links neither)",
+      "where": [
+       {
+        "path": "category",
+        "op": "in",
+        "value": [
+         "Raw"
+        ]
+       }
+      ],
+      "unique_target": true
+     },
+     {
+      "name": "bulk_batch",
+      "to_binding": "portal.fm_batch",
+      "pairs": [
+       {
+        "from": "idlab",
+        "to": "namebatch_c",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the batch the bulk lot is (Bulk moves only)",
+      "where": [
+       {
+        "path": "category",
+        "op": "in",
+        "value": [
+         "Bulk"
+        ]
+       }
+      ],
+      "unique_target": true
      }
     ]
    },

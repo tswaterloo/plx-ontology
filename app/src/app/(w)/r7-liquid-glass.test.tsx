@@ -47,7 +47,7 @@ describe("R7 light-only lock, Apple Liquid Glass optics, fluid glide pills, and 
 
     const wCss = readFileSync(join(process.cwd(), "src/app/(w)/w.css"), "utf8");
     expect(wCss).not.toMatch(/:root\.dark/);
-    expect(wCss).toContain("--w-lg-sat: 2.0");
+    expect(wCss).toContain("--w-lg-sat: 1;");
     expect(wCss).toContain(".lg-glide-sidebar");
     expect(wCss).toContain(".lg-glide-row");
     expect(wCss).toContain("align-self: start");
@@ -231,10 +231,18 @@ describe("R7 light-only lock, Apple Liquid Glass optics, fluid glide pills, and 
 
   it("uses clear non-milky Apple Liquid Glass tokens, refractive sidebar CSS, and GPU shimmer utilities", () => {
     const wCss = readFileSync(join(process.cwd(), "src/app/(w)/w.css"), "utf8");
-    expect(wCss).toContain("--w-lg-blur: 8px;");
-    expect(wCss).toContain("--w-lg-blur-clear: 6px;");
-    expect(wCss).toContain("--w-side-glass: rgb(255 255 255 / 0.22);");
-    expect(wCss).toContain("--w-glass: rgb(255 255 255 / 0.44);");
+    // theme v2 (12-05): flat solid surfaces, no blur and no tint on content
+    expect(wCss).toContain("--w-lg-blur: 0px;");
+    expect(wCss).toContain("--w-lg-blur-clear: 0px;");
+    expect(wCss).toContain("--w-side-glass: #f3f4f6;");
+    expect(wCss).toContain("--w-glass: #ffffff;");
+    expect(wCss).toContain("--w-page: #ffffff;");
+    expect(wCss).toContain("--w-gutter: #f3f4f6;");
+    expect(wCss).toContain("--w-ink-3: #4b5563;");
+    // the beige belongs only to Home's own scope
+    const theme = wCss.slice(0, wCss.indexOf("/* Home keeps its own skin"));
+    expect(theme).not.toMatch(/#f8f7f4|#f5f3ee|#eceae4|#526275/i);
+    expect(wCss).not.toMatch(/\.w-app \{ background:[^}]*gradient/);
     expect(wCss).toContain("var(--lg-filter, )");
     expect(wCss).toContain("var(--lg-rim, none)");
 

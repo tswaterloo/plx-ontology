@@ -136,12 +136,14 @@ class StoredKeyItemLinks(unittest.TestCase):
               oid("PurchaseOrder", "portal.fm_generated_purchase_order", {"id": 900}),
               "verified")})
 
-    def test_a_link_through_a_supplier_item_carries_its_finance_marking(self):
+    def test_a_link_through_a_supplier_item_carries_no_finance_marking(self):
+        # Its type marking reached every receipt
+        # line joined through it, hiding the line's item from staff
         marks = dict(self.conn.execute(
             "SELECT from_object, markings FROM links WHERE link_type = 'ReceiptLine.for_item' "
             "AND superseded_at IS NULL"))
         self.assertEqual(json.loads(marks[oid("ReceiptLine", "portal.fm_receipt_raw_material",
-                                              {"id": 11})]), ["finance"])
+                                              {"id": 11})]), [])
         self.assertEqual(json.loads(marks[oid("ReceiptLine", "portal.fm_receipt_packaging",
                                               {"id": 21})]), [])
 

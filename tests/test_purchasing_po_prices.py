@@ -4,9 +4,9 @@ Purchasing staff may see PO line prices: the unit price, the line amount, the di
 PO total and the supplier's quoted price on purchase orders and their lines (BC, Portal,
 FileMaker). Those columns and properties carry the marking ``purchasing_prices`` in place of
 ``finance`` (``ontology/schema/overrides/markings.json`` ``scoped_markings``); a finance reader
-holds it too (``ontology/store_ddl.py`` ``MARKING_HELD_WITH``). Margins, GL, AP/AR, sales
-prices, costing, PO header freight and duty estimates and receipt and Sage AP actuals stay
-finance. Landed cost for a purchasing reader shows goods from PO line prices and the labelled
+holds it too (``ontology/store_ddl.py`` ``MARKING_HELD_WITH``). The marking is the supply-cost marking every staff reader holds, widened to product and BOM
+costing, supplier price lists, freight and landed costs. Margins, GL, AP/AR, sales prices,
+purchase invoices, bank accounts, pay and Sage AP actuals stay finance. Landed cost for a purchasing reader shows goods from PO line prices and the labelled
 company-wide history estimate, never a recorded AP charge or a per-supplier rate.
 
 Three readers at each boundary: purchasing (``purchasing_prices``), finance and a reader
@@ -43,20 +43,27 @@ COVERAGE = ROOT / "ontology/schema/generated/meta/coverage.json"
 OTHERS = [m for m in store_ddl.MARKINGS if m not in ("finance", "purchasing_prices")]
 READERS = {"purchasing": [*OTHERS, "purchasing_prices"], "finance": [*OTHERS, "finance"],
            "neither": OTHERS}
-# Finance-only data a purchasing reader must not reach: margins and costing, GL, AP/AR,
-# sales prices, purchase invoices, receipt actuals and PO header freight and duty estimates.
+# Finance-only data a purchasing (and since 2026-12-04 every staff) reader must not reach:
+# margins, GL, AP/AR, sales prices and quotes to customers, purchase invoices, item ledger
+# values, bank accounts and pay (supply costs moved to purchasing_prices on 2026-12-04:
+# product and BOM costing, supplier price lists, freight and landed costs).
 FINANCE_ONLY = [("SalesOrderLine", "unit_price"), ("SalesOrder", "total_amount"),
-                ("SalesInvoiceLine", "unit_price"), ("QuoteLine", "unit_price"),
-                ("QuoteLine", "std_cost"), ("GeneralLedgerEntry", "debit_amount"),
+                ("SalesInvoiceLine", "unit_price"), ("SalesInvoiceLine", "unit_cost"),
+                ("QuoteLine", "unit_price"), ("QuoteLine", "std_cost"),
+                ("GeneralLedgerEntry", "debit_amount"),
                 ("AgedPayable", "balance_due"), ("AgedReceivable", "balance_due"),
-                ("ItemLedgerEntry", "cost_amount_actual"), ("Product", "average_cost"),
-                ("Product", "bc_unit_price"), ("PurchaseInvoiceLine", "unit_cost"),
-                ("Receipt", "freight_cost_actual"), ("Receipt", "duties_cost_actual"),
-                ("PurchaseOrder", "shipping_cost_estimate"),
-                ("PurchaseOrder", "duties_cost_estimate"), ("SupplierItem", "tariff_rate"),
-                ("ForwarderQuote", "amount"),
+                ("ItemLedgerEntry", "cost_amount_actual"), ("Product", "bc_unit_price"),
+                ("PurchaseInvoiceLine", "unit_cost"), ("Customer", "bc_credit_limit"),
+                ("Supplier", "bc_balance"), ("VendorInvoiceEntry", "total_owing"),
+                ("RelBcBankAccounts", "bank_account_number"), ("RelSageArSps", "amtinvc"),
+                ("RelSageArSalesperson", "amtanltarg"),
                 # Sage AP/AR money named amt (review minor 3): unmarked until 2026-10-27.
                 ("RelSageApIbh", "amtinvctot"), ("RelSageArOpenDocument", "amtinvchc")]
+# Supply costs every staff reader reads.
+SUPPLY_COSTS = [("Product", "average_cost"), ("Product", "total_cost"),
+                ("Product", "bc_unit_cost"), ("ProductComponent", "item_cost"),
+                ("SupplierItem", "entry_cost"), ("SupplierItem", "tariff_rate"),
+                ("Receipt", "freight_cost_actual"), ("PurchaseOrder", "duties_cost_estimate")]
 
 
 def _scoped() -> dict:
@@ -105,6 +112,18 @@ class MarkingDeclarationTest(unittest.TestCase):
             marks = _markings(spec, prop)
             self.assertIn("finance", marks, f"{tid}.{name}")
             self.assertNotIn("purchasing_prices", marks, f"{tid}.{name}")
+
+    def test_supply_costs_carry_purchasing_prices_alone(self):
+        schema = ot.default_schema()
+        for tid, name in SUPPLY_COSTS:
+            spec = schema.object_types[tid]
+            [prop] = [p for p in spec["properties"] if p["name"] == name]
+            self.assertEqual(_markings(spec, prop), {"purchasing_prices"}, f"{tid}.{name}")
+        # a supplier's price list record is no longer finance as a whole (its lead time,
+        # purchase unit and links to the item and supplier are business records)
+        self.assertFalse(schema.object_types["SupplierItem"].get("markings"))
+        self.assertFalse(schema.link_types["SupplierItem.for_item"].get("markings"))
+        self.assertIn("2026-12-04", _scoped()["description"])
 
     def test_a_malformed_scoped_marking_fails_closed(self):
         base = json.loads(MARKINGS_FILE.read_text("utf-8"))
@@ -408,14 +427,15 @@ class FixtureReaders(unittest.TestCase):
                         self.assertNotEqual(seen.get(name), self.full[oid][name], (who, name))
                     else:
                         self.assertEqual(seen.get(name), self.full[oid][name], (who, name))
-            for oid in self.orders:   # the header freight estimate stays finance
+            # the header freight and duty estimates are supply costs (2026-12-04)
+            for oid in self.orders:
                 seen = self._values(table, oid)
                 for name in ("shipping_cost_estimate", "duties_cost_estimate"):
                     if name in self.full[oid] and re.search(r"\d", self.full[oid][name]):
-                        if who == "finance":
-                            self.assertEqual(seen.get(name), self.full[oid][name])
-                        else:
+                        if who == "neither":
                             self.assertNotEqual(seen.get(name), self.full[oid][name], (who, name))
+                        else:
+                            self.assertEqual(seen.get(name), self.full[oid][name], (who, name))
 
     def test_plx_around_reaches_every_line_for_each_reader_and_no_price(self):
         # A line is an object every reader reaches; only its price values are marked, so
@@ -457,23 +477,26 @@ class FixtureReaders(unittest.TestCase):
                   and g["subject"].startswith("PurchaseOrderLine.unit_price")]
         self.assertIn("purchasing_prices marking, which this reader does not hold",
                       held["detail"])
-        # The receipt actuals and the header freight estimate stay finance: withheld from
-        # purchasing and named so, never reported as not recorded.
-        self.assertIn("receipt_actual_withheld", purchasing_gaps)
-        self.assertIn("po_freight_estimate_withheld", purchasing_gaps)
-        self.assertNotIn("po_freight_not_recorded", purchasing_gaps)
-        self.assertNotIn("po_freight_not_recorded",
-                         {g["reason"] for g in answers["finance"]["gaps"]})
+        # The receipt actuals and the header freight estimate are supply costs (owner
+        # decision 2026-12-04): purchasing reads them; a reader holding neither marking gets
+        # them withheld and named so, never reported as not recorded.
+        neither_gaps = {g["reason"] for g in answers["neither"]["gaps"]}
+        self.assertNotIn("receipt_actual_withheld", purchasing_gaps)
+        self.assertNotIn("po_freight_estimate_withheld", purchasing_gaps)
+        self.assertIn("receipt_actual_withheld", neither_gaps)
+        for who in READERS:
+            self.assertNotIn("po_freight_not_recorded",
+                             {g["reason"] for g in answers[who]["gaps"]}, who)
         goods = [s for e in answers["purchasing"]["answer"] if e["kind"] == "computed"
                  for s in e.get("steps") or () if s.startswith("goods total:")]
         self.assertTrue(goods, "purchasing gets goods steps from the PO line prices")
-        # The header freight estimate (finance) reaches finance only.
-        shipping = [str(e["value"]) for e in answers["finance"]["answer"]
-                    if e.get("property") == "shipping_cost_estimate"]
-        self.assertTrue(shipping)
-        for who in ("purchasing", "neither"):
-            self.assertFalse([e for e in answers[who]["answer"]
-                              if e.get("property") == "shipping_cost_estimate"], who)
+        # The header freight estimate reaches finance and purchasing, never neither.
+        def shipping(who):
+            return sorted(str(e["value"]) for e in answers[who]["answer"]
+                          if e.get("property") == "shipping_cost_estimate")
+        self.assertTrue(shipping("finance"))
+        self.assertEqual(shipping("purchasing"), shipping("finance"))
+        self.assertEqual(shipping("neither"), [])
         neither = json.dumps(answers["neither"])
         for price in prices(answers["finance"]):
             self.assertIsNone(re.search(rf"(?<![0-9.]){re.escape(price)}(?![0-9])", neither))

@@ -1,0 +1,22 @@
+[Unit]
+Description=PLX Spark standby %i fed by zstd WAL batches (replaces plx-spark-standby-tunnel@%i; deploy/spark/standby_wal_ship.py)
+After=network-online.target postgresql.service
+Conflicts=plx-spark-standby-tunnel@%i.service
+
+[Service]
+User=@PLX_USER@
+Group=@PLX_GROUP@
+# Holds the standby's slot plx_%i over the box's local socket (peer map plx_standby, as the
+# tunnel did), spools whole segments under /data/plx-state/wal-ship/%i, ships them every 120 s
+# as one zstd -19 batch over ssh (Compression=no) and reports the standby's replay position
+# back, so pg_stat_replication and the slot keep telling the truth to the WAL-budget guards.
+ExecStart=/usr/bin/python3 -I /data/plx-releases/current/deploy/spark/standby_wal_ship.py ship %i
+Environment=PLX_SPARK_SSH_CONFIG=/data/plx-state/ts-petra/ssh_config
+Restart=always
+RestartSec=30
+Nice=10
+MemoryMax=512M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

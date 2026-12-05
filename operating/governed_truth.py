@@ -5,7 +5,8 @@ daily per-surface truth check so every surface enforces the exact same business 
 
 1. **One governed definition per business fact** (delegated directly to ``operating.measures``
    so there is never a second copy of a predicate or ``measure_exclusions`` rule):
-   - ``late_po`` (``late_purchase_orders``: ``verdict = 'late'`` and ``NOT pilot``),
+   - ``late_po`` (``late_purchase_orders``: ``verdict = 'late'``; a BC pilot order counts,
+     flagged, as its ``bc_pilot`` parameter says),
    - ``open_order`` (``open_orders``: open, live, not quote, not copy_of_record, not FileMaker
      order-entry form),
    - ``late_order`` (``late_orders``: open, ``days_late > 0``, live, not quote, not FileMaker
@@ -70,14 +71,12 @@ def governed_where(fact_or_measure: str, alias: str = "") -> str:
     entry = measures_mod.measures().get(mid)
     if entry is None:
         raise KeyError(f"unknown governed fact/measure {fact_or_measure!r}")
-    sql = measures_mod.where_sql(mid)
     if not alias:
-        return sql
+        return measures_mod.where_sql(mid)
     if not _ALIAS_RE.match(alias):
         raise ValueError(f"invalid SQL alias: {alias!r}")
+    sql = measures_mod.where_sql(mid, alias=alias)
     view = str(entry.get("view") or "")
-    if view:
-        sql = sql.replace(f"to_jsonb({view})", f"to_jsonb({alias})")
     for col in _ALIAS_COLS.get(view, ()):
         # Qualify standalone column references not already prefixed by alias/dot or inside quotes.
         sql = re.sub(
@@ -144,10 +143,37 @@ def is_po_received(row: Mapping[str, Any]) -> bool:
     return False
 
 
+# the measure parameter that leaves out (or flags) each record class (``record_class``)
+_CLASS_PARAMS = {"test": "test_records", "pilot": "bc_pilot"}
+
+
+def row_class(row: Mapping[str, Any]) -> str:
+    """A view row's ``record_class`` (``operating.test_records``); a row read from a table
+    built before the column reads its flags the same way (test first, then pilot)."""
+    got = str(row.get("record_class") or "").strip().lower()
+    if got:
+        return got
+    if str(row.get("is_test") or "").strip().lower() == "true":
+        return "test"
+    return "pilot" if str(row.get("pilot") or "").strip().lower() == "true" else "real"
+
+
+def _class_counted(row: Mapping[str, Any], measure: str) -> bool:
+    """Whether ``measure`` counts ``row``'s record class by default: a class its parameter
+    leaves out by default (``test_records``, or ``bc_pilot`` where off) is not counted; the
+    measure decides, no guard of this module's own."""
+    param = _CLASS_PARAMS.get(row_class(row))
+    if param is None:
+        return True
+    params = measures_mod.parameters_of(measures_mod.measures()[measure])
+    return all(p.get("default", False) for p in params if p.get("id") == param)
+
+
 def is_po_governed_late(row: Mapping[str, Any]) -> bool:
     """True when a purchase-order row satisfies the governed ``late_purchase_orders`` definition
-    (``verdict = 'late'``, not pilot, not received/closed)."""
-    if bool(row.get("pilot")):
+    (``verdict = 'late'``, not received/closed), its record class counted as the measure says
+    (12-04: a BC pilot order counts, flagged; a test order is left out)."""
+    if not _class_counted(row, "late_purchase_orders"):
         return False
     if is_po_received(row):
         return False
@@ -161,6 +187,8 @@ def is_order_governed_open(row: Mapping[str, Any]) -> bool:
     if str(row.get("order_type") or "").strip().lower() == "quote":
         return False
     if row.get("of_record") is None:
+        return False
+    if not _class_counted(row, "open_orders"):
         return False
     open_state = str(row.get("open_state") or "live").strip().lower()
     if open_state != "live":

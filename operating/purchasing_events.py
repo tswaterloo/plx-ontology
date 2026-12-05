@@ -153,12 +153,13 @@ def _events_select(emails: str) -> str:
 
 def view_ddl(dst: str) -> str:
     """``CREATE VIEW <dst>.po_events``: each event of a reading once per copy of its message
-    the reader's own guarded ``emails`` view shows now (security barrier, the inner view's
+    the reader's own guarded per-copy mail view (``email_copies``) shows now (security barrier, the inner view's
     rule read with the reader's settings): none shown, no row. ``handle`` and ``mailbox`` are
     that visible copy's (cite it, open it; "my" POs are those whose mail is in the reader's
     own mailbox); ``message_key`` and ``n`` name the event once across copies."""
+    from operating.pg.comms_identity import door_rel   # one row per copy, as said above
     return (f"CREATE OR REPLACE VIEW {dst}.{VIEW} WITH (security_barrier) AS "
-            + _events_select(f"{dst}.emails"))
+            + _events_select(door_rel(dst, "emails")))
 
 
 def events_all_sql() -> str:
@@ -198,9 +199,10 @@ def create_view(write: Any, schema: Optional[str] = None) -> bool:
     only. Nothing when the table, the guarded schema or its mail view is missing (fail
     closed: no view, no event is read)."""
     from operating.pg import sql_views
+    from operating.pg.comms_identity import door_rel
     dst = sql_views.guarded_schema(schema)
     if write.execute("SELECT to_regclass(%s) IS NULL OR to_regclass(%s) IS NULL",
-                     (f"{SCHEMA}.{TABLE}", f"{dst}.emails")).fetchone()[0]:
+                     (f"{SCHEMA}.{TABLE}", door_rel(dst, "emails"))).fetchone()[0]:
         return False
     write.execute(view_ddl(dst))
     write.execute(f"REVOKE ALL ON {dst}.{VIEW} FROM PUBLIC")

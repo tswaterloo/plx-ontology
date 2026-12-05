@@ -14,7 +14,7 @@ import unittest
 from fastapi.testclient import TestClient
 
 from integrations.people_exclusion import PeopleExclusion
-from operator_api import ask_runs, models as m, simple_ask, work_log as wl
+from operator_api import ask_runs, models as m, work_log as wl
 from operator_api.app import create_app
 from operator_api.auth import DevAuth, fixture_identity
 from operator_api.backend_ask import AskMixin
@@ -266,54 +266,3 @@ class AskRunsHttpTests(unittest.TestCase):
         list(Dummy()._drain(events, fut, 60.0, cancel))
         self.assertLess(time.monotonic() - started, 2.5)
         self.assertTrue(fut.cancelled())
-
-
-class SimpleAskRepairResilienceTests(unittest.TestCase):
-    def test_redo_exception_preserves_completed_answer(self):
-        """If a post-answer repair turn throws after the main turn wrote a full answer,
-        WarmSessions.turn keeps the completed answer rather than dropping it."""
-
-        class FakeSession:
-            alive = True
-
-            def __init__(self) -> None:
-                self.calls = 0
-
-            def turn(self, prompt, on_line, cancel, **kwargs):
-                self.calls += 1
-                if self.calls == 1:
-                    return SimpleNamespace(
-                        final_text="Soapbox bottles: 18,000 by air and 23,000 by boat.",
-                        events=[],
-                        usage={"subtype": "success", "num_turns": 5},
-                    )
-                raise RuntimeError("session dropped during redo")
-
-            def close(self) -> None:
-                self.alive = False
-
-        class FakeHost:
-            def close(self) -> None:
-                pass
-
-        sess = FakeSession()
-        asker = SimpleNamespace(
-            _reader_key=lambda _s: "r1",
-            _scope_digest=lambda _s: "d1",
-            _start_digest=lambda _s: "d1",
-            _host_for=lambda _s: FakeHost(),
-            _agent_for=lambda _on: SimpleNamespace(open_session=lambda _h, **_k: sess),
-        )
-        warm = simple_ask.WarmSessions()
-        ran = warm.turn(
-            asker,
-            SimpleNamespace(),
-            "conv_resilient",
-            "Soapbox shipments",
-            [],
-            lambda _line: None,
-            threading.Event(),
-            redo=lambda _r: ("Please fix chart", simple_ask.redone),
-        )
-        self.assertEqual(ran.final_text, "Soapbox bottles: 18,000 by air and 23,000 by boat.")
-        self.assertEqual(ran.usage.get("figure_repair_error"), "RuntimeError")

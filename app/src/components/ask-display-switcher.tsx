@@ -1964,7 +1964,7 @@ export function AskDisplaySwitcher({
                   data-testid={`display-tab-${fmt.id}`}
                   onClick={() => setView(fmt.id)}
                   className={cn(
-                    "inline-flex items-baseline gap-1.5 border-b-[1.5px] pb-2 text-[12.5px] transition-colors motion-reduce:transition-none cursor-pointer",
+                    "inline-flex items-baseline gap-1.5 border-b-[1.5px] pb-2 text-[15px] transition-colors motion-reduce:transition-none cursor-pointer",
                     active
                       ? "border-fg font-medium text-fg"
                       : "border-transparent font-normal text-muted hover:text-fg",
@@ -1972,7 +1972,7 @@ export function AskDisplaySwitcher({
                 >
                   <span>{fmt.label}</span>
                   {typeof count === "number" && count > 0 && (
-                    <span className={cn("num text-[11px] tabular-nums", active ? "text-muted" : "text-faint")}>{count}</span>
+                    <span className={cn("num text-[13px] tabular-nums", active ? "text-muted" : "text-faint")}>{count}</span>
                   )}
                 </button>
               );
@@ -2073,9 +2073,9 @@ export function AskDisplaySwitcher({
                   </div>
                 </div>
                 <div className="answer-table-scroll max-w-full overflow-x-auto" data-testid="display-table-scroll">
-                  <table className="w-full border-separate border-spacing-0 text-left text-[13.5px] leading-[1.5]">
+                  <table className="w-full border-separate border-spacing-0 text-left text-[15px] leading-[1.5] tabular-nums">
                     <thead>
-                      <tr className="text-[12px] font-medium text-muted">
+                      <tr className="text-[13.5px] font-semibold text-ink-2">
                         {table.columns.map((col, idx) => {
                           const sorted = sortCol === idx;
                           return (
@@ -2094,7 +2094,7 @@ export function AskDisplaySwitcher({
                                 data-testid={`sort-col-${idx}`}
                                 onClick={() => toggleSort(idx)}
                                 className={cn(
-                                  "inline-flex items-center gap-1 font-medium text-muted hover:text-fg cursor-pointer",
+                                  "inline-flex items-center gap-1 font-semibold text-ink-2 hover:text-fg cursor-pointer",
                                   numericCols[idx] && "ml-auto justify-end",
                                 )}
                               >

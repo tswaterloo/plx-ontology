@@ -84,12 +84,13 @@ def book(content: str, charts: Sequence[Mapping[str, Any]] = (), cap: int = file
          citations: Sequence[Mapping[str, Any]] = (),
          structured_sheets: Sequence[Mapping[str, Any]] = (), *, title: str = "",
          figures: Sequence[Mapping[str, Any]] = (), summary: Sequence[Any] = (),
-         next_steps: Sequence[Any] = ()) -> dict[str, Any]:
+         next_steps: Sequence[Any] = (), placed: Any = None) -> dict[str, Any]:
     """The document's ``report_model`` (one model for the workbook and the report page):
     its Markdown split into tables and notes in order, each "[table N]" read from its
     statement where it stands (the rest after), the structured sheets, the charts, the key
     figures and the sources. ``content`` is the person's words (masked here); ``tables``
-    and ``charts`` are already masked of their statements (``make``)."""
+    and ``charts`` are already masked of their statements (``make``). ``placed``
+    (``file_measure.Placement``) is told each table placed with its rows."""
     from operating import doc_render as dr
     from operating import report_model as rm
     content = _clean_words(content)
@@ -123,6 +124,8 @@ def book(content: str, charts: Sequence[Mapping[str, Any]] = (), cap: int = file
                 flush()
                 used.add(n)
                 sec = _statement_section(tables[n])
+                if placed is not None:
+                    placed.table(n, len(sec.get("rows") or ()))
                 if heading and not sec["title"]:
                     sec["title"] = heading
                 elif heading:
@@ -136,6 +139,8 @@ def book(content: str, charts: Sequence[Mapping[str, Any]] = (), cap: int = file
     for n, t in enumerate(tables):
         if n not in used:
             sections.append(_statement_section(t))
+            if placed is not None:
+                placed.table(n, len(sections[-1].get("rows") or ()))
     sources = [{"item": r[0], "records": r[1], "as_of": r[2], "measure": r[3],
                 "statement": r[4]} for r in files._sources_rows(tables, charts, citations)[1:]]
     return rm.build(title=title, content_sections=sections, notes=notes,
@@ -149,12 +154,14 @@ def _xlsx(content: str, charts: Sequence[Mapping[str, Any]] = (), cap: int = fil
           citations: Sequence[Mapping[str, Any]] = (),
           structured_sheets: Sequence[Mapping[str, Any]] = (), *, title: str = "",
           figures: Sequence[Mapping[str, Any]] = (), summary: Sequence[Any] = (),
-          next_steps: Sequence[Any] = ()) -> bytes:
-    """The house-style workbook (``xlsx_house``) of the document's model (``book``)."""
+          next_steps: Sequence[Any] = (), placed: Any = None) -> bytes:
+    """The house-style workbook (``xlsx_house``) of the document's model (``book``);
+    ``placed`` as ``book`` and ``xlsx_house.workbook`` tell it."""
     from operating import xlsx_house
     return xlsx_house.workbook(book(content, charts, cap, tables, citations,
                                     structured_sheets, title=title, figures=figures,
-                                    summary=summary, next_steps=next_steps))
+                                    summary=summary, next_steps=next_steps, placed=placed),
+                               placed)
 
 
 def _drawn_only(chart: Mapping[str, Any]) -> dict[str, Any]:
@@ -180,12 +187,13 @@ SLIDE_TABLE_MOST = 6      # ... and has at most this many rows; a longer one is 
 #                           its slide and goes whole in the appendix
 
 
-def _deck(bk: Mapping[str, Any]) -> bytes:
+def _deck(bk: Mapping[str, Any], placed: Any = None) -> bytes:
     """A deck designed as slides from the document's model (``book``): a title slide, the
     key figures large (titled with the writer's message), a slide per chart (its title the
     message), a table on its own slide only when it is short enough to read at 14 pt
     (otherwise its count and totals on a slide and the whole table in the appendix, every
-    row), what to do next, the appendix and the sources (statements in speaker notes)."""
+    row), what to do next, the appendix and the sources (statements in speaker notes).
+    ``placed``: each chart drawn or not (``chart_docs.pptx``)."""
     from operating import chart_docs
     from operating import report_model as rm
     title = str(bk.get("title") or "")
@@ -206,9 +214,9 @@ def _deck(bk: Mapping[str, Any]) -> bytes:
                             "others are the file's own tables."] if stated else summary[2:3])]})
     elif len(summary) > 1:
         slides.append({"title": summary[0], "lines": summary[1:3]})
-    for chart in bk.get("charts") or ():
+    for n, chart in enumerate(bk.get("charts") or ()):   # in the order make was given them
         slides.append({"title": str(chart.get("title") or ""), "lines": [],
-                       "chart": _drawn_only(chart)})
+                       "chart": _drawn_only(chart), "chart_n": n})
     appendix: list[dict[str, Any]] = []
     overview: list[str] = []
     for sec in bk.get("sections") or ():
@@ -278,7 +286,7 @@ def _deck(bk: Mapping[str, Any]) -> bytes:
                          "lines": src_lines[start:start + 10],
                          "notes": src_notes if not start else []})
     slides += appendix
-    raw = chart_docs.pptx(slides)
+    raw = chart_docs.pptx(slides, placed)
     return files._polish_pptx_bytes(raw, max(len(slides), 1))
 
 

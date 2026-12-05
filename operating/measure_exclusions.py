@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from operating import read_ceiling
 from operating.ontology_tools_sql_check import check
 
 
@@ -22,10 +21,8 @@ def excluded(tool: Any, args: dict[str, Any], actor: Any, conn: Any, scope: Any,
     for p, made in measures.excluded_statements(
             args["measure"], args.get("days"), args.get("period"), args.get("filter"),
             args.get("parameters")):
-        sql = check(made, schemas=tool._schema_names(conn),
-                    allowed_schema="" if moment is not None else guarded)
-        if moment is not None:
-            sql = read_ceiling.bounded_sql(sql, moment, guarded)
+        sql = tool._as_served(conn, check(made, schemas=tool._schema_names(conn), allowed_schema=""
+                                          if moment is not None else guarded), moment, guarded)
         got = tool._query(conn, scope, sql, actor)
         cols = got.get("columns") or []
         rows = [r["cells"] for r in got.get("rows") or () if isinstance(r, dict)]

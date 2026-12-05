@@ -17,10 +17,13 @@ leaves the output boundary bare."""
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import hashlib
 import re
 from collections import OrderedDict
 from typing import Any, Mapping
+
+from .read_ceiling import BUSINESS_TZ
 
 # the documents plx.open is for (its contract: mail, Teams, meetings, files, originals)
 SCHEMES = ("graph-mail", "teams-chat", "teams-channel", "calendar-event",
@@ -104,6 +107,31 @@ def short(handle: str) -> str:
     return f"{scheme}://r.{code.decode('ascii').lower()[:10]}"
 
 
+_UTC_INSTANT = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|\+00:00)$")
+
+
+def local_time(value: Any) -> Any:
+    """A UTC instant (``2026-11-25T00:41:00Z``) as the company's own time with its offset
+    (``2026-11-24T19:41:00-05:00``): the same moment, written in the day the business
+    lived it. 12-04: three answers dated a Teams message a day late by quoting its UTC
+    date. Anything else (a date alone, a time already carrying another offset, not a
+    string) is returned as it is."""
+    if not isinstance(value, str) or not _UTC_INSTANT.match(value):
+        return value
+    try:
+        moment = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return value
+    return moment.astimezone(BUSINESS_TZ).isoformat(timespec="seconds")
+
+
+def dated_locally(item: Any) -> Any:
+    """``item`` (a search hit or an opened item) with its ``date`` in the company's time."""
+    if isinstance(item, dict) and "date" in item:
+        item["date"] = local_time(item["date"])
+    return item
+
+
 def is_ref(citation: Any) -> bool:
     return isinstance(citation, str) and _SHORT.match(citation) is not None
 
@@ -137,10 +165,12 @@ class Refs:
         return self._full.get(citation) if is_ref(citation) else citation
 
     def search(self, result: Any) -> Any:
-        """A ``plx.search`` result with a ref beside each hit's long citation."""
+        """A ``plx.search`` result with a ref beside each hit's long citation, each hit's
+        date in the company's time (``local_time``)."""
         if isinstance(result, dict) and isinstance(result.get("documents"), list):
             for hit in result["documents"]:
                 if isinstance(hit, dict):
+                    dated_locally(hit)
                     ref = self.ref(hit.get("citation"))
                     if ref is not None:
                         hit["ref"] = ref
@@ -162,10 +192,10 @@ class Refs:
                                 entry["ref"] = ref
 
         if isinstance(result, dict):
-            _tag_nested(result)
+            _tag_nested(dated_locally(result))
             if isinstance(result.get("opened"), list):
                 for sub in result["opened"]:
-                    _tag_nested(sub)
+                    _tag_nested(dated_locally(sub))
         return result
 
     def sql(self, result: Any) -> Any:

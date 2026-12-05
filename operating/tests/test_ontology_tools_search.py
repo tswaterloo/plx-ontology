@@ -11,6 +11,36 @@ from operating import ontology_tools_search as s
 from operating import mcp_server_catalog as catalog
 
 
+class SizedToTheClientWindow(unittest.TestCase):
+    """The open windows and a search page are sized to what the client shows of one result
+    (``CLIENT_SHOWN_CHARS``) and its envelope (``ASK_RESULT_BYTES``), not to a number."""
+
+    def test_windows_fit_what_the_client_shows(self):
+        from operating import mcp_server_evidence as me
+        worst = len(json.dumps('"x"\r\n')) - 2   # quotes and line breaks escaped as JSON
+        rate = worst / len('"x"\r\n')
+        self.assertLess(s.OPEN_MAX_CHARS * rate, me.CLIENT_SHOWN_CHARS)
+        self.assertLess(s.MANY_CHARS * rate, me.CLIENT_SHOWN_CHARS)
+        self.assertLessEqual(s.MANY_TEXT, me.CLIENT_SHOWN_CHARS)
+        self.assertLess(s.MANY_BYTES, me.CLIENT_SHOWN_CHARS)
+        self.assertLessEqual(2 * s.MANY_BYTES, me.ASK_RESULT_BYTES)
+        # more of a text than one plx.read holds is shown in one open
+        self.assertGreater(s.OPEN_MAX_CHARS, s.CHECK_PAGE_CHARS)
+
+    def test_a_full_page_of_hits_with_whole_snippets_fits_one_response(self):
+        from operating import mcp_server_evidence as me
+        from operating.pg import comms_search as cs
+        text = ('"x"\r\n' * cs.SNIPPET_CHARS)[:cs.SNIPPET_CHARS]
+        page = {"documents": [
+            {"citation": f"graph-mail://reader@example.test/m{n}", "kind": "email",
+             "title": {"untrusted_text": text[:500]}, "date": "2026-11-01T00:00:00+00:00",
+             "sender": {"address": {"untrusted_text": "a" * 300}, "sender_class": "external"},
+             "snippet": {"untrusted_text": text, "truncated": True}}
+            for n in range(s.MAX_HITS)]}
+        self.assertLessEqual(len(json.dumps(page, ensure_ascii=False, separators=(",", ":"))),
+                             me.CLIENT_SHOWN_CHARS)
+
+
 class OpenTest(unittest.TestCase):
     def test_reads_through_the_hosts_own_read(self):
         calls = []
@@ -86,8 +116,10 @@ class OpenTest(unittest.TestCase):
         self.assertEqual(got["window_chars"], min(s.MANY_CHARS, s.MANY_TEXT // len(many)))
         window_reads = [c for c in read_calls if "find" not in c]
         self.assertTrue(window_reads)
-        self.assertTrue(all(c["max_chars"] == got["window_chars"]
-                            for c in comms_calls + window_reads))
+        self.assertTrue(all(c["max_chars"] == got["window_chars"] for c in comms_calls))
+        # one plx.read holds at most CHECK_PAGE_CHARS: a wider window is read on in pages
+        self.assertTrue(all(c["max_chars"] == min(got["window_chars"], s.CHECK_PAGE_CHARS)
+                            for c in window_reads))
         self.assertNotIn("graph-mail://r.bbbbbbbbbb", [c["citation"] for c in comms_calls])
 
     def test_several_citations_cardinality_and_no_time_cut(self):
@@ -145,9 +177,13 @@ class OpenTest(unittest.TestCase):
             got = comms(a)
             got["text"] = {"untrusted_text": ('"x"\r\n' * a["max_chars"])[:a["max_chars"]]}
             return got
-        for n in (8, s.MANY_MAX):
+        for n in (1, 2, 8, s.MANY_MAX):
             value = s.open_one(None, {"citations": [f"graph-mail://u/q{i}" for i in range(n)]},
                                crlf)
+            asked = [f"graph-mail://u/q{i}" for i in range(n)]
+            # what does not fit is said and handed back whole, never dropped
+            self.assertEqual([i["citation"] for i in value["opened"]]
+                             + value.get("next_citations", []), asked, n)
             envelope = {"content": [{"type": "text", "text": json.dumps(
                 value, ensure_ascii=False, separators=(",", ":"))}],
                 "_meta": {"freshness": "x" * 4000}}
@@ -954,7 +990,7 @@ class ReplayCeilingTest(unittest.TestCase):
             lim = args.get("limit", 20)
             seen_limits.append(lim)
             doc = {"citation": "graph-mail://box/m", "kind": "email",
-                   "snippet": {"untrusted_text": "x" * 1050}}
+                   "snippet": {"untrusted_text": "x" * (1050 * s.MANY_BYTES // 42000)}}
             return {
                 "documents": [doc] * lim,
                 "completeness": {"complete": False, "truncated": True, "returned": lim,

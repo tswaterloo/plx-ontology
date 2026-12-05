@@ -1647,7 +1647,7 @@
           "name": "pack_price",
           "value_type": "decimal",
           "markings": [
-            "finance"
+            "purchasing_prices"
           ],
           "sources": [
             {
@@ -3775,7 +3775,7 @@
           "name": "item_cost",
           "value_type": "decimal",
           "markings": [
-            "finance"
+            "purchasing_prices"
           ],
           "sources": [
             {

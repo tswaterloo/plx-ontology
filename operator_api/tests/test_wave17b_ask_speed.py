@@ -20,7 +20,6 @@ from operating.pg import comms_search as cs
 from operator_api import (
     ask_evidence as ae,
     ask_legs,
-    ask_round,
     doors as doors_mod,
     insights_cache as ic,
     simple_ask as sa,
@@ -62,10 +61,22 @@ class SearchAndNarrowTests(unittest.TestCase):
         self.assertIn(("sharepoint_files", 0), direct)
 
     def test_comms_search_timeout_bounds_are_positive_and_ordered(self) -> None:
-        self.assertGreater(ots.MEANING_WAIT_FULL_SECONDS, 0)
-        self.assertLessEqual(ots.MEANING_WAIT_FULL_SECONDS, 1.0)
-        self.assertGreater(ots.MEANING_WAIT_FEW_SECONDS, ots.MEANING_WAIT_FULL_SECONDS)
-        self.assertLessEqual(ots.ATTACH_WAIT_FULL_SECONDS, 2.0)
+        from operating import ontology_tools_search as search
+        # the meaning ranking (median 5.0 s, p90 5.6 s measured) is waited for past its p90
+        # outside a leg, and inside one up to the leg's own deadline less its reserves,
+        # which leave the files leg room to wait past that p90 too
+        self.assertGreater(ots.MEANING_WAIT_SECONDS, 5.6)
+        self.assertLess(ots.MEANING_WAIT_SECONDS, search.MAIL_SOURCE_TIMEOUT_DEFAULT_SECONDS)
+        self.assertGreater(search.SOURCE_TIMEOUT_DEFAULT_SECONDS - ots.LEG_RESERVE_SECONDS
+                           - ots.ANY_WORD_RESERVE_SECONDS, 5.6)
+        # the files' text pass fits its measured warm cost (1.8 s) inside the files leg
+        self.assertGreater(ots.SP_TEXT_MAX_MS, 1800)
+        self.assertLess(ots.SP_TEXT_MAX_MS, search.SOURCE_TIMEOUT_DEFAULT_SECONDS * 1000)
+        # the attachment wait is shorter with a full page of hits than with few, and both
+        # leave the files leg room for its own text pass
+        self.assertLess(ots.ATTACH_WAIT_FULL_SECONDS, ots.ATTACH_WAIT_FEW_SECONDS)
+        self.assertLess(ots.ATTACH_WAIT_FEW_SECONDS + ots.SP_TEXT_MAX_MS / 1000,
+                        search.SOURCE_TIMEOUT_DEFAULT_SECONDS)
 
     def test_sql_narrow_or_with_mentions_handle_array_narrows_both_branches(self) -> None:
         ix = sn.Indexed(
@@ -103,52 +114,6 @@ class SearchAndNarrowTests(unittest.TestCase):
             ],
         }
         self.assertTrue(sn.has_nested_seq_scan(plan))
-
-
-class AskLegsAndSpeculativeTests(unittest.TestCase):
-    def test_package_tools_satisfy_declared_legs_and_avoid_parts_rewrite(self) -> None:
-        events = [
-            {
-                "type": "tool_call",
-                "name": "plx.legs",
-                "arguments": {
-                    "legs": [
-                        {"part": "PO status", "sources": ["purchase_orders"]},
-                        {"part": "Supplier invoices", "sources": ["supplier_invoices"]},
-                        {"part": "Freight bills", "sources": ["freight_bills"]},
-                    ]
-                },
-                "result": json.dumps({"legs": 3}),
-                "is_error": False,
-            },
-            {
-                "type": "tool_call",
-                "name": "mcp__plx__plx_purchase_order_package",
-                "arguments": {"po": "SYN-PO-9001"},
-                "result": json.dumps({
-                    "ok": True,
-                    "purchase_orders": [{"po_number": "SYN-PO-9001"}],
-                    "freight_and_customs": {"freight_bills": [{"bill_number": "FB-1"}]},
-                }),
-                "is_error": False,
-            },
-            {
-                "type": "tool_call",
-                "name": "plx.shipment_cost_package",
-                "arguments": {"po": "SYN-PO-9001", "include_documents": False},
-                "result": json.dumps({"ok": True, "shipments": [], "freight_bills": []}),
-                "is_error": False,
-            },
-        ]
-        book = ask_legs.ledger(events)
-        self.assertEqual(book.unread, [])
-        self.assertIsNone(ask_legs.repair_part(book, events))
-        # When include_documents=False on shipment_cost_package alone, emails/attachments
-        # are not falsely ticked by it (purchase_order_package had include_comms=True default)
-        only_ship = [events[2]]
-        ship_book = ask_legs.ledger(only_ship)
-        self.assertIn("freight_bills", ship_book.seen)
-        self.assertNotIn("graph_mail", ship_book.seen)
 
 
 class LinkTruthAndLatencyTests(unittest.TestCase):
@@ -265,12 +230,6 @@ class LinkTruthAndLatencyTests(unittest.TestCase):
         self.assertTrue(kept.servable((key, "builtin:fast_tile")))
         self.assertFalse(any(kept.servable((key, f"slow:{i}")) for i in range(ic.WORKERS)))
 
-    def test_system_prompt_under_limit_and_mentions_packages(self) -> None:
-        prompt = sa.system_prompt()
-        self.assertLessEqual(len(prompt), sa.PROMPT_MOST)
-        for tool in sa.PACKAGE_TOOLS:
-            self.assertIn(tool.removeprefix("plx."), prompt)
-
     def test_shipment_cost_package_multi_party_and_email_billing_classification(self) -> None:
         class _FakeCur:
             def __init__(self, cols, rows):
@@ -311,7 +270,7 @@ class LinkTruthAndLatencyTests(unittest.TestCase):
                         [("SYN-PO-101", "Origin Vendor", "ITM-9", "Sample Oil", 10, 10, "KG",
                           "closed", "2026-11-01", "portal", "api://po/1", "api://pol/1", [])],
                     )
-                if "FROM emails WHERE handle = ANY" in s:
+                if "FROM email_copies WHERE handle = ANY" in s:   # by a copy's handle
                     return _FakeCur(
                         ["handle", "subject", "sender", "to_addresses", "cc_addresses",
                          "received_at", "attachments", "preview", "withheld"],
@@ -368,122 +327,6 @@ class LinkTruthAndLatencyTests(unittest.TestCase):
         roles = {_txt(e["subject"]): _txt(e["person_role"]) for e in out["carrier_emails"]}
         self.assertEqual(roles["Freight Invoice $650.00 - Origin Vendor pickup to North Plant"], "to")
         self.assertEqual(roles["BOL & Pickup for Origin Vendor to North Plant"], "cc")
-
-    def test_package_touched_strictly_matches_actual_views_and_flags(self) -> None:
-        # 1. purchase_order_package: empty match claims only purchase_orders
-        t_empty, f_empty = ask_legs._package_touched(
-            "plx.purchase_order_package", {"po": "SYN-PO-NONE"}, {"ok": True, "po_count": 0, "purchase_orders": []},
-        )
-        self.assertEqual(t_empty, {"purchase_orders"})
-        self.assertEqual(f_empty, 0)
-
-        t_hit, f_hit = ask_legs._package_touched(
-            "plx.purchase_order_package",
-            {"po": "SYN-PO-1"},
-            {
-                "ok": True,
-                "purchase_orders": [{"po_number": "SYN-PO-1"}],
-                "receipts": [{"receipt_number": "R1"}],
-                "freight_and_customs": {
-                    "freight_bills": [{"bill_number": "FB1"}],
-                    "carrier_broker_ap_invoices": [{"document_number": "AP1"}],
-                },
-            },
-        )
-        self.assertIn("receipts", t_hit)
-        self.assertIn("po_events", t_hit)
-        self.assertNotIn("supplier_balances", t_hit)
-        self.assertNotIn("shipments", t_hit)
-        self.assertNotIn("sharepoint", t_hit)
-        self.assertEqual(f_hit, 4)
-
-        # 2. party_relationship_brief: include_contact, overdue_customers / overdue_suppliers, no invoices
-        t_oc, f_oc = ask_legs._package_touched(
-            "plx.party_relationship_brief",
-            {"overdue_customers": True, "include_contact": False},
-            {"ok": True, "customers": [{"name": "C1"}, {"name": "C2"}], "suppliers": []},
-        )
-        self.assertIn("customer_balances", t_oc)
-        self.assertIn("shipments", t_oc)
-        self.assertNotIn("suppliers", t_oc)
-        self.assertNotIn("supplier_balances", t_oc)
-        self.assertNotIn("sales_invoices", t_oc)
-        self.assertNotIn("supplier_invoices", t_oc)
-        self.assertNotIn("emails", t_oc)
-        self.assertNotIn("graph_mail", t_oc)
-        self.assertEqual(f_oc, 2)
-
-        t_os, f_os = ask_legs._package_touched(
-            "plx.party_relationship_brief",
-            {"overdue_suppliers": True, "include_contact": True},
-            {"ok": True, "customers": [], "suppliers": [{"name": "S1"}]},
-        )
-        self.assertIn("supplier_balances", t_os)
-        self.assertIn("purchase_orders", t_os)
-        self.assertIn("emails", t_os)
-        self.assertNotIn("customers", t_os)
-        self.assertNotIn("shipments", t_os)
-        self.assertNotIn("supplier_invoices", t_os)
-        self.assertEqual(f_os, 1)
-
-        # 3. shipment_cost_package: no purchase_orders, filter-guarded purchase_order_lines & docs
-        t_since, _ = ask_legs._package_touched(
-            "plx.shipment_cost_package",
-            {"since": "2026-01-01"},
-            {"ok": True, "shipments": [{"shipment_number": "S1"}], "freight_bills": []},
-        )
-        self.assertEqual(t_since, {"shipments", "freight_bills"})
-        self.assertNotIn("purchase_orders", t_since)
-        self.assertNotIn("purchase_order_lines", t_since)
-        self.assertNotIn("supplier_invoices", t_since)
-        self.assertNotIn("emails", t_since)
-
-        t_shipper, _ = ask_legs._package_touched(
-            "plx.shipment_cost_package",
-            {"shipper": "Origin Vendor", "carrier": "FastCarrier"},
-            {"ok": True, "shipments": [], "freight_bills": []},
-        )
-        self.assertIn("purchase_order_lines", t_shipper)
-        self.assertNotIn("purchase_orders", t_shipper)
-        self.assertIn("supplier_invoices", t_shipper)
-        self.assertIn("emails", t_shipper)
-
-        # 4. pricing_catalog_brief: query-only vs customer, no order_lines / emails
-        t_q, f_q = ask_legs._package_touched(
-            "plx.pricing_catalog_brief",
-            {"query": "soap"},
-            {"ok": True, "products": [{"item_code": "P1"}], "quotes": [], "price_files": {"sharepoint_files": [], "email_attachments": []}},
-        )
-        self.assertEqual(t_q, {"products", "stock"})
-        self.assertNotIn("quotes", t_q)
-        self.assertNotIn("customers", t_q)
-        self.assertNotIn("sharepoint_files", t_q)
-        self.assertNotIn("attachments", t_q)
-        self.assertNotIn("emails", t_q)
-        self.assertNotIn("sales_order_lines", t_q)
-        self.assertNotIn("purchase_order_lines", t_q)
-        self.assertEqual(f_q, 1)
-
-        t_c, f_c = ask_legs._package_touched(
-            "plx.pricing_catalog_brief",
-            {"query": "soap", "customer": "EndClient"},
-            {
-                "ok": True,
-                "products": [{"item_code": "P1"}],
-                "customer_pricing": {"customer": "EndClient", "items": [{"item_code": "P1"}, {"item_code": "P2"}]},
-                "quotes": [{"quote_number": "Q1"}],
-                "price_files": {"sharepoint_files": [{"name": "list.xlsx"}], "email_attachments": []},
-            },
-        )
-        self.assertIn("quotes", t_c)
-        self.assertIn("customers", t_c)
-        self.assertIn("sharepoint_files", t_c)
-        self.assertIn("attachments", t_c)
-        self.assertNotIn("emails", t_c)
-        self.assertNotIn("graph_mail", t_c)
-        self.assertNotIn("sales_order_lines", t_c)
-        self.assertNotIn("purchase_order_lines", t_c)
-        self.assertEqual(f_c, 5)
 
     def test_doors_record_door_now_timeout_stale_stamp_and_no_inline_double_count(self) -> None:
         class _Worker:
@@ -580,7 +423,7 @@ class LinkTruthAndLatencyTests(unittest.TestCase):
                     return _FakeCur(["mentions"], [(["graph-mail://box/m-person@v1"],)])
                 if "SELECT narrow(" in s:
                     return _FakeCur(["narrow"], [([],)])
-                if "FROM emails WHERE handle = ANY" in s:
+                if "FROM email_copies WHERE handle = ANY" in s:   # by a copy's handle
                     return _FakeCur(
                         ["handle", "subject", "sender", "to_addresses", "cc_addresses",
                          "received_at", "attachments", "preview", "withheld"],

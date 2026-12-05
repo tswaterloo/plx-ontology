@@ -43,8 +43,12 @@ class GovernedPredicatesTests(unittest.TestCase):
 
         aliased_po = gt.late_po_where("p")
         self.assertIn("p.verdict", aliased_po)
-        self.assertIn("p.pilot", aliased_po)
-        self.assertIn("NOT", aliased_po)
+        # 12-04: a BC pilot order counts as late (late_purchase_orders' bc_pilot is on by
+        # default); the predicate carries no pilot guard of its own
+        self.assertNotIn("pilot", aliased_po)
+        self.assertEqual(aliased_po, measures_mod.where_sql("late_purchase_orders")
+                         .replace("verdict", "p.verdict")
+                         .replace("to_jsonb(purchase_orders)", "to_jsonb(p)"))
 
         aliased_so = gt.open_order_where("o")
         self.assertIn("o.status", aliased_so)
@@ -66,7 +70,8 @@ class GovernedPredicatesTests(unittest.TestCase):
         self.assertFalse(gt.is_po_received({"status": "open", "ordered_quantity": 100, "received_quantity": 40}))
 
         self.assertTrue(gt.is_po_governed_late({"status": "open", "verdict": "late", "pilot": False}))
-        self.assertFalse(gt.is_po_governed_late({"status": "open", "verdict": "late", "pilot": True}))
+        # a pilot order is a real order (the measure counts it, flagged)
+        self.assertTrue(gt.is_po_governed_late({"status": "open", "verdict": "late", "pilot": True}))
         self.assertFalse(gt.is_po_governed_late({"status": "closed", "verdict": "late", "pilot": False}))
         self.assertFalse(gt.is_po_governed_late({"status": "open", "verdict": "on_track", "pilot": False}))
 
@@ -85,6 +90,15 @@ class GovernedPredicatesTests(unittest.TestCase):
         self.assertFalse(gt.is_order_governed_open({**live_so, "open_state": "stale"}))
         self.assertFalse(gt.is_order_governed_open({**live_so, "open_state": "copy_of_record"}))
         self.assertFalse(gt.is_order_governed_open({**live_so, "source_systems": "filemaker"}))
+        # open_orders leaves test orders out (its test_records parameter: record_class =
+        # 'test'), so does the mirror; a table built before record_class reads is_test
+        self.assertFalse(gt.is_order_governed_open({**live_so, "is_test": True}))
+        self.assertFalse(gt.is_order_governed_late({**live_so, "is_test": "true"}))
+        self.assertTrue(gt.is_order_governed_open({**live_so, "is_test": False}))
+        self.assertFalse(gt.is_order_governed_open({**live_so, "record_class": "test"}))
+        # a pilot or unknown record is counted (and flagged by the measure)
+        self.assertTrue(gt.is_order_governed_open({**live_so, "record_class": "pilot", "pilot": True}))
+        self.assertTrue(gt.is_order_governed_open({**live_so, "record_class": "unknown"}))
         self.assertFalse(gt.is_order_governed_late({**live_so, "days_late": 0}))
 
         # Overdue invoice (AR net vs gross vs AP)
@@ -332,8 +346,26 @@ class RecordChecksAndAlertsWiringTests(unittest.TestCase):
         self.assertIn("kind=purchase_order&h=", open_f.links[0]["canonical_href"])
 
     def test_alert_rules_carry_governed_pilot_and_live_order_guards(self) -> None:
-        for rule_name in ("po_late", "po_due", "po_undated", "eta_slipped", "vendor_no_reply", "customer_order_at_risk"):
-            self.assertIn("pilot", alerts_mod.RULES[rule_name].select, rule_name)
+        # purchase orders: the measures decide (12-04: a BC pilot order is a real order, counted
+        # open and late); the rules carry the governed open/late where and no pilot guard
+        # (the rule's FROM names the view ``r``: the measure's own where, read for that alias)
+        self.assertIn(measures_mod.where_sql("late_purchase_orders", alias="r"),
+                      alerts_mod.RULES["po_late"].select)
+        self.assertEqual(measures_mod.where_sql("late_purchase_orders", alias="r"),
+                         measures_mod.where_sql("late_purchase_orders").replace(
+                             "to_jsonb(purchase_orders)", "to_jsonb(r)"))
+        for rule_name, alias in (("po_due", "r"), ("po_undated", "r"), ("eta_slipped", "r"),
+                                 ("vendor_no_reply", "p")):
+            sql = alerts_mod.RULES[rule_name].select
+            self.assertIn(gt.governed_where("open_purchase_orders", alias), sql, rule_name)
+            self.assertNotIn("pilot", sql, rule_name)
+        for rule_name in ("po_late", "po_due", "po_undated", "eta_slipped", "vendor_no_reply"):
+            self.assertNotIn("pilot", alerts_mod.RULES[rule_name].select, rule_name)
+        # the at-risk walk starts from late_purchase_orders' own rows too, so a late pilot PO
+        # puts a customer order at risk like any late PO, with no pilot guard of its own
+        at_risk = alerts_mod.RULES["customer_order_at_risk"].select
+        self.assertIn(gt.late_po_where("p"), at_risk)
+        self.assertNotIn("pilot", at_risk)
         for rule_name in ("customer_order_slower_than_usual", "customer_order_open_long", "customer_order_at_risk"):
             sql = alerts_mod.RULES[rule_name].select
             self.assertIn("open_state", sql, rule_name)

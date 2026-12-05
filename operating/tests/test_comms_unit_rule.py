@@ -1,10 +1,12 @@
-"""The AI's guarded mail view tests a row's unit by ``comms_unit_op.UNIT_OP`` (no index
+"""The AI's guarded mail door view (``email_copies``, one row per mailbox copy; the Ask's
+``emails`` reads only it) tests a row's unit by ``comms_unit_op.UNIT_OP`` (no index
 serves it, sized as nearly every row), on the mail parity fixture of ``test_biz_comms``
 (``EmailsThroughTheDoor``: three mailboxes); a person's own views keep the indexed rule.
 Evidence label: injected-transport (made-up mail)."""
 from __future__ import annotations
 
 import json
+import re
 import unittest
 
 from operating.pg import business_comms as bc
@@ -42,11 +44,35 @@ class UnitRule(unittest.TestCase):
         whole table's for a reader holding every unit (12-03: 190 ms per lateral probe, 16-25 s
         statements). The rows stay the rule's: every unit, one unit, none."""
         import psycopg
+        g = sql_views.guarded_schema()
         with psycopg.connect(self.dsn) as pg:
+            # the door is the per-copy view (``email_copies``); the Ask's ``emails`` (one row
+            # per message) shows that door's rows only, and reads the table only to look a
+            # row's other copies up, each lookup under the door's own unit rule
             ddl = pg.execute("SELECT pg_get_viewdef(%s::regclass)",
-                             (f"{sql_views.guarded_schema()}.emails",)).fetchone()[0]
+                             (f"{g}.email_copies",)).fetchone()[0]
             self.assertIn(bc.GUARD_SCHEMA + ".<@", ddl)
             self.assertNotRegex(ddl, r"unit = ANY")
+            ident = pg.execute("SELECT pg_get_viewdef(%s::regclass)",
+                               (f"{g}.emails",)).fetchone()[0]
+            # its rows: the reader's copies; joined to the copies outranked inside the units
+            # the reader holds (``comms_ranks``), read by the same held units
+            self.assertRegex(ident, rf"FROM \(?{g}\.email_copies c\s")
+            self.assertRegex(ident, rf"FROM {bv.SCHEMA}\.email_outranked o\s+WHERE "
+                                    r"\(o\.outranked && \( SELECT COALESCE\(range_agg\("
+                                    r"int4range\(u\.unit")
+            lookups = re.findall(rf"FROM {bv.SCHEMA}\.emails (\w+)", ident)
+            self.assertTrue(lookups)
+            self.assertEqual(set(lookups), {"d"})   # never the rows shown
+            self.assertEqual(ident.count(f"(d.unit OPERATOR({bc.GUARD_SCHEMA}.<@)"),
+                             len(lookups))
+            self.assertEqual({r[0] for r in pg.execute(
+                "SELECT DISTINCT c.relname FROM pg_depend d JOIN pg_rewrite r ON r.oid = "
+                "d.objid JOIN pg_class c ON c.oid = d.refobjid WHERE r.ev_class = %s::regclass "
+                "AND c.oid <> %s::regclass AND c.relkind IN ('r', 'v', 'm', 'p')",
+                (f"{g}.emails", f"{g}.emails")).fetchall()},
+                {"email_copies", "emails", "email_outranked", "comms_units", "state",
+                 "people_excluded_state", "people_excluded_objects", "own_issued_documents"})
             # a person's own views keep the rule their unit index serves (their pages list a
             # staff reader's own mailboxes newest first)
             person = bc.view_ddl(bv.VIEWS["emails"], bv.SCHEMA, sql_views.person_schema(),
@@ -68,12 +94,12 @@ class UnitRule(unittest.TestCase):
                 with self.subTest(held=len(held)), pg.transaction(force_rollback=True):
                     self._as_reader(pg, held)
                     pg.execute("SET LOCAL enable_seqscan = off")
-                    (plan,) = pg.execute("EXPLAIN (FORMAT JSON) SELECT handle FROM emails"
-                                         ).fetchone()
+                    (plan,) = pg.execute("EXPLAIN (FORMAT JSON) SELECT handle FROM "
+                                         "email_copies").fetchone()
                     text = json.dumps(plan)
                     self.assertNotRegex(text, r'"(Index|Recheck) Cond": "[^"]*\bunit\b', text)
-                    self.assertEqual(pg.execute("SELECT count(*) FROM emails").fetchone()[0],
-                                     rows)
+                    self.assertEqual(pg.execute("SELECT count(*) FROM email_copies"
+                                                ).fetchone()[0], rows)
             # the rule alone is sized as nearly every row, whatever the units held
             pg.execute(f"ANALYZE {bv.SCHEMA}.emails")
             sized = {}

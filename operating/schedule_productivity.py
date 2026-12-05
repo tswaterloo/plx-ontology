@@ -42,6 +42,15 @@ from urllib.parse import quote
 LOG = logging.getLogger(__name__)
 
 from operating.po_status import business_today
+from operating.schedule_productivity_measures import (  # noqa: F401 - re-exported for callers
+    PAST_DATE_NOT_LATE,
+    PAST_DATE_NOT_LATE_SAYS,
+    inbound_pos_sql,
+    open_orders_sql,
+    po_blockers_sql,
+    read_late_orders,
+    validate_guarded_schema,
+)
 
 BlockerCategory = Literal["qc_hold", "late_order", "material_po", "waiting_on_people", "overdue_task"]
 BlockerSeverity = Literal["critical", "high", "medium"]
@@ -82,8 +91,6 @@ MC_TASKS_URL = f"{MC_BASE_URL}/tasks/"
 PORTAL_BASE_URL = "https://www.plxcustomer.io"
 PLANNER_TASK_URL = "https://planner.cloud.microsoft/webui/task/"
 
-# Guarded schema validation: allow only `<biz>_sql` or `<biz>_page` identifiers.
-_GUARDED_SCHEMA_RE = re.compile(r"^[a-z][a-z0-9_]{0,58}_(?:sql|page)$")
 _MC_TASK_ID_RE = re.compile(r"\b(TASK-\d+)\b", re.IGNORECASE)
 _ISO_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
 
@@ -95,16 +102,6 @@ _BATCH_CANCELLED_STATUSES = frozenset({"cancelled"})
 # Open matter kinds that can block work (MC approvals excluded per business rule D2; an open
 # "conversation" is a thread with no ask in it, so it is not a blocker).
 _SCHEDULE_MATTER_KINDS = ("wait", "promise", "task")
-
-
-def validate_guarded_schema(schema: str) -> str:
-    """Validate that ``schema`` is a guarded ``*_sql`` or ``*_page`` identifier (fail closed)."""
-    s = str(schema or "").strip()
-    if not _GUARDED_SCHEMA_RE.fullmatch(s):
-        raise ValueError(
-            f"schedule_productivity requires a guarded *_sql/*_page schema, got {schema!r}"
-        )
-    return s
 
 
 def _parse_date(val: Any) -> Optional[date]:
@@ -1057,19 +1054,22 @@ def build_inbound(
     today: date,
     staff_index: Optional[Mapping[str, tuple[str, Optional[str]]]] = None,
 ) -> InboundSummary:
-    """Every open, non-test purchase order (late first, then by expected date, then the
-    undated newest first) and the receipts of the last 7 days."""
+    """Every open purchase order as open_purchase_orders counts them (late first, then by
+    expected date, then the undated newest first) and the receipts of the last 7 days."""
     _start, _end, next_end = week_bounds(today)
     pos: list[InboundPo] = []
     late = due = no_date = no_date_active = 0
     for r in po_rows:
-        if _is_pilot(r) or _word(r.get("status")) != "open":
+        if "counted_late" in r:
+            pass    # the loader's rows are open_purchase_orders' own (a BC pilot order counts)
+        elif _is_pilot(r) or _word(r.get("status")) != "open":
             continue
         promised = _parse_date(r.get("promised_date"))
         requested = _parse_date(r.get("requested_date"))
         expected = promised or requested
         order_dt = _parse_date(r.get("order_date"))
-        is_late = _word(r.get("verdict")) == "late" or (expected is not None and expected < today)
+        is_late = (bool(r["counted_late"]) if "counted_late" in r
+                   else _word(r.get("verdict")) == "late" or (expected is not None and expected < today))
         stale = _is_stale(_latest(order_dt, expected), today)
         if expected is None:
             no_date += 1
@@ -1282,14 +1282,27 @@ def build_schedule_productivity_overview(
     to_ship_count = active_count = due_soon_count = undated_active_count = 0
     undated_notes: dict[str, int] = defaultdict(int)
     open_to_ship: dict[str, str] = {}
+    # open orders (open_orders counts them) past their required date that late_orders does not
+    # count: not listed as late, so their number is said beside the late figure
+    past_date_not_late: Optional[int] = None
 
+    if any("counted_open" in r for r in so_list):
+        past_date_not_late = 0
     for r in so_list:
+        # the loader marks each row with the measures' own conditions (``open_orders_sql``):
+        # the open count is open_orders' and the late rows late_orders', one definition; a
+        # caller's unmarked rows are read by their fields
+        marked = "counted_open" in r
+        if marked and r["counted_open"]:
+            open_orders_count += 1
         if r.get("of_record") is False:
             continue
         st = str(r.get("status") or "").strip().lower()
         if st != "open":
             continue
-        open_orders_count += 1
+        if not marked:
+            open_orders_count += 1
+        counted_late = bool(r["counted_late"]) if "counted_late" in r else None
         open_state = str(r.get("open_state") or "").strip().lower()
         if open_state == "live":
             live_orders_count += 1
@@ -1301,11 +1314,14 @@ def build_schedule_productivity_overview(
         req_dt = _parse_date(r.get("required_date"))
         if req_dt is None:
             missing_required_date_count += 1
+        if marked and r["counted_open"] and not counted_late and req_dt is not None \
+                and req_dt < today:
+            past_date_not_late = (past_date_not_late or 0) + 1
 
         to_ship = is_open_to_ship(r)
         ord_dt = _parse_date(r.get("order_date"))
         last_dt = _latest(r.get("last_activity"), ord_dt, req_dt)
-        o_stale = open_state == "stale" or _is_stale(last_dt, today)
+        o_stale = open_state == "stale" or (r.get("undated") is None and _is_stale(last_dt, today))
         if to_ship:
             to_ship_count += 1
             if r.get("order_number"):
@@ -1318,9 +1334,16 @@ def build_schedule_productivity_overview(
             risk: Optional[OrderRisk] = None
             days: Optional[int] = None
             why_r = ""
-            if req_dt is not None and req_dt < today:
-                risk, days = "late", (today - req_dt).days
-                why_r = f"Required {req_dt.isoformat()}, {days}d ago"
+            if counted_late or (counted_late is None and req_dt is not None and req_dt < today):
+                days = (today - req_dt).days if req_dt is not None else _safe_int(r.get("days_late"))
+                risk = "late"
+                why_r = (f"Required {req_dt.isoformat()}, {days}d ago" if req_dt is not None
+                         else f"{days}d past its required date")
+            elif req_dt is not None and req_dt < today:
+                # past its date and not counted late by late_orders: a row its stated
+                # exclusions leave out is said in their counts, a row open_orders counts in
+                # past_date_not_late; the row is not listed as late
+                pass
             elif req_dt is not None and req_dt <= next_week_end:
                 risk, days = "due_soon", (req_dt - today).days
                 why_r = f"Required {req_dt.isoformat()}, in {days}d"
@@ -1345,10 +1368,9 @@ def build_schedule_productivity_overview(
                     required_date=req_dt.isoformat() if req_dt else None,
                     order_date=ord_dt.isoformat() if ord_dt else None, days=days,
                     last_activity=seen_dt.isoformat() if seen_dt else None,
-                    # a late order the late_orders measure leaves out (not live) is the late
-                    # tab's folded row, so the tab counts what the headline counts
-                    stale=(not r["counted_late"]) if risk == "late" and "counted_late" in r
-                    else o_stale,
+                    # a late order late_orders counts is never folded away as stale: the
+                    # tab counts what the headline counts
+                    stale=False if risk == "late" and counted_late else o_stale,
                     value=_fmt_money(_parse_decimal(r.get("value"))),
                     currency=str(r.get("value_currency") or "").strip().upper() or None,
                     salesperson=sp_name, why=why_r, handle=handle_r,
@@ -1385,8 +1407,11 @@ def build_schedule_productivity_overview(
         elif raw_late is not None and raw_late > 0 and req_dt is not None:
             days_late = raw_late
 
-        if open_state != "nothing_outstanding" and days_late is not None and days_late > 0:
+        past_due = open_state != "nothing_outstanding" and days_late is not None and days_late > 0
+        if past_due:
             past_required_date_count += 1
+        if counted_late or (counted_late is None and past_due):
+            days_late = days_late if days_late is not None else raw_late
             order_no = _clean_text(r.get("order_number"), max_len=60) or "Sales Order"
             customer = _clean_text(r.get("customer"), max_len=100) or "Unknown customer"
             handle = str(r.get("handle") or "").strip() or None
@@ -1395,7 +1420,8 @@ def build_schedule_productivity_overview(
                 owner_name = f"Sales rep {owner_name}"
                 owner_dept = owner_dept or "Sales"
             val_str = _fmt_money(val)
-            why_parts = [f"Past required date {req_dt.isoformat()} by {days_late}d"]
+            why_parts = [f"Past required date {req_dt.isoformat()} by {days_late}d"
+                         if req_dt is not None else f"Past its required date by {days_late}d"]
             if open_state and open_state != "live":
                 why_parts.append(f"state: {open_state.replace('_', ' ')}")
             if val_str and cur:
@@ -1487,18 +1513,22 @@ def build_schedule_productivity_overview(
         to_ship_count=to_ship_count,
         active_count=active_count,
         late_active_count=(late_orders or {}).get("count"),
-        late_left_out=tuple((late_orders or {}).get("left_out") or ()),
+        late_left_out=tuple((late_orders or {}).get("left_out") or ()) + (
+            ({"parameter": PAST_DATE_NOT_LATE, "says": PAST_DATE_NOT_LATE_SAYS,
+              "n": past_date_not_late},) if past_date_not_late is not None else ()),
         late_definition=(late_orders or {}).get("definition"),
         due_soon_count=due_soon_count,
         undated_active_count=undated_active_count,
         undated_reason=undated_reason,
     )
 
-    # --- 3. Purchase Order / Material Blockers (strictly non-pilot!) ---
+    # --- 3. Purchase Order / Material Blockers ---
     po_blockers: list[ScheduleBlocker] = []
     pilot_po_excluded = 0
     for r in purchase_orders or ():
-        if _is_pilot(r):
+        # the loader's rows are the late and open measures' own: a BC pilot order is a real
+        # order there, said as pilot; a caller's unmarked rows leave pilot orders out
+        if _is_pilot(r) and "counted_late" not in r:
             pilot_po_excluded += 1
             continue
         st = str(r.get("status") or "").strip().lower()
@@ -1517,7 +1547,9 @@ def build_schedule_productivity_overview(
         elif raw_late is not None and raw_late > 0:
             age_days = raw_late
 
-        is_late = verdict == "late" or (age_days is not None and age_days > 0)
+        # the loader's rows say whether late_purchase_orders counts them (one definition)
+        is_late = (bool(r["counted_late"]) if "counted_late" in r
+                   else verdict == "late" or (age_days is not None and age_days > 0))
         unconfirmed_wait = (
             promised_dt is None
             and st == "open"
@@ -1551,6 +1583,8 @@ def build_schedule_productivity_overview(
             verdict_reason = _clean_text(r.get("verdict_reason"), max_len=140)
             if verdict_reason:
                 why_parts.append(verdict_reason)
+            if _is_pilot(r):
+                why_parts.append("Business Central pilot order")
             kind = "late_po"
         else:
             wait_d = (today - order_dt).days if order_dt else 0
@@ -2190,37 +2224,6 @@ def _fetch_dicts(pg: Any, sql: str, params: Sequence[Any] = ()) -> list[dict[str
     return [dict(zip(cols, row)) for row in cur.fetchall()]
 
 
-def read_late_orders(pg: Any) -> dict[str, Any]:
-    """The late sales orders as the catalogue measure ``late_orders`` counts them (its own
-    statement, ``measures.statement``) and what it leaves out (``measures.excluded_statements``:
-    one count per parameter left off, said in the parameter's words), run on ``pg`` as it
-    stands: inside ``scoped_read`` the search path is the reader's guarded views, so the counts
-    are the ones that reader is shown on Home and Insights. One definition: no second rule
-    here. A read that fails is logged and returned as ``count`` None with ``error`` (the page
-    says it was not counted), never a 0."""
-    from operating import measures as ms
-    entry = ms.measures().get("late_orders") or {}
-    out: dict[str, Any] = {"count": None, "left_out": [], "definition": entry.get("definition"),
-                           "version": entry.get("version")}
-    try:
-        with pg.transaction():   # a savepoint: a failed count leaves the page's read usable
-            sql, _cite = ms.statement("late_orders", unchecked=True)
-            cur = pg.execute(sql)
-            cols = [d.name for d in (cur.description or ())]
-            rows = cur.fetchall()
-            out["count"] = int(rows[0][cols.index("value")]) if len(rows) == 1 else None
-            for p, xsql in ms.excluded_statements("late_orders"):
-                xcur = pg.execute(xsql)
-                said = ms.excluded_of(p, [d.name for d in (xcur.description or ())],
-                                      xcur.fetchall())
-                out["left_out"].append({"parameter": said["parameter"], "says": said["says"],
-                                        "n": said["n"]})
-    except Exception as exc:  # noqa: BLE001 - said on the page, logged with its cause
-        LOG.warning("late_orders measure could not be read for the schedule: %r", exc)
-        out.update(count=None, left_out=[], error="not counted")
-    return out
-
-
 def load_biz_schedule_inputs_from_pg(
     pg: Any,
     *,
@@ -2261,22 +2264,10 @@ def load_biz_schedule_inputs_from_pg(
     )
     so_tp = so_tp_rows[0] if so_tp_rows else None
 
-    # whether the late_orders measure counts the row: its own condition (one definition), over
-    # the guarded view named as the measure names it
-    from operating import measures as ms
-    late_where = "(" + ms.fill(ms.effective_where(ms.measures()["late_orders"])) + ")"
-    # 2. All open sales orders (small set: ~500-600 rows; gives exact backlog + late orders + missing dates)
-    open_so_rows = _fetch_dicts(
-        pg,
-        f"""
-        SELECT order_number, customer, order_date, required_date, required_date_note, status, open_state,
-               days_late, last_activity, value, value_currency, salesperson, of_record,
-               source_systems, handle, coalesce({late_where}, false) AS counted_late
-        FROM {schema}.sales_orders
-        WHERE status = 'open' AND coalesce(of_record, true)
-        ORDER BY days_late DESC NULLS LAST, required_date ASC NULLS LAST, order_number ASC
-        """,
-    )
+    # 2. The open sales orders the open_orders measure sorts (small set: ~500-600 rows), each
+    # marked by whether open_orders and late_orders count it: their own conditions (one
+    # definition), over the guarded view named as the measures name it
+    open_so_rows = _fetch_dicts(pg, open_orders_sql(schema))
 
     # 3. Latest real Sage exchange rates per currency (strictly NOT pilot!, date-bounded for index speed)
     fx_since_90 = today - timedelta(days=90)
@@ -2299,28 +2290,11 @@ def load_biz_schedule_inputs_from_pg(
     if not fx_rows:
         fx_rows = _fetch_dicts(pg, fx_sql, (today - timedelta(days=365),))
 
-    # 4. Non-pilot open/late/unconfirmed purchase orders
+    # 4. Late purchase orders (late_purchase_orders) and open ones the supplier has given no
+    # date for a week (unconfirmed: said as such, never as late)
     po_rows = _fetch_dicts(
-        pg,
-        f"""
-        SELECT po_number, supplier, order_date, requested_date, promised_date,
-               status, verdict, verdict_reason, days_late, total, total_currency,
-               purchaser, pilot, source_systems, handle
-        FROM {schema}.purchase_orders
-        WHERE NOT coalesce(pilot, false)
-          AND status NOT IN ('closed', 'cancelled', 'draft')
-          AND (
-              verdict = 'late'
-              OR coalesce(days_late, 0) > 0
-              OR (promised_date IS NULL AND requested_date IS NOT NULL AND requested_date < %s)
-              OR (promised_date IS NULL AND status = 'open' AND order_date IS NOT NULL AND order_date <= %s)
-          )
-        ORDER BY days_late DESC NULLS LAST,
-                 coalesce(promised_date, requested_date, order_date) ASC NULLS LAST,
-                 po_number ASC
-        LIMIT %s
-        """,
-        (today, today - timedelta(days=7), max(200, max_per_category * 2)),
+        pg, po_blockers_sql(schema),
+        (today - timedelta(days=7), max(200, max_per_category * 2)),
     )
 
     # 5. Production batches: open plan, stale plan rows and QC holds (module docstring).
@@ -2457,15 +2431,7 @@ def load_biz_schedule_inputs_from_pg(
     progress_counts = prog[0] if prog else None
 
     # 5d. Inbound: every open non-test PO and the receipts of the last 7 days.
-    inbound_po_rows = _fetch_dicts(
-        pg,
-        f"""
-        SELECT po_number, supplier, order_date, requested_date, promised_date, status,
-               verdict, total, total_currency, purchaser, pilot, handle
-        FROM {schema}.purchase_orders
-        WHERE status = 'open' AND NOT coalesce(pilot, false)
-        """,
-    )
+    inbound_po_rows = _fetch_dicts(pg, inbound_pos_sql(schema))
     receipt_rows = _fetch_dicts(
         pg,
         f"""
@@ -2486,7 +2452,7 @@ def load_biz_schedule_inputs_from_pg(
             UNION ALL SELECT tested_by FROM {schema}.batches WHERE scheduled_date >= %s
             UNION ALL SELECT checked_by FROM {schema}.batches WHERE scheduled_date >= %s
             UNION ALL SELECT purchaser FROM {schema}.purchase_orders
-                      WHERE order_date >= %s AND NOT coalesce(pilot, false)
+                      WHERE order_date >= %s
         ) p
         WHERE nullif(btrim(who), '') IS NOT NULL
         GROUP BY 1

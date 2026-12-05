@@ -25,16 +25,32 @@ MAX_RESULT_BYTES = 48000   # the case tools' result bound: the frozen contract's
 # case tools' 48,000 bytes, ~24 KB of text once the host sends a value twice)
 ASK_RESULT_BYTES = 800000
 ASK_RESULT_TOOLS = frozenset({"plx.sql", "plx.search", "plx.open", "plx.read_document",
-                              "plx.read_web_link", "plx.insight",
-                              "plx.purchase_order_package", "plx.party_relationship_brief",
-                              "plx.shipment_cost_package", "plx.pricing_catalog_brief"})
-# ...but the client shows the model one MCP result only up to 50,000 characters: Claude Code
-# (2.1.330, its persistence ceiling) saves a longer one to a file and shows a path, which
-# the Ask's session has no tool to open, so the whole result is lost (11-23 HARD20 on the
-# live code: 8 of 151 read calls, in 7 of 20 answers, 53,761 to 194,116 characters). An Ask
-# read tool's result as the client shows it (its JSON text) stays within this; the tools
-# cut their own rows, hits and windows to fit and say what they left for a next call.
-CLIENT_SHOWN_CHARS = 48000
+                              "plx.read_web_link"})
+# ...but the client shows the model one MCP result only up to a threshold: Claude Code saves
+# a longer one to a file and shows a path, which the Ask's session has no tool to open, so
+# the whole result is lost (11-23 HARD20 on the live code: 8 of 151 read calls, in 7 of 20
+# answers). The threshold is 50,000 characters unless the tool's ``tools/list`` entry says
+# ``_meta["anthropic/maxResultSizeChars"]`` (the client's own ceiling: 500,000); the
+# session's gate says it for every tool it lists (``agent_session.sized``). Checked on the
+# server's Claude Code 2.1.334 on 12-04: a 120,000-character result was shown whole with
+# the annotation and not shown without it. An Ask read tool's result as the client shows it
+# (its JSON text) stays within CLIENT_SHOWN_CHARS; the tools cut their own rows, hits and
+# windows to fit and say what they left for a next call. 12-04 (owner: no limits on what
+# the Ask can see; the model's context is 1,000,000 tokens): 48,000 -> 400,000, after 1 in
+# 10 read results of the measured runs sat at the old cap.
+CLIENT_RESULT_CHARS_META = "anthropic/maxResultSizeChars"
+CLIENT_RESULT_CHARS_MOST = 500000
+CLIENT_SHOWN_CHARS = 400000
+
+
+def sized(tool):
+    """A ``tools/list`` entry saying how long a result of it the client shows the model
+    whole (``CLIENT_RESULT_CHARS_META``): without it Claude Code saves any text result over
+    50,000 characters to a file the session cannot open. Whatever else its ``_meta`` holds
+    is kept."""
+    meta = tool.get("_meta")
+    return {**tool, "_meta": {**(meta if isinstance(meta, dict) else {}),
+                              CLIENT_RESULT_CHARS_META: CLIENT_RESULT_CHARS_MOST}}
 
 
 MAX_ORIGINAL_TEXT_CHARS = 200000

@@ -8,31 +8,31 @@
 :root {
   color-scheme: light only;
   /* surfaces */
-  --background: #fbfbfa;      /* canvas */
+  --background: #ffffff;      /* canvas */
   --card: #ffffff;            /* sheets: tables, panels */
-  --sidebar: #f4f4f2;         /* heavier than content (Apple: material weight = hierarchy) */
+  --sidebar: #f3f4f6;         /* heavier than content (Apple: material weight = hierarchy) */
   --popover: #ffffff;
-  --muted: #f3f3f1;           /* wells, hover */
-  --secondary: #f3f3f1;
-  --accent: #eef3fc;          /* selection tint */
+  --muted: #f4f5f7;           /* wells, hover */
+  --secondary: #f4f5f7;
+  --accent: #e8eef9;          /* selection tint */
   /* ink */
-  --foreground: #1e1f24;
-  --ink-2: #4a4c54;           /* secondary text, 8.2:1 on white */
-  --muted-foreground: #696b73;/* meta text, 5.1:1 on white */
+  --foreground: #0b0f17;
+  --ink-2: #1f2933;           /* secondary text, 8.2:1 on white */
+  --muted-foreground: #4b5563;/* meta text, 5.1:1 on white */
   --card-foreground: var(--foreground);
   --popover-foreground: var(--foreground);
   --secondary-foreground: var(--foreground);
   --accent-foreground: #17489f;
   /* lines */
-  --border: #e8e8e4;
-  --border-strong: #d6d6d1;
-  --input: #d6d6d1;
+  --border: rgb(15 23 42 / 0.09);
+  --border-strong: #d3d8e0;
+  --input: #d3d8e0;
   /* action */
-  --primary: #1d5bd8;
-  --primary-hover: #174bb4;
-  --primary-press: #133e95;
+  --primary: #0b5bd3;
+  --primary-hover: #0948ab;
+  --primary-press: #073a8c;
   --primary-foreground: #ffffff;
-  --ring: #1d5bd8;
+  --ring: #0b5bd3;
   /* state: used only where a state is meant */
   --late: #b93d12;
   --late-soft: #fcefe9;

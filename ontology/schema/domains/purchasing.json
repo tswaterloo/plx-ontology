@@ -928,7 +928,7 @@
           "description": "Estimated freight on the PO (actuals are on the first receipt).",
           "currency_from": "currency",
           "markings": [
-            "finance"
+            "purchasing_prices"
           ],
           "sources": [
             {
@@ -955,7 +955,7 @@
           "description": "Estimated duties (ERP-D-015).",
           "currency_from": "currency",
           "markings": [
-            "finance"
+            "purchasing_prices"
           ],
           "sources": [
             {
@@ -2389,7 +2389,7 @@
             ]
           },
           "markings": [
-            "finance"
+            "purchasing_prices"
           ],
           "sources": [
             {
@@ -2424,7 +2424,7 @@
             ]
           },
           "markings": [
-            "finance"
+            "purchasing_prices"
           ],
           "sources": [
             {
@@ -2859,7 +2859,7 @@
             "path": "currencyCode"
           },
           "markings": [
-            "finance"
+            "purchasing_prices"
           ],
           "sources": [
             {

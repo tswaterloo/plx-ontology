@@ -30,6 +30,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from operating import measures as _ms
 from operating import open_refs
 from operating.ontology_tools_identity import ToolError
 from operating.pg import business_views as bv
@@ -129,6 +130,12 @@ def _mark_truncated(truncated_sections: list[str], section: str) -> None:
         truncated_sections.append(section)
 
 
+# A hang/memory guard on one section's rows, not a display limit: a section is shown whole when
+# the result window holds it (``_fit_budget`` cuts by size); one reaching this is still named in
+# ``truncated_sections``.
+_SECTION_ROWS_GUARD = 5_000
+
+
 def _fetch_capped(
     pg: Any,
     sql: str,
@@ -152,6 +159,81 @@ def _fetch_capped(
 
 def _is_undefined_table(exc: Exception) -> bool:
     return getattr(exc, "sqlstate", None) == "42P01"
+
+
+def _pct(governed: str) -> str:
+    """A governed condition inside a statement sent with %(name)s parameters."""
+    return governed.replace("%", "%%")
+
+
+def po_open_sql(include_pilot: bool) -> str:
+    """The open purchase orders as ``open_purchase_orders`` counts them (BC pilot orders
+    counted in, flagged); ``include_pilot`` false leaves them out."""
+    if include_pilot:
+        return _ms.where_sql("open_purchase_orders")
+    return _ms.counted_where("open_purchase_orders", {"bc_pilot": False})
+
+
+def po_pilot_left_out_sql() -> str:
+    """BC pilot purchase orders left out, in the words of the purchase-order measures' stated
+    exclusion (``bc_pilot``), for a list that is not the open ones."""
+    pilot = next(p for p in _ms.parameters_of(_ms.measures()["open_purchase_orders"])
+                 if p["id"] == "bc_pilot")
+    return f"({pilot['excludes_where']}) IS NOT TRUE"
+
+
+def po_open_counted_as(include_pilot: bool, pilot_n: Any) -> dict[str, Any]:
+    """``counted_as`` of a package's open purchase order count: the measure, its definition
+    and the BC pilot orders with their count, flagged (counted in) or left out when
+    include_pilot is false."""
+    return _ms.counted_as("open_purchase_orders", {"po_count__bc_pilot": pilot_n}, "po_count",
+                          on={"bc_pilot": include_pilot})
+
+
+def party_open_orders_sql() -> str:
+    """Per customer and currency: the open sales orders the measure ``open_orders`` counts
+    (``AS open``, their value ``open_value``) and each bucket it leaves out
+    (``open__<parameter>``), over the measure's own rows."""
+    return (
+        "SELECT customer_handle, value_currency, "
+        + _pct(_ms.count_columns("open_orders", "open")) + ", "
+        f"sum(value) FILTER (WHERE {_pct(_ms.where_sql('open_orders'))}) AS open_value "
+        "FROM sales_orders "
+        f"WHERE customer_handle = ANY(%(h)s) AND {_pct(_ms.base_where_sql('open_orders'))} "
+        "GROUP BY customer_handle, value_currency"
+    )
+
+
+def party_open_pos_sql() -> str:
+    """Per supplier and currency: the open purchase orders ``open_purchase_orders`` counts
+    (``AS open``, their total ``open_value``) and the BC pilot orders among them or left out,
+    as the measure says (``open__bc_pilot``), over the measure's own rows."""
+    return (
+        "SELECT supplier_handle, total_currency, "
+        + _pct(_ms.count_columns("open_purchase_orders", "open")) + ", "
+        f"sum(total) FILTER (WHERE {_pct(_ms.where_sql('open_purchase_orders'))}) AS open_value "
+        "FROM purchase_orders "
+        f"WHERE supplier_handle = ANY(%(h)s) AND {_pct(_ms.base_where_sql('open_purchase_orders'))} "
+        "GROUP BY supplier_handle, total_currency"
+    )
+
+
+def party_open_order_rows_sql() -> str:
+    """The first ten open sales orders per customer, as ``open_orders`` counts them."""
+    return (
+        "SELECT customer_handle, order_number, customer_po, order_date, required_date, "
+        "status, open_state, of_record, days_late, value, value_currency, handle, withheld "
+        "FROM ("
+        "  SELECT customer_handle, order_number, customer_po, order_date, required_date, "
+        "         status, open_state, of_record, days_late, value, value_currency, handle, withheld, "
+        "         ROW_NUMBER() OVER ("
+        "             PARTITION BY customer_handle "
+        "             ORDER BY required_date ASC NULLS LAST, order_date DESC NULLS LAST, handle"
+        "         ) AS _rn "
+        "  FROM sales_orders "
+        f"  WHERE customer_handle = ANY(%(h)s) AND {_pct(_ms.where_sql('open_orders'))}"
+        ") _so WHERE _rn <= 10 ORDER BY customer_handle, _rn"
+    )
 
 
 def _summarize_po_agg(
@@ -514,8 +596,8 @@ def _apply_truncation(payload: dict[str, Any], truncated_sections: Sequence[str]
         payload["truncated_sections"] = secs
         payload.setdefault(
             "truncation_note",
-            "One or more sections hit their row cap ("
-            + ", ".join(secs)
+            "One or more sections hit a row bound (the tool's limit or the "
+            f"{_SECTION_ROWS_GUARD:,}-row guard: " + ", ".join(secs)
             + "); narrow filters or use plx.sql for complete rows.",
         )
     else:
@@ -688,6 +770,15 @@ def _extract_msg_ref(email_handle: str) -> str | None:
     return msg or None
 
 
+def _mail_copies(pg: Any) -> str:
+    """The reader's per-copy mail view on the session's guarded schema, by the name it is
+    served under now (``comms_identity``): ``email_copies``; before ``sql_views follow`` made
+    it, the one per-copy view under the table's own name."""
+    row = pg.execute("SELECT to_regclass('email_copies') IS NULL "
+                     "AND to_regclass('emails') IS NOT NULL").fetchone()
+    return "emails" if row and row[0] is True else "email_copies"
+
+
 def _enrich_attachments_with_emails(
     pg: Any,
     atts: list[dict[str, Any]],
@@ -711,8 +802,9 @@ def _enrich_attachments_with_emails(
     if parent_handles:
         em_rows = _fetch_dicts(
             pg,
+            # by the copy's own handle (an attachment's parent is a mailbox copy)
             "SELECT handle, received_date, sender, subject, withheld "
-            "FROM emails WHERE handle = ANY(%(eh)s)",
+            f"FROM {_mail_copies(pg)} WHERE handle = ANY(%(eh)s)",
             {"eh": parent_handles},
             withheld_out=withheld,
         )
@@ -748,7 +840,7 @@ def _enrich_attachments_with_emails(
 
 def _fetch_record_links_for_handles(
     pg: Any, handles: list[str], chain_types: Sequence[str], withheld: set[str],
-    *, include_same_as: bool = True, limit: int = 200,
+    *, include_same_as: bool = True, limit: int | None = None,
     truncated_sections: list[str] | None = None,
     section: str = "linked_chain_records",
 ) -> list[dict[str, Any]]:
@@ -757,6 +849,7 @@ def _fetch_record_links_for_handles(
     indexes on a security-barrier view)."""
     if not handles:
         return []
+    limit = limit or _SECTION_ROWS_GUARD
     cond = (
         "(link_type = 'PurchaseOrder.same_record_as' OR from_type = ANY(%(ct)s) OR to_type = ANY(%(ct)s))"
         if include_same_as
@@ -765,7 +858,7 @@ def _fetch_record_links_for_handles(
     out1 = _fetch_dicts(
         pg,
         f"SELECT from_handle, to_handle, link_type, from_type, to_type, tier, withheld "
-        f"FROM record_links WHERE from_handle = ANY(%(h)s) AND {cond} LIMIT %(lim)s",
+        f"FROM record_links WHERE from_handle = ANY(%(h)s) AND {cond} ORDER BY to_handle, link_type LIMIT %(lim)s",
         {"h": handles, "ct": list(chain_types), "lim": limit + 1},
         withheld_out=withheld,
     )
@@ -776,7 +869,7 @@ def _fetch_record_links_for_handles(
     out2 = _fetch_dicts(
         pg,
         f"SELECT from_handle, to_handle, link_type, from_type, to_type, tier, withheld "
-        f"FROM record_links WHERE to_handle = ANY(%(h)s) AND {cond} LIMIT %(lim)s",
+        f"FROM record_links WHERE to_handle = ANY(%(h)s) AND {cond} ORDER BY from_handle, link_type LIMIT %(lim)s",
         {"h": handles, "ct": list(chain_types), "lim": limit + 1},
         withheld_out=withheld,
     )
@@ -798,12 +891,15 @@ def _internal_domains(pg: Any) -> list[str]:
     return sorted({str(r["dom"]).strip() for r in rows if r.get("dom")})
 
 
-_PACKAGE_BUDGET_CHARS = 44_000
+# 12-04 (owner: no limits on what the Ask can see): a package was trimmed to 44,000
+# characters / 43,000 envelope bytes (its order and invoice lists emptied to fit) though its
+# tools are Ask read tools (``ASK_RESULT_TOOLS``: 800,000 bytes, 400,000 characters shown)
+_PACKAGE_BUDGET_CHARS = 380_000
 # Hard ceiling on the post-firewall MCP double-serialized envelope
-# (content[0].text + structuredContent + META_RESERVE_BYTES): leaves 5,000 bytes
-# of headroom below MAX_RESULT_BYTES (48,000) for capture-label gaps so live
-# package calls NEVER crash with result_too_large.
-_PACKAGE_ENVELOPE_BUDGET_BYTES = 43_000
+# (content[0].text + structuredContent + META_RESERVE_BYTES): headroom below
+# ASK_RESULT_BYTES (800,000) for capture-label gaps so live package calls NEVER crash
+# with result_too_large.
+_PACKAGE_ENVELOPE_BUDGET_BYTES = 780_000
 _ALWAYS_ENVELOPE_KEYS = frozenset({
     "subject", "email_subject", "sender", "email_sender", "author", "snippet", "name",
     "description", "supplier", "customer", "customer_chain", "chain", "quote", "chat_topic",
@@ -838,6 +934,8 @@ def _envelope_package(value: Any, tool_name: str) -> Any:
         if ig.is_envelope(item):
             return item
         if isinstance(item, str):
+            if "counted_as" in path.split("."):
+                return item   # the measure catalogue's own words (``measures.counted_as``)
             if key in _ALWAYS_ENVELOPE_KEYS:
                 return {"untrusted_text": item[:ig.ENVELOPE_CHARS]}
             if key is not None and (
@@ -906,6 +1004,28 @@ _STRIPPABLE_ROW_FIELDS = (
     "description", "snippet", "subject", "verdict_reason", "status_reason",
     "receipt_note", "supplier_date_note", "copy_statuses", "body_preview",
 )
+# The section lists the size budget cuts, tier by tier: secondary noise before core detail
+# before the primary headers (one of each primary header is kept while any tier is cut).
+_BUDGET_TIERS: tuple[tuple[tuple[str, ...], ...], ...] = (
+    (("freight_and_customs", "linked_chain_records"), ("po_events",), ("teams_messages",),
+     ("attachments",), ("emails",), ("receipt_lines",), ("shipping_documents",),
+     ("carrier_emails",), ("related_purchase_orders",), ("price_files", "email_attachments"),
+     ("price_files", "sharepoint_files"), ("quotes",),
+     ("freight_and_customs", "carrier_broker_ap_invoices"), ("freight_and_customs", "freight_bills"),
+     ("freight_ap_invoices",), ("freight_bills",)),
+    (("receipts",), ("supplier_invoices",), ("sales_invoices",), ("shipments",), ("lines",),
+     ("sales_orders",), ("customer_pricing", "items"), ("reference_pricing", "items")),
+    (("pilot_purchase_orders",), ("products",), ("customers",), ("suppliers",), ("purchase_orders",)),
+)
+_KEEP_ONE = frozenset({("purchase_orders",), ("customers",), ("suppliers",), ("products",)})
+
+
+def _list_at(root: Any, path: tuple[str, ...]) -> list[Any] | None:
+    for part in path:
+        if not isinstance(root, dict) or part not in root:
+            return None
+        root = root[part]
+    return root if isinstance(root, list) else None
 
 
 def _fit_budget(
@@ -915,10 +1035,14 @@ def _fit_budget(
     max_chars: int = _PACKAGE_BUDGET_CHARS,
     max_envelope_bytes: int | None = None,
 ) -> dict[str, Any]:
-    """Ensure a package tool payload fits cleanly inside BOTH ``CLIENT_SHOWN_CHARS``
-    (48,000 chars) AND ``MAX_RESULT_BYTES`` (48,000 bytes post-firewall double-serialized
-    MCP envelope, leaving headroom for capture-label gaps) so live Ask calls NEVER fail
-    with ``result_too_large``."""
+    """Fit a package payload inside BOTH ``CLIENT_SHOWN_CHARS`` (what the client shows the
+    model of one result) AND ``ASK_RESULT_BYTES`` (the post-firewall double-serialized MCP
+    envelope) so live Ask calls never fail with ``result_too_large``. A payload that fits is
+    returned whole. One that does not is cut by size, tier by tier (``_BUDGET_TIERS``), each
+    tier to one row ceiling so its longest lists lose the most and each keeps its first rows
+    in the order its SQL gave (newest or most relevant first); every cut section is named in
+    ``truncated_sections`` with ``truncation_counts`` (shown of total) and the note says
+    which sections hit a row bound instead and how to read the rest."""
     env_limit = (
         max_envelope_bytes
         if max_envelope_bytes is not None
@@ -928,28 +1052,28 @@ def _fit_budget(
         return payload
 
     out = json.loads(json.dumps(payload, ensure_ascii=False))
-    trimmed = False
+    bounded = list(out.get("truncated_sections") or [])  # hit a row bound when fetched
+    totals: dict[tuple[str, ...], int] = {}  # each cut list's rows before the cut
+    how: set[str] = set()
 
     # Pass 1: drop verbose nested sub-lists inside customer/supplier party cards first
     for group_key in ("customers", "suppliers"):
-        rows = out.get(group_key)
-        if not isinstance(rows, list):
-            continue
-        for r in rows:
+        cards = out.get(group_key)
+        for r in cards if isinstance(cards, list) else ():
             if not isinstance(r, dict):
                 continue
             bal = r.get("balances")
             if isinstance(bal, dict) and bal.get("top_overdue_invoices"):
                 bal["top_overdue_invoices"] = []
-                trimmed = True
+                how.add("nested")
             for ok_key in ("open_sales_orders", "open_purchase_orders"):
                 od = r.get(ok_key)
                 if isinstance(od, dict) and od.get("orders"):
                     od["orders"] = []
-                    trimmed = True
+                    how.add("nested")
             if r.get("recent_shipments"):
                 r["recent_shipments"] = []
-                trimmed = True
+                how.add("nested")
             lc = r.get("last_contact")
             if isinstance(lc, dict):
                 for ch in ("last_inbound_email", "last_outbound_email", "last_teams_message"):
@@ -958,191 +1082,104 @@ def _fit_budget(
                         m.pop("snippet", None)
                         m.pop("received_at", None)
                         m.pop("created_at", None)
-    if trimmed:
-        cand = dict(out)
-        cand["truncated"] = True
-        secs = list(out.get("truncated_sections") or [])
-        _mark_truncated(secs, "nested_details")
-        cand["truncated_sections"] = secs
-        cand["truncation_note"] = (
-            "Nested detail lists were compacted to fit the response size limit; "
-            "query specific parties by name for full invoice and order lines."
-        )
-        if _fits_package_budget(cand, tool_name, max_chars, env_limit):
-            return cand
 
-    # Pass 2: drain secondary/noisy arrays all the way to 0 FIRST in priority order BEFORE
-    # ever trimming core details (receipts, supplier_invoices, lines) or primary headers
-    # (pilot_purchase_orders, customers, suppliers, purchase_orders).
-    secondary_noise_paths: list[tuple[str, ...]] = [
-        ("freight_and_customs", "linked_chain_records"),
-        ("po_events",),
-        ("teams_messages",),
-        ("attachments",),
-        ("emails",),
-        ("receipt_lines",),
-        ("shipping_documents",),
-        ("carrier_emails",),
-        ("related_purchase_orders",),
-        ("price_files", "email_attachments"),
-        ("price_files", "sharepoint_files"),
-        ("quotes",),
-        ("freight_and_customs", "carrier_broker_ap_invoices"),
-        ("freight_and_customs", "freight_bills"),
-        ("freight_ap_invoices",),
-        ("freight_bills",),
-    ]
-    core_detail_paths: list[tuple[str, ...]] = [
-        ("receipts",),
-        ("supplier_invoices",),
-        ("sales_invoices",),
-        ("shipments",),
-        ("lines",),
-        ("sales_orders",),
-        ("customer_pricing", "items"),
-        ("reference_pricing", "items"),
-    ]
-    primary_order_paths: list[tuple[str, ...]] = [
-        ("pilot_purchase_orders",),
-        ("products",),
-        ("customers",),
-        ("suppliers",),
-        ("purchase_orders",),
-    ]
-    list_paths: list[tuple[str, ...]] = [
-        *secondary_noise_paths,
-        *core_detail_paths,
-        *primary_order_paths,
-    ]
-    min_keep_one = {("purchase_orders",), ("customers",), ("suppliers",), ("products",)}
-    trimmed_section_names: list[str] = []
-
-    def _get_list(root: dict[str, Any], path: tuple[str, ...]) -> list[Any] | None:
-        cur: Any = root
-        for part in path:
-            if not isinstance(cur, dict) or part not in cur:
-                return None
-            cur = cur[part]
-        return cur if isinstance(cur, list) else None
-
-    def _set_list(root: dict[str, Any], path: tuple[str, ...], val: list[Any]) -> None:
-        cur: Any = root
-        for part in path[:-1]:
-            cur = cur[part]
-        cur[path[-1]] = val
-
-    def _bsearch_trim(path: tuple[str, ...], min_keep: int) -> bool:
-        lst = _get_list(out, path)
-        if not lst or len(lst) <= min_keep:
-            return False
-        orig = list(lst)
-        # Fast-path: if even min_keep does not fit yet, drain directly to min_keep in O(1)
-        # so secondary noise drains immediately without burning binary-search iterations.
-        _set_list(out, path, orig[:min_keep])
-        if not _fits_package_budget(out, tool_name, max_chars, env_limit):
-            trimmed_section_names.append(path[-1])
-            return True
-        lo, hi = min_keep + 1, len(orig) - 1
-        best = min_keep
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            _set_list(out, path, orig[:mid])
-            if _fits_package_budget(out, tool_name, max_chars, env_limit):
-                best = mid
-                lo = mid + 1
-            else:
-                hi = mid - 1
-        _set_list(out, path, orig[:best])
-        if len(orig) != best:
-            trimmed_section_names.append(path[-1])
-            return True
-        return False
-
-    for tier in (secondary_noise_paths, core_detail_paths, primary_order_paths):
-        if _fits_package_budget(out, tool_name, max_chars, env_limit):
-            break
-        for path in tier:
-            if _fits_package_budget(out, tool_name, max_chars, env_limit):
-                break
-            min_keep = 1 if path in min_keep_one else 0
-            if _bsearch_trim(path, min_keep):
-                trimmed = True
-
-    # Pass 3: guaranteed safety net so no payload can ever exceed the MCP envelope bound.
-    # Preserves top-level summary (exact status_counts + draft_purchase_orders + totals).
-    if not _fits_package_budget(out, tool_name, max_chars, env_limit):
-        for path in list_paths:
-            lst = _get_list(out, path)
-            if not lst:
-                continue
-            for row in lst:
-                if isinstance(row, dict):
-                    for field in _STRIPPABLE_ROW_FIELDS:
-                        if field in row:
-                            row.pop(field, None)
-                            trimmed = True
-            if _fits_package_budget(out, tool_name, max_chars, env_limit):
-                break
-    if not _fits_package_budget(out, tool_name, max_chars, env_limit):
-        for path in list_paths:
-            if _bsearch_trim(path, 0):
-                trimmed = True
-            if _fits_package_budget(out, tool_name, max_chars, env_limit):
-                break
-    if not _fits_package_budget(out, tool_name, max_chars, env_limit):
-        summary = out.get("summary")
-        if isinstance(summary, dict) and isinstance(summary.get("draft_purchase_orders"), list):
-            if _bsearch_trim(("summary", "draft_purchase_orders"), 0):
-                summary["draft_purchase_orders_truncated"] = True
-                trimmed = True
-
-    def _sync_counts() -> None:
-        if isinstance(out.get("counts"), dict):
-            if isinstance(out.get("customers"), list) and "customers_returned" in out["counts"]:
-                out["counts"]["customers_returned"] = len(out["customers"])
-            if isinstance(out.get("suppliers"), list) and "suppliers_returned" in out["counts"]:
-                out["counts"]["suppliers_returned"] = len(out["suppliers"])
+    def _label() -> None:
+        """Say the cut as it stands: sections, rows shown of how many, how to read the rest."""
+        counts = out.get("counts")
+        if isinstance(counts, dict):
+            for key in ("customers", "suppliers"):
+                if isinstance(out.get(key), list) and f"{key}_returned" in counts:
+                    counts[f"{key}_returned"] = len(out[key])
         summary_d = out.get("summary")
         if isinstance(out.get("purchase_orders"), list) and isinstance(summary_d, dict):
             true_po_n = summary_d.get("po_count")
             if isinstance(true_po_n, int) and len(out["purchase_orders"]) < true_po_n:
-                out["po_rows_truncated"] = True
-                summary_d["po_rows_truncated"] = True
+                out["po_rows_truncated"] = summary_d["po_rows_truncated"] = True
+        cuts: dict[str, dict[str, int]] = {}
+        for path, total in totals.items():
+            shown = len(_list_at(out, path) or ())
+            if shown < total:
+                # the section's own name; a nested list that shares a name with another cut
+                # section is told apart by its path
+                name = path[0] if path[-1] == "items" else path[-1]
+                cuts[".".join(map(str, path)) if name in cuts else name] = {
+                    "shown": shown, "total": total}
+        secs = list(bounded)
+        for name in [*cuts, *(["nested_details"] if "nested" in how else []), "response_budget"]:
+            _mark_truncated(secs, name)
+        out.update(truncated=True, truncated_sections=secs)
+        out.pop("truncation_counts", None)
+        parts = []
+        if cuts:
+            out["truncation_counts"] = cuts
+            parts.append("Cut to fit the result window, the first rows of each kept: " + "; ".join(
+                f"{n} {c['shown']} of {'at least ' if n in bounded else ''}{c['total']} shown"
+                for n, c in cuts.items()) + ".")
+        if "nested" in how:
+            parts.append("Per-party overdue invoice, order and shipment lists were emptied to fit; "
+                         "ask about fewer parties to see them.")
+        if "fields" in how:
+            parts.append("Long text fields (descriptions, subjects, snippets) were dropped to fit.")
+        if rest := [s for s in bounded if s not in cuts]:
+            parts.append(f"Hit a row bound (the tool's limit or the {_SECTION_ROWS_GUARD:,}-row "
+                         f"guard): {', '.join(rest)}.")
+        out["truncation_note"] = " ".join([*parts, "Read the rest with plx.sql or narrow the filters."])
 
-    if trimmed:
-        _sync_counts()
-        out["truncated"] = True
-        secs = list(out.get("truncated_sections") or [])
-        for sec_name in trimmed_section_names:
-            _mark_truncated(secs, sec_name)
-        _mark_truncated(secs, "response_budget")
-        out["truncated_sections"] = secs
-        out["truncation_note"] = (
-            "Some rows were trimmed to fit the response size limit (top-level summary "
-            "counts and draft POs are preserved); pass a narrower filter or smaller limit "
-            "to inspect remaining rows."
-        )
-        # Ensure adding truncation metadata itself never nudges the payload back over budget
-        if not _fits_package_budget(out, tool_name, max_chars, env_limit):
-            before_n = len(trimmed_section_names)
-            for path in list_paths:
-                if _bsearch_trim(path, 0):
-                    _sync_counts()
-                    if _fits_package_budget(out, tool_name, max_chars, env_limit):
-                        break
-            if not _fits_package_budget(out, tool_name, max_chars, env_limit):
-                summary = out.get("summary")
-                if isinstance(summary, dict) and isinstance(summary.get("draft_purchase_orders"), list):
-                    if _bsearch_trim(("summary", "draft_purchase_orders"), 0):
-                        summary["draft_purchase_orders_truncated"] = True
-            if len(trimmed_section_names) > before_n:
-                prev_secs = list(out.get("truncated_sections") or [])
-                updated_secs = list(prev_secs)
-                for sec_name in trimmed_section_names[before_n:]:
-                    _mark_truncated(updated_secs, sec_name)
-                out["truncated_sections"] = updated_secs
-                if not _fits_package_budget(out, tool_name, max_chars, env_limit):
-                    out["truncated_sections"] = prev_secs
+    def _fits() -> bool:
+        _label()
+        return _fits_package_budget(out, tool_name, max_chars, env_limit)
+
+    def _ceiling(paths: Sequence[tuple[str, ...]], keep_one: bool) -> None:
+        """Cut every list in ``paths`` to the largest common row ceiling that fits."""
+        orig = {p: lst for p in paths if (lst := _list_at(out, p))}
+
+        def cap(k: int) -> None:
+            for p, lst in orig.items():
+                keep = max(min(len(lst), k), 1 if keep_one and p in _KEEP_ONE else 0)
+                if keep < len(lst):
+                    totals.setdefault(p, len(lst))
+                parent = out
+                for part in p[:-1]:
+                    parent = parent[part]
+                parent[p[-1]] = lst[:keep]
+
+        if not orig:
+            return
+        cap(0)
+        if not _fits():
+            return
+        lo, hi, best = 1, max(len(v) for v in orig.values()) - 1, 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cap(mid)
+            if _fits():
+                best, lo = mid, mid + 1
+            else:
+                hi = mid - 1
+        cap(best)
+
+    for tier in _BUDGET_TIERS:
+        if _fits():
+            break
+        _ceiling(tier, keep_one=True)
+    all_paths = [p for tier in _BUDGET_TIERS for p in tier]
+    # Safety net so no payload can exceed the envelope bound: long text fields, then every
+    # list down to none, then the summary's draft POs (top-level counts and totals are kept)
+    if not _fits():
+        for path in all_paths:
+            for row in _list_at(out, path) or ():
+                if isinstance(row, dict):
+                    for field in _STRIPPABLE_ROW_FIELDS:
+                        if row.pop(field, None) is not None:
+                            how.add("fields")
+            if _fits():
+                break
+    if not _fits():
+        _ceiling(all_paths, keep_one=False)
+    if not _fits() and isinstance(_list_at(out, ("summary", "draft_purchase_orders")), list):
+        _ceiling([("summary", "draft_purchase_orders")], keep_one=False)
+        out["summary"]["draft_purchase_orders_truncated"] = True
+    _label()
     return out
 
 
@@ -1257,15 +1294,21 @@ class PackageTools:
                 base_legacy_clauses.append("supplier ILIKE %(supplier)s")
                 params["supplier"] = f"%{supplier}%"
             eff_status = status or ("all" if (po or handle) else "open")
+            ident_clauses, ident_legacy = list(base_clauses), list(base_legacy_clauses)
             if eff_status != "all":
                 base_clauses.append("status = %(status)s")
                 base_legacy_clauses.append("status = %(status)s")
                 params["status"] = eff_status
-            clauses = (["pilot IS NOT TRUE", *base_clauses] if not include_pilot else list(base_clauses))
-            legacy_clauses = (
-                ["pilot IS NOT TRUE", *base_legacy_clauses]
-                if not include_pilot else list(base_legacy_clauses)
-            )
+            # the rows listed: open ones as open_purchase_orders counts them (BC pilot orders
+            # counted in, flagged, unless include_pilot is false), any other status with the
+            # same pilot rule, the measures' stated exclusion
+            if eff_status == "open":
+                kept = [_pct(po_open_sql(include_pilot))]
+            else:
+                kept = (["status = %(status)s"] if eff_status != "all" else []) + (
+                    [] if include_pilot else [po_pilot_left_out_sql()])
+            clauses = [*ident_clauses, *kept]
+            legacy_clauses = [*ident_legacy, *kept]
             base_where_sql = " WHERE " + " AND ".join(base_clauses) if base_clauses else ""
             base_legacy_where_sql = " WHERE " + " AND ".join(base_legacy_clauses) if base_legacy_clauses else ""
             where_sql = " WHERE " + " AND ".join(clauses) if clauses else ""
@@ -1333,15 +1376,17 @@ class PackageTools:
                         "SELECT po_number, portal_po_number, supplier_po_number, order_date, "
                         "total, total_currency, pilot, handle, withheld FROM purchase_orders "
                         f"WHERE {' AND '.join(d_clauses)} "
-                        "ORDER BY order_date DESC NULLS LAST, handle LIMIT 100",
+                        "ORDER BY order_date DESC NULLS LAST, handle LIMIT %(_guard)s",
                         "SELECT po_number, supplier_po_number, order_date, "
                         "total, total_currency, pilot, handle, withheld FROM purchase_orders "
                         f"WHERE {' AND '.join(d_legacy)} "
-                        "ORDER BY order_date DESC NULLS LAST, handle LIMIT 100",
-                        params,
+                        "ORDER BY order_date DESC NULLS LAST, handle LIMIT %(_guard)s",
+                        {**params, "_guard": _SECTION_ROWS_GUARD + 1},
                         withheld_out=withheld,
                     )
-                    return [_draft_header(r) for r in rows]
+                    if len(rows) > _SECTION_ROWS_GUARD:   # one past the guard: more exist
+                        _mark_truncated(truncated_sections, "draft_purchase_orders")
+                    return [_draft_header(r) for r in rows[:_SECTION_ROWS_GUARD]]
                 except Exception:  # noqa: BLE001 - fallback cleanly on minimal stubs
                     return []
 
@@ -1433,7 +1478,7 @@ class PackageTools:
             po_handles = [r["handle"] for r in pos if r.get("handle")]
             # Expand twin PO handles via PurchaseOrder.same_record_as (two indexed equality lookups)
             twin_rows = _fetch_record_links_for_handles(
-                pg, po_handles, _CHAIN_TYPES, withheld, include_same_as=True, limit=200,
+                pg, po_handles, _CHAIN_TYPES, withheld, include_same_as=True,
                 truncated_sections=truncated_sections,
             )
             all_po_handles = set(po_handles)
@@ -1461,7 +1506,7 @@ class PackageTools:
             extra_twins = sorted(all_po_handles - set(po_handles))
             if extra_twins:
                 more_links = _fetch_record_links_for_handles(
-                    pg, extra_twins, _CHAIN_TYPES, withheld, include_same_as=False, limit=150,
+                    pg, extra_twins, _CHAIN_TYPES, withheld, include_same_as=False,
                     truncated_sections=truncated_sections,
                 )
                 for lr in more_links:
@@ -1525,7 +1570,7 @@ class PackageTools:
             )
 
             # 1. PO lines
-            pilot_clause = " AND pilot IS NOT TRUE" if not include_pilot else ""
+            pilot_clause = f" AND {po_pilot_left_out_sql()}" if not include_pilot else ""
             pol_num_pred = (
                 f"((po_number = ANY(%(n)s) OR portal_po_number = ANY(%(n)s)) AND {sup_scope_sql})"
                 if sup_scope_sql
@@ -1553,7 +1598,7 @@ class PackageTools:
                 + pilot_clause
                 + " ORDER BY po_number, item_code",
                 {"h": all_handles_list, "n": exact_nums, **sup_params},
-                200,
+                _SECTION_ROWS_GUARD,
                 section="lines",
                 truncated_sections=truncated_sections,
                 withheld_out=withheld,
@@ -1583,7 +1628,7 @@ class PackageTools:
                 + pilot_clause
                 + " ORDER BY received_date DESC NULLS LAST",
                 {"h": all_handles_list, "n": exact_nums, **sup_params},
-                100,
+                _SECTION_ROWS_GUARD,
                 section="receipts",
                 truncated_sections=truncated_sections,
                 withheld_out=withheld,
@@ -1604,7 +1649,7 @@ class PackageTools:
                 + pilot_clause
                 + " ORDER BY received_date DESC NULLS LAST",
                 {"h": all_handles_list, "n": exact_nums, "rh": receipt_handles},
-                150,
+                _SECTION_ROWS_GUARD,
                 section="receipt_lines",
                 truncated_sections=truncated_sections,
                 withheld_out=withheld,
@@ -1651,7 +1696,7 @@ class PackageTools:
                 + pilot_clause
                 + " ORDER BY document_date DESC NULLS LAST",
                 inv_params,
-                100,
+                _SECTION_ROWS_GUARD,
                 section="supplier_invoices",
                 truncated_sections=truncated_sections,
                 withheld_out=withheld,
@@ -1701,7 +1746,7 @@ class PackageTools:
                 f"FROM freight_bills WHERE {' OR '.join(fb_clauses)} "
                 "ORDER BY bill_date DESC NULLS LAST",
                 fb_params,
-                80,
+                _SECTION_ROWS_GUARD,
                 section="freight_bills",
                 truncated_sections=truncated_sections,
                 withheld_out=withheld,
@@ -1720,7 +1765,7 @@ class PackageTools:
                     "WHERE po_handle = ANY(%(h)s::text[]) "
                     "ORDER BY said_at DESC NULLS LAST",
                     {"h": all_handles_list},
-                    60,
+                    _SECTION_ROWS_GUARD,
                     section="po_events",
                     truncated_sections=truncated_sections,
                     withheld_out=withheld,
@@ -1734,7 +1779,7 @@ class PackageTools:
                 "FROM emails WHERE records && %(h)s::text[] AND NOT is_bulk "
                 "ORDER BY received_at DESC",
                 {"h": all_handles_list},
-                30,
+                _SECTION_ROWS_GUARD,
                 section="emails",
                 truncated_sections=truncated_sections,
                 withheld_out=withheld,
@@ -1749,7 +1794,7 @@ class PackageTools:
                 "FROM teams_messages WHERE records && %(h)s::text[] "
                 "ORDER BY created_at DESC",
                 {"h": all_handles_list},
-                20,
+                _SECTION_ROWS_GUARD,
                 section="teams_messages",
                 truncated_sections=truncated_sections,
                 withheld_out=withheld,
@@ -1759,9 +1804,9 @@ class PackageTools:
             raw_atts, _ = _fetch_capped(
                 pg,
                 "SELECT name, extension, size, handle, withheld FROM attachments "
-                "WHERE records && %(h)s::text[]",
+                "WHERE records && %(h)s::text[] ORDER BY handle",
                 {"h": all_handles_list},
-                40,
+                _SECTION_ROWS_GUARD,
                 section="attachments",
                 truncated_sections=truncated_sections,
                 withheld_out=withheld,
@@ -1771,9 +1816,9 @@ class PackageTools:
                 more_atts, _ = _fetch_capped(
                     pg,
                     "SELECT name, extension, size, handle, withheld FROM attachments "
-                    "WHERE message_ref = ANY(%(mr)s)",
+                    "WHERE message_ref = ANY(%(mr)s) ORDER BY handle",
                     {"mr": email_msg_refs},
-                    40,
+                    _SECTION_ROWS_GUARD,
                     section="attachments",
                     truncated_sections=truncated_sections,
                     withheld_out=withheld,
@@ -1782,12 +1827,7 @@ class PackageTools:
                     if a.get("handle") and a["handle"] not in seen_att_h:
                         seen_att_h.add(a["handle"])
                         raw_atts.append(a)
-            enriched_atts = _enrich_attachments_with_emails(pg, raw_atts, withheld)
-            if len(enriched_atts) > 40:
-                _mark_truncated(truncated_sections, "attachments")
-            attachments = enriched_atts[:40]
-            if len(linked_chain) > 40:
-                _mark_truncated(truncated_sections, "linked_chain_records")
+            attachments = _enrich_attachments_with_emails(pg, raw_atts, withheld)
 
             # Surface any matching BC-only (pilot=true) POs transparently when include_pilot=False
             pilot_extra: list[dict[str, Any]] = []
@@ -1816,20 +1856,20 @@ class PackageTools:
                         "requested_date, status, verdict, days_late, total, total_currency, "
                         "source_systems, pilot, handle, withheld FROM purchase_orders "
                         f"WHERE {' AND '.join(p_clauses)} "
-                        "ORDER BY order_date DESC NULLS LAST, handle LIMIT 21",
+                        "ORDER BY order_date DESC NULLS LAST, handle LIMIT %(pilot_lim)s",
                         "SELECT po_number, supplier_po_number, supplier, order_date, "
                         "requested_date, status, verdict, days_late, total, total_currency, "
                         "source_systems, pilot, handle, withheld FROM purchase_orders "
                         f"WHERE {' AND '.join(p_legacy)} "
-                        "ORDER BY order_date DESC NULLS LAST, handle LIMIT 21",
-                        params,
+                        "ORDER BY order_date DESC NULLS LAST, handle LIMIT %(pilot_lim)s",
+                        {**params, "pilot_lim": limit + 1},
                         withheld_out=withheld,
                     )
                 except Exception:  # noqa: BLE001 - optional breakdown on stub DBs
                     pilot_extra = []
-            pilot_truncated = len(pilot_extra) > 20
+            pilot_truncated = len(pilot_extra) > limit  # the same list as purchase_orders: its limit
             if pilot_truncated:
-                pilot_extra = pilot_extra[:20]
+                pilot_extra = pilot_extra[:limit]
                 _mark_truncated(truncated_sections, "pilot_purchase_orders")
 
             paid_bill_n = sum(1 for b in supplier_bills if str(b.get("payment_status") or "").startswith("paid"))
@@ -1907,6 +1947,8 @@ class PackageTools:
             has_pilot_any = true_pilot_count > 0 or bool(pilot_rows)
             summary = {
                 "po_count": true_po_count,
+                **({"counted_as": {"po_count": po_open_counted_as(
+                    include_pilot, true_pilot_count)}} if eff_status == "open" else {}),
                 "non_pilot_po_count": true_non_pilot_count,
                 "pilot_po_count": true_pilot_count,
                 "status_counts": status_counts,
@@ -1954,7 +1996,7 @@ class PackageTools:
                 "freight_and_customs": {
                     "freight_bills": freight_bills,
                     "carrier_broker_ap_invoices": freight_ap_bills,
-                    "linked_chain_records": linked_chain[:40],
+                    "linked_chain_records": linked_chain,
                 },
                 "po_events": po_events,
                 "emails": emails,
@@ -2226,88 +2268,36 @@ class PackageTools:
         for b in bals:
             bals_by_c[b["customer_handle"]].append(b)
 
-        # Open sales orders with explicit governed basis (open_state='live' vs inactive/non-of-record):
-        # 1) Exact per-customer counts and currency totals via SQL GROUP BY (never a shared LIMIT!)
-        order_agg = _fetch_dicts(
-            pg,
-            "SELECT customer_handle, value_currency, "
-            "count(*) AS total_open_count, "
-            "count(*) FILTER (WHERE of_record = true AND coalesce(open_state, 'live') = 'live') AS live_count, "
-            "count(*) FILTER (WHERE of_record = true AND coalesce(open_state, 'live') <> 'live') AS inactive_count, "
-            "count(*) FILTER (WHERE of_record IS NOT TRUE) AS non_of_record_count, "
-            "sum(value) FILTER (WHERE of_record = true AND coalesce(open_state, 'live') = 'live') AS live_value, "
-            "sum(value) AS total_value "
-            "FROM sales_orders "
-            "WHERE customer_handle = ANY(%(h)s) AND status = 'open' "
-            "AND order_type IS DISTINCT FROM 'quote' "
-            "GROUP BY customer_handle, value_currency",
-            {"h": handles},
-        )
+        # Open sales orders as the measure open_orders counts them (its own rows), and each
+        # bucket it leaves out counted beside: exact per-customer counts and currency totals
+        # via SQL GROUP BY (never a shared LIMIT)
+        order_agg = _fetch_dicts(pg, party_open_orders_sql(), {"h": handles})
         live_counts_by_c: dict[str, int] = defaultdict(int)
-        inactive_counts_by_c: dict[str, int] = defaultdict(int)
-        non_of_rec_counts_by_c: dict[str, int] = defaultdict(int)
-        total_open_counts_by_c: dict[str, int] = defaultdict(int)
+        left_out_by_c: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         live_sums_by_c: dict[str, dict[str, Decimal]] = defaultdict(lambda: defaultdict(Decimal))
-        all_open_sums_by_c: dict[str, dict[str, Decimal]] = defaultdict(lambda: defaultdict(Decimal))
         for r in order_agg:
             ch = r.get("customer_handle")
             if not ch:
                 continue
             cur = str(r.get("value_currency") or "UNKNOWN")
-            if "live_count" in r:
-                live_n = int(r.get("live_count") or 0)
-                inact_n = int(r.get("inactive_count") or 0)
-                nor_n = int(r.get("non_of_record_count") or 0)
-                tot_n = int(r.get("total_open_count") or (live_n + inact_n + nor_n))
-                raw_live = r.get("live_value")
-                raw_tot = r.get("total_value")
-            else:
-                # Backwards compatibility for legacy mock responders returning (order_count, total_value)
-                live_n = int(r.get("order_count") or 0)
-                inact_n = 0
-                nor_n = 0
-                tot_n = live_n
-                raw_live = r.get("total_value")
-                raw_tot = raw_live
-            live_counts_by_c[ch] += live_n
-            inactive_counts_by_c[ch] += inact_n
-            non_of_rec_counts_by_c[ch] += nor_n
-            total_open_counts_by_c[ch] += tot_n
-            for raw_val, target in ((raw_live, live_sums_by_c), (raw_tot, all_open_sums_by_c)):
-                if raw_val is None or raw_val == "":
-                    continue
-                try:
-                    target[ch][cur] += Decimal(str(raw_val))
-                except Exception:  # noqa: BLE001
-                    continue
+            live_counts_by_c[ch] += int(r.get("open") or 0)
+            for col, n in r.items():
+                if col.startswith("open__"):
+                    left_out_by_c[ch][col] += int(n or 0)
+            raw_val = r.get("open_value")
+            if raw_val is None or raw_val == "":
+                continue
+            try:
+                live_sums_by_c[ch][cur] += Decimal(str(raw_val))
+            except Exception:  # noqa: BLE001
+                continue
         order_totals_by_c = {
             h: {c: format(v.quantize(Decimal("0.01")), "f") for c, v in sorted(curs.items())}
             for h, curs in live_sums_by_c.items()
         }
-        all_open_totals_by_c = {
-            h: {c: format(v.quantize(Decimal("0.01")), "f") for c, v in sorted(curs.items())}
-            for h, curs in all_open_sums_by_c.items()
-        }
-        # 2) Top-10 live sample rows per customer via ROW_NUMBER() OVER (PARTITION BY customer_handle)
-        orders = _fetch_dicts(
-            pg,
-            "SELECT customer_handle, order_number, customer_po, order_date, required_date, "
-            "status, open_state, of_record, days_late, value, value_currency, handle, withheld "
-            "FROM ("
-            "  SELECT customer_handle, order_number, customer_po, order_date, required_date, "
-            "         status, open_state, of_record, days_late, value, value_currency, handle, withheld, "
-            "         ROW_NUMBER() OVER ("
-            "             PARTITION BY customer_handle "
-            "             ORDER BY required_date ASC NULLS LAST, order_date DESC NULLS LAST, handle"
-            "         ) AS _rn "
-            "  FROM sales_orders "
-            "  WHERE customer_handle = ANY(%(h)s) AND status = 'open' "
-            "  AND of_record = true AND coalesce(open_state, 'live') = 'live' "
-            "  AND order_type IS DISTINCT FROM 'quote'"
-            ") _so WHERE _rn <= 10 ORDER BY customer_handle, _rn",
-            {"h": handles},
-            withheld_out=withheld,
-        )
+        # 2) Top-10 counted rows per customer via ROW_NUMBER() OVER (PARTITION BY customer_handle)
+        orders = _fetch_dicts(pg, party_open_order_rows_sql(), {"h": handles},
+                              withheld_out=withheld)
         orders_by_c: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for o in orders:
             orders_by_c[o["customer_handle"]].append(o)
@@ -2417,11 +2407,7 @@ class PackageTools:
             max_overdue = max((int(b["live_days_overdue"]) for b in overdue_docs), default=0)
             sample_orders = orders_by_c.get(h, [])[:10]
             live_order_count = live_counts_by_c.get(h, 0)
-            inactive_order_count = inactive_counts_by_c.get(h, 0)
-            non_of_rec_order_count = non_of_rec_counts_by_c.get(h, 0)
-            total_open_order_count = total_open_counts_by_c.get(h, 0)
             exact_order_totals = order_totals_by_c.get(h, {})
-            all_open_totals = all_open_totals_by_c.get(h, {})
             entry: dict[str, Any] = {
                 "name": p.get("name"),
                 "customer_code": p.get("customer_code"),
@@ -2443,14 +2429,11 @@ class PackageTools:
                 },
                 "open_sales_orders": {
                     "count": live_order_count,
-                    "basis": "open_state='live' (governed); total_open_count includes inactive/non-of-record",
-                    "live_count": live_order_count,
-                    "inactive_count": inactive_order_count,
-                    "non_of_record_count": non_of_rec_order_count,
-                    "total_open_count": total_open_order_count,
+                    "counted_as": {"count": _ms.counted_as("open_orders", {
+                        **{f"open__{p['id']}": 0 for p, _w in (
+                            *_ms.left_out_sql("open_orders"), *_ms.flagged_sql("open_orders"))},
+                        **left_out_by_c.get(h, {})}, "open")},
                     "total_by_currency": exact_order_totals,
-                    **({"total_open_by_currency": all_open_totals}
-                       if all_open_totals and all_open_totals != exact_order_totals else {}),
                     "orders": sample_orders,
                     **({"orders_truncated": True} if live_order_count > len(sample_orders) else {}),
                 },
@@ -2491,26 +2474,21 @@ class PackageTools:
         for b in bals:
             bals_by_s[b["supplier_handle"]].append(b)
 
-        # Open purchase orders:
+        # Open purchase orders as open_purchase_orders counts them, the BC pilot orders
+        # (flagged or left out, as the measure says) counted beside:
         # 1) Exact per-supplier counts and currency totals via SQL GROUP BY (never a shared LIMIT!)
-        po_agg = _fetch_dicts(
-            pg,
-            "SELECT supplier_handle, total_currency, count(*) AS order_count, "
-            "count(*) FILTER (WHERE pilot IS TRUE) AS pilot_order_count, "
-            "sum(total) AS total_value "
-            "FROM purchase_orders "
-            "WHERE supplier_handle = ANY(%(h)s) AND status = 'open' "
-            "GROUP BY supplier_handle, total_currency",
-            {"h": handles},
-        )
+        po_agg = _fetch_dicts(pg, party_open_pos_sql(), {"h": handles})
         po_counts_by_s, po_totals_by_s = _group_party_totals(
-            po_agg, "supplier_handle", "total_currency"
+            po_agg, "supplier_handle", "total_currency", count_key="open", total_key="open_value"
         )
-        po_pilot_by_s: dict[str, int] = defaultdict(int)
+        po_left_out_by_s: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         for r in po_agg:
             if r.get("supplier_handle"):
-                po_pilot_by_s[r["supplier_handle"]] += int(r.get("pilot_order_count") or 0)
-        # 2) Top-10 sample rows per supplier via ROW_NUMBER() OVER (PARTITION BY supplier_handle)
+                for col, n in r.items():
+                    if col.startswith("open__"):
+                        po_left_out_by_s[r["supplier_handle"]][col] += int(n or 0)
+        # 2) Top-10 sample rows per supplier via ROW_NUMBER() OVER (PARTITION BY supplier_handle):
+        #    the measure's rows, BC pilot ones listed with their pilot flag
         pos = _fetch_dicts_fallback(
             pg,
             "SELECT supplier_handle, po_number, portal_po_number, supplier_po_number, order_date, requested_date, "
@@ -2523,7 +2501,7 @@ class PackageTools:
             "             ORDER BY order_date DESC NULLS LAST, handle"
             "         ) AS _rn "
             "  FROM purchase_orders "
-            "  WHERE supplier_handle = ANY(%(h)s) AND status = 'open'"
+            f"  WHERE supplier_handle = ANY(%(h)s) AND {_pct(_ms.base_where_sql('open_purchase_orders'))}"
             ") _po WHERE _rn <= 10 ORDER BY supplier_handle, _rn",
             "SELECT supplier_handle, po_number, supplier_po_number, order_date, requested_date, "
             "promised_date, status, verdict, days_late, total, total_currency, pilot, handle, withheld "
@@ -2535,7 +2513,7 @@ class PackageTools:
             "             ORDER BY order_date DESC NULLS LAST, handle"
             "         ) AS _rn "
             "  FROM purchase_orders "
-            "  WHERE supplier_handle = ANY(%(h)s) AND status = 'open'"
+            f"  WHERE supplier_handle = ANY(%(h)s) AND {_pct(_ms.base_where_sql('open_purchase_orders'))}"
             ") _po WHERE _rn <= 10 ORDER BY supplier_handle, _rn",
             {"h": handles},
             withheld_out=withheld,
@@ -2566,7 +2544,6 @@ class PackageTools:
             max_overdue = max((int(b["live_days_overdue"]) for b in overdue_docs), default=0)
             sample_pos = pos_by_s.get(h, [])[:10]
             exact_po_count = po_counts_by_s.get(h, 0)
-            exact_po_pilot = po_pilot_by_s.get(h, 0)
             exact_po_totals = po_totals_by_s.get(h, {})
             entry: dict[str, Any] = {
                 "name": p.get("name"),
@@ -2588,7 +2565,11 @@ class PackageTools:
                 },
                 "open_purchase_orders": {
                     "count": exact_po_count,
-                    **({"pilot_count": exact_po_pilot} if exact_po_pilot else {}),
+                    "counted_as": {"count": _ms.counted_as("open_purchase_orders", {
+                        **{f"open__{q['id']}": 0 for q, _w in (
+                            *_ms.left_out_sql("open_purchase_orders"),
+                            *_ms.flagged_sql("open_purchase_orders"))},
+                        **po_left_out_by_s.get(h, {})}, "open")},
                     "total_by_currency": exact_po_totals,
                     "orders": sample_pos,
                     **({"orders_truncated": True} if exact_po_count > len(sample_pos) else {}),
@@ -2775,6 +2756,8 @@ class PackageTools:
             resolved_order_cust_handles: list[str] = []
             resolved_order_cpos: list[str] = []
             if order:
+                # min(limit, 25) kept: it resolves which orders ``order`` means; their handles choose
+                # the shipments, bills and mail below, so a wider match changes those rows' meaning
                 try:
                     so_sql = (
                         "SELECT order_number, customer, customer_code, customer_po, status, "
@@ -2976,7 +2959,7 @@ class PackageTools:
                             si_primary_sql,
                             si_legacy_sql,
                             si_params,
-                            min(limit, 50),
+                            limit,
                             section="sales_invoices",
                             truncated_sections=truncated_sections,
                             withheld_out=withheld,
@@ -3065,7 +3048,7 @@ class PackageTools:
                         f"FROM purchase_order_lines WHERE {' AND '.join(po_w_legacy)} "
                         "ORDER BY expected_date DESC NULLS LAST",
                         po_p,
-                        min(limit, 30),
+                        limit,
                         section="related_purchase_orders",
                         truncated_sections=truncated_sections,
                         withheld_out=withheld,
@@ -3085,6 +3068,8 @@ class PackageTools:
                 cust_handles: list[str] = []
                 name_queries = [x for x in dict.fromkeys((carrier, party, shipper, customer)) if x]
                 if name_queries:
+                    # LIMIT 15 kept: resolves which parties the names mean (mail lookup keys); more
+                    # loose name matches only add other parties' mail
                     npats = [f"%{x}%" for x in name_queries]
                     s_profs = _fetch_dicts(
                         pg,
@@ -3214,7 +3199,7 @@ class PackageTools:
                         h for r in (*resolved_orders, *shipments, *freight_bills, *sales_invoices)
                         for h in (r.get("handle"), r.get("order_handle"), r.get("po_handle"))
                         if h
-                    })[:50]
+                    })
                     if rec_em_handles:
                         try:
                             if hasattr(pg, "transaction"):
@@ -3238,6 +3223,10 @@ class PackageTools:
                         except Exception:  # noqa: BLE001 - optional on minimal stub DBs
                             pass
 
+                # The mail candidates (mentions [:80], narrow [:60], LIMIT 80, the first 160; [:40] below) are
+                # a recall pool scored for relevance, each read with a 500-character preview over the
+                # guarded view: kept as a cost bound (a carrier word can mention most mail); the list
+                # shown is carrier_emails at the caller's limit, and a cut pool is named below.
                 # Fetch full guarded email metadata + preview for candidate handles, then rank by relevance
                 em_handles_for_docs: list[str] = list(cand_handles)
                 if cand_handles:
@@ -3247,10 +3236,10 @@ class PackageTools:
                         pg,
                         f"SELECT handle, subject, sender, to_addresses, cc_addresses, received_at, "
                         f"attachments, left(coalesce(said, ''), 500) AS preview, withheld "
-                        f"FROM emails WHERE handle = ANY(%(hs)s::text[]) AND NOT is_bulk{date_cond} "
+                        f"FROM {_mail_copies(pg)} WHERE handle = ANY(%(hs)s::text[]) AND NOT is_bulk{date_cond} "
                         "ORDER BY received_at DESC NULLS LAST",
                         {**em_p, "hs": cand_handles[:160]},
-                        120,
+                        _SECTION_ROWS_GUARD,
                         section="carrier_emails",
                         truncated_sections=truncated_sections,
                         withheld_out=withheld,
@@ -3318,10 +3307,9 @@ class PackageTools:
                         scored.append((score, str(r.get("received_at") or ""), entry))
                     # Keep top matches (score desc, newest first)
                     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-                    email_cap = min(limit, 30)
-                    if len(scored) > email_cap:
+                    if len(scored) > limit:
                         _mark_truncated(truncated_sections, "carrier_emails")
-                    carrier_emails = [x[2] for x in scored[:email_cap]]
+                    carrier_emails = [x[2] for x in scored[:limit]]
                     em_handles_for_docs = [str(e["handle"]) for e in carrier_emails if e.get("handle")] + em_handles_for_docs[:40]
 
                 msg_refs = sorted({m for eh in em_handles_for_docs if (m := _extract_msg_ref(eh))})
@@ -3329,9 +3317,9 @@ class PackageTools:
                     mr_atts, _ = _fetch_capped(
                         pg,
                         "SELECT name, extension, size, handle, withheld FROM attachments "
-                        "WHERE message_ref = ANY(%(mr)s)",
+                        "WHERE message_ref = ANY(%(mr)s) ORDER BY handle",
                         {"mr": msg_refs},
-                        120,
+                        _SECTION_ROWS_GUARD,
                         section="shipping_documents",
                         truncated_sections=truncated_sections,
                         withheld_out=withheld,
@@ -3346,14 +3334,14 @@ class PackageTools:
                     h for r in (*resolved_orders, *shipments, *freight_bills, *sales_invoices)
                     for h in (r.get("handle"), r.get("po_handle"), r.get("order_handle"))
                     if h
-                })[:50]
+                })
                 if rec_handles:
                     rec_atts, _ = _fetch_capped(
                         pg,
                         "SELECT name, extension, size, handle, withheld FROM attachments "
-                        "WHERE records && %(rh)s::text[]",
+                        "WHERE records && %(rh)s::text[] ORDER BY handle",
                         {"rh": rec_handles},
-                        60,
+                        _SECTION_ROWS_GUARD,
                         section="shipping_documents",
                         truncated_sections=truncated_sections,
                         withheld_out=withheld,
@@ -3390,10 +3378,9 @@ class PackageTools:
                 enriched_docs = _enrich_attachments_with_emails(
                     pg, filtered_atts, withheld, since=since, until=until
                 )
-                doc_cap = min(limit, 50)
-                if len(enriched_docs) > doc_cap:
+                if len(enriched_docs) > limit:
                     _mark_truncated(truncated_sections, "shipping_documents")
-                shipping_docs = enriched_docs[:doc_cap]
+                shipping_docs = enriched_docs[:limit]
 
             # Group carrier AP totals by (supplier, currency) and annotate payment status
             by_vendor: dict[str, dict[str, Decimal]] = defaultdict(lambda: defaultdict(Decimal))
@@ -3572,7 +3559,7 @@ class PackageTools:
                     "FROM quotes WHERE party ILIKE ANY(%(pats)s) "
                     "ORDER BY quote_date DESC NULLS LAST",
                     {"pats": [f"%{p}%" for p in quote_parties]},
-                    40,
+                    _SECTION_ROWS_GUARD,
                     section="quotes",
                     truncated_sections=truncated_sections,
                     withheld_out=withheld,
@@ -3584,7 +3571,7 @@ class PackageTools:
             price_attachments: list[dict[str, Any]] = []
             if doc_pats:
                 pdoc_rx = re.compile(_PRICING_DOC_PAT, re.I)
-                c_profs = _fetch_dicts(
+                c_profs = _fetch_dicts(  # LIMIT 20 kept: resolves which customers are meant (as LIMIT 15 above)
                     pg,
                     "SELECT handle, party_handles FROM customers "
                     "WHERE name ILIKE ANY(%(pats)s) OR chain ILIKE ANY(%(pats)s) LIMIT 20",
@@ -3598,7 +3585,7 @@ class PackageTools:
                         "FROM sharepoint_files WHERE customers && %(ph)s::text[] "
                         "ORDER BY modified_at DESC NULLS LAST",
                         {"ph": c_ph},
-                        60,
+                        _SECTION_ROWS_GUARD,
                         section="sharepoint_files",
                         truncated_sections=truncated_sections,
                         withheld_out=withheld,
@@ -3607,24 +3594,19 @@ class PackageTools:
                         f for f in raw_sp
                         if pdoc_rx.search(str(f.get("name") or "")) or pdoc_rx.search(str(f.get("path") or ""))
                     ]
-                    if len(matched_sp) > 25:
-                        _mark_truncated(truncated_sections, "sharepoint_files")
-                    sp_files = matched_sp[:25]
+                    sp_files = matched_sp
                     raw_att, _ = _fetch_capped(
                         pg,
                         "SELECT name, extension, size, handle, withheld FROM attachments "
-                        "WHERE customers && %(ph)s::text[]",
+                        "WHERE customers && %(ph)s::text[] ORDER BY handle",
                         {"ph": c_ph},
-                        80,
+                        _SECTION_ROWS_GUARD,
                         section="email_attachments",
                         truncated_sections=truncated_sections,
                         withheld_out=withheld,
                     )
                     matched_att = [a for a in raw_att if pdoc_rx.search(str(a.get("name") or ""))]
-                    enriched_price_att = _enrich_attachments_with_emails(pg, matched_att, withheld)
-                    if len(enriched_price_att) > 25:
-                        _mark_truncated(truncated_sections, "email_attachments")
-                    price_attachments = enriched_price_att[:25]
+                    price_attachments = _enrich_attachments_with_emails(pg, matched_att, withheld)
 
             return _apply_truncation({
                 "ok": True,

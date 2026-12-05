@@ -159,10 +159,12 @@ def _chart_frame(sid: int, rid: str, x: int, y: int, w: int, h: int) -> str:
 CHART_SLIDE_LINES = 3   # lines shown above a chart on its slide (more go in its footnote)
 
 
-def pptx(slides: Sequence[Mapping[str, Any]]) -> bytes:
+def pptx(slides: Sequence[Mapping[str, Any]], placed: Any = None) -> bytes:
     """A deck: each slide ``{"title", "lines": [...], "chart": <drawn chart> | None}``; a
     line starting "- " is a bullet. A chart slide shows its chart (small multiples side by
-    side) and a footnote of where its numbers come from."""
+    side) and a footnote of where its numbers come from. ``placed``
+    (``file_measure.Placement``) is told, for a slide's ``chart_n`` (the chart's place in
+    the file's asked charts), whether it was drawn."""
     slides = list(slides) or [{"title": "", "lines": []}]   # every slide: no cap (owner 11-23)
     parts: dict[str, Any] = {}
     overrides = {"/ppt/presentation.xml": PML + "presentation.main+xml",
@@ -250,8 +252,13 @@ def pptx(slides: Sequence[Mapping[str, Any]]) -> bytes:
                 top, height = top + lead, height - lead
             if chart["kind"] in ox.TABLES:
                 tree.append(_pptx_table(4, chart, MARGIN, top, width, height))
+                if placed is not None and "chart_n" in slide:
+                    placed.chart(slide["chart_n"], drawn=True, as_table=True)
             else:
                 made = ox.embedded_charts(chart, "ppt", chart_no)
+                if placed is not None and "chart_n" in slide:
+                    placed.chart(slide["chart_n"], drawn=bool(made),
+                                 why="" if made else "no chart could be drawn from its rows")
                 per = width // max(1, min(len(made), 3))
                 rows_of = (len(made) + 2) // 3
                 for i, (name, chart_parts) in enumerate(made):

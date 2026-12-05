@@ -920,63 +920,6 @@ class TestAssistAndOpenWorkP0Fixes(unittest.TestCase):
         self.assertEqual(out["items"], [])
 
 
-class TestSimpleAskFastAndCover(unittest.TestCase):
-    def test_needs_sync_check_allows_single_direct_complete_read(self) -> None:
-        from operator_api import ask_cover
-
-        for tool_name in ("plx.open", "plx.my_open_work", "plx.my_work", "plx.read_document"):
-            ok, why = ask_cover.needs_sync_check(
-                "PO was ordered on Nov 10.",
-                [{"type": "tool_call", "name": tool_name, "arguments": {}, "result": {"ok": True}}],
-            )
-            self.assertFalse(ok, msg=f"{tool_name} -> {(ok, why)}")
-            self.assertEqual(why, "low_risk_reads_complete")
-
-        sync_multi, why_m = ask_cover.needs_sync_check(
-            "All 2 items confirmed.",
-            [
-                {"type": "tool_call", "name": "plx.open", "arguments": {}, "result": {"ok": True}},
-                {"type": "tool_call", "name": "plx.sql", "arguments": {"sql": "SELECT 1 WHERE 1=1"}, "result": {"rows": [[1]]}},
-            ],
-        )
-        self.assertTrue(sync_multi)
-        self.assertEqual(why_m, "scoped_universal_or_aggregate")
-
-        sync_trunc, why_t = ask_cover.needs_sync_check(
-            "Truncated result.",
-            [{"type": "tool_call", "name": "plx.open", "arguments": {}, "result": {"truncated": True}}],
-        )
-        self.assertTrue(sync_trunc)
-        self.assertEqual(why_t, "direct_read_truncated")
-
-    def test_checking_never_blocks_with_sync_cover(self) -> None:
-        """Wave 28A: ``Checking.hook`` never blocks on synchronous ``ask_cover.check``."""
-        from operator_api import ask_check, ask_cover, simple_ask
-
-        asker = SimpleNamespace(_ask_cover_mode="auto")
-        emitted: list[tuple[str, dict]] = []
-        checker = simple_ask.Checking(
-            asker, "What is the purchase order status?",
-            lambda e, d: emitted.append((e, dict(d))), fast=True,
-        )
-        self.assertFalse(checker.fast)
-        with (
-            mock.patch.dict("os.environ", {ask_check.ENABLE_ENV: "cover"}),
-            mock.patch.object(ask_cover, "check") as cover_check,
-        ):
-            ran = SimpleNamespace(
-                final_text="The purchase order is open.",
-                events=[
-                    {"type": "tool_call", "name": "plx.open", "arguments": {}, "result": {"ok": True}},
-                    {"type": "tool_call", "name": "plx.sql", "arguments": {}, "result": {"rows": []}},
-                ],
-                usage={},
-            )
-            out = checker.hook(ran, None, send=True)
-        self.assertIsNone(out)
-        cover_check.assert_not_called()
-
-
 class TestRouteSpeedCachingAndQueries(unittest.TestCase):
     def test_hot_read_cache_ttls(self) -> None:
         from operator_api.app import _HotReadCache

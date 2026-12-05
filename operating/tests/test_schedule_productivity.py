@@ -6,6 +6,7 @@ import unittest
 
 from operating.schedule_productivity import (
     MC_GOALS_URL,
+    PAST_DATE_NOT_LATE_SAYS,
     build_inbound,
     build_runs,
     build_schedule_productivity_overview,
@@ -553,6 +554,32 @@ class ScheduleJesseViewTest(unittest.TestCase):
             self.assertEqual(summary.this_week, n)
             self.assertTrue(all(r.batch_code for r in runs))
 
+    def test_an_open_order_past_its_date_the_late_measure_does_not_count_is_said(self) -> None:
+        """Marked rows: an order open_orders counts, past its required date, that late_orders
+        does not count is listed nowhere as late, so its number is said beside the late figure
+        (``late_left_out``), never dropped silently; a row a stated exclusion leaves out is
+        said in that exclusion's count, not again here."""
+        base = {"customer": "Club", "order_date": "2026-11-01", "status": "open",
+                "open_state": "live", "of_record": True}
+        ov = build_schedule_productivity_overview(
+            as_of=self.AS_OF,
+            sales_orders=[
+                {**base, "order_number": "M-1", "required_date": "2026-11-20",
+                 "counted_open": True, "counted_late": True},
+                {**base, "order_number": "M-2", "required_date": "2026-11-25",
+                 "counted_open": True, "counted_late": False},
+                {**base, "order_number": "M-3", "required_date": "2026-11-25", "open_state": "stale",
+                 "counted_open": False, "counted_late": False},
+            ],
+            late_orders={"count": 1, "definition": "late", "left_out": [
+                {"parameter": "not_live", "says": "open but not live", "n": 1}]},
+        )
+        ob = ov.open_backlog
+        self.assertEqual(ob.late_left_out, (
+            {"parameter": "not_live", "says": "open but not live", "n": 1},
+            {"parameter": "past_date_not_late", "says": PAST_DATE_NOT_LATE_SAYS, "n": 1}))
+        self.assertEqual([(o.order_number, o.risk) for o in ov.orders], [("M-1", "late")])
+
     def test_orders_late_due_soon_and_undated_with_the_source_reason(self) -> None:
         ov = build_schedule_productivity_overview(
             as_of=self.AS_OF,
@@ -590,11 +617,30 @@ class ScheduleJesseViewTest(unittest.TestCase):
         self.assertEqual(ov.orders[0].days, 12)
         self.assertEqual(ov.orders[0].open_url, "/order/W-1")
 
+    def test_an_orders_staleness_is_the_views_open_state_on_either_layout(self) -> None:
+        """12-05: a row of the rebuilt order view (it carries ``undated``) is stale only when
+        its open_state says so, never by an age of the page's own; a row of a table built
+        before the rebuild (no ``undated``: its open_state calls every undated order live)
+        keeps the page's old age cut."""
+        old = {"status": "open", "of_record": True, "order_date": "2026-06-01",
+               "required_date_note": "no_required_date", "last_activity": "2026-07-01"}
+        ov = build_schedule_productivity_overview(as_of=self.AS_OF, sales_orders=[
+            dict(old, order_number="L-1", open_state="live", undated="true"),
+            dict(old, order_number="S-1", open_state="stale", undated="true"),
+            dict(old, order_number="O-1", open_state="live")])
+        self.assertEqual(sorted((o.order_number, o.risk, o.stale) for o in ov.orders),
+                         [("L-1", "undated", False), ("O-1", "undated", True),
+                          ("S-1", "undated", True)])
+        self.assertEqual((ov.open_backlog.active_count, ov.open_backlog.undated_active_count),
+                         (1, 1))
+
     def test_late_orders_follow_the_measure_not_a_page_rule(self) -> None:
-        """One definition (12-02: Home said 35, the Schedule 29): the headline is the measure's
-        count as read, a late row the measure does not count (``counted_late`` false) folds out
-        of the late tab whatever its activity date, and one it counts stays even with old
-        activity; an unread measure is said as None, never 0."""
+        """One definition (12-02: Home said 35, the Schedule 29; 12-04: plx.production listed
+        orders past their date the measure does not count as late): the headline is the
+        measure's count as read, a row past its date the measure does not count
+        (``counted_late`` false) is not listed as late whatever its activity date (its count
+        is the measure's left-out bucket), and one it counts is listed, never folded, even with
+        old activity; an unread measure is said as None, never 0."""
         late = {"status": "open", "open_state": "live", "of_record": True, "order_date": "2026-09-01",
                 "required_date": "2026-10-01"}
         rows = [dict(late, order_number="C-1", last_activity="2026-09-01", counted_late=True),
@@ -602,9 +648,39 @@ class ScheduleJesseViewTest(unittest.TestCase):
         ov = build_schedule_productivity_overview(as_of=self.AS_OF, sales_orders=rows,
                                                   late_orders={"count": 34, "left_out": []})
         self.assertEqual(ov.open_backlog.late_active_count, 34)
-        self.assertEqual([(o.order_number, o.stale) for o in ov.orders], [("C-1", False), ("C-2", True)])
+        self.assertEqual([(o.order_number, o.risk, o.stale) for o in ov.orders],
+                         [("C-1", "late", False)])
+        self.assertEqual([b.record_label for b in ov.blockers + ov.stale_blockers
+                          if b.category == "late_order"], ["C-1"])
         unread = build_schedule_productivity_overview(as_of=self.AS_OF, sales_orders=rows)
         self.assertIsNone(unread.open_backlog.late_active_count)
+
+    def test_open_orders_count_is_the_measures_rows(self) -> None:
+        """12-04: the schedule said 577 open orders, open_orders 402. The loader marks each row
+        with the measure's own condition (``counted_open``); the count is those rows, a
+        Portal-held order (not of record in Sage) included, a not-live one left out."""
+        base = {"status": "open", "order_date": "2026-11-01", "required_date": "2026-12-20"}
+        rows = [dict(base, order_number="O-1", open_state="live", of_record=True, counted_open=True),
+                dict(base, order_number="O-2", open_state="live", of_record=False, counted_open=True),
+                dict(base, order_number="O-3", open_state="nothing_outstanding", of_record=True,
+                     counted_open=False),
+                dict(base, order_number="O-4", open_state="stale", of_record=True, counted_open=False)]
+        ob = build_schedule_productivity_overview(as_of=self.AS_OF, sales_orders=rows).open_backlog
+        self.assertEqual(ob.open_orders_count, 2)
+        self.assertEqual((ob.stale_orders_count, ob.nothing_outstanding_count), (1, 1))
+
+    def test_loader_marks_rows_with_the_measures(self) -> None:
+        from operating import measures as ms
+        from operating.schedule_productivity import inbound_pos_sql, open_orders_sql, po_blockers_sql
+        so = open_orders_sql("biz_sql")
+        self.assertIn(f"coalesce({ms.where_sql('open_orders')}, false) AS counted_open", so)
+        self.assertIn(f"coalesce({ms.where_sql('late_orders')}, false) AS counted_late", so)
+        self.assertIn(ms.base_where_sql("open_orders"), so)
+        self.assertNotIn("coalesce(of_record, true)", so)
+        self.assertIn(f"coalesce({ms.where_sql('late_purchase_orders')}, false) AS counted_late",
+                      inbound_pos_sql("biz_sql"))
+        po = po_blockers_sql("biz_sql")
+        self.assertIn(f"WHERE {ms.where_sql('late_purchase_orders')}", po)
 
     def test_late_orders_read_failure_is_said_not_zero(self) -> None:
         from contextlib import nullcontext
@@ -619,6 +695,18 @@ class ScheduleJesseViewTest(unittest.TestCase):
         with self.assertLogs("operating.schedule_productivity", "WARNING"):
             got = read_late_orders(Broken())
         self.assertEqual((got["count"], got["left_out"], got["error"]), (None, [], "not counted"))
+
+    def test_inbound_late_is_the_late_measures_mark(self) -> None:
+        """A PO past its supplier's date that late_purchase_orders does not count (its mail says
+        it arrived, or no date it is judged by has passed) is not said late."""
+        inbound = build_inbound(
+            [{"po_number": "PO-A", "order_date": "2026-10-01", "promised_date": "2026-11-20",
+              "status": "open", "verdict": "late", "counted_late": True},
+             {"po_number": "PO-B", "order_date": "2026-10-01", "promised_date": "2026-11-20",
+              "status": "open", "verdict": "unknown", "counted_late": False}],
+            [], self.AS_OF)
+        self.assertEqual([(p.po_number, p.late) for p in inbound.pos], [("PO-A", True), ("PO-B", False)])
+        self.assertEqual((inbound.open_pos, inbound.late), (2, 1))
 
     def test_inbound_lists_every_open_po_late_first_and_excludes_test_rows(self) -> None:
         inbound = build_inbound(

@@ -155,7 +155,7 @@
      "value_type": "money",
      "money_measure": "amount",
      "markings": [
-      "finance"
+      "purchasing_prices"
      ],
      "description": "Estimated requisition total.",
      "sources": [
@@ -307,7 +307,7 @@
      "name": "estimated_cost",
      "value_type": "decimal",
      "markings": [
-      "finance"
+      "purchasing_prices"
      ],
      "description": "Writers disagree on its meaning: the generate-po route stores a line total and convert divides it by the quantity, the reorder service multiplies it by the quantity as a unit cost. It is therefore not declared as money: never summed, priced or compared.",
      "sources": [

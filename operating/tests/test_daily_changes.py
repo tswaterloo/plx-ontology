@@ -164,6 +164,62 @@ class DailyChanges(unittest.TestCase):
         self.assertEqual((got_small["removed_rows"], got_small["added_rows"]), (0, 0))
         self.assertEqual(got_small["groups"], got["groups"])
 
+    def test_removed_counts_follow_the_removals_and_a_run_rewrites_no_unchanged_row(self):
+        """``removed`` per (day, object) equals a recount of ``object_removals`` after each
+        run (a removal added, its count moved, one undone back to 0); a run with nothing new
+        writes no row of ``daily_changes_objects`` (each such row was set to 0 and back every
+        run: 24.9M updates for 17.6M inserts live, WAL the standbys are sent)."""
+        c = self.conn()
+        self.reset(c)
+        c.execute("DELETE FROM ontology.object_removals")
+        self.addCleanup(c.execute, "DELETE FROM ontology.object_removals")
+        oids = [r[0] for r in c.execute("SELECT object_id FROM ontology.objects ORDER BY "
+                                        "object_id LIMIT 3").fetchall()]
+        self.assertEqual(len(oids), 3)
+        put = ("INSERT INTO ontology.object_removals (object_id, basis, since) VALUES "
+               "(%s, %s, %s)")
+        c.execute(put, (oids[0], "a", "2026-11-02T15:00:00+00:00"))
+        c.execute(put, (oids[1], "a", "2026-11-03T15:00:00+00:00"))
+
+        def recount():
+            want = Counter()
+            for oid, since in c.execute("SELECT object_id, since FROM ontology.object_removals "
+                                        "WHERE since IS NOT NULL").fetchall():
+                day = c.execute("SELECT (%s::timestamptz AT TIME ZONE %s)::date",
+                                (since, dc.ZONE)).fetchone()[0]
+                want[(day, oid)] += 1
+            return want
+
+        def table():
+            return Counter({(d, o): n for d, o, n in c.execute(
+                "SELECT day, object_id, removed FROM biz.daily_changes_objects "
+                "WHERE removed <> 0").fetchall()})
+
+        def versions():
+            return dict(c.execute("SELECT day::text || object_id, xmin::text FROM "
+                                  "biz.daily_changes_objects").fetchall())
+        self.assertEqual(dc.refresh_removed(c), 2)
+        self.assertEqual(table(), recount())
+        before = versions()
+        self.assertEqual(dc.refresh_removed(c), 2)           # nothing new: nothing written
+        self.assertEqual(versions(), before)
+        locked = c.execute("SELECT count(*) FROM biz.daily_changes_objects WHERE removed <> 0 "
+                           "AND xmax::text <> '0'").fetchone()[0]
+        self.assertEqual(locked, 0)                           # nor locked (a lock is WAL too)
+        # a second removal the same day, one of a new object, and one undone
+        c.execute(put, (oids[0], "b", "2026-11-02T16:00:00+00:00"))
+        c.execute(put, (oids[2], "a", "2026-11-04T15:00:00+00:00"))
+        c.execute("DELETE FROM ontology.object_removals WHERE object_id = %s", (oids[1],))
+        self.assertEqual(dc.refresh_removed(c), 2)
+        self.assertEqual(table(), recount())
+        self.assertEqual(table()[(recount().most_common(1)[0][0])], 2)
+        undone = c.execute("SELECT removed FROM biz.daily_changes_objects WHERE object_id = %s",
+                           (oids[1],)).fetchall()
+        self.assertEqual([r[0] for r in undone], [0])         # back to 0, row kept
+        after = versions()
+        changed = {k for k in after if before.get(k) != after[k]}
+        self.assertEqual(len(changed), 3)                     # exactly the three that moved
+
     def test_the_view_shows_a_reader_the_groups_of_its_classes_only(self):
         c = self.conn()
         self.reset(c)

@@ -179,6 +179,43 @@ class AlertRules(unittest.TestCase):
         self.assertEqual(back["state"], "open")
         self.assertGreater(back["first_seen"], first["first_seen"])
 
+    def test_a_run_writes_only_the_alerts_that_changed(self):
+        """N = 1, 10, 60 open alerts run again unchanged: every one is still open and
+        counted, none is written (each run rewrote every open alert: 6.5M updates for 26.9k
+        rows live, WAL the standbys are sent); one whose sentence moved is written, and one
+        resolved keeps as ``last_seen`` the last ok run that saw it."""
+        def versions():
+            return dict(self.conn.execute(f"SELECT handle, xmin::text FROM {S}.alerts "
+                                          "WHERE rule = 'po_late'").fetchall())
+        for n in (1, 10, 60):
+            self.conn.execute(f"DELETE FROM {S}.purchase_orders")
+            for i in range(n):
+                self.po(f"n{n}-{i}", 3)
+            first = self.fire("po_late")["po_late"]
+            open_now = {h for h, r in self.rows("po_late").items() if r["state"] == "open"}
+            self.assertEqual((first["open"], len(open_now)), (n, n))
+            before = versions()
+            again = self.fire("po_late")["po_late"]
+            self.assertEqual((again["open"], again["opened"], again["resolved"]), (n, 0, 0))
+            self.assertEqual(versions(), before)                    # no row written
+            self.assertEqual(self.conn.execute(                     # nor locked (WAL too)
+                f"SELECT count(*) FROM {S}.alerts WHERE state = 'open' AND xmax::text <> '0'"
+            ).fetchone()[0], 0)
+            self.assertEqual({h for h, r in self.rows("po_late").items()
+                              if r["state"] == "open"}, open_now)
+        self.update("purchase_orders", "n60-0", days_late=5)
+        self.update("purchase_orders", "n60-1", verdict="neither", days_late=None)
+        ok_at = self.conn.execute(f"SELECT ok_at FROM {S}.alert_runs WHERE rule = 'po_late'"
+                                  ).fetchone()[0]
+        out = self.fire("po_late")["po_late"]
+        self.assertEqual((out["open"], out["opened"], out["resolved"]), (59, 0, 1))
+        after = versions()
+        self.assertEqual({h for h in after if after[h] != before.get(h)}, {"n60-0", "n60-1"})
+        self.assertIn("5 days", self.rows("po_late")["n60-0"]["why"])
+        gone = self.conn.execute(f"SELECT state, last_seen FROM {S}.alerts WHERE handle = "
+                                 "'n60-1'").fetchone()
+        self.assertEqual(tuple(gone), ("resolved", ok_at))
+
     def test_po_due_today_unconfirmed_and_po_undated_only_while_recent(self):
         self.put("purchase_orders", "due", po_number="D1", supplier="S", status="open",
                  verdict="neither", requested_date=dt.date(2026, 11, 17))
@@ -477,12 +514,15 @@ class AlertRules(unittest.TestCase):
             self.assertEqual(count, (2 * n, 2 * n))
 
     def test_late_order_only_while_live_and_something_is_outstanding(self):
-        """Old Sage headers open for years are not late orders: an order counts only with a
-        date or an invoice within 180 days; one every line says is done, or invoiced with
-        nothing said outstanding, has shipped. Each left-out order is counted by reason."""
-        def order(h, ordered, required, **kw):
+        """Old Sage headers open for years are not late orders: an order is judged only
+        while the order view says it is live (its open_state: an order, invoice or shipment
+        within the time closed orders take, ``order_state.open_state``, which the rule
+        reads and never re-derives from dates of its own); one every line says is done, or
+        invoiced with nothing said outstanding, has shipped. Each of those is counted by
+        reason."""
+        def order(h, ordered, required, state="live", **kw):
             self.put("sales_orders", h, order_number=h.upper(), status="open", of_record=True,
-                     order_date=ordered, required_date=required,
+                     order_date=ordered, required_date=required, open_state=state,
                      days_late=(dt.date(2026, 11, 17) - required).days, **kw)
 
         def line(order_h, n, outstanding, cls=1):
@@ -495,8 +535,11 @@ class AlertRules(unittest.TestCase):
         d = dt.date
         self.slack_history()
         order("recent", d(2026, 10, 20), d(2026, 11, 1))                        # late
-        order("old", d(2023, 1, 2), d(2023, 2, 1))                               # historic
-        order("undated_lines", d(2023, 1, 2), d(2023, 2, 1))                     # historic
+        order("old", d(2023, 1, 2), d(2023, 2, 1), "stale")                      # not worked
+        order("undated_lines", d(2023, 1, 2), d(2023, 2, 1), "stale")            # not worked
+        # an old date with recent work is live: the rule judges it, never an age of its own
+        order("old_but_worked", d(2023, 1, 2), d(2023, 2, 1))
+        line("old_but_worked", 1, 2)
         line("undated_lines", 1, 4)
         order("active", d(2026, 3, 1), d(2026, 3, 5))      # its invoice keeps it live
         invoice("active", d(2026, 8, 1), cls=2)
@@ -511,22 +554,23 @@ class AlertRules(unittest.TestCase):
         invoice("partial", d(2026, 11, 5))
         line("partial", 1, 0)
         line("partial", 2, 3)
-        order("future_invoice", d(2023, 1, 2), d(2023, 2, 1))   # a date after the day: none
+        order("future_invoice", d(2023, 1, 2), d(2023, 2, 1), "stale")  # later invoice: none
         invoice("future_invoice", d(2026, 12, 1))
         out = self.fire("customer_order_slower_than_usual")["customer_order_slower_than_usual"]
         self.assertEqual(out["status"], "ok", out)
-        self.assertEqual(set(self.rows("customer_order_slower_than_usual")), {"recent", "active", "partial"})
-        self.assertEqual(out["skipped"], {"historic": 3, "invoiced": 1,
-                                          "nothing_outstanding": 1})
+        self.assertEqual(set(self.rows("customer_order_slower_than_usual")),
+                         {"recent", "active", "partial", "old_but_worked"})
+        self.assertEqual(out["skipped"], {"invoiced": 1, "nothing_outstanding": 1})
         stored = self.conn.execute(f"SELECT skipped FROM {S}.alert_runs WHERE rule = "
                                    "'customer_order_slower_than_usual'").fetchone()[0]
         self.assertEqual(stored, out["skipped"])
         # the invoice that keeps "active" live is class 2: a reader without it never sees
         # the alert (its verdict rests on that row); every other one needs class 1 only
         late = {"customer_order_slower_than_usual"}
-        self.assertEqual({h for r, h in self.read([1]) if r in late}, {"recent", "partial"})
+        self.assertEqual({h for r, h in self.read([1]) if r in late},
+                         {"recent", "partial", "old_but_worked"})
         self.assertEqual({h for r, h in self.read([1, 2]) if r in late},
-                         {"recent", "active", "partial"})
+                         {"recent", "active", "partial", "old_but_worked"})
         self.assertEqual(self.read([2]), set())
 
     def lineage(self, view, handle, systems, objs=None):
@@ -545,16 +589,16 @@ class AlertRules(unittest.TestCase):
         edits it; any other copy-only order (BC pilot) never. Each left-out one counted."""
         d = dt.date
 
-        def order(h, systems, of_record=False, required=d(2026, 11, 1)):
+        def order(h, systems, of_record=False, required=d(2026, 11, 1), state="live"):
             self.put("sales_orders", h, order_number=None if "filemaker" in systems else
                      h.upper(), status="open", of_record=of_record, customer="C " + h,
-                     order_date=None, required_date=required,
+                     order_date=None, required_date=required, open_state=state,
                      days_late=(d(2026, 11, 17) - required).days)
             return self.lineage("sales_orders", h, systems)
         self.slack_history()
         order("sage", ["sage", "portal"], of_record=True)
         order("portal_only", ["portal"])
-        order("portal_old", ["portal"], required=d(2025, 1, 2))           # historic
+        order("portal_old", ["portal"], required=d(2025, 1, 2), state="stale")  # not worked
         fm = order("fm_edited", ["filemaker"])
         self.value(fm[0], "fm_modified_at", "2026-10-02T10:00:00.000000Z", "2026-10-28")
         fm = order("fm_stale", ["filemaker"])
@@ -567,7 +611,7 @@ class AlertRules(unittest.TestCase):
         rows = self.rows("customer_order_slower_than_usual")
         self.assertEqual(set(rows), {"sage", "portal_only", "fm_edited"})
         self.assertIn("Order with no order number for C fm_edited", rows["fm_edited"]["why"])
-        self.assertEqual(out["skipped"], {"historic": 1, "retiring_source_untouched": 2})
+        self.assertEqual(out["skipped"], {"retiring_source_untouched": 2})
         # the edit stamp is read from the CURRENT value only
         self.conn.execute("UPDATE ontology.object_values SET superseded_at = '2026-11-01'")
         self.fire("customer_order_slower_than_usual")
@@ -986,10 +1030,78 @@ class AlertRules(unittest.TestCase):
         self.assertEqual(self.fire("customer_demand_drop")["customer_demand_drop"]["skipped"],
                          {"currencies_mixed": 1})
 
+    def test_a_table_built_before_the_rebuild_keeps_the_old_cuts(self):
+        """Code lands before the order view rebuilds (12-05 review: ~640 s for sales_orders):
+        a table without ``undated`` has the old open_state, which calls every undated order
+        live, so the rules read the old cuts there (``order_state.stale_sql``): an undated
+        order with no day in 180 days is stale, not open long; an order over 365 days late
+        is a legacy artifact, not late; an old never-invoiced header is no demand. On the
+        rebuilt layout the same rows are judged by the stored open_state alone."""
+        d = dt.date
+        for i in range(10):     # a customer whose orders ship within 1..10 days (p90 = 9)
+            self.put("sales_orders", f"h{i}", order_number=f"H{i}", status="closed",
+                     of_record=True, customer_handle="c", order_date=d(2026, 6, 1))
+            self.put("sales_invoices", f"h{i}-i", order_number=f"H{i}",
+                     invoice_date=d(2026, 6, 1) + dt.timedelta(days=1 + i))
+
+        def open_(h, ordered, **kw):
+            self.put("sales_orders", h, **{**dict(
+                order_number=h.upper(), status="open", of_record=True, customer_handle="c",
+                customer="C", required_date=None, order_date=ordered, open_state="live"), **kw})
+        open_("alive", d(2026, 11, 1))                       # 16 days, no promise: fires
+        open_("dead", d(2023, 1, 2))                         # nothing since 2023
+        open_("legacy", d(2020, 5, 1), required_date=d(2020, 6, 1), days_late=2100)
+        open_("recent", d(2026, 10, 15), required_date=d(2026, 11, 1), days_late=16)
+        # a test order (is_test, as the old table flags it) is in no rule on either layout
+        open_("trial", d(2026, 10, 15), required_date=d(2026, 11, 1), days_late=16,
+              is_test=True)
+        self.conn.execute(f"ALTER TABLE {S}.sales_orders DROP COLUMN undated, "
+                          "DROP COLUMN record_class")
+        out = self.fire("customer_order_open_long")["customer_order_open_long"]
+        self.assertEqual((out["status"], set(self.rows("customer_order_open_long"))),
+                         ("ok", {"alive"}))
+        self.assertEqual(out["skipped"].get("stale"), 1)
+        self.fire("customer_order_late")
+        self.assertEqual(set(self.rows("customer_order_late")), {"recent"})
+        # rebuilt: the stored open_state decides; the view would call "dead" stale, and an
+        # old order it calls live (worked lately) is late however old its date
+        self.conn.execute(f"ALTER TABLE {S}.sales_orders ADD COLUMN undated boolean, "
+                          "ADD COLUMN record_class text")
+        self.update("sales_orders", "trial", record_class="test")
+        self.fire("customer_order_open_long", "customer_order_late")
+        self.assertEqual(set(self.rows("customer_order_open_long")), {"alive", "dead"})
+        self.assertEqual(set(self.rows("customer_order_late")), {"recent", "legacy"})
+        self.update("sales_orders", "dead", open_state="stale")
+        self.fire("customer_order_open_long")
+        self.assertEqual({h for h, r in self.rows("customer_order_open_long").items()
+                          if r["state"] == "open"}, {"alive"})
+
+    def test_demand_reads_the_old_stale_cut_on_a_table_built_before_the_rebuild(self):
+        """The demand rule's stale header (``order_state.stale_sql``, the same reading as the
+        order rules): on a table without ``undated``, an open order with no order, required
+        or invoice day in 180 days is no demand, whatever its old open_state says."""
+        self.put("customers", "big", name="Big Co")
+        base = dt.date(2026, 11, 17) - dt.timedelta(days=300)
+        for i in range(4):
+            self.put("sales_orders", f"b{i}", customer_handle="big", status="closed",
+                     order_type="order", value=Decimal(1000), value_currency="CAD",
+                     order_date=base + dt.timedelta(days=i))
+        self.put("sales_orders", "now", customer_handle="big", status="closed",
+                 value=Decimal(900), value_currency="CAD", order_date=dt.date(2026, 11, 10))
+        for i in range(2):
+            self.put("sales_orders", f"stale{i}", customer_handle="big", status="open",
+                     value=Decimal(15000), value_currency="CAD", open_state="live",
+                     order_date=base + dt.timedelta(days=10))
+        self.conn.execute(f"ALTER TABLE {S}.sales_orders DROP COLUMN undated")
+        out = self.fire("customer_demand_drop")["customer_demand_drop"]
+        self.assertEqual((out["open"], out["skipped"]), (0, {"stale_open_order": 2}))
+
     def test_customer_demand_drop_stale_open_and_zero_valued_orders(self):
-        """A stale open order (open, nothing dated or invoiced in 180 days) is no demand: it
-        never swells the usual level. An order of value 0
-        is of unknown value (a header zeroed once invoiced): its customer is not judged."""
+        """A stale open order (the order view's open_state = 'stale': nobody has worked it
+        for longer than closed orders take, ``order_state.open_state``) is no demand: it
+        never swells the usual level. The rule reads the
+        view's state and never re-derives it. An order of value 0 is of unknown value (a
+        header zeroed once invoiced): its customer is not judged."""
         self.put("customers", "big", name="Big Co")
         base = dt.date(2026, 11, 17) - dt.timedelta(days=300)
         for i in range(4):
@@ -1002,12 +1114,12 @@ class AlertRules(unittest.TestCase):
         # two old open headers, never invoiced: without the rule they make it a "drop"
         for i in range(2):
             self.put("sales_orders", f"stale{i}", customer_handle="big", status="open",
-                     value=Decimal(15000), value_currency="CAD",
+                     value=Decimal(15000), value_currency="CAD", open_state="stale",
                      order_date=base + dt.timedelta(days=10))
         out = self.fire("customer_demand_drop")["customer_demand_drop"]
         self.assertEqual((out["open"], out["skipped"]), (0, {"stale_open_order": 2}))
-        # invoiced recently, the same open order is live demand again
-        self.update("sales_orders", "stale0", order_number="ST0")
+        # invoiced recently, the view says the same open order is live: demand again
+        self.update("sales_orders", "stale0", order_number="ST0", open_state="live")
         self.put("sales_invoices", "inv-s0", order_number="ST0",
                  invoice_date=dt.date(2026, 10, 1))
         out = self.fire("customer_demand_drop")["customer_demand_drop"]
@@ -1265,7 +1377,7 @@ class AlertRules(unittest.TestCase):
                 "first_seen, last_seen, state, needs, ai_ok) VALUES ('x', 'x', 'emails', 'h', "
                 "'w', now(), now(), now(), 'open', '{}', true)")
 
-    def test_legacy_zombie_pos_and_sales_orders_are_skipped_by_alert_rules(self):
+    def test_legacy_zombie_pos_are_skipped_and_sales_orders_follow_open_state(self):
         # 2018 zombie PO (> 365 days late) vs recent 15-day late PO
         self.po("po-recent", 15)
         self.put("purchase_orders", "po-zombie-2018", po_number="PO-2018", supplier="OldSup",
@@ -1275,23 +1387,32 @@ class AlertRules(unittest.TestCase):
         self.assertEqual(set(self.rows("po_late")), {"po-recent"})
         self.assertEqual(got_po["skipped"].get("legacy_stale"), 1)
 
-        # 2020 zombie sales order vs recent late sales order
+        # a sales order is judged by the order view's open_state, never by its age: a 2020
+        # order nobody worked since is stale (no alert), one worked last month is late
         self.put("sales_orders", "so-zombie-2020", order_number="SO-2020", customer="OldCust",
                  status="open", of_record=True, days_late=2100, order_date=dt.date(2020, 5, 1),
-                 required_date=dt.date(2020, 6, 1))
+                 required_date=dt.date(2020, 6, 1), open_state="stale")
+        self.put("sales_orders", "so-worked-2020", order_number="SO-2020W", customer="OldCust",
+                 status="open", of_record=True, days_late=2090, order_date=dt.date(2020, 5, 1),
+                 required_date=dt.date(2020, 6, 11), open_state="live")
         self.put("sales_orders", "so-recent", order_number="SO-NEW", customer="NewCust",
                  status="open", of_record=True, days_late=16, order_date=dt.date(2026, 10, 15),
-                 required_date=dt.date(2026, 11, 1))
+                 required_date=dt.date(2026, 11, 1), open_state="live")
         self.fire("customer_order_late", "customer_order_open_long")
-        self.assertEqual(set(self.rows("customer_order_late")), {"so-recent"})
+        self.assertEqual(set(self.rows("customer_order_late")), {"so-recent", "so-worked-2020"})
         self.assertNotIn("so-zombie-2020", self.rows("customer_order_open_long"))
 
-        # Helper classifies >365-day order/PO alerts as legacy stale and keeps recent ones
+        # Helper classifies >365-day PO alerts as legacy stale and keeps recent ones; a
+        # customer-order alert is never hidden by its age (its rule already required live)
         self.assertTrue(al.is_legacy_stale_order_alert(
             rule="po_late", since="2018-05-01T00:00:00Z", now=dt.date(2026, 11, 17),
         ))
-        self.assertTrue(al.is_legacy_stale_order_alert(
-            rule="customer_order_late", text="Order SO-2020 is 2,100 days past its required date.",
+        self.assertFalse(al.is_legacy_stale_order_alert(
+            rule="customer_order_late", text="Order SO-2020W is 2,090 days past its required date.",
+            now=dt.date(2026, 11, 17),
+        ))
+        self.assertFalse(al.is_legacy_stale_order_alert(
+            rule="customer_order_slower_than_usual", since="2020-06-12T00:00:00Z",
             now=dt.date(2026, 11, 17),
         ))
         self.assertFalse(al.is_legacy_stale_order_alert(

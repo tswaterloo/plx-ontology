@@ -719,7 +719,7 @@ def _has_open_matters(pg: Any, owners: set[str]) -> bool:
 # (sender, subject) in the comms views; on a cold cache under load that took 11 s for Jesse's
 # 209 rows (0.03 s warm), past the pool's 5 s limit, so the list failed every time it was not
 # cached. It is given the time it needs; the lock limit stays. Home reads it in the background
-# (the last good list is served meanwhile); the Assist list and plx.my_open_work read it on the
+# (the last good list is served meanwhile); the Assist list reads it on the
 # request, so one slow read may hold that request (and one pool connection) up to this long,
 # while every other request for the same list waits at most FOLLOWER_WAIT_S and is then
 # answered from the last good list or told it is still being read.

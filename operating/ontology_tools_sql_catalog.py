@@ -17,15 +17,26 @@ RULES = (
     "source-deleted excluded); money sits beside <col>_currency (CAD/USD). Dates: "
     "America/New_York. pilot = true: a Business Central pilot record (BC issued it, no other "
     "system did). Where a row is held is only its source_systems, every system named, never "
-    "inferred (comma-separated text, NOT text[]: LIKE '%bc%', never ANY()/@>). Include all "
-    "served rows (pilot = true and pilot = false) by default—never "
-    "filter WHERE pilot IS NOT TRUE unless asked; break out pilot = true rows beside totals "
-    "and report a named or linked record in full. Text is "
-    "case-sensitive: use ILIKE '%word%'. Array cols: domains @> ARRAY['univar.com'] "
+    "inferred (comma-separated text, NOT text[]: LIKE '%bc%', never ANY()/@>). A count or "
+    "total of a defined term follows its measure; the rows the measure leaves out (not live, "
+    "copies, invoices no other system issued) are reported beside it with their own count, "
+    "never dropped silently and never mixed in, and a named or linked record is reported in "
+    "full whatever its flags. Text is "
+    "case-sensitive: use ILIKE '%word%'. Array cols: domains @> ARRAY['example.com'] "
     "(lowercase, indexed); avoid unnest()+ILIKE. Mail per row: LATERAL (...LIMIT 1), not "
     "JOIN. emails.said is first 255 chars; full-text match: handle = "
-    "ANY(mentions('emails'|'teams_messages'|'attachments', 'w1 w2')). Withheld columns read "
-    "NULL. Select handle to cite.")
+    "ANY(mentions('emails'|'teams_messages'|'attachments', 'w1 w2')). Mail: filter "
+    "emails.received_at (indexed; never scan on sent_at); the last N days is "
+    "received_at > now() - interval 'N days' (from this moment, never from midnight); emails is "
+    "one row per message and meetings one row per meeting (count(*) counts them; per-mailbox "
+    "rows are email_copies / meeting_copies); who is on a message: sender plus "
+    "addresses (To and Cc); whose mail or calendar is captured: mail_coverage; Teams: "
+    "teams_messages.created_at; "
+    "record arrays: records && ARRAY[...] or @>. plx.search and plx.open show times in New York (the offset is written); since/until "
+    "read a bare date as a UTC day: for a New York day send the time with its offset. "
+    "Joins: sales_invoices.order_handle = sales_orders.handle; sales_invoices.shipment_handle "
+    "= shipments.handle; stock.product_handle = sales_order_lines.product_handle (LEFT JOIN, "
+    "COALESCE(on_hand, 0)). Withheld columns read NULL. Select handle to cite.")
 # the generic views' rule (``records``), said only while they are served (``served_views``)
 RULES_GENERIC = (
     " SharePoint lists (attendance, QA/QC logs, schedules, warehouse tasks, bug trackers, "
@@ -182,6 +193,20 @@ COMMS_DERIVED_ABOUT = {
             "mailbox": "text: the mailbox of the visible copy",
             "sender": "text: the message's sender", "subject": "text: the mail subject"}),
 }
+
+
+def _identity_about() -> dict[str, tuple[str, dict[str, str]]]:
+    """The Ask's per-copy mail and meeting views and the capture coverage view: views over
+    the communications views too (read with their settings)."""
+    from operating.pg import capture_coverage, comms_identity
+    docs = comms_identity.ask_docs()
+    return {"email_copies": docs["email_copies"], "meeting_copies": docs["meeting_copies"],
+            "mail_coverage": capture_coverage.ASK_DOC}
+
+
+COMMS_DERIVED_ABOUT.update(_identity_about())
+# derived views no business table carries the name of: served when the guarded schema has them
+_GUARDED_ONLY = tuple(_identity_about())
 COMMS_DERIVED = tuple(COMMS_DERIVED_ABOUT)
 SNAPSHOT_ABOUT = {
     "ar_daily_snapshots": (
@@ -313,9 +338,13 @@ def served_views(names: Sequence[str] | None = None, pg: Any = None) -> frozense
             from operating.pg import pool
             with pool.connect(connect_timeout=3, options="-c statement_timeout=2000") as c:
                 return served_views(wanted, c)
+        # a business table, or a view over the guarded communications views that the
+        # guarded schema holds (``email_copies``, ``mail_coverage``: no table of that name)
         rows = pg.execute("SELECT name FROM unnest(%s::text[]) name WHERE "
-                          "to_regclass(%s || '.' || name) IS NOT NULL",
-                          (list(wanted), bv.SCHEMA)).fetchall()
+                          "to_regclass(%s || '.' || name) IS NOT NULL OR (name = ANY(%s) AND "
+                          "to_regclass(%s || '.' || name) IS NOT NULL)",
+                          (list(wanted), bv.SCHEMA, list(_GUARDED_ONLY),
+                           sql_views.guarded_schema())).fetchall()
     except Exception:  # noqa: BLE001 - not known: every view listed, as before
         return None
     got = frozenset(r[0] for r in rows)
@@ -414,13 +443,6 @@ DOC_UNTIL_TRAIN: dict[tuple[str, str], str] = {
         'text: QC disposition (Released, Quarantine, Rejected, Expired, Finished); raw items '
         'on quarantine/hold use qc_status = \'Quarantine\' or on_hold = true (note: '
         'received_date is ~5% filled)',
-    ('meetings', ''):
-        'Canonical source for captured calendar meetings (prefer meetings over old email '
-        'invites in emails): start_at, end_at, organizer, attendees, subject, location, '
-        'is_cancelled, and ical_uid (count distinct ical_uid for unique meetings). Capture '
-        'covers all active staff calendars (functional/shared or unlicensed mailboxes have '
-        'no Exchange calendar); check emails only when an external or uncaptured invite is '
-        'missing from meetings.',
     ('meeting_transcripts', ''):
         'Teams meeting transcripts. Currently 0 rows captured when Teams transcription '
         'access is not captured: absence of rows here never means no meetings or promises occurred.',
@@ -532,8 +554,10 @@ DOC_UNTIL_TRAIN: dict[tuple[str, str], str] = {
         'text: item or misc (~40k rows are misc such as freight/fees with no item_code: '
         'never use item-only line filters to determine a customer\'s last invoice date)',
     ('sales_invoice_lines', 'pilot'):
-        'boolean: true: a Business Central record (included by default; do not filter '
-        'WHERE pilot IS NOT TRUE unless asked—break out pilot = true rows beside totals)',
+        'boolean: true: an invoice line Business Central issued and no other system did. '
+        'The revenue, margin and units measures leave these rows out and report them '
+        'beside the total (parameter bc_pilot counts them in); a total of your own does '
+        'the same and says so',
     ('sales_invoice_lines', 'source_systems'):
         'text: the systems holding a copy of this row, sorted and comma separated: bc (Bu'
         "siness Central), filemaker, portal (the Portal app), sage; e.g. 'bc,filemaker,po"
@@ -551,8 +575,9 @@ DOC_UNTIL_TRAIN: dict[tuple[str, str], str] = {
         'text: invoice status (~99.9% NULL on sales_invoices; check customer_balances or '
         'receivable_documents for paid/open status)',
     ('sales_invoices', 'pilot'):
-        'boolean: true: a Business Central record (included by default; do not filter '
-        'WHERE pilot IS NOT TRUE unless asked—break out pilot = true rows beside totals)',
+        'boolean: true: an invoice Business Central issued and no other system did. The '
+        'invoice measures leave these rows out and report them beside the count '
+        '(parameter bc_pilot counts them in); a count of your own does the same and says so',
     ('sales_invoices', 'order_handle'):
         'text: canonical sales_orders.handle this invoice bills (join sales_orders ON '
         'sales_orders.handle = sales_invoices.order_handle), via SalesInvoice.bills / '
@@ -589,12 +614,16 @@ DOC_UNTIL_TRAIN: dict[tuple[str, str], str] = {
         "total open order count across systems; report that plain total first, then break "
         "down by open_state and system",
     ('sales_orders', 'open_state'):
-        "text: sub-state of status = 'open' orders: live (narrower live-worked subset "
-        "excluding inactive/FileMaker forms; only live orders are counted late when "
-        "days_late > 0), nothing_outstanding (header open, every line shipped), stale (past "
-        "required_date by > settle_days with no recent activity), or copy_of_record "
+        "text: sub-state of status = 'open' orders: live (still worked; only live orders are "
+        "counted open and late), stale (no order, invoice or shipment activity and no "
+        "required date within settle_days, dated or not: an undated order is never live by "
+        "default), nothing_outstanding (header open, every line shipped), or copy_of_record "
         "(non-Sage duplicate of a Sage order of record). Empty when not open. Report plain "
         "status = 'open' total first, then break down by open_state / system",
+    ('sales_orders', 'undated'):
+        "boolean: for an open order, true when it has no usable required date "
+        "(required_date_note says why): it can never be late; say how many live open orders "
+        "are undated beside any late count. Empty when not open",
     ('sales_orders', 'of_record'):
         'boolean: true: a Sage order header carries the order; false: held only in FileMa'
         'ker order entry, the Portal or BC',
@@ -735,6 +764,16 @@ def _dictionary() -> dict[str, Any]:
         for cname, kind, cdoc in sql_views.SHOWN_COMMON:
             cols[cname] = f"{kind}: {cdoc}"
         out[name] = {"about": entry["about"], "columns": cols}
+    # the Ask's mail and meetings are one row per message and per meeting
+    # (``comms_identity``): their own documentation replaces the tables' (per copy)
+    from operating.pg import comms_identity
+    for name, (about, cols) in comms_identity.ask_docs().items():
+        if name not in out:
+            continue
+        cols = {c: DOC_UNTIL_TRAIN.get((name, c), doc) for c, doc in cols.items()}
+        for cname, kind, cdoc in sql_views.SHOWN_COMMON:
+            cols.setdefault(cname, f"{kind}: {cdoc}")
+        out[name] = {"about": about, "columns": cols}
     for name, (about, cols) in {**GENERIC_ABOUT, **COMMS_DERIVED_ABOUT, **SNAPSHOT_ABOUT}.items():
         cols = dict(cols)
         if name != "record_types":

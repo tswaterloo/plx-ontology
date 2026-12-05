@@ -9,7 +9,12 @@
     "plx-spark-standby-tunnel@.service": {
       "budget_gb_day": 45,
       "kill": false,
-      "what": "WAL to the s7d3d hot standby, the one stream off the box (sb4ec's archive cascades from s7d3d over the LAN)"
+      "what": "WAL to the s7d3d hot standby as an ssh-zlib stream (~0.75 of the WAL bytes); kept for the undo of plx-standby-wal-ship@ (the two conflict: one holds the slot at a time)"
+    },
+    "plx-standby-wal-ship@.service": {
+      "budget_gb_day": 40,
+      "kill": false,
+      "what": "WAL to the s7d3d hot standby as zstd -19 batches every 120 s (measured 12-05: 0.32-0.66 of the WAL bytes; budget: ~60 GB/day of WAL x 0.45 = 27 GB plus headroom); quiet-hour pg_switch_wal segments pack to almost nothing. sb4ec's archive cascades from s7d3d over the LAN. Needed bytes: alarm only"
     },
     "plx-offbox-copy.service": {
       "budget_gb_day": 70,

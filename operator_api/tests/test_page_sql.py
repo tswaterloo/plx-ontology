@@ -1201,7 +1201,7 @@ class PageDoor(unittest.TestCase):
         import psycopg
         from operating.pg import alerts as al
         late = self.truth("SELECT p.handle FROM {biz}.purchase_orders p WHERE "
-                          + where_sql("late_purchase_orders")
+                          + where_sql("late_purchase_orders", alias="p")
                           + " AND p.status = 'open' ORDER BY 1 LIMIT 1")
         self.assertTrue(late)
         po = late[0][0]

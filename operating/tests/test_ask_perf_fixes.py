@@ -131,7 +131,8 @@ class DescribeAndCountTimeoutTest(unittest.TestCase):
             got = tool._comms_count(None, {}, "biz_sql", mock.Mock(), ["emails"], "'a'", None, None)
 
         self.assertIsNone(got)
-        self.assertTrue(any("statement_timeout" in s and "5000" in s for s in executed))
+        limit = str(int(ots.COUNT_SECONDS * 1000))
+        self.assertTrue(any("statement_timeout" in s and limit in s for s in executed))
 
     def test_describe_skip_col_filters_high_cardinality_and_keeps_enums(self):
         self.assertTrue(ots._describe_skip_col("handle"))

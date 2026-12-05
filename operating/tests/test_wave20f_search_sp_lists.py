@@ -150,6 +150,14 @@ class SharePointListDiscoveryTests(unittest.TestCase):
             for i in range(40)
         ]
         tool = sqlt.SqlTool(None)
+        # 12-04: the Ask's result window holds all 40 lists (none dropped to fit it)...
+        with mock.patch.object(tool, "_sharepoint_lists_for_actor", return_value=huge_lists):
+            whole = tool._describe("records", actor=None)
+        self.assertTrue(sqlt._fits_response(whole))
+        self.assertEqual(len(whole["sharepoint_lists"]), len(huge_lists))
+        # ...and past the window (a small one) the list is trimmed to fit
+        from operating.tests import result_window
+        result_window.small(self)
         with mock.patch.object(tool, "_sharepoint_lists_for_actor", return_value=huge_lists):
             described = tool._describe("records", actor=None)
         self.assertTrue(sqlt._fits_response(described))

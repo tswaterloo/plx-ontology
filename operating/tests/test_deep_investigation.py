@@ -91,6 +91,25 @@ class GateQuestion(Temp):
                 for m in map(json.loads, out.getvalue().splitlines())]
         self.assertEqual(said, ["Did PO0103510 arrive?"] * 2)
 
+    def test_the_hosts_pipes_are_closed_when_the_gate_ends(self):
+        """A session's end never leaves the host's stdout open for the collector (the API
+        runs for days: one descriptor per Ask otherwise)."""
+        echo = self.root / "quiet.py"
+        echo.write_text("import sys\nfor line in sys.stdin:\n    pass\n", encoding="utf-8")
+        for early in (False, True):
+            child = agent_session._host_process([sys.executable, str(echo)], None, None,
+                                                own_group=False)
+            reader = agent_session.EarlyStart(child) if early else None
+            if reader is not None:
+                reader.done.set()   # its reads are over (the gate waits for them)
+            agent_session.serve_gate(["plx.case_get"], [sys.executable, str(echo)],
+                                     self.root / "refused.jsonl", stdin=io.StringIO(""),
+                                     stdout=io.StringIO(), child=child, early=reader)
+            ends = time.monotonic() + 10   # an early start's reader closes it on its thread
+            while not child.stdout.closed and time.monotonic() < ends:
+                time.sleep(0.01)
+            self.assertTrue(child.stdin.closed and child.stdout.closed, early)
+
 
 class GateBudget(Temp):
     def gate(self, calls, budget, clock=None):
@@ -197,6 +216,27 @@ class GateBudget(Temp):
         self.assertEqual([r["structuredContent"] for r in results],
                          [{"tool": "plx.read", "ok": True}] * 3)
         self.assertFalse(budget_log.exists())
+
+    def test_every_listed_tool_says_how_long_a_result_the_client_shows_whole(self):
+        """Claude Code saves a text result over 50,000 characters to a file the session
+        cannot open unless the tool's listing says its size: the gate says it for every
+        tool it lists, and keeps whatever else the host put in the entry's _meta."""
+        from operating.mcp_server_evidence import (CLIENT_RESULT_CHARS_META,
+                                                   CLIENT_RESULT_CHARS_MOST,
+                                                   CLIENT_SHOWN_CHARS)
+        out = io.StringIO()
+        agent_session.serve_gate(
+            ["plx.read", "plx.find"], [sys.executable, str(self.host)],
+            self.root / "refused.jsonl", stdout=out, stdin=io.StringIO(json.dumps(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n"))
+        tools = json.loads(out.getvalue().splitlines()[0])["result"]["tools"]
+        self.assertEqual([tool["name"] for tool in tools], ["plx.read", "plx.find"])
+        for tool in tools:
+            self.assertEqual(tool["_meta"][CLIENT_RESULT_CHARS_META], CLIENT_RESULT_CHARS_MOST)
+        self.assertLessEqual(CLIENT_SHOWN_CHARS, CLIENT_RESULT_CHARS_MOST)
+        kept = agent_session.sized({"name": "t", "_meta": {"other": 1}})
+        self.assertEqual(kept["_meta"], {"other": 1,
+                                         CLIENT_RESULT_CHARS_META: CLIENT_RESULT_CHARS_MOST})
 
     def test_an_unknown_or_malformed_call_still_counts_against_the_budget(self):
         calls = [("plx.read", None), ("plx.read", "garbage"), ("plx.case_get", "x"),

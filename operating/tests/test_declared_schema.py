@@ -36,6 +36,9 @@ NOT_DECLARED = {
     # the stored plan sections: the same, one small table swapped in beside the served one
     "operating/pg/plan_sections.py",
     "operating/ai_watcher.py", "operating/proactive_engine.py", "operating/pg/migrate.py",
+    # Postgres, not a SQLite store: the capture coverage table, read again from the capture
+    # stores with every mail and meetings build (``capture_coverage.apply``)
+    "operating/pg/capture_coverage.py",
     # Postgres, not a SQLite store: the comms key table an ops step makes (never a migration),
     # and the OFF/ON comparison's own schemas on a Spark copy, dropped at its end
     "operating/crypto/comms_setup.py", "tools/comms_crypto_compare.py",

@@ -28,6 +28,8 @@ import zlib
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence
 
+from operating.pg.comms_identity import COPIES, TABLE_OF
+
 # view -> (hit kind, its date column, the contract's source name)
 VIEWS = {"emails": ("email", "received_at", "graph_mail"),
          "teams_messages": ("teams_message", "created_at", "teams"),
@@ -45,8 +47,8 @@ _SENDER = {"sharepoint_files": "NULL::text", "teams_messages": "e.author"}
 # a hit's snippet around its first matched word (was 1,200 cut again to 500 unsaid, and 240
 # before that): said cut (``truncated``) whenever the text goes on past it, so the model
 # knows to plx.open it; sized so a page of hits fits what the client shows of one result
-# (``mcp_server_evidence.CLIENT_SHOWN_CHARS``)
-SNIPPET_CHARS = 800
+# (``mcp_server_evidence.CLIENT_SHOWN_CHARS``; 12-04, that 48,000 -> 400,000: 800 -> 2,000)
+SNIPPET_CHARS = 2000
 MAX_TERMS = 16
 _WORD = re.compile(r"[^\W_]+", re.UNICODE)
 
@@ -155,14 +157,34 @@ _TEAMS_MEMBERS_SQL = ("SELECT count(*) FROM information_schema.columns WHERE tab
                       "AND table_name = 'teams_messages' AND column_name = ANY(%s)")
 
 
-def _present(rows: Any, opening: bool = False) -> list[str]:
+# per guarded schema, the tables whose per-copy view it serves under the copies name, as
+# its last ``present`` / ``served`` read said (every search and open reads them first)
+_COPIES_SERVED: dict[str, frozenset[str]] = {}
+_LOOKED_UP = [*VIEWS, *sorted(TABLE_OF)]
+
+
+def _door(guarded: str, view: str) -> str:
+    """The reader's door view of ``view`` in schema ``guarded``, one row per captured copy
+    (the Ask's ``email_copies``; ``comms_identity.door_rel``): a search reads copies and
+    keeps one per message itself (``_canonical_email_where``). A schema still served one
+    per-copy view under the table's own name (before ``sql_views follow``): that one."""
+    from operating.pg.comms_identity import door_rel
+    if view in COPIES and view not in _COPIES_SERVED.get(guarded, frozenset(COPIES)):
+        return f"{guarded}.{view}"
+    return door_rel(guarded, view)
+
+
+def _present(rows: Any, opening: bool = False, guarded: str | None = None) -> list[str]:
     names = {r[0] for r in rows}
+    if guarded is not None:
+        _COPIES_SERVED[guarded] = frozenset(t for t, c in COPIES.items() if c in names)
     return [v for v in VIEWS if v in names and not (opening and v in SEARCH_ONLY)]
 
 
 def present(pg: Any, guarded: str, *, opening: bool = False) -> list[str]:
     """The comms views this schema serves (``opening``: those ``open`` reads)."""
-    return _present(pg.execute(_PRESENT_SQL, (guarded, list(VIEWS))).fetchall(), opening)
+    return _present(pg.execute(_PRESENT_SQL, (guarded, _LOOKED_UP)).fetchall(), opening,
+                    guarded)
 
 
 def teams_members_ready(pg: Any, schema: str) -> bool:
@@ -211,12 +233,12 @@ def served(pg: Any, guarded: str, *, opening: bool = False, words: bool = True
     ``guarded``, read in two round trips (``together``) instead of five: the same
     statements as each alone."""
     from operating.pg import comm_text
-    first = [(_PRESENT_SQL, (guarded, list(VIEWS))),
+    first = [(_PRESENT_SQL, (guarded, _LOOKED_UP)),
              (_TEAMS_MEMBERS_SQL, (guarded, _TEAMS_MEMBERS))]
     if words:
         first.append((comm_text.STATE_EXISTS_SQL, ()))
     got = together(pg, first, every=frozenset({0}))
-    views = _present(got[0], opening)
+    views = _present(got[0], opening, guarded)
     tm = bool(got[1] and int(got[1][0]) == 4)
     side: dict[str, dict[str, Any]] = {}
     if words and got[2][0] is not None:
@@ -606,7 +628,7 @@ def search_sql(views: Sequence[str], *, guarded: str, biz: str, query: bool,
         cols = _cols(view, teams_members=teams_members, with_dedup=True)
         newest = f"ORDER BY e.{when} DESC, e.handle DESC"
 
-        def part(tier: int, where: Sequence[str], source: str = f"{guarded}.{view} e",
+        def part(tier: int, where: Sequence[str], source: str = f"{_door(guarded, view)} e",
                  cols: str = cols, newest: str = newest, kk: str = kk) -> str:
             return (f"(SELECT {cols}, {tier} AS tier FROM {source} WHERE "
                     + " AND ".join(where) + f" {newest} LIMIT {kk})")
@@ -656,7 +678,7 @@ def search_sql(views: Sequence[str], *, guarded: str, biz: str, query: bool,
             )
             f_at, f_h = f"(SELECT f.at FROM {pfloor} f)", f"(SELECT f.handle FROM {pfloor} f)"
             ctes.append(
-                f"{pfound} AS MATERIALIZED (SELECT e.handle FROM {guarded}.{view} e WHERE "
+                f"{pfound} AS MATERIALIZED (SELECT e.handle FROM {_door(guarded, view)} e WHERE "
                 + " AND ".join([*gate, *plain_scope, f"e.{when} >= {f_at}",
                                 f"(e.{when}, e.handle) >= ({f_at}, {f_h})", *dedup_plain])
                 + f" {newest} LIMIT {kk})"
@@ -788,7 +810,7 @@ def search_sql(views: Sequence[str], *, guarded: str, biz: str, query: bool,
                 # each walked row checked in date order until ``k`` are found (a subquery's
                 # order carries through: no sort, no row checked past)
                 walk_extra = ", e.message_id, e.sender, e.subject" if mail else ""
-                walk = (f"(SELECT e.handle, e.{when} AS at{walk_extra} FROM {guarded}.{view} e WHERE "
+                walk = (f"(SELECT e.handle, e.{when} AS at{walk_extra} FROM {_door(guarded, view)} e WHERE "
                         + " AND ".join(rows) + f" {newest})")
                 ctes.append(f"{found} AS MATERIALIZED (SELECT e.handle FROM {walk} e WHERE "
                             f"{check} ORDER BY e.at DESC, e.handle DESC LIMIT {kk})")
@@ -858,7 +880,7 @@ def attachment_floor_sql(*, guarded: str, party_kind: str | None, since: bool, u
     if after:
         where += " AND (e.received_at, e.handle) < (%(c_at)s, %(c_h)s)"
     return ("SELECT x.at, x.handle, count(*) OVER () AS n FROM (SELECT e.received_at AS at, "
-            f"e.handle FROM {guarded}.emails e WHERE {where} ORDER BY e.received_at DESC, "
+            f"e.handle FROM {_door(guarded, 'emails')} e WHERE {where} ORDER BY e.received_at DESC, "
             "e.handle DESC LIMIT %(walk)s) x ORDER BY x.at, x.handle LIMIT 1")
 
 
@@ -885,7 +907,7 @@ def attachment_sql(*, guarded: str, party_kind: str | None, since: bool, until: 
             where += " AND (e.received_at, e.handle) < (%(c_at)s, %(c_h)s)"
         if floor:
             where += " AND (e.received_at, e.handle) >= (%(f_at)s, %(f_h)s)"
-        return (f"SELECT m.*, a.* FROM (SELECT {_cols('emails')} FROM {guarded}.emails e "
+        return (f"SELECT m.*, a.* FROM (SELECT {_cols('emails')} FROM {_door(guarded, 'emails')} e "
                 f"WHERE {where} ORDER BY e.received_at DESC, e.handle DESC) m "
                 f"CROSS JOIN LATERAL (SELECT {piece} FROM ontology.text_fields fd JOIN "
                 "ontology.text_chunks c ON c.field_id = fd.field_id WHERE fd.citation >= "
@@ -903,7 +925,7 @@ def attachment_sql(*, guarded: str, party_kind: str | None, since: bool, until: 
             "fd.document_kind = 'attachment' AND fd.markings = '[]' AND "
             "split_part(fd.citation, '#', 1) = ANY(%(mails)s::text[])) "
             f"SELECT DISTINCT ON (e.received_at, e.handle) {_cols('emails')}, "
-            f"{piece.replace('c.', 'a.').replace('fd.', 'a.')} FROM a JOIN {guarded}.emails e "
+            f"{piece.replace('c.', 'a.').replace('fd.', 'a.')} FROM a JOIN {_door(guarded, 'emails')} e "
             "ON e.handle = a.mail AND " + owned.format(h="e.handle").replace("fd.", "a.")
             + f" WHERE e.handle = ANY(%(mails)s::text[]) AND {where}"
             + (" AND (e.received_at, e.handle) < (%(c_at)s, %(c_h)s)" if after else "")
@@ -958,6 +980,22 @@ def tsquery_any(query: str) -> str | None:
         raise SearchInputError(f"the query cannot be searched: {exc}") from None
 
 
+def file_words_sql(biz: str) -> str:
+    """How many of the query's words (parameter qs: one tsquery per word) each file row
+    already read through the reader's guarded view (parameter hs: their handles) holds in
+    its name and folder (the table's ``words``) or its text, read as ``search_sql`` reads it
+    (the row's own object and version, unmarked fields, ``ai_ok``): the files' any-word
+    rank. It ranks rows the reader was shown; it never adds one."""
+    return (f"SELECT b.handle, count(DISTINCT t.i)::int FROM {biz}.sharepoint_files b "
+            "CROSS JOIN unnest(%(qs)s::text[]) WITH ORDINALITY t(q, i) "
+            "WHERE b.handle = ANY(%(hs)s::text[]) AND (b.words @@ t.q::tsquery OR (b.ai_ok "
+            "AND EXISTS (SELECT 1 FROM ontology.text_fields fd JOIN ontology.text_chunks c "
+            "ON c.field_id = fd.field_id JOIN ontology.chunk_words w ON w.chunk_id = "
+            "c.chunk_id WHERE fd.version_handle = b.handle AND fd.object_id = "
+            "b.object_ids[1] AND fd.markings = '[]' AND w.words @@ t.q::tsquery))) "
+            "GROUP BY b.handle")
+
+
 def words_held(row: Sequence[Any], words: Sequence[str]) -> int:
     """How many of the query ``words`` a search row holds in its title, sender and quoted
     chunk (a word's first letters, so a plural or tense still counts): the any-word
@@ -1009,7 +1047,7 @@ def meaning_sql(views: Sequence[str], *, guarded: str, biz: str, party_kind: str
                  f"AND fd.markings = '[]'{ok}))")
         parts.append(f"(SELECT {_cols(view, teams_members=teams_members, with_dedup=True)}, "
                      f"0 AS tier, {every} AS every, {oid} AS oid FROM "
-                     f"{guarded}.{view} e WHERE "
+                     f"{_door(guarded, view)} e WHERE "
                      + " AND ".join(conds) + ")")
     if not parts:
         return ""
@@ -1075,7 +1113,7 @@ def _canonical_email_where(*, guarded: str, biz: str, query: bool, tier: int,
             outranks = f"({in_tier1} OR ({newer} AND {dup_text}))"
     mid_check = (
         "(e.message_id IS NULL OR e.message_id = '' OR NOT EXISTS ("
-        f"SELECT 1 FROM {guarded}.emails dup "
+        f"SELECT 1 FROM {_door(guarded, 'emails')} dup "
         "WHERE dup.message_id = e.message_id "
         "AND dup.handle <> e.handle "
         "AND dup.received_at IS NOT NULL "
@@ -1085,7 +1123,7 @@ def _canonical_email_where(*, guarded: str, biz: str, query: bool, tier: int,
         "((e.message_id IS NOT NULL AND e.message_id <> '') "
         "OR (nullif(btrim(e.sender), '') IS NULL AND nullif(btrim(e.subject), '') IS NULL) "
         "OR NOT EXISTS ("
-        f"SELECT 1 FROM {guarded}.emails dup "
+        f"SELECT 1 FROM {_door(guarded, 'emails')} dup "
         "WHERE (dup.message_id IS NULL OR dup.message_id = '') "
         "AND dup.handle <> e.handle "
         f"AND dup.received_at >= (date_trunc('minute', {at_col} AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') "
@@ -1121,11 +1159,11 @@ def _email_copies_expr(*, guarded: str, biz: str, query: bool,
         "CASE "
         "WHEN y.view <> 'emails' THEN 1 "
         "WHEN y.msg_id IS NOT NULL THEN ("
-        f"SELECT count(*)::int FROM {guarded}.emails dup "
+        f"SELECT count(*)::int FROM {_door(guarded, 'emails')} dup "
         "WHERE dup.message_id = y.msg_id AND dup.received_at IS NOT NULL"
         f"{dup_dates}{dup_party}{dup_q}) "
         "WHEN nullif(btrim(y.sender), '') IS NOT NULL OR nullif(btrim(y.title), '') IS NOT NULL THEN ("
-        f"SELECT count(*)::int FROM {guarded}.emails dup "
+        f"SELECT count(*)::int FROM {_door(guarded, 'emails')} dup "
         "WHERE (dup.message_id IS NULL OR dup.message_id = '') "
         "AND dup.received_at >= (date_trunc('minute', y.at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') "
         "AND dup.received_at < (date_trunc('minute', y.at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') + interval '1 minute' "
@@ -1272,7 +1310,7 @@ def open_sql(views: Sequence[str], *, guarded: str, biz: str,
             subj = "e.subject"
         parts.append(f"SELECT '{view}'::text AS view, e.handle, {subj} AS subject, "
                      f"{_SENDER.get(view, 'e.sender')} AS sender, "
-                     f"e.{when} AS at, {cols} FROM {guarded}.{view} e WHERE e.handle = %(h)s")
+                     f"e.{when} AS at, {cols} FROM {_door(guarded, view)} e WHERE e.handle = %(h)s")
     return ("SELECT g.*, t.field_id, t.start, t.body, t.sender_class, t.field_path, "
             "t.text_digest FROM (" + " UNION ALL "
             .join(parts) + " LIMIT 1) g LEFT JOIN LATERAL (SELECT fd.field_id, c.start, "
@@ -1647,7 +1685,7 @@ def depth_said(query: str | None, attach: Mapping[str, Any], *, later: bool,
 
 
 __all__ = ["Party", "SEARCH_ONLY", "depth_said", "SearchInputError", "VIEWS", "assemble", "stem_tsquery",
-           "attachment_blocked_sql", "attach_cursor", "read_attach_cursor", "attachment_floor_sql", "attachment_mails_sql", "attachment_sql", "listed_sql", "cursor_of", "exists_sql",
+           "attachment_blocked_sql", "attach_cursor", "read_attach_cursor", "attachment_floor_sql", "attachment_mails_sql", "attachment_sql", "listed_sql", "cursor_of", "exists_sql", "file_words_sql",
            "meaning_cursor", "read_meaning_cursor", "meaning_sql", "tsquery_any", "words_held",
            "hits", "instant", "open_sql", "opened", "party", "present", "read_cursor",
            "search_sql", "searched", "snippet", "teams_members_ready", "terms", "tsquery"]

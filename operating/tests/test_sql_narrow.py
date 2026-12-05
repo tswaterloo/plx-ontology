@@ -110,8 +110,11 @@ class NarrowedMail(unittest.TestCase):
              "WHERE e.subject ILIKE '%Bulk 10 %' AND (f.sender ILIKE '%bulk10%' OR "
              "f.sender ILIKE '%bulk1@%')", True),
             # not narrowed: an OR with a plain predicate, a negation
-            ("SELECT handle FROM emails WHERE subject ILIKE '%note%' OR mailbox = 'nobody'",
+            # (``emails`` is one row per message: a copy's mailbox is ``email_copies``')
+            ("SELECT handle FROM emails WHERE subject ILIKE '%note%' OR thread = 'nobody'",
              False),
+            ("SELECT handle FROM email_copies WHERE subject ILIKE '%note%' OR mailbox = "
+             "'nobody'", False),
             ("SELECT handle FROM emails WHERE subject NOT ILIKE '%note%'", False),
         )
         import psycopg

@@ -9,6 +9,7 @@ import unittest
 
 from operator_api import charts
 from operator_api import insights as ins
+from operating.pg import comms_identity
 from operating.tests import pg_testdb
 
 try:
@@ -65,25 +66,33 @@ class OrgTiles(unittest.TestCase):
             pg.execute(f"CREATE SCHEMA {S}")
             pg.execute(f"CREATE TABLE {S}.staff (name text, department text, email text, "
                        "person_id text, manager_email text, reports_count integer)")
-            pg.execute(f"CREATE TABLE {S}.emails (message_id text, mailbox text, sender text, "
-                       "received_at timestamptz, owner_role text, is_bulk boolean, "
+            # the mail as the Ask's schema names it: one row per mailbox copy
+            # (``email_copies``) and one per message made over it (``emails``,
+            # ``comms_identity``'s own statement)
+            pg.execute(f"CREATE TABLE {S}.email_copies (message_id text, mailbox text, "
+                       "sender text, received_at timestamptz, owner_role text, is_bulk boolean, "
                        "owner_replied_at timestamptz, thread text, "
                        # the emails view's own sent date and sender domain (the mail_sent measure's columns)
                        "sent_at timestamptz GENERATED ALWAYS AS (received_at) STORED, "
-                       "sender_domain text GENERATED ALWAYS AS (split_part(sender, '@', 2)) STORED)")
+                       "sender_domain text GENERATED ALWAYS AS (split_part(sender, '@', 2)) STORED, "
+                       "handle text GENERATED ALWAYS AS (mailbox || '/' || message_id) STORED)")
+            pg.execute(comms_identity.view_ddl(
+                "emails", S, ["message_id", "mailbox", "sender", "received_at", "owner_role",
+                              "is_bulk", "owner_replied_at", "thread", "sent_at",
+                              "sender_domain"], tail=()))
             pg.execute(f"CREATE TABLE {S}.teams_messages (sender text, created_at timestamptz, "
                        "chat text, message_type text)")
             pg.execute(f"CREATE TABLE {S}.records (type text, fields jsonb)")
             for row in STAFF:
                 pg.execute(f"INSERT INTO {S}.staff VALUES (%s, %s, %s, %s, %s, %s)", row)
             for mid, box, sender, days, role, bulk, hours, thread in MAIL:
-                pg.execute(f"INSERT INTO {S}.emails VALUES (%s, %s, %s, now() - make_interval("
+                pg.execute(f"INSERT INTO {S}.email_copies VALUES (%s, %s, %s, now() - make_interval("
                            "secs => %s), %s, %s, now() - make_interval(secs => %s) + "
                            "make_interval(secs => %s), %s)",
                            (mid, box, sender, days * 86400, role, bulk, days * 86400,
                             (hours or 0) * 3600, thread))
                 if hours is None:
-                    pg.execute(f"UPDATE {S}.emails SET owner_replied_at = NULL WHERE "
+                    pg.execute(f"UPDATE {S}.email_copies SET owner_replied_at = NULL WHERE "
                                "message_id = %s AND mailbox = %s", (mid, box))
             for _ in range(3):   # Ned's Teams messages; one from outside the directory
                 pg.execute(f"INSERT INTO {S}.teams_messages VALUES (%s, now() - interval "
@@ -188,7 +197,7 @@ class OrgTiles(unittest.TestCase):
             before = {sid: waiting(pg, sid) for sid in ("team_waiting", "colleagues_waiting")}
             for mid, sender, role, thread in (("z1", OZ, "to", "tie"), ("a1", MIA, "from", "tie"),
                                               ("a2", OZ, "to", "tie2"), ("z2", MIA, "from", "tie2")):
-                pg.execute(f"INSERT INTO {S}.emails VALUES (%s, 'pm', %s, now() - interval "
+                pg.execute(f"INSERT INTO {S}.email_copies VALUES (%s, 'pm', %s, now() - interval "
                            "'2 days', %s, false, NULL, %s)", (mid, sender, role, thread))
             for sid in before:
                 self.assertEqual(waiting(pg, sid)["Mia"], before[sid]["Mia"] + 1, sid)

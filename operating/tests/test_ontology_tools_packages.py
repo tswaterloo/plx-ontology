@@ -12,9 +12,6 @@ import unittest
 from unittest import mock
 
 from operating import (
-    agent_definitions,
-    agent_session,
-    call_limits,
     mcp_server_catalog,
     ontology_tools,
     ontology_tools_packages as pkg,
@@ -22,7 +19,6 @@ from operating import (
     open_refs,
 )
 from operating.ontology_tools_identity import ToolError
-from operator_api import ask_refs
 
 
 class _FakeCursor:
@@ -46,18 +42,32 @@ class _FakePG:
 
     def execute(self, sql, params=None):
         self.calls.append((sql, params))
+        if sql.startswith("SELECT to_regclass('email_copies') IS NULL"):
+            return _FakeCursor(["old"], [(self.old_layout,)])   # which view holds the copies
         cols, rows = self.responder(sql, params)
         return _FakeCursor(cols, rows)
 
+    old_layout = False   # the schema serves ``email_copies`` (``pkg._mail_copies``)
+
+
+class MailCopiesLayout(unittest.TestCase):
+    def test_mail_copies_are_read_by_the_name_the_schema_serves_them_under(self):
+        """Until ``sql_views follow`` makes the one-row-per-message layout, a schema holds
+        the per-copy mail view under ``emails``: a package reads its copies there."""
+        pg = _FakePG(lambda sql, params: (_ for _ in ()).throw(AssertionError(sql)))
+        self.assertEqual(pkg._mail_copies(pg), "email_copies")
+        pg.old_layout = True
+        self.assertEqual(pkg._mail_copies(pg), "emails")
+
 
 class PackageWiringAndContractsTests(unittest.TestCase):
-    def test_all_four_package_tools_are_wired_across_contracts_catalog_and_ask_agent(self):
-        from operating import mcp_server_evidence, ontology_host
-        from operator_api import ask_check, ask_cover, simple_ask
+    def test_all_four_package_tools_are_wired_across_contracts_and_catalog(self):
+        """The package tools stay served (the Genie MCP reads them); the Ask no longer
+        offers them (``test_simple_ask.PromptStructureTest``)."""
+        from operating import ontology_host
         from operator_api.workspace import object_workspace
 
         contracts = ontology_tools.load_contracts()["tools"]
-        ask_agent = agent_definitions.load().get("plx.agent.ask")
         table_names = ontology_host.table_tool_names()
         for name in pkg.TOOL_NAMES:
             self.assertIn(name, contracts)
@@ -65,18 +75,8 @@ class PackageWiringAndContractsTests(unittest.TestCase):
             self.assertIn(name, mcp_server_catalog.AGENDA_TOOLS)
             self.assertIn(name, mcp_server_catalog.RETURNING_TOOLS)
             self.assertIn(name, mcp_server_catalog.SELF_ENVELOPING_TOOLS)
-            self.assertIn(name, mcp_server_evidence.ASK_RESULT_TOOLS)
             self.assertIn(name, table_names)
-            self.assertIn(name, ask_agent.tools)
-            self.assertIn(name, call_limits.EXEMPT)
-            self.assertIn(name, agent_session.LOOP_GUARD_TOOLS)
-            self.assertIn(name, ask_refs.EVIDENCE_TOOLS)
-            self.assertIn(name, simple_ask.TOOLS)
-            self.assertIn(name, simple_ask.CALL_STEPS)
-            self.assertIn(name, ask_check.TOOLS)
-            self.assertIn(name, ask_cover._DIRECT_COMPLETE_TOOLS)
             self.assertIn(name, object_workspace.SERVED_TOOLS)
-        self.assertLessEqual(len(simple_ask.system_prompt()), simple_ask.PROMPT_MOST)
 
     def test_word_bounded_digit_regex_avoids_substring_false_positives(self):
         pat = pkg._word_bounded_digit_regex(["5482"])
@@ -222,7 +222,7 @@ class PackageToolsExecutionTests(unittest.TestCase):
                       "high", dt.datetime(2026, 10, 10, 14, 0), "ops@northwind.example",
                       "PO 7712 shipped", mail_h, [])],
                 )
-            if "FROM emails WHERE handle = ANY" in sql:
+            if "FROM email_copies WHERE handle = ANY" in sql:   # by a copy's handle
                 return (
                     ["handle", "received_date", "sender", "subject", "withheld"],
                     [(mail_h, dt.date(2026, 10, 10), "ops@northwind.example", "PO 7712 shipped", [])],
@@ -297,9 +297,11 @@ class PackageToolsExecutionTests(unittest.TestCase):
                       "CPO-1", "api://ar/500", [])],
                 )
             if "FROM sales_orders" in sql and "GROUP BY customer_handle" in sql:
+                # the open_orders measure's count and the buckets it leaves out (count_columns)
                 return (
-                    ["customer_handle", "value_currency", "order_count", "total_value"],
-                    [(c_h, "CAD", 1, Decimal("3200.00"))],
+                    ["customer_handle", "value_currency", "open", "open__copy_of_record",
+                     "open__order_entry_forms", "open__not_live", "open_value"],
+                    [(c_h, "CAD", 1, 0, 2, 4, Decimal("3200.00"))],
                 )
             if "FROM sales_orders" in sql:
                 return (
@@ -346,6 +348,11 @@ class PackageToolsExecutionTests(unittest.TestCase):
         self.assertEqual(cust["balances"]["overdue_total_by_currency"], {"CAD": "1500.00"})
         self.assertEqual(cust["balances"]["max_days_overdue"], 93)
         self.assertEqual(cust["open_sales_orders"]["count"], 1)
+        said = cust["open_sales_orders"]["counted_as"]["count"]
+        self.assertEqual(said["measure"], "open_orders")
+        self.assertEqual({x["parameter"]: x["count"] for x in said["left_out"]},
+                         {"copy_of_record": 0, "order_entry_forms": 2, "not_live": 4,
+                          "test_records": 0})
         lc = cust["last_contact"]
         self.assertEqual(lc["most_recent_date"], "2026-11-29")
         self.assertEqual(lc["most_recent_channel"], "teams")
@@ -394,7 +401,7 @@ class PackageToolsExecutionTests(unittest.TestCase):
                 return (["handle", "party_handles"], [("api://sup/sum", ["api://sup/sum"])])
             if "FROM customers" in sql:
                 return (["handle", "party_handles"], [])
-            if "FROM emails WHERE handle = ANY" in sql:
+            if "FROM email_copies WHERE handle = ANY" in sql:   # by a copy's handle
                 return (
                     ["handle", "received_date", "sender", "subject", "withheld"],
                     [(em_h, dt.date(2026, 11, 20), "dispatch@summit.example", "BOL PO-8", [])],
@@ -525,10 +532,20 @@ class PackageToolsExecutionTests(unittest.TestCase):
             "withheld_columns": [],
             "partial": False,
         }
-        final = pkg._finalize_package(raw, pkg.PARTY_BRIEF)
+        # 12-04: the Ask's result window holds all 55 (nothing is dropped to fit it)...
+        import copy
+        whole = pkg._finalize_package(copy.deepcopy(raw), pkg.PARTY_BRIEF)
+        self.assertFalse(whole.get("truncated"))
+        self.assertEqual(len(whole["customers"]), 55)
+        self.assertTrue(mcp_server.shown_fits(pkg.PARTY_BRIEF, json.dumps(
+            msr._firewall(whole, pkg.PARTY_BRIEF), ensure_ascii=False, separators=(",", ":"))))
+        # ...and a package past its budget still fits itself and says it was cut
+        from operating.tests import result_window
+        final = result_window.finalize_small(raw, pkg.PARTY_BRIEF)
         fw = msr._firewall(final, pkg.PARTY_BRIEF)
         encoded = json.dumps(fw, ensure_ascii=False, separators=(",", ":"))
         self.assertTrue(mcp_server.shown_fits(pkg.PARTY_BRIEF, encoded), f"encoded len={len(encoded)}")
+        self.assertLess(len(encoded), result_window.SMALL_CHARS)
         self.assertTrue(final.get("truncated"))
         self.assertEqual(final["counts"]["customers_returned"], len(final["customers"]))
         self.assertGreaterEqual(len(final["customers"]), 1)
@@ -538,6 +555,92 @@ class PackageToolsExecutionTests(unittest.TestCase):
         self.assertTrue(ig.is_envelope(c0["last_contact"]["last_inbound_email"]["subject"]))
         self.assertEqual(c0["balances"]["oldest_overdue_due_date"], "2026-08-01")
         self.assertEqual(c0["balances"]["overdue_total_by_currency"]["CAD"], "900.25")
+
+
+class PackageSectionsWholeOrCutBySizeTests(unittest.TestCase):
+    """A section that fits the result window is shown whole (no small row cap); past the window
+    the size budget cuts it and says so with shown/total counts; the row guard is only a
+    hang guard and still names a section that reaches it."""
+
+    PO_H = "api://public.app_purchase_order/po-501@v1"
+    MAIL_H = "graph-mail://box-a/" + ("Q" * 55) + "@ck1"
+
+    def _responder(self, n_atts: int):
+        def responder(sql, params):
+            cap = (params or {}).get("_cap_plus")
+            if "to_regclass" in sql:
+                return ["exists"], [(False,)]
+            if "FROM purchase_orders" in sql:
+                return (["po_number", "supplier", "order_date", "status", "total", "total_currency",
+                         "pilot", "handle", "withheld"],
+                        [("PO50100", "Sample Supplier Ltd", dt.date(2026, 11, 2), "open",
+                          Decimal("10.00"), "CAD", False, self.PO_H, [])])
+            if "FROM email_copies WHERE handle = ANY" in sql:   # by a copy's handle
+                return (["handle", "received_date", "sender", "subject", "withheld"],
+                        [(self.MAIL_H, dt.date(2026, 11, 3), "ops@supplier.example", "Documents", [])])
+            if "FROM attachments" in sql:
+                rows = [(f"doc-{i:03d}.pdf", "pdf", 1000 + i, f"{self.MAIL_H}#attachment=a{i:03d}", [])
+                        for i in range(n_atts)]
+                return ["name", "extension", "size", "handle", "withheld"], rows[:cap] if cap else rows
+            if "FROM emails" in sql:
+                rows = [(dt.datetime(2026, 11, 3, 9, i), dt.date(2026, 11, 3), "ops@supplier.example",
+                         f"Update {i}", "Short note", [], f"graph-mail://box-a/{'R' * 50}{i:02d}@ck", [])
+                        for i in range(3)]
+                return (["received_at", "received_date", "sender", "subject", "snippet", "attachments",
+                         "handle", "withheld"], rows)
+            return ["handle", "withheld"], []
+        return responder
+
+    def _po_package(self, n_atts: int) -> dict:
+        pg = _FakePG(self._responder(n_atts))
+        tool = pkg.PackageTools(base=SimpleNamespace())
+        tool._run_scoped = lambda actor, work: work(pg)
+        return tool.call(pkg.PO_PACKAGE, {"po": "50100"}, actor=None)
+
+    def test_section_past_the_old_cap_comes_back_whole_when_it_fits(self):
+        out = self._po_package(120)
+        self.assertEqual(len(out["attachments"]), 120)
+        self.assertEqual(out["summary"]["attachment_count"], 120)
+        self.assertNotIn("attachments", out.get("truncated_sections") or [])
+        self.assertFalse(out["truncated"])
+
+    def test_small_budget_cuts_the_longest_section_by_size_and_says_how_much(self):
+        whole = self._po_package(120)
+        budget = pkg._firewalled_len(whole, pkg.PO_PACKAGE) // 2
+        cut = pkg._fit_budget(whole, pkg.PO_PACKAGE, max_chars=budget, max_envelope_bytes=None)
+        self.assertLessEqual(pkg._firewalled_len(cut, pkg.PO_PACKAGE), budget)
+        shown = len(cut["attachments"])
+        self.assertTrue(0 < shown < 120, shown)
+        self.assertEqual(cut["attachments"], whole["attachments"][:shown])  # first rows kept
+        self.assertIn("attachments", cut["truncated_sections"])
+        self.assertEqual(cut["truncation_counts"]["attachments"], {"shown": shown, "total": 120})
+        note = cut["truncation_note"]
+        self.assertIn(f"attachments {shown} of 120 shown", note)
+        self.assertIn("result window", note)
+        self.assertIn("plx.sql", note)
+        self.assertNotIn("row bound", note)
+        # one row ceiling per tier: the short sections and the PO header stay whole
+        self.assertEqual(len(cut["emails"]), 3)
+        self.assertNotIn("emails", cut["truncation_counts"])
+        self.assertEqual(len(cut["purchase_orders"]), 1)
+
+    def test_a_party_key_that_is_not_a_list_never_breaks_the_cut(self):
+        """The fitter never raises, whatever shape a payload has (12-05 review: a number
+        under ``customers`` raised TypeError once the list guard was dropped)."""
+        payload = {"ok": True, "customers": 5, "suppliers": True,
+                   "attachments": [{"name": f"file-{n}.pdf", "handle": f"h{n}"} for n in range(3000)]}
+        cut = pkg._fit_budget(payload, pkg.PO_PACKAGE, max_chars=20_000, max_envelope_bytes=None)
+        self.assertEqual(cut["customers"], 5)
+        self.assertLess(len(cut["attachments"]), 3000)
+        self.assertIn("attachments", cut["truncation_counts"])
+
+    def test_row_guard_still_marks_a_section_that_reaches_it(self):
+        with mock.patch.object(pkg, "_SECTION_ROWS_GUARD", 50):
+            out = self._po_package(120)
+        self.assertEqual(len(out["attachments"]), 50)
+        self.assertIn("attachments", out["truncated_sections"])
+        self.assertIn("50-row guard", out["truncation_note"])
+        self.assertIn("plx.sql", out["truncation_note"])
 
 
 class NestedSeqScanPlanGuardTests(unittest.TestCase):

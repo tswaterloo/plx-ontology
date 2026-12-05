@@ -12,7 +12,11 @@
   rewrite cannot express is refused with a reason (never guessed): a binding that changes
   type or goes away (object ids move, and step links name them), a property whose
   ``identifier_kind`` changes (mentions and twins resolve identifiers store-wide), and an
-  affected type with ``post_project`` properties (a build step writes those).
+  affected type with ``post_project`` properties (a build step writes those). A unit whose
+  rows differ only in markings, every marking change of the schema a widening
+  (:func:`widened_markings`), is rewritten but touches no type a build step reads
+  (``units.remarked``): a step's rows carry the union of the markings they were read from,
+  so the served ones keep the old, stricter markings until a delta writes them again.
 * :func:`build_layer` projects only the affected units, under the new schema, from the
   capture sources (read-only), with the one projector (a partial ``Projector``:
   ``scope`` = their dependency bindings, ``emit`` = the units), into a store of the
@@ -161,6 +165,57 @@ def _read_by_units_only(kind: str | None, new: Any) -> bool:
                    for pair in binding.get("pairs", ()))
 
 
+def _unmarked(schema: Any) -> dict[str, Any]:
+    """``schema``'s object, link and event types without the markings of its types, their
+    properties and its link types: equal for two schemas that differ in those alone."""
+    def bare(item: Any) -> Any:
+        return {k: v for k, v in item.items() if k != "markings"} \
+            if isinstance(item, Mapping) else item
+    types = {}
+    for tid, t in (_get(schema, "object_types") or {}).items():
+        t = bare(t)
+        if "properties" in t:
+            t["properties"] = [bare(p) for p in t["properties"]]
+        types[tid] = t
+    return {"object_types": types,
+            "link_types": {lid: bare(link)
+                           for lid, link in (_get(schema, "link_types") or {}).items()},
+            "event_types": dict(_get(schema, "event_types") or {})}
+
+
+def widened_markings(served: Any, new: Any) -> list[str] | None:
+    """The types, properties (``type.property``) and link types whose markings differ from
+    ``served`` to ``new``, when every one is a widening: each new marking is held by every
+    reader of the old ones (``store_ddl.with_implied``; a marking dropped widens). None
+    when one narrows (a reader of the served rows may not read the new): fail closed."""
+    from ontology.store_ddl import with_implied
+
+    def moved(name: str, was: Any, now: Any) -> bool:
+        was, now = set(was or ()), set(now or ())
+        if was == now:
+            return False
+        if not now <= with_implied(was):
+            raise ValueError(name)
+        return True
+    out: list[str] = []
+    otypes, ntypes = dict(_get(served, "object_types") or {}), dict(_get(new, "object_types") or {})
+    olinks, nlinks = dict(_get(served, "link_types") or {}), dict(_get(new, "link_types") or {})
+    try:
+        for tid in sorted(set(otypes) & set(ntypes)):
+            a, b = otypes[tid], ntypes[tid]
+            if moved(tid, a.get("markings"), b.get("markings")):
+                out.append(tid)
+            pa, pb = _props(a), _props(b)
+            out.extend(f"{tid}.{name}" for name in sorted(set(pa) & set(pb))
+                       if moved(f"{tid}.{name}", pa[name].get("markings"),
+                                pb[name].get("markings")))
+        out.extend(lid for lid in sorted(set(olinks) & set(nlinks))
+                   if moved(lid, olinks[lid].get("markings"), nlinks[lid].get("markings")))
+    except ValueError:
+        return None
+    return out
+
+
 def diff(served: Any, new: Any, *, force: Any = (), present: Any = None,
          specs: Any = None, touch: Iterable[str] = ()) -> dict[str, Any]:
     """The migration plan from ``served`` to ``new`` (module docstring). ``force``: units
@@ -212,8 +267,20 @@ def diff(served: Any, new: Any, *, force: Any = (), present: Any = None,
     same_rows = [u for u in same_rows if u not in affected]
     affected = sorted(affected)
     dropped = sorted(set(old_slices) - set(new_slices))
+    # an affected unit whose rows differ only in markings, each a widening, is rewritten
+    # with its new markings, but no build step reads it again: a step's rows carry the
+    # union of the markings of what they read, so the served ones stay at the old markings,
+    # stricter, never wider, until a delta cycle writes them again (a narrowing: every
+    # step reading the unit runs again, as before)
+    remarked: list[str] = []
+    if widened_markings(served, new):
+        up = build_keys.SchemaParts(_unmarked(served))
+        un = build_keys.SchemaParts(_unmarked(new))
+        remarked = [u for u in affected if u in old_plan.units and u not in force
+                    and build_keys.rows_slice(up, u, old_plan.units[u], old_plan.rows.get(u))
+                    == build_keys.rows_slice(un, u, new_plan.units[u], new_plan.rows.get(u))]
     out["units"] = {"total": len(new_slices), "affected": affected, "dropped": dropped,
-                    "same_rows": same_rows}
+                    "same_rows": same_rows, "remarked": remarked}
     # the plan's id: what it rewrites (a code-only migration forcing other units differs);
     # a layer's id adds its content and a sequence (:func:`build_layer`)
     out["id"] = _sha([out["from"], out["to"], affected, dropped, sorted(force)])[:16]
@@ -289,7 +356,7 @@ def diff(served: Any, new: Any, *, force: Any = (), present: Any = None,
     # twin reads values, a step link names objects a filter may drop)
     touched: set[str] = set()
     touched_links: set[tuple[str, str]] = set()
-    for unit in sorted(set(affected) | set(dropped)):
+    for unit in sorted((set(affected) - set(remarked)) | set(dropped)):
         for the_plan in (old_plan, new_plan):
             rows = the_plan.rows.get(unit)
             if rows is None:

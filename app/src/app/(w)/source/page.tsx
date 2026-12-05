@@ -58,7 +58,7 @@ function SourceReader() {
     router.push(`/ask?${new URLSearchParams({ q: question, source: handle }).toString()}`);
   };
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex min-h-0 flex-1 flex-col" data-solid-bar="">
       <Toolbar
         title={
           <span className="inline-flex max-w-full items-center gap-1 align-middle text-[13px] font-normal tracking-normal">
@@ -127,6 +127,7 @@ function SourceReader() {
               context={contextLine}
               listedAttachmentsCount={listedAttachmentsCount}
               aside={<SourceRecordsPanel got={records} />}
+              recordsGot={records}
             />
             {/* asking about a document is offered once it opened, never under "couldn't find that" */}
             {view ? (

@@ -13,12 +13,16 @@ from operating import ontology_tools_search as ots
 
 class SearchOuterDeadlineTests(unittest.TestCase):
     def test_outer_timeout_default_and_validation_bounds(self) -> None:
-        self.assertEqual(ots.OUTER_TIMEOUT_DEFAULT_SECONDS, 22.0)
-        self.assertEqual(ots.OUTER_TIMEOUT_SECONDS, 22.0)
+        outer = ots.OUTER_TIMEOUT_DEFAULT_SECONDS
+        self.assertEqual(ots.OUTER_TIMEOUT_SECONDS, outer)
+        # every leg finishes inside the outer deadline, which stays inside its own maximum
+        self.assertLess(ots.MAIL_SOURCE_TIMEOUT_DEFAULT_SECONDS, outer)
+        self.assertLess(ots.SOURCE_TIMEOUT_DEFAULT_SECONDS, outer)
+        self.assertLessEqual(outer, ots.OUTER_TIMEOUT_MAX_SECONDS)
         for bad in (None, "", "bad", "nan", "NaN", "inf", "-inf", "0", "-3"):
-            self.assertEqual(ots.parse_outer_timeout_seconds(bad), 22.0, repr(bad))
+            self.assertEqual(ots.parse_outer_timeout_seconds(bad), outer, repr(bad))
         self.assertEqual(ots.parse_outer_timeout_seconds("0.2"), 1.0)
-        self.assertEqual(ots.parse_outer_timeout_seconds("500"), 120.0)
+        self.assertEqual(ots.parse_outer_timeout_seconds("1e9"), ots.OUTER_TIMEOUT_MAX_SECONDS)
         self.assertEqual(ots.parse_outer_timeout_seconds("18.5"), 18.5)
 
     def test_sequential_fallback_and_finally_cannot_stack_past_outer_deadline(self) -> None:

@@ -16,6 +16,7 @@ from unittest import mock
 
 from operator_api import insights as ins
 from operator_api.tests import test_insights as ti
+from operator_api.tests import test_insights_fast_copies as fc
 
 try:
     import psycopg
@@ -24,13 +25,13 @@ except ImportError:  # pragma: no cover
 
 
 class FastCopyAsTheApiRole(unittest.TestCase):
-    setUpClass = classmethod(ti.FastCopies.setUpClass.__func__)
-    tearDownClass = classmethod(ti.FastCopies.tearDownClass.__func__)
-    setUp = ti.FastCopies.setUp
-    mail = ti.FastCopies.mail
-    maker = ti.FastCopies.maker
-    counts = ti.FastCopies.counts
-    findings_fixture = ti.FastCopies.findings_fixture
+    setUpClass = classmethod(fc.FastCopies.setUpClass.__func__)
+    tearDownClass = classmethod(fc.FastCopies.tearDownClass.__func__)
+    setUp = fc.FastCopies.setUp
+    mail = fc.FastCopies.mail
+    maker = fc.FastCopies.maker
+    counts = fc.FastCopies.counts
+    findings_fixture = fc.FastCopies.findings_fixture
 
     def api_role(self):
         """The API's role in this cluster (made NOLOGIN when missing; never dropped: a role

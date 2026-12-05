@@ -250,24 +250,48 @@ def build(read_dsn: str, write_dsn: str | None, names: Sequence[str] | None = No
     return out
 
 
+STAMPS = "measure_stamps"   # when each measure was last built (migration 0110)
+# a stored row the build made again: its key and value (``as_of`` aside), each compared as
+# written (``sum`` as text: 274.80 is not kept for 274.8)
+_SAME = ("n.measure = m.measure AND n.version = m.version AND n.dims = m.dims AND "
+         "n.period = m.period AND n.access_class = m.access_class AND n.col_class = "
+         "m.col_class AND n.n = m.n AND n.sum::text IS NOT DISTINCT FROM m.sum::text")
+
+
 def write(dsn: str, made: Mapping[str, Sequence[Mapping[str, Any]]],
           schema: str = "biz") -> None:
     """Replace each measure's rows in one transaction (a reader sees the old set or the
     new one) and refresh ``class_counts`` for ``measure_values`` so the door tracks every
-    ``col_class`` present."""
+    ``col_class`` present.
+
+    With ``measure_stamps`` (migration 0110) only the rows that differ are written: a
+    stored row the build no longer makes is deleted, a made row not stored is added, and
+    the build's ``as_of`` goes to the measure's stamp, which the page view reads as every
+    row's ``as_of``. A full rewrite moved every row's ``as_of`` (~1.75M rows about 14 times a
+    day, 370 B of WAL a row, 12-05). Without the table, or when a build makes one key
+    twice, every row of the measures is written again, as before."""
     import psycopg
     from operating.pg import door
+    rows = [[r["measure"], r["version"], json.dumps(r["dims"]), r["period"], r["access_class"],
+             r["col_class"], r["n"], r["sum"], r["as_of"]] for got in made.values() for r in got]
+    keys = {(r["measure"], r["version"], json.dumps(r["dims"], sort_keys=True), r["period"],
+             r["access_class"], r["col_class"]) for got in made.values() for r in got}
     with psycopg.connect(dsn) as conn:
         with conn.transaction():
-            conn.execute(f"DELETE FROM {schema}.measure_values WHERE measure = ANY(%s)",
-                         (list(made),))
-            with conn.cursor().copy(f"COPY {schema}.measure_values ({', '.join(COLS)}) FROM STDIN"
-                                    ) as cp:
-                for name, got in made.items():
-                    for r in got:
-                        cp.write_row([r["measure"], r["version"], json.dumps(r["dims"]),
-                                      r["period"], r["access_class"], r["col_class"], r["n"],
-                                      r["sum"], r["as_of"]])
+            stamps = conn.execute("SELECT to_regclass(%s)", (f"{schema}.{STAMPS}",)
+                                  ).fetchone()[0] is not None
+            if stamps and len(keys) == len(rows):
+                _write_changed(conn, schema, list(made), rows)
+            else:
+                conn.execute(f"DELETE FROM {schema}.measure_values WHERE measure = ANY(%s)",
+                             (list(made),))
+                with conn.cursor().copy(f"COPY {schema}.measure_values ({', '.join(COLS)}) "
+                                        "FROM STDIN") as cp:
+                    for r in rows:
+                        cp.write_row(r)
+                if stamps:   # a stamp older than these rows would hide their as_of
+                    conn.execute(f"DELETE FROM {schema}.{STAMPS} WHERE measure = ANY(%s)",
+                                 (list(made),))
             if door.present(conn, schema):
                 door.recount(conn, schema, "measure_values")
                 page_schema = f"{schema}_page"
@@ -275,10 +299,11 @@ def write(dsn: str, made: Mapping[str, Sequence[Mapping[str, Any]]],
                     "SELECT 1 FROM information_schema.schemata WHERE schema_name = %s",
                     (page_schema,)).fetchone() is not None
                 if has_page_schema:
-                    has_view = conn.execute(
-                        "SELECT to_regclass(%s)", (f"{page_schema}.measure_values",)
-                    ).fetchone()[0] is not None
-                    if not has_view:
+                    view = conn.execute("SELECT pg_get_viewdef(to_regclass(%s))",
+                                        (f"{page_schema}.measure_values",)).fetchone()[0]
+                    # made, or made again to read the stamps (a view made before them reads
+                    # each row's own as_of)
+                    if view is None or (stamps and STAMPS not in view):
                         from operating.pg import sql_views
                         sql_views.put(conn, f"{page_schema}.measure_values",
                                       door.measure_values_ddl(conn, schema, page_schema))
@@ -286,6 +311,27 @@ def write(dsn: str, made: Mapping[str, Sequence[Mapping[str, Any]]],
                             f"DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = "
                             f"'plx_page_reader') THEN EXECUTE 'GRANT SELECT ON "
                             f"{page_schema}.measure_values TO plx_page_reader'; END IF; END $$")
+
+
+def _write_changed(conn: Any, schema: str, names: list[str], rows: list[list[Any]]) -> None:
+    """``write``'s rows of measures ``names`` against the stored ones: only those that differ
+    are deleted or added; each measure's stamp is the build's ``as_of``."""
+    same = _SAME + (" AND m.handle IS NULL" if conn.execute(   # the builder writes none
+        "SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass(%s) AND attname = 'handle' "
+        "AND NOT attisdropped", (f"{schema}.measure_values",)).fetchone() else "")
+    conn.execute(f"CREATE TEMP TABLE mv_made (LIKE {schema}.measure_values) ON COMMIT DROP")
+    with conn.cursor().copy(f"COPY mv_made ({', '.join(COLS)}) FROM STDIN") as cp:
+        for r in rows:
+            cp.write_row(r)
+    conn.execute("ANALYZE mv_made")
+    conn.execute(f"DELETE FROM {schema}.measure_values m WHERE m.measure = ANY(%s) AND NOT "
+                 f"EXISTS (SELECT 1 FROM mv_made n WHERE {same})", (names,))
+    conn.execute(f"INSERT INTO {schema}.measure_values ({', '.join(COLS)}) SELECT "
+                 f"{', '.join('n.' + c for c in COLS)} FROM mv_made n WHERE NOT EXISTS "
+                 f"(SELECT 1 FROM {schema}.measure_values m WHERE {same})")
+    conn.execute(f"DELETE FROM {schema}.{STAMPS} WHERE measure = ANY(%s)", (names,))
+    conn.execute(f"INSERT INTO {schema}.{STAMPS} (measure, version, as_of) SELECT measure, "
+                 "version, max(as_of) FROM mv_made GROUP BY 1, 2")
 
 
 # ---------------------------------------------------------------------- stored drill (GI5)

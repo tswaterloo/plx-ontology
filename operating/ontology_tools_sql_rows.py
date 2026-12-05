@@ -18,13 +18,19 @@ from operating import display_numbers
 from operating import result_profile
 from operating.pg import business_views as bv
 
-MAX_BYTES = 40_000
-SHOWN_ROWS = 1000   # rows one result shows (bounded by MAX_BYTES); the rest page
+# 12-04 (owner: no limits on what the Ask can see): 40,000 / 1,000 rows / 20,000 a cell were
+# sized to the client's old 50,000-character result; it now shows 400,000
+# (``mcp_server_evidence.CLIENT_SHOWN_CHARS``), sent twice in the envelope (text and
+# structured) inside ASK_RESULT_BYTES
+MAX_BYTES = 340_000
+# no row count of its own bounds a page: MAX_BYTES does (its smallest rows come to about
+# 8,500); SHOWN_ROWS is above that, kept as the one name a test sets to page a small result
+SHOWN_ROWS = 10_000
 # one cell's text shown in a result's page (the contract's untrusted_text length): a longer
 # cell is shown by its first CELL_PAGE characters, says ``chars`` (its whole length), and the
 # rest is read in pieces with {"page": id, "offset": row, "column": n, "from": char}. Nothing
 # of a cell is dropped: the store holds it whole.
-CELL_PAGE = 20_000
+CELL_PAGE = 150_000
 RESULTS_KEPT = 512
 RESULTS_BYTES = 48_000_000   # rows held in MEMORY across a host's results (the rest of a big result is on disk)
 
