@@ -19,7 +19,7 @@ from operating.pg.business_views import (
     CATEGORY_DOC, Cell, MERGE_RULES_DOC, doc_type_doc, PARTY_MERGE, PILOT_DOC, Reader, Rec, Row, Thing, _rep_handle, _text,
     aging_bucket, binding_rank, cents, fill, fill_category, handle_col, money, money_of, name_linked,
     party_codes, party_handle, pick, pilot_binding, to_currency, to_date, to_decimal,
-    unique_things, view)
+    numbers_copy, unique_things, view)
 from operating.pg import business_views as _bv
 from operating.pg import party_keys, payee_class
 from operating.pg.business_views_links import (
@@ -29,63 +29,16 @@ from operating.pg.business_views_links import (
 
 log = logging.getLogger(__name__)
 
+# the product merge rule lives in its own module; its names stay readable here
+from operating.pg.business_views_product_merge import (  # noqa: E402,F401
+    FM_BULK_ID_BINDINGS, _fm_bulk_id, product_clusters)
+
 
 # --------------------------------------------------------------------------- products
 
 PRODUCT_PROPS = ("code", "erp_code", "name", "product_type", "bc_item_type", "item_category",
                  "uom", "bc_base_uom", "is_active", "blocked", "bc_unit_cost",
                  "bc_unit_price", "quantity_on_hand")
-
-
-def product_clusters(rd: Reader, recs: Mapping[str, Rec]) -> list[Thing]:
-    """The products as real things: identity-linked copies are one (``Reader.clusters``),
-    and so are copies a LEAD-tier identity link joins when both state the same item code
-    AND the same name (11-23 live: 4,898 item codes stood on 10,438 rows; 5,391 of the 6,031
-    same-code, same-name pairs are lead-linked). Two system-of-record (Sage) items are never
-    joined, a never-authority lineage never joins."""
-    things = rd.clusters("Product", recs)
-    which = {r.object_id: i for i, t in enumerate(things) for r in t.members}
-    parent = list(range(len(things)))
-
-    def find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-    sage = [any(_bv.system_of(r.binding) == _bv.PARTY_MERGE["Customer"].record_system
-                for r in t.members) for t in things]
-    marks: dict[int, set[str]] = defaultdict(set)
-    never = set(_bv.NEVER_AUTHORITY_LINEAGES)
-    name = {oid: _bv._norm_name(r.cell("name").value if r.cell("name") else None)
-            for oid, r in recs.items()}
-    code = {oid: _bv._first_text(r, ("code", "erp_code")) for oid, r in recs.items()}
-    for a, b, mk, _x, _tier in sorted(rd.link_rows(rd.identity_types("Product"),
-                                                   (_bv.LEAD_TIER,))):
-        if a not in recs or b not in recs or recs[a].lineages & never or recs[b].lineages & never:
-            continue
-        if not code[a] or code[a] != code[b] or not name[a] or name[a] != name[b]:
-            continue
-        ra, rb = find(which[a]), find(which[b])
-        if ra == rb or (sage[ra] and sage[rb]):
-            continue
-        parent[ra] = rb
-        sage[rb] = sage[rb] or sage[ra]
-        marks[rb] |= marks.pop(ra, set()) | {mk}
-    groups: dict[int, list[int]] = defaultdict(list)
-    for i in range(len(things)):
-        groups[find(i)].append(i)
-    out = []
-    for root, idx in groups.items():
-        if len(idx) == 1:
-            out.append(things[idx[0]])
-            continue
-        members = sorted((r for i in idx for r in things[i].members),
-                         key=_bv._member_sort_key)
-        out.append(Thing(members, set().union(*(things[i].link_marks for i in idx)) | marks[root],
-                         set().union(*(things[i].merged_by for i in idx))
-                         | {"same_code_and_name"}))
-    out.sort(key=lambda t: t.rep.object_id)
-    return out
 
 
 def product_things(rd: Reader) -> tuple[dict[str, Rec], dict[str, Thing]]:
@@ -97,7 +50,7 @@ def product_things(rd: Reader) -> tuple[dict[str, Rec], dict[str, Thing]]:
 
 def _product_row(thing: Thing) -> Row:
     row = Row(thing)
-    fill(row, thing, "name", "name")
+    _bv.fill_item_name(row, thing, "name", "hint")
     if fill(row, thing, "item_code", "code") is None:
         fill(row, thing, "item_code", "erp_code")
     if fill(row, thing, "item_type", "product_type") is None:
@@ -124,19 +77,56 @@ def _on_hand(row: Row, thing: Thing) -> Rec | None:
     return rec
 
 
+PRODUCT_COLS = [
+    ("name", "text", "item name (without FileMaker's trailing hint)"),
+    ("hint", "text", "FileMaker's hint on the item's name (a trade or common name), as written"),
+    ("item_code", "text", "item code"),
+    ("item_type", "text", "item type (BULK, FINAL_PRODUCT, RAW_MATERIAL, ...; BC: Inventory)"),
+    ("category", "text", "item category: " + CATEGORY_DOC),
+    ("uom", "text", "unit of measure"),
+    ("active", "text", "Portal active flag"), ("blocked", "text", "blocked flag"),
+    ("unit_cost", "money", "unit cost (BC)"), ("unit_price", "money", "unit price (BC)"),
+    ("on_hand", "numeric", "quantity on hand, all locations (BC)"),
+    ("on_hand_unit", "text", "unit of on_hand"),
+    ("current_formula_code", "text", "a bulk's approved formula version (the highest APPROVED "
+     "formula number; join formulations on formula_code), empty when none is approved"),
+    ("latest_formula_code", "text", "its highest formula number, whatever its status"),
+    ("formula_versions", "integer", "how many formula versions it has (formulations rows)"),
+    ("batches_made", "integer", "batches made of it (batches rows with a realized date)"),
+    ("last_made_date", "date", "the day its last batch was made"),
+    ("last_batch_code", "text", "that batch's code"),
+    ("last_quality_status", "text", "that batch's QC status as stated"),
+    ("ph_24h_min", "numeric", "lowest 24 h pH of its made batches (readings that are numbers)"),
+    ("ph_24h_max", "numeric", "highest 24 h pH of its made batches"),
+    ("viscosity_24h_min", "numeric", "lowest 24 h viscosity of its made batches"),
+    ("viscosity_24h_max", "numeric", "highest 24 h viscosity of its made batches"),
+    ("spec_suppliers", "integer", "a raw material's material-supplier spec rows "
+     "(raw_material_specs on material_handle = handle)"),
+    ("received_lots", "integer", "lots of it received (the lots view's rows: lots on "
+     "product_handle = handle)"),
+    ("lots_on_hold", "integer", "of those, the ones QC holds or quarantines (lots.on_hold)"),
+    ("customers", "integer", "customers who ordered it (sales orders with a line of it)"),
+    ("orders", "integer", "sales orders with a line of it"),
+    ("open_orders", "integer", "of those, the open ones (the one sales-order status rule: "
+     "sales_orders.status = 'open')"),
+    ("last_order_date", "date", "the latest order date of those orders"),
+    ("supply_cost_per_kg", "money", "the system cost per kg of its preferred supplier item "
+     "(else of its only one); read only by a reader the cost's marking allows")]
+
+
 @view("products", "Every item once (Portal, FileMaker, Sage and BC copies of one item joined "
-      "by identity links): finished goods, bulk, raw materials and packaging.",
-      [("name", "text", "item name"), ("item_code", "text", "item code"),
-       ("item_type", "text", "item type (bulk, finished, raw material, ...; BC: Inventory)"),
-       ("category", "text", "item category: " + CATEGORY_DOC),
-       ("uom", "text", "unit of measure"),
-       ("active", "text", "Portal active flag"), ("blocked", "text", "blocked flag"),
-       ("unit_cost", "money", "unit cost (BC)"), ("unit_price", "money", "unit price (BC)"),
-       ("on_hand", "numeric", "quantity on hand, all locations (BC)"),
-       ("on_hand_unit", "text", "unit of on_hand")],
-      reads=("Product",), memos=("products",), version=2)
+      "by identity links; merged_by in the lineage names the rule): finished goods, bulk, "
+      "raw materials and packaging, with what the business knows of each: its formula "
+      "versions, the batches made of it and their 24 h QC range, its raw-material specs, "
+      "its received lots, the customers and orders it is on, and its supply cost.",
+      PRODUCT_COLS,
+      reads=("Product", "Batch", "BatchSheet", "RelPublicAppFormulation", "RelPublicRawsupp",
+             "Lot", "SalesOrder", "SalesOrderLine", "SupplierItem"),
+      memos=("products", "formulations", "batch_rows", "lots", "sales_orders"), version=4)
 def _products(rd: Reader, as_of: dt.date) -> Iterator[Row]:
+    from operating.pg import business_views_product_facts as pf
     _recs, things = product_things(rd)
+    facts = pf.product_facts(rd, as_of, things)
     for thing in unique_things(things):
         row = _product_row(thing)
         if fill(row, thing, "uom", "uom") is None:
@@ -146,6 +136,7 @@ def _products(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         money_of(row, thing, "unit_cost", "bc_unit_cost")
         money_of(row, thing, "unit_price", "bc_unit_price")
         _on_hand(row, thing)
+        pf.fill_row(row, thing, facts)
         yield row
 
 
@@ -164,6 +155,19 @@ BATCH_SCHEDULE_LINKS = ("BatchSchedule.for_batch", "BatchSchedule.for_batch_reco
 BATCH_SCHEDULE_PRODUCT_LINK = "BatchSchedule.for_bulk_product"
 QC_COLS = (("qc_ph_24h", "pH after 24 h"), ("qc_viscosity_24h", "viscosity after 24 h"),
            ("qc_tpc_yeast", "total plate count / yeast and mould result"))
+# the rest of the batch sheet (BatchSheet: one per batch row, the same FileMaker and Portal
+# rows; ontology/schema/domains/production_quality.json), read as the batch's own columns
+SHEET_COLS = (("qc_specific_gravity_24h", "specific gravity after 24 h"),
+              ("qc_appearance_24h", "appearance after 24 h (Conform, ...)"),
+              ("qc_solids_24h", "solids after 24 h"),
+              ("qc_fragrance_24h", "fragrance after 24 h (Conform, ...)"),
+              ("qc_tpc_yeast_24h", "total plate count / yeast and mould of the 24 h sample"),
+              ("qc_active_24h", "actives check of the 24 h sample"),
+              ("qc_record_reference", "the QC paper record the 24 h readings were taken on "
+               "(form and page), as QC wrote it"),
+              ("formula_id", "the FileMaker formula (version) id the batch was made to "
+               "(join formulations on fm_formula_id)"))
+BATCH_SHEET_LINK = "BatchSheet.sheet_of"
 
 
 def hold_of(status: str | None) -> bool | None:
@@ -200,11 +204,13 @@ def hold_of(status: str | None) -> bool | None:
        ("po_number", "text", "customer PO it is made for"),
        ("order_list", "text", "sales orders linked to this batch"),
        *((c, "text", d) for c, d in QC_COLS),
+       *((c, "text", d) for c, d in SHEET_COLS),
        ("tested_by", "text", "who tested it"), ("checked_by", "text", "who checked it"),
        ("product_handle", "text", "canonical product handle (join products on handle)"),
        ("order_handles", "list", "handles of linked sales orders (join sales_orders on handle = ANY(order_handles))")],
-      reads=("Batch", "BatchSchedule", "BatchAllocation", "SalesOrderLine", "SalesOrder", "Product"),
-      memos=("products",), version=4)
+      reads=("Batch", "BatchSchedule", "BatchAllocation", "SalesOrderLine", "SalesOrder", "Product",
+             "BatchSheet"),
+      memos=("products",), version=5)
 def _batches(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records("Batch", BATCH_PROPS)
     products, pthings = product_things(rd)
@@ -228,6 +234,11 @@ def _batches(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         so_things, ("order_number", "sage_order_number", "bc_number"), min_len=4, require_digit=True)
     so_by_cpo = build_unique_index(so_things, ("customer_po",), min_len=5, require_digit=True)
     batch_to_so = rd.linked(BATCH_SO_LINK, recs, so_recs) if so_recs else {}
+    sheet_recs = rd.records("BatchSheet", tuple(c for c, _d in SHEET_COLS), include_empty=True)
+    sheets_of: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for sheet_oid, ends in rd.linked(BATCH_SHEET_LINK, sheet_recs, recs).items():
+        for batch_oid, smarks in ends:
+            sheets_of[batch_oid].append((sheet_oid, smarks))
 
     # BatchAllocation -> Batch and BatchAllocation -> SalesOrderLine -> SalesOrder
     alloc_orders: dict[str, list[tuple[Thing, set[str], list[str]]]] = defaultdict(list)
@@ -327,6 +338,15 @@ def _batches(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         for column in ("production_line", "po_number", "order_list", "tested_by", "checked_by",
                        *(c for c, _d in QC_COLS)):
             fill(row, thing, column, column)
+        # each copy's sheet in the copies' order: the copy that speaks for the batch's
+        # other QC columns speaks for these
+        sheet_ends = [e for m in thing.members for e in sheets_of.get(m.object_id, ())]
+        sheet = Thing([sheet_recs[o] for o, _m in sheet_ends])
+        if sheet.members:
+            row.add_thing(sheet)
+            row.marks.update(m for _o, m in sheet_ends if m)
+        for column, _d in SHEET_COLS:
+            fill(row, sheet, column, column)
 
         # order_handles: Batch.for_sales_order + BatchAllocation -> SOL -> SO + tokenized order_list / po_number
         o_things: list[Thing] = []
@@ -559,6 +579,9 @@ class Purchase:
     carrier: str | None = None       # the copy whose lines ``lines`` are (record_first)
     pilot: bool = False              # pilot_po
     date_note: str | None = None     # supplier_date_note: a ship or ready date said, no due date
+    # each copy's own lines (copy record id -> (line, link markings)): the twin lines a
+    # migrated copy's line reads its numbers from (``numbers_copy``)
+    copy_lines: dict[str, list[tuple[str, str]]] = dc_field(default_factory=dict)
 
 
 @dataclass
@@ -830,7 +853,8 @@ def _purchase_model(rd: Reader, as_of: dt.date) -> dict[str, Any]:
             cols["receipt_note"] = noted
         out[top] = Purchase(thing, chosen, verdict, reason, days, marks,
                             sorted(src.lines_of.get(carrier, ())) if carrier else [],
-                            reads, cols, rnote, carrier, pilot, note)
+                            reads, cols, rnote, carrier, pilot, note,
+                            {m: sorted(src.lines_of.get(m, ())) for m in members})
     return {"orders": out}
 
 
@@ -1078,7 +1102,8 @@ def receipt_note(found: Sequence[Any]) -> tuple[str | None, "Sources"]:
         "zero/absent and carrier lines priced > 0: the sum of the lines, before tax and "
         "charges); none without a total"),
        ("lines_total", "money", "the sum of the PO's lines' line_total (the lines "
-        "purchase_order_lines shows), when every line states one in one currency; it may "
+        "purchase_order_lines shows, a FileMaker line's quantity x item cost), when every "
+        "line has one in one currency; it may "
         "differ from a header total (tax, freight). COLUMN CLASS: read from the lines"),
        ("purchaser", "text", "purchaser code"),
        ("line_count", "integer", "PO lines (of the copy that holds them: the issuing "
@@ -1090,30 +1115,74 @@ def receipt_note(found: Sequence[Any]) -> tuple[str | None, "Sources"]:
         "purchase measures unless asked for (filter on pilot)"),
        handle_col("supplier", "the PO's PurchaseOrder.ordered_from link")],
        reads=("PurchaseOrder", "PurchaseOrderLine", "SupplierConfirmation", "SupplierInvoice",
-              "Supplier", "RelSilverPurchaseOrders", "Receipt"),
-       memos=("suppliers", "purchase_orders", "purchase_orders_shared"), version=8)
+              "Supplier", "RelSilverPurchaseOrders", "Receipt", "Product"),
+       memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products"), version=9)
 def _purchase_orders(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     model = purchase_model(rd, as_of)
     suppliers, things = supplier_things(rd)
-    ordered_from, num_fallbacks, lines, held = _po_shared(rd, model, suppliers)
+    ordered_from, num_fallbacks, lines, held, numbers = _po_shared(rd, model, suppliers)
     for top, po in model["orders"].items():
-        yield _po_row(po, things, ordered_from, as_of, lines, held, num_fallbacks=num_fallbacks)
+        yield _po_row(po, things, ordered_from, as_of, lines, held,
+                      num_fallbacks=num_fallbacks, numbers=numbers)
 
 
 def _po_shared(
     rd: Reader, model: Mapping[str, Any], suppliers: Mapping[str, Rec]
 ) -> tuple[dict[str, list[tuple[str, str]]],
            tuple[dict[str, Rec], dict[str, list[tuple[Rec, str]]]],
-           dict[str, Rec], Counter]:
-    """Shared PO links, fallback numbers and held lines memoised across ``purchase_orders``
-    and ``purchase_order_lines`` when co-located."""
+           dict[str, Rec], Counter, dict[str, tuple[Rec, str]]]:
+    """Shared PO links, fallback numbers, held lines and the lines' number records
+    (``_line_numbers``) memoised across ``purchase_orders`` and ``purchase_order_lines`` when
+    co-located."""
     def make():
         found = {r.object_id: r for p in model["orders"].values() for r in p.thing.members}
         ordered_from = rd.linked("PurchaseOrder.ordered_from", found, suppliers)
         num_fallbacks = _po_number_fallbacks(rd, found)
         lines, held = _held_lines(rd, model)
-        return ordered_from, num_fallbacks, lines, held
+        return ordered_from, num_fallbacks, lines, held, _line_numbers(rd, model, lines)
     return rd.memo("purchase_orders_shared", make)
+
+
+def _line_numbers(rd: Reader, model: Mapping[str, Any], lines: Mapping[str, Rec]
+                  ) -> dict[str, tuple[Rec, str]]:
+    """Shown line id -> the twin line its numbers are read from (``numbers_copy``) and that
+    twin's ``line_of`` link markings, for the lines whose own numbers do not stand. A line's
+    twin is the line of the same product (``PurchaseOrderLine.for_item`` to one product)
+    in another copy of the same order; a product two lines of one copy hold pairs nothing
+    (never a guess which is which)."""
+    products, pthings = product_things(rd)
+    for_item = rd.linked("PurchaseOrderLine.for_item", lines, products)
+
+    def product(ln: str) -> int | None:
+        got = {id(pthings[p]) for p, _m in for_item.get(ln, ()) if p in pthings}
+        return got.pop() if len(got) == 1 else None
+    out: dict[str, tuple[Rec, str]] = {}
+    for po in model["orders"].values():
+        if not po.lines or len(po.copy_lines) < 2:
+            continue
+        per_copy: dict[str, dict[int, list[tuple[str, str]]]] = {}
+        for copy, found in po.copy_lines.items():
+            per: dict[int, list[tuple[str, str]]] = defaultdict(list)
+            for ln, marks in found:
+                key = product(ln) if ln in lines else None
+                if key is not None:
+                    per[key].append((ln, marks))
+            per_copy[copy] = per
+        own = per_copy.get(po.carrier or "", {})
+        for ln, _m in po.lines:
+            key = product(ln) if ln in lines else None
+            if key is None or len(own.get(key, ())) != 1:
+                continue
+            twins = [(lines[got[0][0]], got[0][1]) for copy, per in per_copy.items()
+                     if copy != po.carrier and len(got := per.get(key, ())) == 1]
+            chosen = numbers_copy(lines[ln], twins)
+            if chosen is not None:
+                out[ln] = chosen
+    n = len(out)
+    if n:
+        log.info("purchase_order_lines: %d migrated lines read their numbers from the "
+                 "origin system's line (the migration's 0 or empty never stands)", n)
+    return out
 
 
 _SILVER_ID_RE = re.compile(r'"id"\s*:\s*"?(\d+)"?')
@@ -1154,10 +1223,12 @@ def _held_lines(rd: Reader, model: Mapping[str, Any]) -> tuple[dict[str, Rec], C
             Counter(ln for p in model["orders"].values() for ln, _m in p.lines))
 
 
-def _shown_lines(po: Purchase, lines: Mapping[str, Rec], held: Counter
-                 ) -> list[tuple[Rec, str]]:
-    """The lines ``purchase_order_lines`` shows for ``po`` (record, link markings)."""
-    return [(lines[ln], marks) for ln, marks in po.lines if ln in lines and held[ln] == 1]
+def _shown_lines(po: Purchase, lines: Mapping[str, Rec], held: Counter,
+                 numbers: Mapping[str, tuple[Rec, str]]) -> list[tuple[Rec, str]]:
+    """The lines ``purchase_order_lines`` shows for ``po``: the record each one's numbers
+    are read from (its own, else ``numbers``' twin) and that record's link markings."""
+    return [numbers.get(ln, (lines[ln], marks)) for ln, marks in po.lines
+            if ln in lines and held[ln] == 1]
 
 
 def _carrier(po: Purchase, lines: Mapping[str, Rec]) -> Rec:
@@ -1170,6 +1241,35 @@ def _cell_dec(cell: Cell | None) -> Decimal | None:
     if cell is None:
         return None
     return to_decimal(cell.num if cell.num is not None else cell.value)
+
+
+# a PO line's unit price, in the order each system states it (Portal, BC, FileMaker)
+UNIT_PRICE_PROPS = ("unit_price", "bc_direct_unit_cost", "fm_item_cost")
+
+
+def _stated(rec: Rec, *props: str) -> Cell | None:
+    """The first of ``props`` the record states (``pick``'s rule: a blank is stated by none)."""
+    return next((c for c in (pick(Thing([rec]), p)[0] for p in props) if c is not None), None)
+
+
+def _unit_price_cell(rec: Rec) -> Cell | None:
+    return _stated(rec, *UNIT_PRICE_PROPS)
+
+
+def _line_total_cell(rec: Rec) -> Cell | None:
+    """A line's total: its own stated one (``line_total``, else BC's amount excluding tax);
+    for a system that states none (FileMaker's lines hold a quantity and an item cost only),
+    its ordered quantity x its unit price to the cent, in the unit price's currency, cited
+    to the unit price's cell; None when either is missing (never a guess)."""
+    cell = _stated(rec, "line_total", "bc_amount_excluding_tax")
+    if cell is not None:
+        return cell
+    qty, price_cell = _cell_dec(_stated(rec, "ordered_quantity")), _unit_price_cell(rec)
+    price = _cell_dec(price_cell)
+    if qty is None or price is None or price_cell is None:
+        return None
+    amount = cents(qty * price)
+    return dc_replace(price_cell, num=amount, value=str(amount))
 
 
 def _portal_lines_double_multiplied(
@@ -1239,6 +1339,7 @@ def _lines_total(
     lines: Mapping[str, Rec],
     held: Counter,
     *,
+    numbers: Mapping[str, tuple[Rec, str]] | None = None,
     header_total: Decimal | None = None,
     header_currency: str | None = None,
 ) -> None:
@@ -1247,7 +1348,7 @@ def _lines_total(
     else none. Reconciles double-multiplied Portal ETL lines when confirmed against the
     header total. Read from the lines: their records, cells and link markings are the
     column's class, never the whole row's."""
-    shown = _shown_lines(po, lines, held)
+    shown = _shown_lines(po, lines, held, numbers or {})
     row.values["lines_total"] = row.values["lines_total_currency"] = None
     if not shown:
         return
@@ -1259,7 +1360,7 @@ def _lines_total(
     amount, codes, used = Decimal(0), set(), []
     for rec, link_marks in shown:
         up_cell = rec.cell("unit_price")
-        lt_cell = rec.cell("line_total") or rec.cell("bc_amount_excluding_tax")
+        lt_cell = _line_total_cell(rec)
         if reconciled and up_cell is not None and lt_cell is not None:
             up_val = _cell_dec(up_cell)
             lt_val = _cell_dec(lt_cell)
@@ -1314,9 +1415,10 @@ def _is_fm_migrated_portal_po(rec: Rec) -> bool:
 
 def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str, list],
             as_of: dt.date, lines: Mapping[str, Rec], held: Counter,
-            num_fallbacks: tuple[dict[str, Rec], dict[str, list[tuple[Rec, str]]]] | None = None
-            ) -> Row:
+            num_fallbacks: tuple[dict[str, Rec], dict[str, list[tuple[Rec, str]]]] | None = None,
+            numbers: Mapping[str, tuple[Rec, str]] | None = None) -> Row:
     thing = po.thing
+    numbers = numbers or {}
     row = Row(thing)
     row.marks |= po.marks
     # the order's numbers from the order of record's copy first (``record_first``): a BC
@@ -1347,7 +1449,8 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
             row.values["portal_po_number"] = None
     else:
         row.values["portal_po_number"] = None
-    for prop in ("fm_po_number", "sage_po_number"):
+    from operating.record_identity import RECORD_KEYS
+    for prop in RECORD_KEYS["purchase_order"]["supplier_po_number"]:
         if fill(row, numbered, "supplier_po_number", prop) is not None:
             break
     if (row.values.get("po_number") is None and row.values.get("supplier_po_number") is None
@@ -1429,7 +1532,7 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
 
     carrier_has_header = _try_header_total(carrier)
     _lines_total(
-        row, po, lines, held,
+        row, po, lines, held, numbers=numbers,
         header_total=row.values.get("total") if carrier_has_header else None,
         header_currency=row.values.get("total_currency") if carrier_has_header else None,
     )
@@ -1475,11 +1578,19 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
        ("po_status", "text", "the PO's status (purchase_orders.status)"),
        ("verdict", "text", "the PO's verdict (purchase_orders.verdict)"),
        ("item_code", "text", "item code"), ("description", "text", "line description"),
-       ("ordered_quantity", "numeric", "quantity ordered"),
-       ("received_quantity", "numeric", "quantity received"),
-       ("invoiced_quantity", "numeric", "quantity invoiced"),
-       ("uom", "text", "unit of measure"),
-       ("unit_price", "money", "unit price"), ("line_total", "money", "line total"),
+       ("ordered_quantity", "numeric", "quantity ordered. The line's numbers (quantities, "
+        "unit, unit price, line total) are its copy's own, except where that copy is a "
+        "migration's (the Portal's copy of a FileMaker or Sage line) stating 0 or nothing "
+        "ordered while the origin system's own line of the same product in the same order "
+        "states a quantity: then every number is that origin line's (the migration's 0 never "
+        "stands; its cites name the origin line)"),
+       ("received_quantity", "numeric", "quantity received (the same copy as ordered_quantity)"),
+       ("invoiced_quantity", "numeric", "quantity invoiced (the same copy as ordered_quantity)"),
+       ("uom", "text", "unit of measure (of the copy ordered_quantity is read from; none when "
+        "that copy states none)"),
+       ("unit_price", "money", "unit price"), ("line_total", "money", "line total: the "
+        "copy's own stated total; a system that states none (FileMaker's lines: a quantity and "
+        "an item cost) is ordered_quantity x unit_price to the cent"),
        ("expected_date", "date", "expected receipt date (BC)"),
        ("pilot", "boolean", "the PO's pilot (purchase_orders.pilot)"),
        ("po_handle", "text", "the purchase_orders row it is a line of (join "
@@ -1490,21 +1601,22 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
                   "supplier_handle)")],
       reads=("PurchaseOrderLine", "PurchaseOrder", "SupplierConfirmation", "SupplierInvoice",
              "Supplier", "Product", "RelSilverPurchaseOrders", "Receipt"),
-      memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products"), version=9)
+      memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products"), version=10)
 def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     model = purchase_model(rd, as_of)
     suppliers, things = supplier_things(rd)
-    ordered_from, num_fallbacks, lines, held = _po_shared(rd, model, suppliers)
+    ordered_from, num_fallbacks, lines, held, numbers = _po_shared(rd, model, suppliers)
     products, pthings = product_things(rd)
     for_item = rd.linked("PurchaseOrderLine.for_item", lines, products)
     for_item_lead = rd.linked("PurchaseOrderLine.for_item", lines, products, ("lead",))
     for top, po in model["orders"].items():
         if not po.lines:
             continue
-        head = _po_row(po, things, ordered_from, as_of, lines, held, num_fallbacks=num_fallbacks)
+        head = _po_row(po, things, ordered_from, as_of, lines, held,
+                       num_fallbacks=num_fallbacks, numbers=numbers)
         carrier = _carrier(po, lines)
         order_cur = to_currency(_text(getattr(carrier.cell("currency"), "value", None)))
-        shown_lines = _shown_lines(po, lines, held)
+        shown_lines = _shown_lines(po, lines, held, numbers)
         head_is_header = head.values.get("total_basis") == "header"
         reconciled_costs = _portal_lines_double_multiplied(
             shown_lines,
@@ -1537,22 +1649,29 @@ def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                 if row.values.get("item_code") is None and product is not None:
                     fill(row, product, "item_code", "erp_code")
             fill(row, lthing, "description", "description")
+            # the line's numbers: its own, else (a migrated copy's 0 or empty) the origin
+            # system's twin line's, all of them from that one record (``numbers_copy``)
+            nthing, ncopy = lthing, carrier
+            if ln in numbers:
+                twin, twin_marks = numbers[ln]
+                nthing = Thing([twin])
+                row.add_thing(nthing)
+                row.marks.add(twin_marks or "[]")
+                ncopy = next((m for m in po.thing.members if any(
+                    t == twin.object_id for t, _m in po.copy_lines.get(m.object_id, ()))),
+                    carrier)
             for column in ("ordered_quantity", "received_quantity", "invoiced_quantity"):
-                fill(row, lthing, column, column, to_decimal)
-            if fill(row, lthing, "uom", "uom") is None:
-                qcell, qrec = pick(lthing, "ordered_quantity")
+                fill(row, nthing, column, column, to_decimal)
+            if fill(row, nthing, "uom", "uom") is None:
+                qcell, qrec = pick(nthing, "ordered_quantity")
                 unit_val = _text(qcell.unit) if qcell is not None and qcell.unit else None
                 if unit_val is not None and qcell is not None:
                     row.read(qcell, "uom", unit_val.upper(), rec=qrec)
-            cur = (carrier.cell("currency"), carrier)
-            up_cell, up_rec = pick(lthing, "unit_price")
-            if up_cell is None:
-                up_cell, up_rec = pick(lthing, "bc_direct_unit_cost")
-            if up_cell is None:
-                up_cell, up_rec = pick(lthing, "fm_item_cost")
-            lt_cell, lt_rec = pick(lthing, "line_total")
-            if lt_cell is None:
-                lt_cell, lt_rec = pick(lthing, "bc_amount_excluding_tax")
+            cur = (ncopy.cell("currency"), ncopy)
+            nrec = nthing.members[0]
+            up_cell = _unit_price_cell(nrec)
+            lt_cell = _line_total_cell(nrec)
+            up_rec = lt_rec = nrec
             if reconciled_costs and up_cell is not None and lt_cell is not None:
                 raw_up = _cell_dec(up_cell)
                 raw_lt = _cell_dec(lt_cell)

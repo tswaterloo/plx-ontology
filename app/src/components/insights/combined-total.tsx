@@ -1,6 +1,6 @@
 "use client";
 
-import { monthFigure } from "@/app/(w)/home-modules";
+import { kpiCompareText, kpiCompareTone, monthFigure } from "@/app/(w)/home-modules";
 import { rateSourceCaption } from "@/components/ui/currency-audit-strip";
 import { combinedFieldOf, combinedMonth, combinedParts, useCombinedAudit } from "@/lib/combined-money";
 import type { InsightInfo, InsightResult } from "@/lib/types";
@@ -40,19 +40,24 @@ export function CombinedTotal({ item, data }: { item: InsightInfo; data: Insight
       </p>
     );
   }
-  const pct = mf.running || c.pct == null ? null : Math.round(c.pct);
+  const pct = mf.running || c.pct == null ? null : c.pct;
+  const deltas = pct != null && c.prevMonth ? [{ pct, cur: null, vs: `vs ${monthWord(c.prevMonth)}` }] : [];
+  const compare = kpiCompareText(deltas);
+  const tone = kpiCompareTone(deltas);
+  // one number, one plain comparison, then what it is made of in one short line; the full sum with
+  // each currency's own change and the rate it was converted at is that line's hover text
   return (
     <div className="space-y-0.5" data-testid="combined-total">
-      <p className="flex flex-wrap items-baseline gap-x-2">
-        <span className="num text-[26px] leading-8 font-bold tracking-[-0.02em]">{say(c.total, "CAD")}</span>
-        <span className="text-[13px] text-muted">total in {monthWord(c.month)}</span>
-        {pct != null && c.prevMonth && (
-          <span className="num text-[13px] font-semibold" title={`${pct > 0 ? "up" : pct < 0 ? "down" : "no change"} ${Math.abs(pct)}% vs ${monthWord(c.prevMonth)}`} data-testid="combined-total-delta">
-            {pct > 0 ? "+" : pct < 0 ? "−" : ""}{Math.abs(pct)}% vs {monthWord(c.prevMonth)}
-          </span>
+      <p className="num text-[28px] leading-[34px] font-semibold tracking-[-0.02em]">{say(c.total, "CAD")}</p>
+      <p className="text-[13px] text-muted">
+        <span>{mf.running ? `So far in ${monthWord(c.month)}` : monthWord(c.month)}</span>
+        {compare && (
+          <span className={tone === "up" ? "font-medium text-ok" : tone === "down" ? "font-medium text-late" : "font-medium"} data-testid="combined-total-delta">{` · ${compare}`}</span>
         )}
       </p>
-      <p className="text-[12.5px] leading-[17px] text-muted" data-testid="combined-total-parts">{combinedParts(c, say, rateSourceCaption)}</p>
+      <p className="num text-[12.5px] leading-[17px] text-muted" data-testid="combined-total-parts" title={combinedParts(c, say, rateSourceCaption)}>
+        {c.parts.map((x) => say(x.value, x.currency)).join(" + ")}
+      </p>
       {c.leftOut.map((w) => <p key={w} className="text-[12.5px] leading-[17px] text-muted">{w}</p>)}
     </div>
   );

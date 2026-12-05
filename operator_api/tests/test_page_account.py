@@ -563,6 +563,50 @@ class Pages(unittest.TestCase):
         with self.assertRaises(ps.NotFound):
             ps.item(self.backend(FULL), None, "")
 
+    def test_item_page_shows_its_formula_qc_specs_and_cost_through_the_door(self):
+        # a bulk: its formula version's lines, each ingredient named and opening its page
+        bulk = ps.item(self.backend(FULL), None, self.handle("products", "name", "Base Lotion"))
+        facts = {f.label: f.value for f in bulk.facts}
+        self.assertEqual(facts["Formula"].text, "F-20-0001 (1 version on record)")
+        formula = self.section(bulk, "formula")
+        self.assertEqual(formula.title, "Formula F-20-0001")
+        self.assertEqual([(r[0].text, r[2].number) for r in formula.rows], [("Base Oil", "100")])
+        self.assertTrue(formula.rows[0][0].href.startswith("/account?kind=product&h="))
+        # a raw material: its specs per supplier, and its supply cost to a finance reader only
+        raw_h = self.handle("products", "name", "Base Oil")
+        raw = ps.item(self.backend(FULL), None, raw_h)
+        specs = self.section(raw, "specs")
+        self.assertEqual([(r[0].text, r[2].text) for r in specs.rows], [("Croda Canada", "6 - 8")])
+        raw_facts = {f.label: f.value for f in raw.facts}
+        # FileMaker's hint is its own fact, never part of the name; a zero price is no price
+        self.assertEqual((raw.title, raw_facts["Hint"].text), ("Base Oil", "Jojoba"))
+        self.assertEqual(raw_facts["Unit price"].text, "No price set")
+        cost = raw_facts["Supply cost per kg"]
+        self.assertEqual((Decimal(cost.money.amount), cost.money.currency), (Decimal("2.50"), "CAD"))
+        ops = {f.label: f.value for f in ps.item(self.backend(OPS), None, raw_h).facts}
+        self.assertTrue(ops["Supply cost per kg"].hidden)
+        self.assertIsNone(ops["Supply cost per kg"].money)
+        # the batch the material line rode on shows its 24 h readings in the QC section
+        shampoo = ps.item(self.backend(FULL), None, self.handle("products", "name",
+                                                                "Shampoo Base"))
+        qc = self.section(shampoo, "qc")
+        self.assertIn(("BC-1A", "5.6"), [(r[0].text, r[3].text) for r in qc.rows])
+        # no unit the source did not write: the readings and their range are bare numbers,
+        # the section says so once
+        self.assertEqual(qc.columns[4], "Viscosity")
+        self.assertEqual(qc.note, "Viscosity is recorded without a unit; PLX specs use cps.")
+        facts = {f.label: f.value for f in shampoo.facts}
+        self.assertEqual(facts["Viscosity after 24 h"].text, "2,500")
+        # a bulk batch's lot is its code: one column, never two equal ones
+        batches = self.section(shampoo, "batches")
+        self.assertNotIn("Lot", batches.columns)
+
+    def test_search_leaves_a_blocked_placeholder_out_of_name_matches(self):
+        names = [s.label for s in self.find("Base Lotion")]
+        self.assertIn("Base Lotion", names)
+        self.assertNotIn("[DUP-AUTOSEQ 9] Base Lotion", names)
+        self.assertEqual([s.label for s in self.find("DUP-9")], ["[DUP-AUTOSEQ 9] Base Lotion"])
+
     def test_batch_page_shows_the_hold_and_what_a_restricted_reader_may_not_see_is_left_out(self):
         h = self.handle("batches", "batch_code", "BC-1A")
         page = ps.batch(self.backend(FULL), None, h)

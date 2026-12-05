@@ -957,8 +957,11 @@ def build_document_spec(
                 placeholders_needed.extend(["Status", "Owner"])
             summary = f"Tracker sheet for {title} with grounded request fields and TBD slots."
 
-        tab_name = str(norm.get("sheet_name") or "Sheet1")
+        # the tab ``instruct_files.make`` gives the table: its asked-for name (a heading over
+        # it), else the house style's name for an untitled table
+        tab_name = str(norm.get("sheet_name") or "Table 1")
         lines = [
+            *([f"## {tab_name}"] if norm.get("sheet_name") else []),
             "| " + " | ".join(columns) + " |",
             "| " + " | ".join("---" for _ in columns) + " |",
             *("| " + " | ".join(_clean(c).replace("|", "/") for c in row) + " |" for row in data_rows),

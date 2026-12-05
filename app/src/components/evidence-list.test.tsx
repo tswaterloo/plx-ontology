@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { AssistJob, PreparedItem } from "@/lib/api";
 import type { Answer, EvidenceItem, SourceView as SourceViewType } from "@/lib/types";
 import { itemTrail, jobTrail } from "@/app/_core/trail";
-import { EvidenceList } from "./evidence-list";
+import { EvidenceList, readableExcerpt } from "./evidence-list";
 import { AskDisplaySwitcher } from "./ask-display-switcher";
 import { SimpleAnswer } from "./simple-answer";
 import { SourceDocument } from "./source-view";
@@ -67,10 +67,10 @@ describe("EvidenceList & Chain of Custody", () => {
     expect(screen.getAllByTestId("evidence-item")).toHaveLength(3);
     const links = screen.getAllByTestId("evidence-open-external");
     expect(links).toHaveLength(3);
-    expect(links[0]).toHaveTextContent("Open in Outlook");
+    expect(links[0]).toHaveAttribute("aria-label", "Open in Outlook");
     expect(links[0]).toHaveAttribute("href", "https://outlook.office365.com/owa/?ItemID=MSG1");
-    expect(links[1]).toHaveTextContent("Open in SharePoint");
-    expect(links[2]).toHaveTextContent("Open in Business Central");
+    expect(links[1]).toHaveAttribute("aria-label", "Open in SharePoint");
+    expect(links[2]).toHaveAttribute("aria-label", "Open in Business Central");
 
     // Filter down to SharePoint only
     fireEvent.click(screen.getByRole("button", { name: /SharePoint/i }));
@@ -119,8 +119,8 @@ describe("EvidenceList & Chain of Custody", () => {
     render(<AskDisplaySwitcher answer={answer} defaultView="evidence" />);
 
     expect(screen.getByText("Original sources")).toBeInTheDocument();
-    expect(screen.getByText("Open in SharePoint")).toBeInTheDocument();
-    expect(screen.getByText("Open in Outlook")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open in SharePoint" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open in Outlook" })).toBeInTheDocument();
     expect(screen.queryByText(/mail, Teams and documents/i)).not.toBeInTheDocument();
     expect(screen.getByText(/Purchase orders/i)).toBeInTheDocument();
   });
@@ -187,12 +187,12 @@ describe("EvidenceList & Chain of Custody", () => {
     const evPanel = screen.getByTestId("display-panel-evidence");
     expect(within(evPanel).getAllByTestId("evidence-item")).toHaveLength(3);
     expect(within(evPanel).getAllByTestId("evidence-source-badge")[0]).toHaveTextContent("Outlook");
-    expect(within(evPanel).getAllByTestId("evidence-open-external")[0]).toHaveTextContent("Open in Outlook");
-    expect(within(evPanel).getAllByTestId("evidence-open-external")[1]).toHaveTextContent("Open in SharePoint");
-    expect(within(evPanel).getAllByTestId("evidence-open-external")[2]).toHaveTextContent("Open in Business Central");
+    expect(within(evPanel).getAllByTestId("evidence-open-external")[0]).toHaveAttribute("aria-label", "Open in Outlook");
+    expect(within(evPanel).getAllByTestId("evidence-open-external")[1]).toHaveAttribute("aria-label", "Open in SharePoint");
+    expect(within(evPanel).getAllByTestId("evidence-open-external")[2]).toHaveAttribute("aria-label", "Open in Business Central");
   });
 
-  it("replaces repeated Outlook captured-copy disclaimers with a compact Copy badge and one shared legend", () => {
+  it("says a captured copy once, on its Open copy action: no repeated disclaimer, badge or legend line (12-05 owner)", () => {
     const capturedItems: EvidenceItem[] = [1, 2, 3].map((n) => ({
       handle: `graph-mail://mbx-other/M${n}@v1`,
       system: "Email",
@@ -210,14 +210,47 @@ describe("EvidenceList & Chain of Custody", () => {
 
     render(<EvidenceList items={capturedItems} />);
 
-    // Exactly ONE legend line instead of 3 repeated boilerplate paragraphs
-    expect(screen.getAllByTestId("evidence-copy-legend")).toHaveLength(1);
+    expect(screen.queryAllByTestId("evidence-copy-legend")).toHaveLength(0);
     expect(screen.queryAllByTestId("evidence-no-link")).toHaveLength(0);
-    const copyBadges = screen.getAllByTestId("evidence-copy-badge");
-    expect(copyBadges).toHaveLength(3);
-    expect(copyBadges[0]).toHaveTextContent("Copy");
-    expect(copyBadges[0]).toHaveAttribute("title", expect.stringContaining("captured 1 Nov 2026"));
-    expect(screen.getAllByTestId("evidence-open-copy")[0]).toHaveTextContent("Open copy");
+    expect(screen.queryAllByTestId("evidence-copy-badge")).toHaveLength(0);
+    const opens = screen.getAllByTestId("evidence-open-copy");
+    expect(opens).toHaveLength(3);
+    expect(opens[0]).toHaveTextContent(/^Open$/);
+    expect(opens[0]).toHaveAttribute("aria-label", "Open the captured copy");
+    // whose mailbox it was captured from is one hover away, on the action itself
+    expect(opens[0]).toHaveAttribute("title", expect.stringContaining("captured 1 Nov 2026"));
+  });
+
+  it("reads a spreadsheet row as text and says a reason every item shares only once", () => {
+    const rows: EvidenceItem[] = [1, 2].map((n) => ({
+      handle: `graph-mail://mbx/A${n}@v1#attachment=x${n}`,
+      system: "Email",
+      kind: "Email attachment",
+      title: `Reconciliation ${n}.xlsx`,
+      who: null,
+      when: null,
+      excerpt: "r5 | 5099056 | 2025-07-16 | | 3468.75 | PY00021663 | Sidia Braless fragrance oil",
+      opened: true,
+      open_url: null,
+      external_url: null,
+      external_label: null,
+      why: "Named in the answer",
+    }));
+    rows.push({ ...rows[0], handle: "graph-mail://mbx/A3@v1", title: "Re: PO00212", excerpt: "Shipped today.", why: "Opened while answering; the same passage is in 1 other copy" });
+    render(<EvidenceList items={rows} />);
+    const quotes = screen.getAllByTestId("evidence-quote").map((q) => q.textContent);
+    // no header kept with it (an answer from before 12-05): a few values, not the run
+    expect(quotes[0]).toBe("\u201c5099056 \u00b7 16 Jul 2025 \u00b7 3,468.75 \u00b7 PY00021663 \u2026\u201d");
+    expect(quotes.join(" ")).not.toMatch(/\||\br5\b|2025-07-16/);
+    expect(quotes[2]).toBe("\u201cShipped today.\u201d");   // not a row: as written
+    expect(screen.queryAllByText("Named in the answer")).toHaveLength(0);
+    expect(screen.queryByText(/same passage/)).toBeNull();
+    expect(readableExcerpt("Paid in full on 9 Oct 2026 | ok")).toBe("Paid in full on 9 Oct 2026 | ok");
+    // one action per row: every row's primary says "Open"; Inspect is the quiet second
+    for (const row of screen.getAllByTestId("evidence-item")) {
+      const actions = [...row.querySelectorAll("a, button")].filter((el) => /^Open$/.test(el.textContent ?? ""));
+      expect(actions.length).toBeLessThanOrEqual(1);
+    }
   });
 
   it("renders Portal external link, in-app record route View link, and attachment SourceDocument label", () => {
@@ -237,7 +270,7 @@ describe("EvidenceList & Chain of Custody", () => {
       },
     ];
     render(<EvidenceList items={extraEvidence} />);
-    expect(screen.getByTestId("evidence-open-external")).toHaveTextContent("Open in Portal");
+    expect(screen.getByTestId("evidence-open-external")).toHaveAttribute("aria-label", "Open in Portal");
     expect(screen.getByTestId("evidence-inspect-link")).toHaveAttribute("href", "/records?q=PO100523");
 
     const attView: SourceViewType = {

@@ -97,7 +97,7 @@ _PERSONAL_RECEIPT_CUES = re.compile(
     re.I,
 )
 _PO_NAME_NUM = re.compile(
-    r"\b(?:PO\s*#?\s*|Purchase\s+Order\s*#?\s*)(?:PO\s*#?\s*)?(\d{2,})\b", re.I
+    r"\b(?:PO\s*[#-]?\s*|Purchase\s+Order\s*#?\s*)(?:PO\s*#?\s*)?(\d{2,})\b", re.I
 )
 _PO_FIELD_NUM = re.compile(r"(?:^|[^0-9])0*([0-9]{2,})(?=[^0-9]|$)")
 _SO_NAME_NUM = re.compile(r"\b(?:OR[#-]?|SO\s*[#-]?\s*)0*(\d{4,})\b", re.I)
@@ -492,6 +492,7 @@ class Doc:
 class Link:
     tier: str
     numbers: tuple[str, ...] = ()   # the numbers a mention cites
+    own: bool = True                # the document's own link (False: its message's)
 
 
 @dataclass(frozen=True)
@@ -523,6 +524,15 @@ def judge(root: Root, doc: Doc, links: Sequence[Link], *, system: bool,
 
 def _verdict(root: Root, doc: Doc, links: Sequence[Link],
              several: Mapping[str, Optional[bool]]) -> Verdict:
+    if doc.kind == "attachment" and links and not any(ln.own for ln in links):
+        # reached only through the mail it came in, and its own file name names another
+        # order: a file in the same email, never this record's (PO4344 listed a Sidia
+        # "Commerical invoice PO-00212.pdf" sent beside its own documents)
+        conflict = _filename_contradicts_root(root, doc)
+        if conflict is not None:
+            return Verdict(POSSIBLE, f"in the same email; its {conflict}",
+                           next((t for t in ("verified", "reviewed", "corroborated")
+                                 if t in {ln.tier for ln in links}), links[0].tier))
     tiers = [ln.tier for ln in links]
     best = next((t for t in ("verified", "reviewed", "corroborated") if t in tiers), None)
     if best is not None:
@@ -823,7 +833,8 @@ def assess(pg: Any, root_oid: str, docs: Sequence[Mapping[str, Any]], *,
             several[n] = None if not held else ri.shared(held)
     out = {}
     for h, fact in facts.items():
-        mine = [*links.get(fact.oid or "", ()), *links.get(fact.message or "", ())]
+        mine = [*links.get(fact.oid or "", ()),
+                *(Link(ln.tier, ln.numbers, own=False) for ln in links.get(fact.message or "", ()))]
         out[h] = judge(root, fact, mine, system=h in system, several=several)
     # a message reached through its attachment (no link of its own) is as its attachment is:
     # the mail that carried this record's evidence

@@ -1218,6 +1218,17 @@ def append_rows_to_sheet(
             )]
             for raw_row in rows
         ]
+        # a column whose last cell is plain words (General or text format) takes a typed
+        # value's own format: a date appended under text is a date, never a bare serial
+        xf_fmts = [int(m) for m in re.findall(
+            r'<xf\b[^>]*?numFmtId="(\d+)"',
+            (zf.read("xl/styles.xml").decode("utf-8").split("<cellXfs", 1) + [""])[1]
+            if "xl/styles.xml" in zf.namelist() else "")]
+        for c_idx in [c for c, st in col_styles.items()
+                      if st < len(xf_fmts) and xf_fmts[st] in (0, 49)]:
+            if any(c_idx < len(rc) and rc[c_idx][2] in ("currency", "percent", "date")
+                   for rc in classified_new):
+                del col_styles[c_idx]
         needs_inferred_style = any(
             c_idx not in col_styles and col_fmts.get(c_idx) is None and fmt_key in ("currency", "percent", "date")
             for row_cls in classified_new

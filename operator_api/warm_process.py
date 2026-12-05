@@ -56,6 +56,14 @@ FIRST_PASS_SECONDS = 25
 # readers seen earlier, the recent users, the directory) is read right after, in the
 # background, while the API already serves
 READY_ACTIVE_SECONDS = 1800
+# then, before ready, the record pages opened lately (``WorkspaceBackend.warm_pages_ahead``):
+# a record page kept by the code before a deploy is never served by this one (#79), so those
+# opened within ``PAGES_ACTIVE_SECONDS`` (at most ``PAGES_CAP``, each its reader's own) are read
+# again here first; waited for at most ``PAGES_PASS_SECONDS`` (a page still being read then
+# goes on in the background and is read when opened, as before)
+PAGES_ACTIVE_SECONDS = 6 * 3600
+PAGES_CAP = 200
+PAGES_PASS_SECONDS = 30
 # the warm-up process's own memory (resident + swapped, MB: ``PLX_WARM_MEMORY_MB``) past which
 # it ends once its reads are done and the API starts a fresh one (``WarmProcess``): what it
 # reads is on disk, so nothing is lost but its in-memory caches (11-22: 1.3 GB resident and
@@ -410,11 +418,39 @@ def first_pass(backend: Any, stop: threading.Event,
                     len(pending), ", ".join(f"{n} x{c}" for n, c in sorted(names.items()))
                     or "none", "" if resolved.is_set()
                     else "; the known readers still being resolved")
+    if not stop.is_set():
+        waited += pages_pass(backend, stop)
     if warmed is not None:
         warmed.value = 1
     LOG.info("first read-ahead pass done: %s reads in %.1f s", waited,
              time.monotonic() - began)
     return waited
+
+
+def pages_pass(backend: Any, stop: threading.Event, budget: float = PAGES_PASS_SECONDS,
+               active: float = PAGES_ACTIVE_SECONDS, cap: int = PAGES_CAP) -> int:
+    """The record pages opened within ``active`` seconds read again by this code
+    (``warm_pages_ahead``) and waited for at most ``budget`` seconds: how many were done in
+    time. Logged with the time it added to the deploy's first pass and what it left running
+    (read in the background, then when opened)."""
+    began = time.monotonic()
+    try:
+        futures = backend.warm_pages_ahead(active_within=active, cap=cap)
+    except Exception as error:  # noqa: BLE001 - none read ahead: each is read when opened
+        LOG.warning("record pages not read ahead: %s", type(error).__name__)
+        return 0
+    deadline = began + budget
+    for future in futures:
+        while not future.done():
+            if stop.wait(POLL_SECONDS) or time.monotonic() >= deadline:
+                break
+        if stop.is_set() or time.monotonic() >= deadline:
+            break
+    done = sum(1 for f in futures if f.done() and not f.cancelled() and f.exception() is None)
+    LOG.info("record pages read ahead: %s of %s done in %.1f s (%s left reading in the "
+             "background)", done, len(futures), time.monotonic() - began,
+             sum(1 for f in futures if not f.done()))
+    return done
 
 
 def rest(backend: Any, stop: threading.Event) -> bool:

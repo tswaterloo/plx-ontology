@@ -283,7 +283,9 @@ class Fill(unittest.TestCase):
         self.assertEqual(got["Lot #"], "filled")
         data = files.make("xlsx", "PO Number:|\nLot #:|")
         with zipfile.ZipFile(io.BytesIO(data)) as z:
-            part = next(n for n in z.namelist() if n.startswith("xl/worksheets/sheet"))
+            # the form's own tab (a made workbook opens on its Read Me)
+            part = next(n for n in z.namelist() if n.startswith("xl/worksheets/sheet")
+                        and "PO Number" in z.read(n).decode())
             xml = z.read(part).decode()
         import re
         cells = re.findall(r'<c r="B\d+"[^>]*?(?:/>|>.*?</c>)', xml)

@@ -1,0 +1,17 @@
+[Unit]
+Description=PLX box AWS egress meter, alarm (over $5/day for 15 min) and kill switch (over $15/day for 10 min)
+After=network-online.target
+
+[Service]
+Type=oneshot
+# root: ss -p names other users' processes only for root; systemctl stop for the kill switch.
+# Install: install -m 0755 deploy/ops/egress/egress_meter.py /usr/local/lib/plx-ops/egress_meter.py;
+#          install -m 0644 deploy/spark/egress_budget.json /usr/local/lib/plx-ops/egress_budget.json;
+#          cp deploy/ops/egress/plx-egress-meter.{service,timer} /etc/systemd/system/;
+#          systemctl daemon-reload && systemctl enable --now plx-egress-meter.timer
+# Undo: systemctl disable --now plx-egress-meter.timer; rm the three files.
+# Measure only (no kill switch): Environment=PLX_EGRESS_NO_KILL=1 in a drop-in.
+ExecStart=/usr/bin/python3 -I /usr/local/lib/plx-ops/egress_meter.py --registry /usr/local/lib/plx-ops/egress_budget.json
+TimeoutStartSec=2min
+MemoryMax=256M
+Nice=5

@@ -161,6 +161,26 @@ class RowsSliceTests(unittest.TestCase):
         self.assertIn("l:PurchaseOrder.same_record_as|t.gold_po|t.fm_po|text_match",
                       out["units"]["same_rows"])
 
+    def test_a_new_link_type_touching_a_same_record_end_rewrites_only_its_links(self):
+        # a newly served relation's foreign key from PurchaseOrder: its links are a new
+        # unit; the same_record unit compares no link, so it and its ends' units keep
+        # their rows (else every build step reading PurchaseOrder would run again)
+        old = self._domain()
+        new = copy.deepcopy(old)
+        link = copy.deepcopy(next(x for x in new["link_types"]
+                                  if x["id"] == "PurchaseOrder.ordered_from"))
+        link.update({"id": "PurchaseOrder.billed_by", "name": "billed_by",
+                     "reverse_name": "purchase_orders_billed"})
+        new["link_types"].append(link)
+        out = self._diff(old, new)
+        affected = out["units"]["affected"]
+        self.assertIn("l:PurchaseOrder.billed_by|t.gold_po|t.supplier|fk", affected)
+        for unit in ("l:PurchaseOrder.same_record_as|t.gold_po|t.fm_po|same_record",
+                     "b:t.fm_po", "b:t.gold_po"):
+            self.assertNotIn(unit, affected)
+        self.assertIn("l:PurchaseOrder.same_record_as|t.gold_po|t.fm_po|same_record",
+                      out["units"]["same_rows"])
+
     def test_an_end_bindings_lineage_rewrites_its_links(self):
         # a lineage rule on an end binding: every link citing its versions is rewritten
         old = self._domain()

@@ -102,6 +102,7 @@ def staff_rows(org: Mapping[str, Mapping[str, Any]],
         row.values.update({
             "name": held.get("display_name"), "title": held.get("job_title"),
             "department": held.get("department"), "office": held.get("office"),
+            "active": held.get("account_enabled") is True,
             "email": held.get("upn"),
             "person_id": oid.lower(),
             "manager": org[boss].get("display_name") if boss else None,
@@ -111,7 +112,7 @@ def staff_rows(org: Mapping[str, Mapping[str, Any]],
             "reports": [org[o].get("display_name") or org[o].get("upn") or ""
                         for o in under[:MAX_REPORTS]],
             "reports_count": len(under)})
-        for col in ("name", "title", "department", "office", "email", "person_id",
+        for col in ("name", "title", "department", "office", "active", "email", "person_id",
                     "manager_state"):
             row.cites[col] = cite
         if boss:
@@ -129,11 +130,18 @@ def staff_rows(org: Mapping[str, Mapping[str, Any]],
       "read daily, joined to the staff people the mail capture knows): name, job title, "
       "department, office, work address, their manager and the people who report to "
       "them. Who reports to X: WHERE manager = X; X's team: reports. A manager is named "
-      "only when they are listed here too.",
+      "only when they are listed here too. Current staff are the rows WHERE active (a "
+      "disabled account is someone who left or a mailbox nobody signs in to): count and "
+      "group people by active rows unless asked about former accounts.",
       [("name", "text", "the person's display name"),
        ("title", "text", "job title as the directory states it (may be empty)"),
-       ("department", "text", "department as the directory states it (may be empty)"),
+       ("department", "text", "department as the directory states it; empty: no department "
+        "is set in the directory for them (say so, e.g. \"no department set in the directory "
+        "(51 people)\", never a blank department group)"),
        ("office", "text", "office location as the directory states it (may be empty)"),
+       ("active", "boolean", "true: the directory account is enabled; false: it is "
+        "disabled (someone who has left, or a mailbox nobody signs in to). Count current "
+        "staff WHERE active"),
        ("email", "text", "work address (user principal name), lower-case"),
        ("person_id", "text", "their directory id: their own mailbox and calendar rows have "
         "emails.mailbox / meetings.mailbox = person_id, and their Teams messages carry it as "
@@ -144,7 +152,8 @@ def staff_rows(org: Mapping[str, Mapping[str, Any]],
         "manager) or not_known (withheld or not read: never guess one)"),
        ("reports", "list", "display names of the people who report directly to them"),
        ("reports_count", "integer", "how many people report directly to them")],
-      reads=("Person",), covers=False, reads_links=False)   # staff only: every Person stays in records; reads no links
+      reads=("Person",), covers=False, reads_links=False,
+      version=2)   # 2 (12-05): active, from the directory account's enabled flag. staff only: every Person stays in records; reads no links
 def _staff(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from integrations.capture_org import current_rows
     org = current_rows(org_db())

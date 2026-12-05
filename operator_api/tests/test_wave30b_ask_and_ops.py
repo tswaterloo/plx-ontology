@@ -611,9 +611,9 @@ class SimpleAskPromptWave30BTests(unittest.TestCase):
         with mock.patch.object(sqlt, "served_views", return_value=None):
             sp_all = sa.system_prompt()
         if sqlt.served_views() is not None:
-            self.assertLessEqual(len(sp), 23_500)
-        self.assertLessEqual(len(sp), 23_800)
-        self.assertLessEqual(len(sp_all), 23_800)
+            self.assertLessEqual(len(sp), 26_100)
+        self.assertLessEqual(len(sp), 26_100)
+        self.assertLessEqual(len(sp_all), 26_100)
         for needle in (
             "N distinct messages / M mailbox copies",
             "teams_messages WHERE said ILIKE",

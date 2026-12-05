@@ -37,6 +37,7 @@ import {
   stripFocusPrefix,
 } from "./answer-format";
 import { isLookupMetadataTable } from "./ask-answer-helpers";
+import { conditionsClause, displayNames, sentence } from "@/lib/plain-working";
 import { EvidenceDrawer, SourceChip } from "./source-chip";
 import {
   cleanEvidenceExcerpt,
@@ -49,8 +50,9 @@ import {
 import { cleanSenderName } from "./comms/clean-message";
 import { exactRecordHref, extractRecordIdentity } from "./source-view-helpers";
 import { AnswerStateCards } from "./answer-state-cards";
-import { ChartView, type AskChart } from "./charts/chart-view";
+import { ChartView, type AskChart, type ChartReference } from "./charts/chart-view";
 import { chartToTable, fileName, toCsv } from "./charts/export";
+import { openHref as openInTab } from "@/lib/api-links";
 
 export { isLookupMetadataTable };
 
@@ -73,6 +75,9 @@ export interface AskDisplaySwitcherProps {
   className?: string;
 }
 
+/** The first column of a wide table stays in view while the rest scrolls under it. */
+const STICKY_FIRST = "answer-sticky-col sticky left-0 z-[1] pl-0 pr-4 shadow-[inset_-1px_0_0_var(--border)]";
+
 export interface NormalizedTable {
   title: string;
   columns: string[];
@@ -81,6 +86,8 @@ export interface NormalizedTable {
   asOf?: string | null;
   citedIndex?: number;
   sourceKind?: "prop" | "markdown" | "cited" | "chart";
+  /** The read's conditions in plain words (a cited query's ``work.said``). */
+  said?: readonly string[] | null;
 }
 
 interface TimelineEntry {
@@ -200,7 +207,9 @@ function humanizeEvidenceTitle(raw: string): string {
   if (/^[a-z0-9_]+$/i.test(scrubbed) && scrubbed.includes("_")) {
     return colLabel(scrubbed);
   }
-  return scrubbed;
+  // "supplier invoices" (what was read, in words): a label, so sentence case
+  const named = scrubbed.split(/,\s*/).map((p) => (/^[a-z0-9_]+$/i.test(p) && p.includes("_") ? colLabel(p) : p)).join(", ");
+  return /^[a-z]/.test(named) ? named[0].toUpperCase() + named.slice(1) : named;
 }
 
 function stripMarkdownEmphasis(raw: string): string {
@@ -224,7 +233,8 @@ function parseDateMs(raw: string | number | null | undefined): number | null {
   if (raw === null || raw === undefined) return null;
   const text = String(raw).trim();
   if (!text) return null;
-  if (/^\d{4}-\d{2}-\d{2}/.test(text) || MONTH_YEAR_RE.test(text)) {
+  // ISO, "Oct 28, 2026", and the app's own "28 Oct 2026"
+  if (/^\d{4}-\d{2}-\d{2}/.test(text) || MONTH_YEAR_RE.test(text) || /^\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{4}$/i.test(text)) {
     const ms = Date.parse(text);
     return Number.isNaN(ms) ? null : ms;
   }
@@ -310,6 +320,7 @@ export function extractAllTables(
       asOf: cited.as_of,
       citedIndex: idx,
       sourceKind: "cited",
+      said: cited.work?.said ?? null,
     });
   });
 
@@ -430,6 +441,11 @@ const TABLE_PICKER_MAX_LEN = 28;
 export function disambiguateTableLabels(tables: readonly NormalizedTable[]): string[] {
   const baseLabels = tables.map((t, idx) => {
     const raw = stripFocusPrefix(stripMarkdownEmphasis(t.title || "")).text.replace(/\s+/g, " ").trim();
+    // a read over several record kinds ("Batches, customers, products, ...") is named by its first
+    const kinds = raw.split(/,\s*/).filter(Boolean);
+    if (t.sourceKind === "cited" && kinds.length > 2 && raw.length > TABLE_PICKER_MAX_LEN) {
+      return `${kinds.length} kinds of records`;   // counted: each kind is named on the Evidence tab
+    }
     if (!raw || /^results$/i.test(raw) || isPromptLikeTitle(raw)) {
       return t.sourceKind === "markdown"
         ? (idx === 0 ? "Answer table" : `Answer table ${idx + 1}`)
@@ -460,9 +476,8 @@ export function disambiguateTableLabels(tables: readonly NormalizedTable[]): str
         .map((c) => colLabel(stripMarkdownEmphasis(c)).trim())
         .find((c) => c && !sharedAcrossAll.has(c.toLowerCase()));
       if (!distinct) return null;
-      const suffix = ` \u00b7 ${distinct}`;
-      const baseBudget = Math.max(10, TABLE_PICKER_MAX_LEN - suffix.length);
-      return `${capTitleAtWordBoundary(baseLabels[idx], baseBudget)}${suffix}`;
+      // the business name stays whole; the distinguishing column follows it
+      return `${baseLabels[idx]} \u00b7 ${distinct}`;
     });
     const allDistinctAndUnique =
       candidates.every((c): c is string => Boolean(c)) &&
@@ -473,11 +488,18 @@ export function disambiguateTableLabels(tables: readonly NormalizedTable[]): str
         result[idx] = candidates[pos]!;
       });
     } else {
-      indices.forEach((idx, pos) => {
-        const suffix = ` \u00b7 #${pos + 1}`;
-        const baseBudget = Math.max(10, TABLE_PICKER_MAX_LEN - suffix.length);
-        result[idx] = `${capTitleAtWordBoundary(baseLabels[idx], baseBudget)}${suffix}`;
-      });
+      // else the first condition of its read that the others do not share ("supplier
+      // contains “stork”"); with none, the same business name stands: the row count beside
+      // it and the conditions above its rows tell them apart (never "#1", "#2")
+      const saids = indices.map((idx) => (tables[idx].said ?? []).filter((x) => !/^a further condition\b/i.test(x)));
+      const own = saids.map((list, pos) => list.find((c) => saids.every((other, q) => q === pos || !other.includes(c))) ?? null);
+      if (own.every(Boolean) && new Set(own.map((c) => c!.toLowerCase())).size === indices.length) {
+        indices.forEach((idx, pos) => {
+          // the business name stays whole; the condition is what gets shortened (full on hover)
+          const budget = Math.max(24, 52 - baseLabels[idx].length - 3);
+          result[idx] = `${baseLabels[idx]} \u00b7 ${capTitleAtWordBoundary(own[pos]!, budget)}`;
+        });
+      }
     }
   }
   return result;
@@ -617,6 +639,128 @@ export function pickDefaultChartKind(
   return "bar";
 }
 
+/** Each row is one record (an invoice, an order): some identifier column holds a different
+ * number on every row. Such rows are listed, not charted. */
+export function rowsAreRecords(table: NormalizedTable): boolean {
+  if (table.rows.length < 2) return false;
+  return table.columns.some((col, ci) => {
+    if (!isIdColumn(colLabel(stripMarkdownEmphasis(col))) && !isIdColumn(col)) return false;
+    const vals = table.rows.map((r) => (r[ci] == null ? "" : String(r[ci]).trim()));
+    return vals.every(Boolean) && new Set(vals).size === vals.length;
+  });
+}
+
+const NUM_TEXT = String.raw`\d[\d,]*(?:\.\d+)?`;
+const toNum = (t: string) => Number(t.replace(/,/g, ""));
+
+/** The answer's headline: its first paragraph, as written (the finding it leads with). */
+export function headlineOf(answer: Answer | undefined): string {
+  const text = (answer?.direct_answer ?? "").replace(/\*\*|__/g, "");
+  return (text.split(/\n\s*\n/)[0] ?? "").trim();
+}
+
+/** A reading's unit as its column states it after the last comma ("Viscosity (24 h), cps"). */
+function unitOf(label: string): string | null {
+  const m = /,\s*([A-Za-z%°/]+)\s*$/.exec(label.trim());
+  return m ? m[1] : null;
+}
+
+/** The words a column is named by (letters only, 3 or more): matched against the headline. */
+function nameWords(label: string): string[] {
+  return (label.toLowerCase().match(/[a-z]{3,}/g) ?? []).filter((w) => w !== unitOf(label)?.toLowerCase());
+}
+
+export interface Readings {
+  chart: AskChart;
+  /** the table column it plots */
+  metric: number;
+  reference: ChartReference | null;
+  finding: string | null;
+}
+
+/** Readings over time from rows that are records (one batch, one test): the metric the
+ * headline is about (its column named in the headline; else the first non-money one) as
+ * dots on a line by date. A limit the headline states in the column's own unit is drawn,
+ * and when a column of the table names a range that limit belongs to ("Vs. 2,500–8,000"),
+ * that range is the band and each reading outside it is marked. Nothing is read from a
+ * product or a keyword: only the answer's own figures, columns and units. Null when the
+ * rows have no date or no such metric. */
+export function readingsChart(table: NormalizedTable | null, answer: Answer | undefined, picked?: number | null): Readings | null {
+  if (!table || table.rows.length < 2 || !rowsAreRecords(table)) return null;
+  const dateIdx = table.columns.findIndex((c, ci) =>
+    !isIdColumn(c) && table.rows.filter((r) => parseDateMs(r[ci]) !== null).length >= Math.max(2, table.rows.length - 1));
+  if (dateIdx < 0) return null;
+  const metrics = getChartableNumericColumns(table).filter((ci) => ci !== dateIdx && !MONETARY_COL_RE.test(table.columns[ci]) && !isIdColumn(table.columns[ci]));
+  if (metrics.length === 0) return null;
+  const head = headlineOf(answer).toLowerCase();
+  const named = metrics.find((ci) => nameWords(table.columns[ci]).some((w) => head.includes(w)));
+  const mi = picked != null && metrics.includes(picked) ? picked : named ?? metrics[0];
+  const label = stripMarkdownEmphasis(table.columns[mi]);
+  const rows = table.rows
+    .map((r) => ({ ms: parseDateMs(r[dateIdx]), raw: r[dateIdx], v: parseNumeric(r[mi]) }))
+    .filter((p): p is { ms: number; raw: string | number | null; v: number | null } => p.ms !== null)
+    .sort((a, b) => a.ms - b.ms);
+  const values = rows.map((p) => p.v);
+  const known = values.filter((v): v is number => v !== null);
+  if (known.length < 2) return null;
+  const chart: AskChart = {
+    kind: "line",
+    title: `${label} by ${colLabel(stripMarkdownEmphasis(table.columns[dateIdx])).toLowerCase()}`,
+    x: table.columns[dateIdx],
+    labels: rows.map((p) => stripMarkdownEmphasis(formatCellValue(p.raw, "date"))),
+    series: [{ name: label, values }],
+    as_of: table.asOf ?? null,
+    sql: table.query ?? null,
+    rows: table.rows.length,
+    shown: rows.length,
+  } as AskChart;
+  // a limit the headline states in this reading's unit, within the readings' own scale
+  const unit = unitOf(label);
+  const lo = Math.min(...known), hi = Math.max(...known);
+  let reference: ChartReference | null = null;
+  let finding: string | null = null;
+  if (unit) {
+    const said = new RegExp(`(${NUM_TEXT})\\s*${unit.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").exec(headlineOf(answer));
+    const limit = said ? toNum(said[1]) : NaN;
+    if (Number.isFinite(limit) && limit >= lo / 10 && limit <= hi * 10) {
+      reference = { value: limit, label: `${said![1]} ${unit}` };
+      for (const c of table.columns) {
+        const r = new RegExp(`(${NUM_TEXT})\\s*[\u2013\u2014-]\\s*(${NUM_TEXT})`).exec(c);
+        if (r && (toNum(r[1]) === limit || toNum(r[2]) === limit)) {
+          reference = { ...reference, low: toNum(r[1]), high: toNum(r[2]) };
+          break;
+        }
+      }
+      if (reference.low != null || reference.high != null) {
+        const out = known.filter((v) => (reference!.low != null && v < reference!.low) || (reference!.high != null && v > reference!.high)).length;
+        finding = `${out} of ${known.length} outside ${(reference.low ?? 0).toLocaleString("en-US")}\u2013${(reference.high ?? 0).toLocaleString("en-US")} ${unit}`;
+      }
+    }
+  }
+  return { chart, metric: mi, reference, finding };
+}
+
+/** What a single-series bar chart shows at a glance, for its title: the largest bar and its
+ * value ("Highest: Customer Service, 21"); null when no one bar stands out. The chart's
+ * darker bar is that one, so the title states why it is marked. */
+export function chartFinding(chart: AskChart): string | null {
+  if (chart.kind !== "bar" || (chart.series?.length ?? 0) !== 1) return null;
+  const vals = chart.series![0].values;
+  const labels = chart.labels ?? [];
+  let best = -1;
+  for (let i = 0; i < vals.length; i++) {
+    const v = vals[i];
+    if (typeof v !== "number" || !Number.isFinite(v)) continue;
+    if (best < 0 || Math.abs(v) > Math.abs(vals[best] as number)) best = i;
+  }
+  if (best < 0 || !labels[best]) return null;
+  const others = vals.filter((v, i) => i !== best && typeof v === "number");
+  if (others.length === 0 || others.every((v) => Math.abs(v as number) === Math.abs(vals[best] as number))) return null;
+  const v = vals[best] as number;
+  const shown = Number.isInteger(v) ? v.toLocaleString("en-US") : v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return `Highest: ${labels[best]}, ${shown}${chart.currency ? ` ${chart.currency}` : ""}`;
+}
+
 export function deriveChart(
   table: NormalizedTable | null,
   kind: SwitcherChartKind | "auto" = "auto",
@@ -636,9 +780,11 @@ export function deriveChart(
   const resolvedKind: SwitcherChartKind =
     kind === "auto" ? pickDefaultChartKind(table, chosenIdx) : kind;
   const sliced = table.rows.slice(0, 20);
-  const rawLabels = sliced.map((r, i) => {
-    const clean = r[labelIdx] == null ? "" : stripMarkdownEmphasis(String(r[labelIdx]));
-    return String(cellText(clean || `Row ${i + 1}`) || `Row ${i + 1}`);
+  // an empty label is said as what it is ("No department"), never "Row 1"
+  const noLabel = `No ${colLabel(stripMarkdownEmphasis(table.columns[labelIdx])).toLowerCase()}`;
+  const rawLabels = sliced.map((r) => {
+    const clean = r[labelIdx] == null ? "" : stripMarkdownEmphasis(String(r[labelIdx])).trim();
+    return String(cellText(clean || noLabel) || noLabel);
   });
   const rawCells = sliced.map((r) => r[chosenIdx]);
   const rawValues = rawCells.map((cell) => parseNumeric(cell));
@@ -826,6 +972,41 @@ function mergeTimelineEntries(existing: TimelineEntry, candidate: TimelineEntry)
   };
 }
 
+/** Party code -> party name, from the answer's own rows: a table with a code column
+ * (``supplier_code``, ``customer_code``, ``code``) beside its name column (``supplier``,
+ * ``customer``, ``name``). Only names the answer read; a code with two names is left out. */
+export function partyNamesFromRows(answer: Answer | undefined): Map<string, string> {
+  const out = new Map<string, string>();
+  const clash = new Set<string>();
+  for (const t of answer?.cited ?? []) {
+    const cols = (t.columns ?? []).map((c) => c.toLowerCase());
+    cols.forEach((c, ci) => {
+      if (!/(?:^|_)code$/.test(c)) return;
+      const base = c.replace(/_?code$/, "");
+      const ni = base ? cols.indexOf(base) : -1;
+      const nameIdx = ni >= 0 ? ni : cols.indexOf("name");
+      if (nameIdx < 0) return;
+      for (const r of t.rows ?? []) {
+        const code = (r[ci] ?? "").toString().trim().toUpperCase();
+        const name = (r[nameIdx] ?? "").toString().trim();
+        if (!code || !name) continue;
+        const had = out.get(code);
+        if (had && had !== name) clash.add(code);
+        else out.set(code, name);
+      }
+    });
+  }
+  for (const c of clash) out.delete(c);
+  return out;
+}
+
+/** A name as written in a source system, spaced as people write it: "Robertet, Inc.(ACH)"
+ * reads "Robertet, Inc. (ACH)". Only a bracket glued to a letter or full stop and opening
+ * on a letter is spaced; nothing else in the name changes. */
+export function spacedName(name: string): string {
+  return name.replace(/\(\s*\(/g, "(").replace(/([A-Za-z.])\s*\((?=[A-Za-z])/g, "$1 (");
+}
+
 function extractTimeline(
   answer: Answer | undefined,
   table: NormalizedTable | null,
@@ -833,6 +1014,7 @@ function extractTimeline(
   workItems: FlatWorkItem[],
 ): TimelineEntry[] {
   const entries: TimelineEntry[] = [];
+  const partyNames = partyNamesFromRows(answer);
   const seen = new Map<string, number>();
   const seenMail = new Map<string, number>();
   const mailKeyByIdx = new Map<number, string>();
@@ -1004,10 +1186,16 @@ function extractTimeline(
           )
         : null;
     const openUrl = ext ?? safeHref(item.open_url) ?? safeHref(fallbackExact) ?? null;
-    const cleanTitle = cleanEvidenceTitle(item);
-    const cleanWho = item.who ? cleanSenderName(item.who) || item.who : "";
+    // an event names its party: the item's own, else the name the answer's rows give its code
+    const code = (item.who ? null : extractRecordIdentity({ handle: item.handle, system: item.system, label: item.kind, title: item.title, who: item.who }).partyCode)?.trim().toUpperCase();
+    const named = code ? partyNames.get(code) : undefined;
+    const baseTitle = cleanEvidenceTitle(item);
+    const cleanTitle = spacedName(named && !baseTitle.toLowerCase().includes(named.toLowerCase()) ? `${baseTitle} · ${named}` : baseTitle);
+    const cleanWho = spacedName(item.who ? cleanSenderName(item.who) || item.who : "");
     const cleanExcerpt = item.system === "Email" ? cleanEvidenceExcerpt(item.excerpt) : humanizeTimelineDetail((item.excerpt ?? "").trim());
-    const detailParts = [cleanWho, cleanExcerpt].filter((v): v is string => Boolean(v && v.trim()));
+    // the party the title already names is not said again under it
+    const whoShown = cleanWho && !cleanTitle.toLowerCase().includes(cleanWho.toLowerCase()) ? cleanWho : "";
+    const detailParts = [whoShown, cleanExcerpt].filter((v): v is string => Boolean(v && v.trim()));
     const mailDedupeKey =
       item.system === "Email"
         ? `mail::${normalizeEmailDedupeSubject(cleanTitle)}::${cleanWho.toLowerCase()}::${Math.floor(ms / 60000)}`
@@ -1328,8 +1516,16 @@ export function AskDisplaySwitcher({
   }, [tableFilter]);
 
   const chartMetricCols = React.useMemo(() => getChartableNumericColumns(table), [table]);
+  // rows that are records chart only as readings over time (dots by date, the headline's metric)
+  const readingsEarly = React.useMemo(
+    () => ((answer?.charts ?? []).length > 0 ? null : readingsChart(table, answer, chartMetricCol)),
+    [answer, chartMetricCol, table],
+  );
+  const readingsMetric = readingsEarly?.metric ?? null;
   const activeMetricCol =
-    chartMetricCol != null && chartMetricCols.includes(chartMetricCol)
+    readingsMetric != null
+      ? readingsMetric
+      : chartMetricCol != null && chartMetricCols.includes(chartMetricCol)
       ? chartMetricCol
       : table && chartMetricCols.length > 0
         ? defaultMetricColumn(table, chartMetricCols)
@@ -1340,6 +1536,21 @@ export function AskDisplaySwitcher({
     const shown = new Set([0, ...cardColumns]);
     return table.columns.map((_, idx) => idx).filter((idx) => !shown.has(idx));
   }, [table, cardColumns]);
+
+  // party names as people say them, per text column: "P.R. Resources", not "... (CAD)"
+  const shownNames = React.useMemo(() => {
+    if (!table) return [] as Map<string, string>[];
+    return table.columns.map((col, ci) => {
+      const m = new Map<string, string>();
+      if (isIdColumn(col)) return m;
+      const vals = [...new Set(table.rows.map((r) => (r[ci] == null ? "" : String(r[ci]))).filter(Boolean))];
+      const shown = displayNames(vals);
+      vals.forEach((v, i) => { if (shown[i] !== v) m.set(v, shown[i]); });
+      return m;
+    });
+  }, [table]);
+  const nameShown = (ci: number, raw: string | number | null | undefined, text: string) =>
+    (raw == null ? undefined : shownNames[ci]?.get(String(raw))) ?? text;
 
   const filteredAndSortedRows = React.useMemo(() => {
     if (!table) return [];
@@ -1363,13 +1574,31 @@ export function AskDisplaySwitcher({
   );
   const workItems = React.useMemo(() => flattenWorkItems(answer), [answer]);
   const citedTables = answer?.cited ?? [];
-  const dataQueryTables = React.useMemo(
-    () =>
-      (evidence.length > 0
-        ? citedTables.map((ct, origIdx) => ({ ct, origIdx })).filter(({ ct }) => !!ct.query || ct.about !== "mail, Teams and documents")
-        : citedTables.map((ct, origIdx) => ({ ct, origIdx }))),
-    [citedTables, evidence.length],
-  );
+  // a read with no statement is a search (a name looked up across kinds of records): the
+  // searches over the same kinds are one line, "Searched across ...", with their records added
+  const dataQueryTables = React.useMemo(() => {
+    const all = evidence.length > 0
+      ? citedTables.map((ct, origIdx) => ({ ct, origIdx, searches: 0 })).filter(({ ct }) => !!ct.query || ct.about !== "mail, Teams and documents")
+      : citedTables.map((ct, origIdx) => ({ ct, origIdx, searches: 0 }));
+    const out: { ct: (typeof citedTables)[number]; origIdx: number; searches: number }[] = [];
+    const byAbout = new Map<string, number>();
+    for (const r of all) {
+      if (r.ct.query) {
+        out.push(r);
+        continue;
+      }
+      const key = (r.ct.about ?? "").trim().toLowerCase();
+      const at = byAbout.get(key);
+      if (at === undefined) {
+        byAbout.set(key, out.length);
+        out.push({ ...r, searches: 1 });
+      } else {
+        const had = out[at];
+        out[at] = { ...had, searches: had.searches + 1, ct: { ...had.ct, records: (had.ct.records ?? 0) + (r.ct.records ?? 0) } };
+      }
+    }
+    return out;
+  }, [citedTables, evidence.length]);
 
   const timelineItems = React.useMemo(() => {
     const items = extractTimeline(answer, table, evidence, workItems);
@@ -1387,13 +1616,16 @@ export function AskDisplaySwitcher({
   );
   const effectiveChartKind: SwitcherChartKind = chartKindOverride ?? autoChartKind;
 
+  // rows that are records chart only as readings over time (dots by date, the headline's metric)
+  const readings = readingsEarly;
   const activeChart: AskChart | null = React.useMemo(() => {
     if (baseServerChart) {
       if (chartKindOverride === null) return baseServerChart;
       return applyChartKindOverride(baseServerChart, chartKindOverride);
     }
+    if (readings) return readings.chart;
     return deriveChart(table, effectiveChartKind, activeMetricCol);
-  }, [activeMetricCol, baseServerChart, chartKindOverride, effectiveChartKind, table]);
+  }, [activeMetricCol, baseServerChart, chartKindOverride, effectiveChartKind, readings, table]);
 
   const availableChartKinds = React.useMemo(() => {
     const hasMultiSeries =
@@ -1480,7 +1712,10 @@ export function AskDisplaySwitcher({
   );
 
   const canShowTable = tables.length > 0;
-  const canShowChart = Boolean(activeChart || serverCharts.length > 0);
+  // a chart the answer drew always shows; one made here from the table only when its rows are
+  // groups to compare (one row per invoice or order is a list, not a chart: 12-05 owner)
+  const groupedRows = Boolean(table && !rowsAreRecords(table));
+  const canShowChart = serverCharts.length > 0 || Boolean(readings) || Boolean(activeChart && table && !rowsAreRecords(table));
   const canShowCards = totalCardCount > 0;
   const canShowTimeline = timelineItems.length > 0;
   const canShowEvidence =
@@ -1550,7 +1785,7 @@ export function AskDisplaySwitcher({
   const openEvidenceItem = (item: EvidenceItem) => {
     const ext = safeHref(item.external_url) ?? (item.handle.startsWith("https://") ? safeHref(item.handle) : null);
     if (ext) {
-      window.open(ext, "_blank", "noopener,noreferrer");
+      openInTab(ext);
       return;
     }
     const openHref = safeHref(item.open_url);
@@ -1606,13 +1841,13 @@ export function AskDisplaySwitcher({
                 setMoreTablesOpen(false);
               }}
               className={cn(
-                "inline-flex max-w-[220px] items-baseline gap-1.5 border-b-2 pb-1 text-[12px] transition-colors cursor-pointer",
+                "inline-flex max-w-[340px] items-baseline gap-1.5 border-b-2 pb-1 text-[12px] transition-colors cursor-pointer",
                 active
                   ? "border-fg font-medium text-fg"
                   : "border-transparent font-normal text-muted hover:text-fg",
               )}
             >
-              <span className="truncate">{label}</span>
+              <span className="truncate" title={label}>{label}</span>
               <span className="num shrink-0 text-[11px] text-faint tabular-nums">{t.rows.length}</span>
             </button>
           );
@@ -1687,7 +1922,7 @@ export function AskDisplaySwitcher({
     if (isIdColumn(col) && isRecordNumber(cleanVal)) {
       return <RecordCell value={cleanVal} kind={colLabel(col)} />;
     }
-    return cleanVal;
+    return nameShown(colIdx, raw, cleanVal);
   };
 
   const visibleTableCards = showAllCards ? filteredAndSortedRows : filteredAndSortedRows.slice(0, INITIAL_CARDS);
@@ -1787,6 +2022,9 @@ export function AskDisplaySwitcher({
             ) : (
               <>
                 {renderTablePicker("table")}
+                {table && conditionsClause(table.said) && (
+                  <p className="text-[12px] leading-5 text-muted" data-testid="table-conditions">{sentence(conditionsClause(table.said))}</p>
+                )}
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 rounded-lg border border-border/70 bg-surface/60 px-2.5 py-1">
                     <Search className="size-3.5 text-muted" aria-hidden />
@@ -1834,10 +2072,10 @@ export function AskDisplaySwitcher({
                     </button>
                   </div>
                 </div>
-                <div className="table-scroll max-w-full overflow-x-auto">
-                  <table className="w-full border-collapse text-left text-[13.5px] leading-[1.5]">
+                <div className="answer-table-scroll max-w-full overflow-x-auto" data-testid="display-table-scroll">
+                  <table className="w-full border-separate border-spacing-0 text-left text-[13.5px] leading-[1.5]">
                     <thead>
-                      <tr className="border-b border-border text-[12px] font-medium text-muted">
+                      <tr className="text-[12px] font-medium text-muted">
                         {table.columns.map((col, idx) => {
                           const sorted = sortCol === idx;
                           return (
@@ -1845,7 +2083,9 @@ export function AskDisplaySwitcher({
                               key={`${col}-${idx}`}
                               scope="col"
                               className={cn(
-                                "px-3 py-2.5 whitespace-nowrap first:pl-0 last:pr-0",
+                                "border-b border-border px-3 py-2.5 align-bottom last:pr-0",
+                                colLabel(stripMarkdownEmphasis(col)).length > 14 ? "min-w-[9ch] whitespace-normal" : "whitespace-nowrap",
+                                idx === 0 && STICKY_FIRST,
                                 numericCols[idx] && "text-right",
                               )}
                             >
@@ -1871,7 +2111,7 @@ export function AskDisplaySwitcher({
                         })}
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-border/55">
+                    <tbody className="[&>tr:not(:last-child)>td]:border-b [&>tr>td]:border-border/55">
                       {filteredAndSortedRows.length === 0 ? (
                         <tr>
                           <td
@@ -1906,15 +2146,21 @@ export function AskDisplaySwitcher({
                                 <td
                                   key={`${col}-${ci}`}
                                   className={cn(
-                                    "px-3 py-2.5 align-top first:pl-0 last:pr-0 num",
+                                    "px-3 py-2.5 align-top last:pr-0 num",
+                                    ci === 0 && STICKY_FIRST,
                                     numericCols[ci] && "text-right whitespace-nowrap tabular-nums",
-                                    !numericCols[ci] && (isLongProse ? "min-w-[180px] whitespace-normal" : "whitespace-nowrap"),
+                                    // text wraps (a long cell inside a readable width), so the table fits the
+                                    // width it has; only a short number or code stays on one line
+                                    !numericCols[ci] && (isLongProse ? "min-w-[160px] max-w-[320px] whitespace-normal" : display.length <= 16 ? "whitespace-nowrap" : "min-w-[9ch] whitespace-normal"),
                                   )}
                                 >
                                   {isIdColumn(col) && display ? (
                                     <RecordCell value={display} kind={colLabel(col)} />
+                                  ) : !display && ci === 0 && groupedRows ? (
+                                    // a group with no value says so ("No department"), never a blank row
+                                    <span className="text-muted">No {colLabel(stripMarkdownEmphasis(col)).toLowerCase()}</span>
                                   ) : (
-                                    display || "-"
+                                    nameShown(ci, raw, display) || "-"
                                   )}
                                 </td>
                               );
@@ -1977,14 +2223,18 @@ export function AskDisplaySwitcher({
                       activeChart.series?.[0]?.name,
                       activeChart.x,
                     );
+                    const finding = readings ? readings.finding : chartFinding(activeChart);
                     return (
-                      <span
-                        data-testid="chart-heading"
-                        title={activeChart.title && activeChart.title !== chartHeading ? activeChart.title : undefined}
-                        className="min-w-0 truncate text-[13px] font-medium text-fg"
-                      >
-                        {chartHeading}
-                      </span>
+                      <div className="min-w-0">
+                        <p
+                          data-testid="chart-heading"
+                          title={activeChart.title && activeChart.title !== chartHeading ? activeChart.title : undefined}
+                          className="truncate text-[13px] font-medium text-fg"
+                        >
+                          {finding ?? chartHeading}
+                        </p>
+                        {finding && <p className="truncate text-[12px] text-muted" data-testid="chart-subheading">{chartHeading}</p>}
+                      </div>
                     );
                   })()}
                   <div ref={chartMenuRef} className="flex flex-wrap items-center gap-1.5">
@@ -2041,7 +2291,7 @@ export function AskDisplaySwitcher({
                         )}
                       </div>
                     )}
-                    <div className="relative">
+                    {!readings && (<div className="relative">
                       <button
                         type="button"
                         aria-haspopup="menu"
@@ -2089,10 +2339,10 @@ export function AskDisplaySwitcher({
                           })}
                         </div>
                       )}
-                    </div>
+                    </div>)}
                   </div>
                 </div>
-                <ChartView chart={activeChart} />
+                <ChartView chart={activeChart} reference={readings?.reference ?? undefined} peakExplained={!readings && chartFinding(activeChart) !== null} />
                 {((serverCharts.length === 0 && chartMetricCols.length > 6) ||
                   (typeof activeChart.rows === "number" &&
                     typeof activeChart.shown === "number" &&
@@ -2123,6 +2373,9 @@ export function AskDisplaySwitcher({
             {hasTableRows && table ? (
               <>
                 {renderTablePicker("cards")}
+                {table && conditionsClause(table.said) && (
+                  <p className="text-[12px] leading-5 text-muted" data-testid="cards-conditions">{sentence(conditionsClause(table.said))}</p>
+                )}
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 rounded-md border border-border bg-surface px-2 py-1">
                     <Search className="size-3.5 text-muted" aria-hidden />
@@ -2197,7 +2450,7 @@ export function AskDisplaySwitcher({
                             data-testid={`display-card-${idx}`}
                             onClick={canClickCard ? handleCardSurfaceClick : undefined}
                             className={cn(
-                              "rounded-lg border border-border bg-surface/50 p-3 transition-colors",
+                              "group/card rounded-lg border border-border bg-surface/50 p-3 transition-colors",
                               canClickCard && "cursor-pointer hover:border-border-strong hover:bg-surface/80",
                             )}
                           >
@@ -2208,29 +2461,30 @@ export function AskDisplaySwitcher({
                                     value={stripMarkdownEmphasis(cellText(String(row[0])))}
                                     kind={colLabel(table.columns[0])}
                                   />
-                                ) : isNonMetricColumn(table.columns[0]) && row[0] != null ? (
+                                ) : isNonMetricColumn(table.columns[0]) && row[0] != null && String(row[0]).trim() !== "" ? (
                                   stripMarkdownEmphasis(cellText(String(row[0])))
+                                ) : row[0] == null || String(row[0]).trim() === "" ? (
+                                  // a row whose first value is empty says so ("No department"), never "Record 1"
+                                  <span className="font-medium text-muted">No {colLabel(stripMarkdownEmphasis(table.columns[0])).toLowerCase()}</span>
                                 ) : (
                                   stripMarkdownEmphasis(
-                                    formatCellValue(row[0] ?? `Record ${idx + 1}`, table.columns[0], {
+                                    formatCellValue(row[0], table.columns[0], {
                                       monthOnly: monthStartCols[0],
                                     }),
                                   )
                                 )}
                               </div>
-                              <div className="flex shrink-0 items-center gap-1.5">
-                                {rowTarget && (
-                                  <button
-                                    type="button"
-                                    data-testid={`card-inspect-${idx}`}
-                                    onClick={handleInspectRow}
-                                    className="inline-flex h-5.5 items-center gap-1 rounded-md border border-border bg-bg px-1.5 text-[11px] font-medium text-muted transition-colors hover:border-border-strong hover:text-fg cursor-pointer"
-                                  >
-                                    <span>Inspect</span>
-                                  </button>
-                                )}
-                                <span className="num text-[11px] text-faint tabular-nums">#{idx + 1}</span>
-                              </div>
+                              {rowTarget && (
+                                // the whole card opens the record; the word shows only on hover or focus
+                                <button
+                                  type="button"
+                                  data-testid={`card-inspect-${idx}`}
+                                  onClick={handleInspectRow}
+                                  className="shrink-0 text-[11.5px] font-medium text-muted opacity-0 transition-opacity hover:text-fg focus-visible:opacity-100 group-hover/card:opacity-100 cursor-pointer"
+                                >
+                                  Open
+                                </button>
+                              )}
                             </div>
                             <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[11.5px]">
                               {shownCols.map((colIdx) => {
@@ -2521,56 +2775,22 @@ export function AskDisplaySwitcher({
                           aria-hidden
                         />
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-mono text-[11px] font-medium text-accent">
+                          <span className="text-[11.5px] font-medium text-muted tabular-nums">
                             {formatCellValue(item.dateRaw, "date", { monthOnly: item.monthOnly })}
                           </span>
                           <div className="flex items-center gap-1.5">
-                            {item.source && (
-                              <span className="rounded-sm border border-border bg-bg px-1.5 py-0.5 text-[10.5px] text-muted">
-                                {item.source}
-                              </span>
-                            )}
-                            {item.external && safeUrl ? (
-                              <a
-                                href={safeUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                data-testid={`timeline-open-${item.id}`}
-                                className="inline-flex items-center gap-0.5 text-[11px] font-medium text-accent hover:underline"
-                              >
-                                <span>Open</span>
-                                <ExternalLink className="size-3" aria-hidden />
-                              </a>
-                            ) : internalSheet ? (
-                              <button
-                                type="button"
-                                data-testid={`timeline-open-${item.id}`}
-                                onClick={() => openRecord(internalSheet.handle, internalSheet.page)}
-                                className="inline-flex items-center gap-0.5 text-[11px] font-medium text-accent hover:underline cursor-pointer"
-                              >
-                                <span>Inspect</span>
-                                <ArrowUpRight className="size-3" aria-hidden />
-                              </button>
-                            ) : safeUrl ? (
-                              <Link
-                                href={safeUrl}
-                                data-testid={`timeline-open-${item.id}`}
-                                className="inline-flex items-center gap-0.5 text-[11px] font-medium text-accent hover:underline"
-                              >
-                                <span>Open</span>
-                                <ArrowUpRight className="size-3" aria-hidden />
-                              </Link>
-                            ) : item.recordRef ? (
-                              <button
-                                type="button"
-                                data-testid={`timeline-open-${item.id}`}
-                                onClick={() => openRecordByNumber(item.recordRef!.value, item.recordRef!.kind)}
-                                className="inline-flex items-center gap-0.5 text-[11px] font-medium text-accent hover:underline cursor-pointer"
-                              >
-                                <span>Inspect</span>
-                                <ArrowUpRight className="size-3" aria-hidden />
-                              </button>
-                            ) : null}
+                            {item.source && <span className="text-[11.5px] text-muted">{item.source}</span>}
+                            {(() => {
+                              // one "Open" for every event, whatever opens it (the system, the record beside, a page)
+                              const cls = "inline-flex items-center gap-0.5 text-[11.5px] font-medium text-accent hover:underline cursor-pointer";
+                              const inner = (<><span>Open</span><ArrowUpRight className="size-3" aria-hidden /></>);
+                              const tid = `timeline-open-${item.id}`;
+                              if (item.external && safeUrl) return <a href={safeUrl} target="_blank" rel="noopener noreferrer" data-testid={tid} className={cls}>{inner}</a>;
+                              if (internalSheet) return <button type="button" data-testid={tid} onClick={() => openRecord(internalSheet.handle, internalSheet.page)} className={cls}>{inner}</button>;
+                              if (safeUrl) return <Link href={safeUrl} data-testid={tid} className={cls}>{inner}</Link>;
+                              if (item.recordRef) return <button type="button" data-testid={tid} onClick={() => openRecordByNumber(item.recordRef!.value, item.recordRef!.kind)} className={cls}>{inner}</button>;
+                              return null;
+                            })()}
                           </div>
                         </div>
                         <div className="text-[12.5px] font-medium text-fg">
@@ -2621,7 +2841,7 @@ export function AskDisplaySwitcher({
           <div className="space-y-4">
             {evidence.length > 0 && (
               <div className="space-y-2">
-                <div className="text-[11px] font-semibold uppercase tracking-[0.04em] text-muted">
+                <div className="text-[12.5px] font-medium text-fg">
                   Original sources
                 </div>
                 <EvidenceList items={evidence} />
@@ -2629,7 +2849,7 @@ export function AskDisplaySwitcher({
             )}
             {evidence.length === 0 && cleanTurnSteps.length > 0 && (
               <div className="space-y-2" data-testid="evidence-turn-steps">
-                <div className="text-[11px] font-semibold uppercase tracking-[0.04em] text-muted">
+                <div className="text-[12.5px] font-medium text-fg">
                   Steps checked on this turn
                 </div>
                 <ul className="space-y-1.5 rounded-xl border border-border/80 bg-surface/35 px-3.5 py-2.5 text-[12.5px] text-fg">
@@ -2644,7 +2864,7 @@ export function AskDisplaySwitcher({
             )}
             {evidence.length === 0 && priorEv.length > 0 && (
               <div className="space-y-2" data-testid="evidence-prior-sources">
-                <div className="text-[11px] font-semibold uppercase tracking-[0.04em] text-muted">
+                <div className="text-[12.5px] font-medium text-fg">
                   Based on earlier sources in this conversation
                 </div>
                 <EvidenceList items={priorEv} />
@@ -2652,7 +2872,7 @@ export function AskDisplaySwitcher({
             )}
             {subjects.length > 0 && (
               <div className="space-y-2">
-                <div className="text-[11px] font-semibold uppercase tracking-[0.04em] text-muted">
+                <div className="text-[12.5px] font-medium text-fg">
                   Records referenced
                 </div>
                 <div className="flex flex-wrap gap-1.5">
@@ -2689,7 +2909,7 @@ export function AskDisplaySwitcher({
             )}
             {facts.length > 0 && (
               <div className="space-y-2">
-                <div className="text-[11px] font-semibold uppercase tracking-[0.04em] text-muted">
+                <div className="text-[12.5px] font-medium text-fg">
                   Chain of custody and cited claims
                 </div>
                 <div className="divide-y divide-border/70 rounded-xl border border-border/80 bg-surface/35">
@@ -2715,10 +2935,10 @@ export function AskDisplaySwitcher({
             )}
             {dataQueryTables.length > 0 && (
               <div className="space-y-2">
-                <div className="text-[11px] font-semibold uppercase tracking-[0.04em] text-muted">
+                <div className="text-[12.5px] font-medium text-fg">
                   Data reads
                 </div>
-                {dataQueryTables.map(({ ct, origIdx }, idx) => {
+                {dataQueryTables.map(({ ct, origIdx, searches }, idx) => {
                   const targetTableIdx = tables.findIndex((t) => t.citedIndex === origIdx);
                   const canInspectRows = (ct.rows?.length ?? 0) > 0 && targetTableIdx >= 0;
                   return (
@@ -2727,12 +2947,13 @@ export function AskDisplaySwitcher({
                       className="space-y-2 rounded-xl border border-border/80 bg-surface/35 p-3"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-[13px] font-medium text-fg">
-                          {humanizeEvidenceTitle(ct.about)}
+                        <span className="text-[13px] font-medium text-fg" data-testid={`data-read-title-${idx}`}>
+                          {searches > 0 ? `Searched across ${humanizeEvidenceTitle(ct.about).replace(/^./, (c) => c.toLowerCase())}` : humanizeEvidenceTitle(ct.about)}
                         </span>
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="num text-[11.5px] text-muted tabular-nums">
-                            {plural(ct.records, "record")}
+                            {searches > 1 ? `${searches} searches, ` : ""}
+                            {plural(ct.records, searches > 0 ? "match" : "record", searches > 0 ? "matches" : undefined)}
                             {ct.as_of ? ` · as of ${cellText(ct.as_of)}` : ""}
                           </span>
                           {canInspectRows && (
@@ -2752,10 +2973,15 @@ export function AskDisplaySwitcher({
                           )}
                         </div>
                       </div>
+                      {conditionsClause(ct.work?.said) && (
+                        <p className="text-[12px] leading-5 text-muted" data-testid="data-read-conditions">
+                          {sentence(conditionsClause(ct.work?.said))}
+                        </p>
+                      )}
                       {ct.query && (
                         <details className="text-[11.5px]">
                           <summary className="cursor-pointer font-medium text-muted hover:text-fg">
-                            Show SQL
+                            Inspect SQL
                           </summary>
                           <pre className="mt-1.5 max-h-44 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/70 bg-bg px-3 py-2 font-mono text-[11px] leading-relaxed text-muted">
                             {ct.query}

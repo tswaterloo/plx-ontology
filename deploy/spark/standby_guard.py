@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Which Postgres a Spark run reads: the Spark's hot standby when it is close enough behind
-the box, else the box (through the eval tunnels' balancer socket), said either way.
+"""Whether a Spark run may read the hot standby this Spark is set to (its own, or its
+neighbour's over the LAN): never the box. Spark runs never read the box's Postgres: every
+byte back from it is AWS egress ($0.09/GB; 12-04/05 the relay to the box cost ~$50-140/day).
 
-    standby_guard.py [--max-lag 600] [--standby DIR] [--box DIR]   -> prints PGHOST=<dir>
+    standby_guard.py [--max-lag 600] [--standby DIR]   -> prints PGHOST=<dir> when usable
 
-Exit 0: the standby (in recovery, replay within ``--max-lag`` seconds of the box, its slot
-on the box not lost); 3: the box, with the reason on stderr. Lag: none when the standby has
-replayed up to the box's current WAL position (a quiet box writes nothing, so the last
-replayed commit's age alone would read as lag); else the age of its last replayed commit.
-Any failure to read either side picks the box. Nothing is written anywhere.
+Exit 0: the standby is usable (in recovery and its last replayed commit within ``--max-lag``
+seconds: the box commits every minute, capture never stops); 3: not usable, the reason on
+stderr; the run then fails, it never falls back to the box. Only the standby is read
+(as plx_eval, read-only by being a standby); nothing is written anywhere.
 """
 from __future__ import annotations
 
@@ -34,10 +34,11 @@ class StandbySettingsError(ValueError):
 
 
 def host_standby(config: Path | None = None) -> tuple[str, str]:
-    """(socket folder, slot name) of THIS Spark's hot standby, from ``~/plx-ai/standby.json``
-    ({"socket": "standby2-run", "slot": "plx_sb4ec_standby"}; a relative socket is under
-    ~/plx-ai). No file: the original standby (``standby-run``, slot ``plx_s7d3d``). A file
-    that cannot be read, or that names anything else, is an error: the caller reads the box."""
+    """(socket folder, slot name) of the hot standby THIS Spark's runs read, from
+    ``~/plx-ai/standby.json`` ({"socket": "peer-standby-run", "slot": "plx_s7d3d"}: a
+    relative socket is under ~/plx-ai; sb4ec's is a LAN forward to s7d3d's standby). No
+    file: the Spark's own (``standby-run``, slot ``plx_s7d3d``). A file that cannot be read,
+    or that names anything else, is an error: the run fails, said."""
     config = config or CONFIG
     if not config.exists():
         return str(HOME / "plx-ai/standby-run"), "plx_s7d3d"
@@ -69,61 +70,46 @@ def lsn(text: str) -> int:
     return (int(hi, 16) << 32) + int(lo, 16)
 
 
-def choose(standby: list[str], box: list[str], max_lag: float) -> tuple[bool, str]:
-    """(use the standby, why) from the standby's (in recovery, replay lsn, seconds since
-    its last replayed commit) and the box's (current lsn, slot wal_status)."""
+def choose(standby: list[str], max_lag: float) -> tuple[bool, str]:
+    """(use the standby, why) from the standby's (in recovery, replay lsn, seconds since its
+    last replayed commit). A standby that is not in recovery, or that has replayed no commit
+    in ``max_lag`` seconds (cut off from its WAL), is not used."""
     recovery, replay, age = standby
-    current, slot = box
     if recovery != "t":
         return False, "the standby is not in recovery (promoted or not a standby)"
-    if slot in ("", "lost"):
-        return False, f"the box's slot is {slot or 'missing'}: the standby must be copied again"
-    behind = lsn(current) - lsn(replay)
-    if behind <= 0:
-        return True, "standby caught up"
     lag = float(age) if age else float("inf")
     if lag > max_lag:
-        return False, f"standby {lag:.0f} s behind ({behind / 2**20:.0f} MB WAL), over {max_lag:.0f} s"
-    return True, f"standby {lag:.0f} s behind ({behind / 2**20:.0f} MB WAL)"
+        return False, f"standby's last replayed commit {lag:.0f} s old (at {replay}), over {max_lag:.0f} s"
+    return True, f"standby {lag:.0f} s behind (at {replay})"
 
 
-def pick(max_lag: float = 600, standby: str | None = None,
-         box: str = str(HOME / "plx-ai/run"), user: str = "plx_eval", slot: str | None = None,
+def pick(max_lag: float = 600, standby: str | None = None, user: str = "plx_eval",
          psql: str = str(PG17)) -> tuple[bool, str]:
-    """(read the standby, why): ``choose`` over both sides; any unreadable side: the box.
-    The standby's socket folder and slot default to this Spark's own (``host_standby``)."""
+    """(read the standby, why): ``choose`` over the standby (this Spark's setting,
+    ``host_standby``, unless given). Anything unreadable: not usable, said."""
     try:
-        if standby is None or slot is None:
-            own_socket, own_slot = host_standby()
-            standby, slot = standby or own_socket, slot or own_slot
+        if standby is None:
+            standby = host_standby()[0]
         s = ask(psql, standby, user, "SELECT pg_is_in_recovery(), pg_last_wal_replay_lsn(), "
                 "extract(epoch FROM clock_timestamp() - pg_last_xact_replay_timestamp())")
-        b = ask(psql, box, user, "SELECT pg_current_wal_lsn(), coalesce((SELECT wal_status "
-                f"FROM pg_replication_slots WHERE slot_name = '{slot}'), '')")
-        return choose(s, b, max_lag)
+        return choose(s, max_lag)
     except StandbySettingsError as exc:
-        return False, f"{MARKER} {exc}: reading the box"
-    except Exception as exc:  # noqa: BLE001 - any unreadable side reads the box
-        return False, f"could not read the standby or the box ({type(exc).__name__}: {str(exc)[:200]})"
+        return False, f"{MARKER} {exc}"
+    except Exception as exc:  # noqa: BLE001 - an unreadable standby is not used
+        return False, f"could not read the standby ({type(exc).__name__}: {str(exc)[:200]})"
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--max-lag", type=float, default=600)
     ap.add_argument("--standby", default=None, help="default: this Spark's (standby.json)")
-    ap.add_argument("--box", default=str(HOME / "plx-ai/run"))
     ap.add_argument("--user", default="plx_eval")
-    ap.add_argument("--slot", default=None, help="default: this Spark's (standby.json)")
     ap.add_argument("--psql", default=str(PG17))
     a = ap.parse_args(argv)
-    use, why = pick(a.max_lag, a.standby, a.box, a.user, a.slot, a.psql)
-    try:
-        standby = a.standby or host_standby()[0]
-    except StandbySettingsError as exc:
-        print(f"{MARKER} {exc}", file=sys.stderr)
-        use, standby = False, ""
-    print(f"PGHOST={standby if use else a.box}")
-    print(("standby: " if use else "box: ") + why, file=sys.stderr)
+    use, why = pick(a.max_lag, a.standby, a.user, a.psql)
+    if use:
+        print(f"PGHOST={a.standby or host_standby()[0]}")
+    print(("standby: " if use else "no usable standby: ") + why, file=sys.stderr)
     return 0 if use else 3
 
 

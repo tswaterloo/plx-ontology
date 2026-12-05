@@ -5,7 +5,7 @@
 
 import type { ObjectPage, Source, TrailStep } from "./types";
 
-export type Track = "BC" | "Portal" | "Email" | "Teams" | "Other";
+export type Track = "BC" | "Portal" | "FileMaker" | "Sage" | "Email" | "Teams" | "Other";
 export type MarkKind = "issued" | "promise" | "lead" | "message" | "shipped" | "receipt" | "document" | "record";
 
 export interface CustodyEvent {
@@ -44,7 +44,7 @@ export interface Custody {
   max: number;
 }
 
-const TRACKS: Track[] = ["BC", "Portal", "Email", "Teams", "Other"];
+const TRACKS: Track[] = ["BC", "Portal", "FileMaker", "Sage", "Email", "Teams", "Other"];
 const TZ = "America/Toronto";
 const DAY = 86_400_000;
 
@@ -89,7 +89,7 @@ export function datesIn(text: string | null | undefined, year: number): number[]
 }
 
 function trackOf(system: string | null | undefined): Track {
-  return system === "BC" || system === "Portal" || system === "Email" || system === "Teams" ? system : "Other";
+  return system === "BC" || system === "Portal" || system === "FileMaker" || system === "Sage" || system === "Email" || system === "Teams" ? system : "Other";
 }
 
 function markOfStep(kind: TrailStep["kind"]): MarkKind | null {
@@ -132,7 +132,7 @@ function markOfTitle(title: string, track: Track): MarkKind {
 export function custodyOf(
   obj: ObjectPage,
   now: Date = new Date(),
-  extra: { events: CustodyEvent[]; promises: Promise_[] } = { events: [], promises: [] },
+  extra: { events: CustodyEvent[]; promises: Promise_[]; ordered?: { at: string; system?: string | null } | null } = { events: [], promises: [] },
 ): Custody | null {
   // "today" is the day the data is as of when that is earlier (a record read last week is
   // late by the days up to that read, as its page says), else the calendar day
@@ -144,7 +144,9 @@ export function custodyOf(
   const seen = new Set<string>();
   const handles = new Set<string>();
   // a trail step is kept per kind; the timeline and linked messages add only what no step already shows
-  const push = (e: CustodyEvent, fromTrail = false) => {
+  const push = (raw: CustodyEvent, fromTrail = false) => {
+    const lead = new RegExp(`^${raw.track}[:\\s]+`, "i");
+    const e = lead.test(raw.title) && raw.title.replace(lead, "") ? { ...raw, title: raw.title.replace(lead, "") } : raw;
     const h = e.source?.handle;
     if (!fromTrail && h && handles.has(h)) return;
     const keys = [h ? `h:${h}:${e.mark}` : null, `t:${e.track}:${e.day}:${e.title.toLowerCase()}`].filter(Boolean) as string[];
@@ -179,7 +181,11 @@ export function custodyOf(
     const day = dayOf(ev.at);
     if (day === null) continue;
     const track = trackOf(ev.system);
-    push({ id: `t${i}`, day, at: ev.at!, track, mark: markOfTitle(ev.title, track), title: ev.title, detail: ev.summary ?? null, source: ev.source ?? null });
+    // a message the reader got ("Email RE: PO4344 received") is a message on its lane, said by
+    // its subject (as Activity says it), never a receipt for the word "received"
+    const got = (track === "Email" || track === "Teams") && /\s+received$/i.test(ev.title);
+    const title = got ? ev.title.replace(/\s+received$/i, "") : ev.title;
+    push({ id: `t${i}`, day, at: ev.at!, track, mark: got ? "message" : markOfTitle(title, track), title, detail: ev.summary ?? null, source: ev.source ?? null });
   }
   for (const [i, l] of (obj.linked ?? []).entries()) {
     const day = dayOf(l.at);
@@ -197,13 +203,16 @@ export function custodyOf(
     events.push(e);
   }
   for (const p of extra.promises) if (!promises.some((q) => q.day === p.day && q.promised === p.promised)) promises.push(p);
-  // the order's own date ("Order date: Mar 28, 2026"), when no step says when it was placed
+  const governed = extra.ordered ? dayOf(extra.ordered.at) : null;
+  if (!events.some((e) => e.mark === "issued") && governed !== null) {
+    push({ id: "ordered", day: governed, at: new Date(governed * DAY).toISOString().slice(0, 10), track: trackOf(extra.ordered?.system), mark: "issued", title: "Order placed", detail: null, source: null });
+  }
   if (!events.some((e) => e.mark === "issued")) {
     const f = (obj.facts ?? []).find((x) => /^(?:order|document) date\b/i.test(x.text));
     const said = f ? f.text.replace(/^[^:]*:\s*/, "") : null;
     const parsed = said ? new Date(said) : null;
     const day = parsed && !Number.isNaN(parsed.getTime()) ? Math.floor(Date.UTC(parsed.getFullYear(), parsed.getMonth(), parsed.getDate()) / DAY) : said ? (datesIn(said, year)[0] ?? null) : null;
-    if (day !== null) push({ id: "ordered", day, at: new Date(day * DAY).toISOString().slice(0, 10), track: "BC", mark: "issued", title: "Order placed", detail: null, source: f?.sources?.[0] ?? null });
+    if (day !== null) push({ id: "ordered", day, at: new Date(day * DAY).toISOString().slice(0, 10), track: trackOf(f?.sources?.[0]?.system), mark: "issued", title: "Order placed", detail: null, source: f?.sources?.[0] ?? null });
   }
   if (due === null) {
     const lineDue = (obj.late_lines ?? []).map((l) => dayOf(l.due_date)).filter((d): d is number => d !== null);
@@ -262,7 +271,7 @@ export function custodyOf(
   promises.sort((a, b) => a.day - b.day);
   const days = [...events.map((e) => e.day), ...promises.map((p) => p.promised), today, ...(due !== null ? [due] : [])];
   const tracks = TRACKS.filter((l) => l !== "Other" || events.some((e) => e.track === "Other")).filter(
-    (l) => l === "BC" || l === "Email" || events.some((e) => e.track === l),
+    (l) => l === "Email" || events.some((e) => e.track === l),
   );
   return {
     stale: today < calendar,

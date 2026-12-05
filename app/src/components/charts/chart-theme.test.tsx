@@ -335,7 +335,7 @@ describe("chart palette and SVG styling", () => {
     expect(css).toContain(".chart-view-swap");
   });
 
-  it("bounds rotated X-axis height and breaks ResizeObserver flip-flop loops on 25-row vertical bar charts", () => {
+  it("bounds the height of a 25-row ranking (sideways bars, no slanted names) and breaks ResizeObserver flip-flop loops", () => {
     let roCallback: ResizeObserverCallback | null = null;
     let currentWidth = 520;
     const origRO = globalThis.ResizeObserver;
@@ -387,8 +387,9 @@ describe("chart palette and SVG styling", () => {
       const initialW = vbParts[2];
       const initialH = vbParts[3];
 
-      // Rotated X-axis height is bounded cleanly (<= 290 + 80 = 370px)
-      expect(initialH).toBeLessThanOrEqual(370);
+      // 25 customers are a ranking: one row each, never slanted, the height bounded
+      expect(svg.querySelectorAll("text[transform]")).toHaveLength(0);
+      expect(initialH).toBeLessThanOrEqual(520);
       expect(initialW).toBe(520);
 
       // Sub-2px jitter must be ignored without re-measuring/looping

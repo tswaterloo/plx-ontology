@@ -949,7 +949,6 @@ export function AnswerCard(props: CardProps) {
         priorRecords={props.priorRecords}
       />
       {!hideClarify && turn.phase === "done" && turn.answer?.clarify && <div className="mt-3 space-y-2"><p className="text-[15px] font-medium">{turn.answer.clarify.question}</p><ClarifyPart a={turn.answer} onReply={props.onClarify} /></div>}
-      {turn.phase === "done" && turn.rechecked && <ErrorNotice message={turn.rechecked} tone="info" />}
       {turn.phase === "error" && <ErrorNotice message={turn.error ?? "This answer didn't finish. Try again."} tone={turn.notice ? "notice" : "error"} onRetry={turn.notice === "off" ? undefined : onRetry} retryLabel={turn.retryLabel ?? (turn.notice === "withheld" ? ASK_AGAIN : undefined)} />}
     </>
   );
@@ -1088,8 +1087,7 @@ function FullAnswerCard({ turn, onPick, onRetry, onAsk, onInstruct, onClarify, h
             retryLabel={turn.retryLabel ?? (turn.notice === "withheld" ? ASK_AGAIN : undefined)}
           />
         )}
-        {turn.phase === "done" && turn.rechecked && <ErrorNotice message={turn.rechecked} tone="info" />}
-
+  
         {a && (
           <>
             <DidYouMean

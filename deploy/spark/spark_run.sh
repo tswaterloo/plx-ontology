@@ -3,23 +3,22 @@
 # Postgres, capture and the app; the job's Python, its tool hosts and its Claude sessions use the
 # Spark's 20 cores).
 #   spark_run.sh [--host s7d3d|sb4ec] [--sha <commit>] [--ship <path>]... [--out <dir>]...
-#                [--env NAME]... [--state copy|none] [--state-stale-ok] [--pg box|standby] [--name <label>] [--spark-out <dir>]...
+#                [--env NAME]... [--state copy|none] [--state-stale-ok] [--pg standby] [--name <label>] [--spark-out <dir>]...
 #                [--cleanup-ship] -- <command> [args...]
-# Postgres: every run logs in as plx_eval, a FULL reader (read-only): fine for owner-level evals
-#   and benches. Evals as a staff or restricted reader stay on the box until a scoped Spark
-#   role exists (the relay maps every Spark login to plx_eval).
-# --pg standby (or SPARK_PG=standby): read the Spark's hot standby of the box when its guard
-#   passes (standby_guard.py: in recovery, slot kept, replay within 10 min), else the box, said
-#   on stderr. Default: the box.
+# Postgres: the hot standby this Spark reads (its own; sb4ec: s7d3d's over the LAN), as plx_eval,
+#   a FULL reader, read-only by being a standby, once standby_guard.py passes (in recovery, a
+#   commit replayed within 10 min). SPARK RUNS NEVER READ THE BOX'S POSTGRES: every byte back
+#   is AWS egress ($0.09/GB; the old relay cost ~$50-140/day). No usable standby: exit 94, the
+#   job does not run. A job that must write uses the Spark's scratch Postgres (~/plx-tests,
+#   PGPORT=5433), never the box. --pg standby is the only value (kept for old callers).
 # The sandbox is read-only except the --out folders, a /tmp of the run's own, the Claude
 #   homes (Claude writes its session files there) and the Spark's state copy (never copied back).
 # Inside the job the box's paths hold (deploy/spark/spark_run_remote.py builds the sandbox):
 #   /data/OntologyProject and the caller's checkout path = <commit> (default: HEAD of the
 #   checkout you run from); /data/venv = the Spark's Python; /data/plx-state = the Spark's copy
 #   of the box's stores (spark_state_sync.py, kept by plx-spark-state-sync.timer; a capture
-#   copy older than 30 h refuses the run unless --state-stale-ok; --state none: empty); postgresql:///plx = the box's
-#   Postgres as plx_eval (read-only, enforced on the box by the relay's peer map, whatever user
-#   the job asks for); `claude` and the Workbench/autopilot Claude homes with the current access
+#   copy older than 30 h refuses the run unless --state-stale-ok; --state none: empty); postgresql:///plx = the
+#   Spark's standby as plx_eval (above); `claude` and the Workbench/autopilot Claude homes with the current access
 #   token (spark_cred_sync.sh); `sudo -n -u X cmd` runs cmd.
 # --ship <path>: a file or folder (scripts, host configs, question sets) copied to the Spark at the
 #   same path before the run. --out <dir>: shipped too, and copied BACK to the box after the run
@@ -34,16 +33,16 @@
 # Sandbox: auto (default) = bwrap where it starts. On a Spark where it cannot (sb4ec: AppArmor blocks
 #   user namespaces) the job runs with NO SANDBOX: deploy/spark/pathmap.c (LD_PRELOAD, built on the
 #   Spark) maps the same binds, refuses writes under read-only ones, TMPDIR is the run's own tmp, and
-#   Postgres is the Spark's hot standby as plx_eval (guard fallback: the box balancer, said on stderr).
+#   Postgres is the same standby as plx_eval.
 #   --no-sandbox forces that mode; --sandbox fails instead of running without one.
-# Output streams back; exit code = the job's (96 = no Spark reachable, 97 = setup failed).
+# Output streams back; exit code = the job's (94 = no usable standby, 96 = no Spark reachable, 97 = setup failed).
 # Example (an Ask bench as the owner, 4 workers):
 #   deploy/spark/spark_run.sh --sha HEAD --ship /data/scratch/my-job/bench.py --out /data/scratch/my-job/out \
 #     --env PLX_WORKBENCH_SESSION_SECRET --env PLX_EVAL_READER -- python3 /data/scratch/my-job/bench.py ...
 set -uo pipefail
 here=$(dirname "$(readlink -f "$0")")
 ssh_cfg=${PLX_SPARK_SSH_CONFIG:-/data/plx-state/ts-petra/ssh_config}
-host=${SPARK_HOST:-s7d3d} sha="" state=copy stale_ok=0 pg=${SPARK_PG:-box} name="" sandbox=auto cleanup_ship=0 ships=() outs=() envs=() sparkouts=()
+host=${SPARK_HOST:-s7d3d} sha="" state=copy stale_ok=0 pg=${SPARK_PG:-standby} name="" sandbox=auto cleanup_ship=0 ships=() outs=() envs=() sparkouts=()
 mem_cap=${SPARK_MEM_CAP_GB:-} cpu_weight=${SPARK_CPU_WEIGHT:-100} swap_max=${SPARK_SWAP_MAX:-512M}
 while [ $# -gt 0 ]; do case "$1" in
   --host) host=$2; shift 2 ;; --sha) sha=$2; shift 2 ;; --ship) ships+=("$2"); shift 2 ;;
@@ -56,7 +55,7 @@ while [ $# -gt 0 ]; do case "$1" in
 [ $# -gt 0 ] || { echo "usage: spark_run.sh [options] -- <command> [args...]" >&2; exit 2; }
 case "$host" in s7d3d|sb4ec) ;; *) echo "spark_run: --host is s7d3d or sb4ec" >&2; exit 2 ;; esac
 case "$state" in copy|none) ;; *) echo "spark_run: --state is copy or none" >&2; exit 2 ;; esac
-case "$pg" in box|standby) ;; *) echo "spark_run: --pg is box or standby" >&2; exit 2 ;; esac
+case "$pg" in standby) ;; *) echo "spark_run: --pg is standby only: Spark runs never read the box's Postgres (AWS egress)" >&2; exit 2 ;; esac
 [ -z "$mem_cap" ] || [[ "$mem_cap" =~ ^[1-9][0-9]*$ ]] || { echo "spark_run: --mem-cap must be a positive integer GB" >&2; exit 2; }
 [[ "$cpu_weight" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "spark_run: --cpu-weight must be 1..9999" >&2; exit 2; }
 [[ "$swap_max" =~ ^[0-9]+[KMG]?$ ]] || swap_max=512M
@@ -163,7 +162,7 @@ printf '%s\n' "$spec" | $R "mem=\$(awk '/MemAvailable/ {print int(\$2/1048576)}'
 rc=$?
 # a broken standby.json on the Spark (its guard says so on stderr) raises one ops alarm per change
 sleep 0.3
-python3 "$here/standby_settings_alarm.py" "$host" "$errlog" $([ "$pg" = standby ] && echo --asked) || true
+python3 "$here/standby_settings_alarm.py" "$host" "$errlog" --asked || true
 rm -f "$errlog"
 errlog=""
 for o in "${outs[@]+"${outs[@]}"}"; do

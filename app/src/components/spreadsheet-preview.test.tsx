@@ -353,4 +353,49 @@ describe("SpreadsheetPreview & AskSidePanelContent", () => {
     expect(revDetails.open).toBe(false);
     expect(revDetails).toHaveTextContent("2 revisions");
   });
+
+  it("shows a document sheet (Read Me) as text blocks, not a table with a guessed header", async () => {
+    const data: SpreadsheetPreviewData = {
+      name: "PO.xlsx",
+      sheets: [
+        {
+          name: "Read Me", kind: "document", title: "", subtitle: "", headers: [],
+          blocks: [
+            { type: "title", text: "PO4344 lines" },
+            { type: "heading", text: "Contents" },
+            { type: "fields", cells: ["PO header total", "3,135.75", "USD"] },
+            { type: "text", text: "Where the numbers come from: the Sources tab." },
+          ],
+          rows: [["PO4344 lines"], ["Contents"], ["PO header total", "3,135.75", "USD"], ["Where"]],
+          total_rows: 4, truncated: false,
+        },
+      ],
+    };
+    api.getSpreadsheetPreview.mockResolvedValue(data);
+    render(<SpreadsheetPreview fileId="f1" name="PO.xlsx" downloadUrl="/d" />);
+    const doc = await screen.findByTestId("spreadsheet-document");
+    expect(doc).toHaveTextContent("PO4344 lines");
+    expect(doc).toHaveTextContent("PO header total");
+    expect(doc).toHaveTextContent("3,135.75");
+    expect(screen.queryByRole("columnheader")).toBeNull();
+  });
+
+  it("puts a Total label left-aligned across the leading id columns, whatever the column types", async () => {
+    const data: SpreadsheetPreviewData = {
+      name: "AP.xlsx",
+      sheets: [{
+        name: "Invoices", title: "", subtitle: "", headers: ["Doc", "Invoice", "Date", "Amount"],
+        rows: [["5099056", "5099056", "16 Jul 2025", "2,775.00"], ["5101504", "5101504", "6 Oct 2025", "100.00"],
+               ["Total", "", "", "2,875.00"]],
+        total_rows: 3, truncated: false,
+      }],
+    };
+    api.getSpreadsheetPreview.mockResolvedValue(data);
+    render(<SpreadsheetPreview fileId="f2" name="AP.xlsx" downloadUrl="/d" />);
+    const label = await screen.findByText("Total");
+    expect(label.tagName).toBe("TD");
+    expect(label).toHaveAttribute("colspan", "3");
+    expect(label.className).toContain("text-left");
+    expect(screen.getByText("2,875.00")).toBeInTheDocument();
+  });
 });

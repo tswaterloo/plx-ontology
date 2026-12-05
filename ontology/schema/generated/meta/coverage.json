@@ -1,6 +1,6 @@
 {
  "format": "plx-ontology-skeleton-coverage/v1",
- "catalog_digest": "sha256:71c2a30f33290d1a621a91d053a23686353a7863da8af06b5e2f1a31f34ae0e6",
+ "catalog_digest": "sha256:ebbbbabebbc8dbf2fff713c133ab10f042f81a370eee2d3e53f5d10bf2b452b6",
  "catalog_evidence_mode": "upstream-manifest",
  "inputs": {
   "catalog": {
@@ -37,14 +37,14 @@
   ]
  },
  "counts": {
-  "catalog_relations": 248,
-  "served_relations": 248,
-  "bound_relations": 248,
+  "catalog_relations": 254,
+  "served_relations": 254,
+  "bound_relations": 254,
   "excluded_relations": 0,
-  "object_types": 248,
+  "object_types": 254,
   "link_types": 89,
-  "properties": 9197,
-  "not_served_types": 311
+  "properties": 9598,
+  "not_served_types": 306
  },
  "relations": {
   "public.app_access_policy_grant": {
@@ -71,6 +71,10 @@
    "object_type": "RelPublicAppBatchRecord",
    "binding": "gen.public.app_batch_record"
   },
+  "public.app_batch_record_material": {
+   "object_type": "RelPublicAppBatchRecordMaterial",
+   "binding": "gen.public.app_batch_record_material"
+  },
   "public.app_batch_schedule": {
    "object_type": "RelPublicAppBatchSchedule",
    "binding": "gen.public.app_batch_schedule"
@@ -94,6 +98,14 @@
   "public.app_fg_item": {
    "object_type": "RelPublicAppFgItem",
    "binding": "gen.public.app_fg_item"
+  },
+  "public.app_formulation": {
+   "object_type": "RelPublicAppFormulation",
+   "binding": "gen.public.app_formulation"
+  },
+  "public.app_formulation_ingredient": {
+   "object_type": "RelPublicAppFormulationIngredient",
+   "binding": "gen.public.app_formulation_ingredient"
   },
   "public.app_manufacturer": {
    "object_type": "RelPublicAppManufacturer",
@@ -235,6 +247,10 @@
    "object_type": "RelPublicBcPurchaseInvoiceSnapshot",
    "binding": "gen.public.bc_purchase_invoice_snapshot"
   },
+  "public.bulk_formula": {
+   "object_type": "RelPublicBulkFormula",
+   "binding": "gen.public.bulk_formula"
+  },
   "public.bulk_product": {
    "object_type": "RelPublicBulkProduct",
    "binding": "gen.public.bulk_product"
@@ -258,6 +274,10 @@
   "public.generated_purchase_order_item": {
    "object_type": "RelPublicGeneratedPurchaseOrderItem",
    "binding": "gen.public.generated_purchase_order_item"
+  },
+  "public.inventory_lab_test": {
+   "object_type": "RelPublicInventoryLabTest",
+   "binding": "gen.public.inventory_lab_test"
   },
   "public.manufacturer": {
    "object_type": "RelPublicManufacturer",
@@ -298,6 +318,10 @@
   "public.raw_material_supplier": {
    "object_type": "RelPublicRawMaterialSupplier",
    "binding": "gen.public.raw_material_supplier"
+  },
+  "public.rawsupp": {
+   "object_type": "RelPublicRawsupp",
+   "binding": "gen.public.rawsupp"
   },
   "public.receipt": {
    "object_type": "RelPublicReceipt",
@@ -1207,11 +1231,6 @@
    "upstream_name": "BatchProductionTaskLocal",
    "declared_by": "generated"
   },
-  "public.app_batch_record_material": {
-   "object_type": "RelPublicAppBatchRecordMaterial",
-   "upstream_name": "BatchRecordMaterial",
-   "declared_by": "generated"
-  },
   "public.app_batch_record_step": {
    "object_type": "RelPublicAppBatchRecordStep",
    "upstream_name": "BatchRecordStep",
@@ -1560,16 +1579,6 @@
   "public.app_formula_spec_row": {
    "object_type": "RelPublicAppFormulaSpecRow",
    "upstream_name": "FormulaSpecRow",
-   "declared_by": "generated"
-  },
-  "public.app_formulation": {
-   "object_type": "RelPublicAppFormulation",
-   "upstream_name": "Formulation",
-   "declared_by": "generated"
-  },
-  "public.app_formulation_ingredient": {
-   "object_type": "RelPublicAppFormulationIngredient",
-   "upstream_name": "FormulationIngredient",
    "declared_by": "generated"
   },
   "public.app_formulation_step": {
@@ -2447,11 +2456,6 @@
    "upstream_name": null,
    "declared_by": "generated"
   },
-  "public.inventory_lab_test": {
-   "object_type": "RelPublicInventoryLabTest",
-   "upstream_name": null,
-   "declared_by": "generated"
-  },
   "public.inventory_raw": {
    "object_type": "RelPublicInventoryRaw",
    "upstream_name": null,
@@ -2489,11 +2493,6 @@
   },
   "public.project": {
    "object_type": "RelPublicProject",
-   "upstream_name": null,
-   "declared_by": "generated"
-  },
-  "public.rawsupp": {
-   "object_type": "RelPublicRawsupp",
    "upstream_name": null,
    "declared_by": "generated"
   },
@@ -2673,8 +2672,7 @@
    "from": "public.app_batch_record",
    "field": "formulation",
    "to": "public.app_formulation",
-   "reason": "target relation not served",
-   "target_type": "RelPublicAppFormulation"
+   "reason": "column not served: formula_id"
   },
   {
    "from": "public.app_customer",
@@ -2740,8 +2738,7 @@
    "from": "public.app_fg_item",
    "field": "pinnedFormulation",
    "to": "public.app_formulation",
-   "reason": "target relation not served",
-   "target_type": "RelPublicAppFormulation"
+   "reason": "column not served: pinned_formulation_id"
   },
   {
    "from": "public.app_manufacturing_order",
@@ -2807,8 +2804,7 @@
    "from": "public.app_manufacturing_order",
    "field": "formulation",
    "to": "public.app_formulation",
-   "reason": "target relation not served",
-   "target_type": "RelPublicAppFormulation"
+   "reason": "column not served: formulation_id"
   },
   {
    "from": "public.app_manufacturing_order",
@@ -3238,6 +3234,7 @@
    "semantic": "bulkProductId",
    "served_relations_with_column": [
     "public.app_batch_record",
+    "public.app_formulation",
     "public.app_manufacturing_order_line",
     "public.app_product",
     "silver.assembly_order_items",
@@ -3314,6 +3311,7 @@
    "column": "idcust",
    "semantic": "customerId",
    "served_relations_with_column": [
+    "public.bulk_formula",
     "public.bulk_product",
     "public.finished_product",
     "public.order_entry",
@@ -3354,7 +3352,8 @@
     "public.generated_purchase_order",
     "public.generated_purchase_order_item",
     "public.manufacturer",
-    "public.raw_material_supplier"
+    "public.raw_material_supplier",
+    "public.rawsupp"
    ],
    "note": "Curation lead only: FM_SOURCE_FK names the column, not the relation pair; add a link contract or a curated link."
   },
@@ -3407,7 +3406,9 @@
    "column": "idraw",
    "semantic": "rawMaterialId",
    "served_relations_with_column": [
-    "public.raw_material_supplier"
+    "public.inventory_lab_test",
+    "public.raw_material_supplier",
+    "public.rawsupp"
    ],
    "note": "Curation lead only: FM_SOURCE_FK names the column, not the relation pair; add a link contract or a curated link."
   },
@@ -3427,6 +3428,7 @@
    "served_relations_with_column": [
     "public.assembly_order_item",
     "public.batch",
+    "public.bulk_formula",
     "public.finished_product",
     "public.finished_product_item",
     "public.order_entry_item"
@@ -3483,6 +3485,8 @@
   "public.app_quote_line.total_price": "money: currency from its header's currency column (RelPublicAppQuoteLine.quote) (finance-marked)",
   "public.app_quote_line.unit_price": "money: currency from its header's currency column (RelPublicAppQuoteLine.quote); price per the unit in uom (finance-marked)",
   "public.app_fg_item.retail_price": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.app_formulation.actual_cost_per_kg": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.app_formulation.target_cost_per_kg": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_manufacturing_order_line.actual_amount": "not money: the quantity of the component used, not money (devloop/CONTEXT/03-PORTAL.md section 3.8: ManufacturingOrderLine quantity = required, actual_amount = used)",
   "public.app_manufacturing_order_line.price_packaging": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_pr_line_item.estimated_cost": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
@@ -3536,6 +3540,13 @@
   "public.bc_purchase_invoice_snapshot.amount_including_tax": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.bc_purchase_invoice_snapshot.remaining_amount": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.bc_purchase_invoice_snapshot.total_tax_amount": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.bulk_formula.amount": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.bulk_formula.customerfeedback": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.bulk_formula.sumcost_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.bulk_formula.sumpriceperbulk_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.bulk_formula.sumpriceperbulkandwaste_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.bulk_formula.sumwastecostreq_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.bulk_formula.wastecost_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.finished_product.bulkcost_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.finished_product.costexfill": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.finished_product.subtotal_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
@@ -3583,6 +3594,36 @@
   "public.generated_purchase_order_item.itemcostkg": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.generated_purchase_order_item.tempcostperkg": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.generated_purchase_order_item.tempitemcost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtactual_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtadjusted": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtadjusted_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtallocated_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtallocatedopen": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtbackordered_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtcommitted_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtcommittedopen": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtfree_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtfreeopen": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtfreeraw_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtinventory_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtonhand_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtonhand_script": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtonhandbeforedate_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtonhandopen": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtonhandraw_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtordered_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtorderedopen": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtrawunavailable_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtreceived_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtrfallocation_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtrfcommitted_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtrfonhand_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amttotal_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amttotalallocated_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amttotalcommitted_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.amtunavailable_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.costsystem": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_lab_test.systemcost_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.packaging.cost_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.packaging_supplier.costcad_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.packaging_supplier.costdelivery": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
@@ -3614,6 +3655,24 @@
   "public.raw_material_supplier.mocost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.raw_material_supplier.surcharge": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.raw_material_supplier.unused_surchargeperc_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.rawsupp.costdelivery": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.rawsupp.costentry": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.rawsupp.costentrykg_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.rawsupp.costentrypo": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.rawsupp.costsystem": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.rawsupp.costsystem_c_copy": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.rawsupp.costsystemkgpo_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.rawsupp.costsystemnosurchargepo_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.rawsupp.costsystempotext_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.rawsupp.costsystemsurchargepo_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.rawsupp.costsystemtext_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.rawsupp.datecost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.rawsupp.dlt_costcadnosurcharge_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.rawsupp.dlt_costcadsurcharge_c_usecostsystem": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.rawsupp.lastupdatepriceyear_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.rawsupp.mocost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.rawsupp.surcharge": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.rawsupp.unused_surchargeperc_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.receipt.amount": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.receipt_packaging.costitem": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.receipt_raw_material.costitem": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
@@ -5136,22 +5195,22 @@
   "method": "Greedy over the source registry's api_route data keys against the pinned catalog: the next relation completes the most routes still incomplete (ties: most routes reading it, then name). credential_columns: the Prisma columns that store a credential (CREDENTIAL_COLUMN); an owner decides their exclusion before the relation is served; null: no Prisma model, columns unknown.",
   "routes": {
    "with_data": 777,
-   "fully_served": 51,
-   "need_unserved": 726
+   "fully_served": 55,
+   "need_unserved": 722
   },
-  "prisma_models_not_served": 248,
+  "prisma_models_not_served": 245,
   "gaps": {
    "gap-c440ac2a2bcd": "registry:portal.api_route:not_served",
    "gap-3a042fa019b4": "registry:portal.prisma_model:not_served"
   },
-  "relations_needed": 285,
+  "relations_needed": 280,
   "ranked": [
    {
     "relation": "public.app_audit_log",
     "object_type": "RelPublicAppAuditLog",
     "routes_reading": 425,
-    "routes_completed": 32,
-    "routes_completed_total": 32,
+    "routes_completed": 33,
+    "routes_completed_total": 33,
     "credential_columns": []
    },
    {
@@ -5159,7 +5218,7 @@
     "object_type": "RelPublicAppKnowledgeGap",
     "routes_reading": 52,
     "routes_completed": 8,
-    "routes_completed_total": 40,
+    "routes_completed_total": 41,
     "credential_columns": []
    },
    {
@@ -5167,7 +5226,7 @@
     "object_type": "RelPublicAppActivityEvent",
     "routes_reading": 244,
     "routes_completed": 5,
-    "routes_completed_total": 45,
+    "routes_completed_total": 46,
     "credential_columns": []
    },
    {
@@ -5175,7 +5234,7 @@
     "object_type": "InventoryLot",
     "routes_reading": 93,
     "routes_completed": 5,
-    "routes_completed_total": 50,
+    "routes_completed_total": 51,
     "credential_columns": []
    },
    {
@@ -5183,7 +5242,7 @@
     "object_type": "Warehouse",
     "routes_reading": 67,
     "routes_completed": 6,
-    "routes_completed_total": 56,
+    "routes_completed_total": 57,
     "credential_columns": []
    },
    {
@@ -5191,7 +5250,7 @@
     "object_type": "RelPublicAppIngredient",
     "routes_reading": 12,
     "routes_completed": 5,
-    "routes_completed_total": 61,
+    "routes_completed_total": 62,
     "credential_columns": []
    },
    {
@@ -5199,15 +5258,7 @@
     "object_type": "RelPublicAppDocument",
     "routes_reading": 237,
     "routes_completed": 4,
-    "routes_completed_total": 65,
-    "credential_columns": []
-   },
-   {
-    "relation": "public.app_formulation",
-    "object_type": "RelPublicAppFormulation",
-    "routes_reading": 178,
-    "routes_completed": 4,
-    "routes_completed_total": 69,
+    "routes_completed_total": 66,
     "credential_columns": []
    },
    {
@@ -5215,7 +5266,7 @@
     "object_type": "RelPublicAppEquipment",
     "routes_reading": 113,
     "routes_completed": 4,
-    "routes_completed_total": 73,
+    "routes_completed_total": 70,
     "credential_columns": []
    },
    {
@@ -5223,7 +5274,7 @@
     "object_type": "RelPublicAppNotification",
     "routes_reading": 66,
     "routes_completed": 4,
-    "routes_completed_total": 77,
+    "routes_completed_total": 74,
     "credential_columns": []
    },
    {
@@ -5231,7 +5282,7 @@
     "object_type": "RelPublicAppLocation",
     "routes_reading": 10,
     "routes_completed": 4,
-    "routes_completed_total": 81,
+    "routes_completed_total": 78,
     "credential_columns": []
    },
    {
@@ -5239,7 +5290,7 @@
     "object_type": "RelPublicAppProductSellingPrice",
     "routes_reading": 21,
     "routes_completed": 5,
-    "routes_completed_total": 86,
+    "routes_completed_total": 83,
     "credential_columns": []
    },
    {
@@ -5247,7 +5298,7 @@
     "object_type": "RelSageIcPricp",
     "routes_reading": 32,
     "routes_completed": 4,
-    "routes_completed_total": 90,
+    "routes_completed_total": 87,
     "credential_columns": null
    },
    {
@@ -5255,7 +5306,7 @@
     "object_type": "RelPublicAppApiKey",
     "routes_reading": 5,
     "routes_completed": 4,
-    "routes_completed_total": 94,
+    "routes_completed_total": 91,
     "credential_columns": [
      "key_hash"
     ]
@@ -5265,7 +5316,7 @@
     "object_type": "RelPublicAppStorageLocation",
     "routes_reading": 232,
     "routes_completed": 3,
-    "routes_completed_total": 97,
+    "routes_completed_total": 94,
     "credential_columns": []
    },
    {
@@ -5273,7 +5324,7 @@
     "object_type": "RelPublicAppPinnedCommunication",
     "routes_reading": 116,
     "routes_completed": 3,
-    "routes_completed_total": 100,
+    "routes_completed_total": 97,
     "credential_columns": []
    },
    {
@@ -5281,7 +5332,7 @@
     "object_type": "RelPublicAppProjectTestFlag",
     "routes_reading": 113,
     "routes_completed": 3,
-    "routes_completed_total": 103,
+    "routes_completed_total": 100,
     "credential_columns": []
    },
    {
@@ -5289,7 +5340,7 @@
     "object_type": "RelPublicAppDeviation",
     "routes_reading": 84,
     "routes_completed": 3,
-    "routes_completed_total": 106,
+    "routes_completed_total": 103,
     "credential_columns": []
    },
    {
@@ -5297,7 +5348,7 @@
     "object_type": "RelPublicAppMaintenanceWorkOrder",
     "routes_reading": 84,
     "routes_completed": 3,
-    "routes_completed_total": 109,
+    "routes_completed_total": 106,
     "credential_columns": []
    },
    {
@@ -5305,7 +5356,7 @@
     "object_type": "RelPublicAppSupplierContact",
     "routes_reading": 65,
     "routes_completed": 3,
-    "routes_completed_total": 112,
+    "routes_completed_total": 109,
     "credential_columns": []
    },
    {
@@ -5313,7 +5364,7 @@
     "object_type": "RelPublicAppUatAgentRun",
     "routes_reading": 58,
     "routes_completed": 3,
-    "routes_completed_total": 115,
+    "routes_completed_total": 112,
     "credential_columns": []
    },
    {
@@ -5321,7 +5372,7 @@
     "object_type": "RelPublicAppInventory",
     "routes_reading": 56,
     "routes_completed": 3,
-    "routes_completed_total": 118,
+    "routes_completed_total": 115,
     "credential_columns": []
    },
    {
@@ -5329,7 +5380,7 @@
     "object_type": "RelPublicAppInventoryItemTransaction",
     "routes_reading": 10,
     "routes_completed": 6,
-    "routes_completed_total": 124,
+    "routes_completed_total": 121,
     "credential_columns": []
    },
    {
@@ -5337,13 +5388,21 @@
     "object_type": "RelPublicAppStockMovement",
     "routes_reading": 5,
     "routes_completed": 5,
-    "routes_completed_total": 129,
+    "routes_completed_total": 126,
     "credential_columns": []
    },
    {
     "relation": "public.app_shipment_allocation",
     "object_type": "RelPublicAppShipmentAllocation",
     "routes_reading": 25,
+    "routes_completed": 3,
+    "routes_completed_total": 129,
+    "credential_columns": []
+   },
+   {
+    "relation": "public.app_employee_rate",
+    "object_type": "RelPublicAppEmployeeRate",
+    "routes_reading": 24,
     "routes_completed": 3,
     "routes_completed_total": 132,
     "credential_columns": []

@@ -49,7 +49,7 @@ describe("a customer order's page", () => {
     // a detail opens the record it is read from
     expect(screen.getByTitle("From BC sales order")).toHaveTextContent("PO-55");
   });
-  it("leads the Linked panel with confirmed links; suggested ones wait behind one toggle (owner walk C6)", async () => {
+  it("lists only confirmed links in the Linked panel; suggested ones are reached through the explorer (owner walk C6, 12-05)", async () => {
     const page = {
       ...PAGE,
       links: [
@@ -67,14 +67,9 @@ describe("a customer order's page", () => {
     expect(linked).not.toHaveTextContent("Maybe this order");
     expect(linked).not.toHaveTextContent("possibly related");
     expect(within(linked).queryByTestId("link-group-Product.label_customer")).toBeNull();
-    const toggle = within(linked).getByTestId("suggested-toggle");
-    expect(toggle).toHaveTextContent("Show 207 suggested links");
-    fireEvent.click(toggle);
-    expect(linked).toHaveTextContent("Maybe this order");
-    expect(within(linked).getByTestId("link-group-Product.label_customer")).toHaveTextContent("K18 label");
-    expect(linked).toHaveTextContent("Suggested link");
-    fireEvent.click(within(linked).getByTestId("suggested-toggle"));
-    expect(linked).not.toHaveTextContent("Maybe this order");
+    // suggested links are not listed or counted here: "Explore what this links to" reaches them
+    expect(within(linked).queryByTestId("suggested-toggle")).toBeNull();
+    expect(linked).not.toHaveTextContent("suggested links");
   });
 
   it("opens a long link group in place and says what the page never loaded apart, with no 'and N more' line", async () => {

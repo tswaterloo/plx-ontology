@@ -934,6 +934,30 @@ class Matters(unittest.TestCase):
         item = am.item_of(row, now=NOW)
         self.assertEqual(item["kind"], "todo")
 
+    def test_a_failed_draft_keeps_the_items_own_words_and_says_failed_as_its_state(self):
+        """12-05 walk (Home, Needs you): "Get Ricardo to expand the data access" read "Could
+        not prepare a draft for this item..." as its text. The item says what is asked; the
+        failure is its typed plan_status, which the list shows beside it with a way to ask
+        again. An item with no words of its own still says why nothing is prepared."""
+        row = {
+            "matter_id": "f" * 24, "owner_person": ANN, "kind": "conversation",
+            "source": "teams", "sender": None, "tsender": None, "subject": "chat-1",
+            "title": "Get Ricardo to expand the data access",
+            "quote": "", "detail": "You said you would ask Ricardo for read access to the new mailbox",
+            "next_act": "reply", "plan": {}, "plan_status": "failed",
+            "plan_reason": "check_dropped: not enough verified detail", "plan_at": NOW,
+            "requested_at": None, "basis_at": NOW, "due_at": None, "touched_at": None,
+            "state": "open", "verified_at": NOW, "verify_note": "", "legacy_item_id": None,
+            "sources": {}, "audiences": [], "markings": [], "handles": [],
+        }
+        item = am.item_of(row, now=NOW)
+        self.assertEqual(item["note"], "You said you would ask Ricardo for read access to the new mailbox")
+        self.assertNotIn("Could not prepare", item["note"])
+        self.assertEqual(item["plan_status"], "failed")       # the failure is not silent
+        bare = am.item_of({**row, "detail": "", "next_act": ""}, now=NOW)
+        self.assertEqual(bare["note"], am.DRAFT_FAILED_NOTE)
+        self.assertEqual(bare["plan_status"], "failed")
+
     def test_only_a_stated_due_date_is_a_conversations_due_date(self):
         """12-02 walk: an ask whose message named no date read "Overdue 6 d" (the matter stored
         said_at + 1 day, and kept it when a later message moved the basis). A due date is stored

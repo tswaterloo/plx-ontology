@@ -25,6 +25,19 @@ class TitleRules(unittest.TestCase):
     def test_a_readable_display_stands(self):
         self.assertEqual(title("PurchaseOrder", [], display="PO 90388"), "PO 90388")
 
+    def test_a_po_is_titled_by_the_number_its_supplier_quotes_never_a_reused_series(self):
+        """Portal PO5447 (12-05) was titled "PO 100380": its own Portal series number, which
+        BC's series reuses for Compagnie Parento's order. Its FileMaker number titles it, as
+        the business view reads it; a record holding only its own number keeps it."""
+        self.assertEqual(title("PurchaseOrder", [("po_number", "PO100380"),
+                                                 ("fm_po_number", "PO5447")],
+                               display="PO100380"), "PO5447")
+        self.assertEqual(title("PurchaseOrder", [("po_number", "PO10003"),
+                                                 ("sage_po_number", "PO10003-USD")],
+                               display="PO10003"), "PO10003-USD")
+        self.assertEqual(title("PurchaseOrder", [("po_number", "PO100380")],
+                               display="PO100380"), "PO100380")
+
     def test_an_object_id_or_json_display_is_never_the_title(self):
         oid = 'Shipment:bc.sales_shipments:{"id":"1f0a"}'
         for shown in (oid, '{"id": "1f0a"}', "f" * 40, "api://x/1",

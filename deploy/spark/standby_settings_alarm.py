@@ -4,14 +4,14 @@
     standby_settings_alarm.py <spark> <stderr-file> [--asked]
 
 The Spark's guard prints a line containing ``STANDBY_SETTINGS_ERROR <file>: <reason>`` when
-its standby.json is unreadable, incomplete or names an unknown setting (and reads the box).
+its standby.json is unreadable, incomplete or names an unknown setting (and the run fails).
 This finds that line (spark_run's own, not a job's output) in the run's stderr and calls the host's alarm
 (``unit_alarm.py raise standby-settings:<spark> <message>``, in the ops attention list) once
 per change of the message: the last message sent is kept per Spark, so the same breakage on
 every run alarms once and a different one alarms again. ``--asked`` (the run asked for the
 standby) with no such line means the file is fine now: the kept message is cleared so the same
 breakage later alarms again. Exit 0 always except an alarm that could not be raised (4): the
-run itself already read the box and said why.
+run itself already failed and said why.
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ STATE = Path(os.environ.get("PLX_STANDBY_ALARM_STATE",
                             str(Path.home() / ".local/state/plx-standby-settings-alarm")))
 
 
-PREFIX = "spark_run: postgres = the box: " + MARKER + " "   # the line spark_run_remote.database prints
+PREFIX = "spark_run: postgres = none: " + MARKER + " "   # the line spark_run_remote.database prints
 
 
 def message(text: str) -> str | None:
@@ -51,7 +51,7 @@ def main(argv: list[str]) -> int:
         return 0
     if seen.exists() and seen.read_text() == msg:
         return 0
-    text = f"{spark}: the standby settings file is broken, runs read the box instead: {msg}"
+    text = f"{spark}: the standby settings file is broken, its runs fail (never the box): {msg}"
     done = subprocess.run([sys.executable, ALARM, "raise", f"standby-settings:{spark}", text],
                           capture_output=True, text=True)
     if done.returncode != 0:

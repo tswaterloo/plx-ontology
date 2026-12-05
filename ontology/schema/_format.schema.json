@@ -1893,7 +1893,7 @@
           "items": {
             "$ref": "#/$defs/property"
           },
-          "maxItems": 200
+          "maxItems": 300
         },
         "identity_keys": {
           "type": "array",

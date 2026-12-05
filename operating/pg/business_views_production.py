@@ -1,0 +1,488 @@
+"""The production and QC business views over the Portal relations served since 2026-12-04:
+what each batch weighed of every raw material (with the lab-ID lot, supplier lot and
+supplier), the formulation versions of every bulk product and their ingredient lines (each
+line beside the previous version's), the material-supplier specs QC tests a received lot
+against, and the R&D formula/sample records.
+
+Registered by ``operating.pg.business_views`` after the chain views (import
+``business_views``, never this module first). The rows are read from the generated row
+types (``Rel*``, storage) and the curated links between them
+(``ontology/schema/domains/production_quality.json``); the same rules as every view hold:
+one row per real thing, each value cited to the record it came from, the door decides who
+reads a row or a column (a finance-marked cost column reads NULL for a reader without it),
+and a text the source wrote as ``NaN`` is no value (``business_views.MISSING_TEXT``). The
+batch's own 24 h QC readings join the ``batches`` view (``BatchSheet``), not a view here."""
+
+from __future__ import annotations
+
+import datetime as dt
+from collections import defaultdict
+from decimal import Decimal
+from typing import Any, Iterator, Mapping, Sequence
+
+from operating.pg.business_views import (
+    Reader, Rec, Row, Thing, _text, fill, fill_item_name, pick, to_date, to_decimal, view)
+from operating.pg.business_views_links import set_col_handle
+from operating.pg.business_views_supply import product_things, supplier_things
+
+MATERIAL = "RelPublicAppBatchRecordMaterial"
+LAB_LOT = "RelPublicInventoryLabTest"
+FORMULATION = "RelPublicAppFormulation"
+INGREDIENT = "RelPublicAppFormulationIngredient"
+SPEC = "RelPublicRawsupp"
+RD_FORMULA = "RelPublicBulkFormula"
+FM_FORMULA_PREFIX = "fm-form-"   # app_formulation external_id of a FileMaker formula's copy
+
+
+def _one(rd: Reader, link: str, ends: Mapping[str, Rec], targets: Mapping[str, Any]
+         ) -> dict[str, tuple[str, str]]:
+    """from id -> (to id, link markings) where the link names exactly one held target; a
+    record linked to two is left unlinked (never one picked)."""
+    out = {}
+    for oid, got in rd.linked(link, ends, targets).items():
+        if len({to for to, _ in got}) == 1:
+            out[oid] = got[0]
+    return out
+
+
+def _thing_of(things: Mapping[str, Thing], oid: str | None) -> Thing | None:
+    return things.get(oid) if oid else None
+
+
+def _join(row: Row, thing: Thing | None, marks: str | None) -> None:
+    """``thing`` was read into ``row`` through a link with ``marks``."""
+    if thing is None:
+        return
+    row.add_thing(thing)
+    if marks:
+        row.marks.add(marks)
+
+
+def _product(row: Row, thing: Thing | None, name_col: str, code_col: str,
+             handle_col: str) -> None:
+    if thing is None:
+        for col in (name_col, code_col, handle_col):
+            row.values[col] = None
+        return
+    for rec in thing.members:
+        row.read_record(rec.object_id, "*")
+    fill_item_name(row, thing, name_col)
+    if fill(row, thing, code_col, "code") is None:
+        fill(row, thing, code_col, "erp_code")
+    set_col_handle(row, handle_col, thing)
+
+
+def _number(row: Row, thing: Thing, column: str, prop: str) -> Decimal | None:
+    cell, rec = pick(thing, prop)
+    value = to_decimal(cell.value) if cell is not None else None
+    row.read(cell if value is not None else None, column, value, rec=rec)
+    return value
+
+
+def _supplier_of_lot(rd: Reader, lots: Mapping[str, Rec]
+                     ) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, str]],
+                                dict[str, Thing], dict[str, Thing]]:
+    """lab lot -> supplier item, supplier item -> supplier, and the things of both."""
+    items = rd.records("SupplierItem", ("supplier_item_number",), include_empty=True)
+    item_things = {r.object_id: Thing([r]) for r in items.values()}
+    lot_item = _one(rd, f"{LAB_LOT}.supplier_item", lots, items)
+    srecs, sthings = supplier_things(rd)
+    item_supplier = _one(rd, "SupplierItem.offered_by",
+                         {i: items[i] for i, _ in lot_item.values() if i in items}, srecs)
+    return lot_item, item_supplier, item_things, sthings
+
+
+# --------------------------------------------------------------------------- batch materials
+
+MATERIAL_PROPS = ("qty_theoretical", "qty_actual", "lab_id", "lot_number", "lot_in_system",
+                  "created_at")
+LAB_LOT_PROPS = ("idlab", "lotno", "status_c", "expdate_c", "lasttestdate")
+
+
+@view("batch_materials", "Every raw-material line of every batch record once (Portal batch "
+      "records): which material the batch weighed, planned (theoretical) and actual quantity "
+      "and their difference, the PLX lab ID written on the line and, through that lab ID's "
+      "received-lot record, the supplier's lot number and the supplier. Join batches on "
+      "batch_handle = batches.handle (its 24 h QC readings), products on material_handle.",
+      [("batch_code", "text", "the batch's code (batches.batch_code)"),
+       ("batch_handle", "text", "the batch (join batches on handle)"),
+       ("made_date", "date", "the day the batch was made (batches.realized_date)"),
+       ("material", "text", "raw material name"),
+       ("material_code", "text", "raw material item code"),
+       ("material_handle", "text", "the raw material (join products on handle)"),
+       ("planned_quantity", "numeric", "theoretical quantity the formula asks for, as the "
+        "line states it (the source states no unit)"),
+       ("actual_quantity", "numeric", "quantity actually weighed, same unit"),
+       ("variance", "numeric", "actual_quantity - planned_quantity (empty when either is)"),
+       ("lab_id", "text", "the PLX lab ID written on the line, as written (a few lines carry "
+        "a supplier lot or N/A there instead)"),
+       ("lab_lot_found", "boolean", "true when lab_id names exactly one received-lot record "
+        "(its supplier lot and supplier fill the next columns); false otherwise"),
+       ("supplier_lot", "text", "the supplier's lot number of that lab ID's received lot"),
+       ("lab_lot_status", "text", "that lot's inventory status as FileMaker states it"),
+       ("lab_lot_expiry", "date", "that lot's expiry date"),
+       ("supplier", "text", "the supplier the lot was received from (its supplier item's "
+        "supplier)"),
+       ("supplier_handle", "text", "the supplier (join suppliers on handle)")],
+      reads=(MATERIAL, "Batch", LAB_LOT, "SupplierItem", "Supplier", "Product"),
+      memos=("products", "suppliers"), version=2)
+def _batch_materials(rd: Reader, as_of: dt.date) -> Iterator[Row]:
+    lines = rd.records(MATERIAL, MATERIAL_PROPS, include_empty=True)
+    if not lines:
+        return
+    batches = rd.records("Batch", ("batch_code", "batch_number", "realized_date"),
+                         include_empty=True)
+    batch_things = {r.object_id: t for t in rd.clusters("Batch", batches) for r in t.members}
+    products, pthings = product_things(rd)
+    lots = rd.records(LAB_LOT, LAB_LOT_PROPS, include_empty=True)
+    lot_item, item_supplier, item_things, sthings = _supplier_of_lot(rd, lots)
+    of_batch = _one(rd, f"{MATERIAL}.batch", lines, batches)
+    of_material = _one(rd, f"{MATERIAL}.material", lines, products)
+    of_lot = _one(rd, f"{MATERIAL}.lab_lot", lines, lots)
+    for oid, rec in lines.items():
+        line = Thing([rec])
+        row = Row(line)
+        b_oid, b_marks = of_batch.get(oid, (None, None))
+        batch = _thing_of(batch_things, b_oid)
+        _join(row, batch, b_marks)
+        if batch is not None:
+            if fill(row, batch, "batch_code", "batch_code") is None:
+                fill(row, batch, "batch_code", "batch_number")
+            fill(row, batch, "made_date", "realized_date", to_date)
+            set_col_handle(row, "batch_handle", batch)
+        else:
+            row.values.update(batch_code=None, made_date=None, batch_handle=None)
+        m_oid, m_marks = of_material.get(oid, (None, None))
+        material = _thing_of(pthings, m_oid)
+        _join(row, material, m_marks)
+        _product(row, material, "material", "material_code", "material_handle")
+        planned = _number(row, line, "planned_quantity", "qty_theoretical")
+        actual = _number(row, line, "actual_quantity", "qty_actual")
+        row.values["variance"] = actual - planned if planned is not None and actual is not None else None
+        if row.values["variance"] is not None:
+            row.cites["variance"] = row.cites["actual_quantity"]
+            row.derive("variance", row, "planned_quantity")
+            row.derive("variance", row, "actual_quantity")
+        fill(row, line, "lab_id", "lab_id")
+        l_oid, l_marks = of_lot.get(oid, (None, None))
+        lot = Thing([lots[l_oid]]) if l_oid in lots else None
+        row.values["lab_lot_found"] = lot is not None
+        if lot is not None:
+            _join(row, lot, l_marks)
+            fill(row, lot, "supplier_lot", "lotno")
+            fill(row, lot, "lab_lot_status", "status_c")
+            fill(row, lot, "lab_lot_expiry", "expdate_c", to_date)
+        else:
+            row.values.update(supplier_lot=None, lab_lot_status=None, lab_lot_expiry=None)
+        i_oid, i_marks = lot_item.get(l_oid, (None, None)) if l_oid else (None, None)
+        s_oid, s_marks = item_supplier.get(i_oid, (None, None)) if i_oid else (None, None)
+        supplier = _thing_of(sthings, s_oid)
+        if supplier is not None:
+            _join(row, item_things.get(i_oid), i_marks)
+            _join(row, supplier, s_marks)
+            fill(row, supplier, "supplier", "name")
+            set_col_handle(row, "supplier_handle", supplier)
+        else:
+            row.values.update(supplier=None, supplier_handle=None)
+        yield row
+
+
+# --------------------------------------------------------------------------- formulations
+
+FORMULATION_PROPS = ("formula_code", "name", "formula_version", "status", "total_percentage",
+                     "external_id", "project_key", "created_at", "is_sub_assembly")
+
+
+def _fm_formula_id(external_id: str | None) -> str | None:
+    """The FileMaker formula id of a Portal formulation copied from FileMaker
+    (``fm-form-<id>``; the batch sheet's formula_id names the same id), else None."""
+    text = _text(external_id)
+    if text and text.startswith(FM_FORMULA_PREFIX) and text[len(FM_FORMULA_PREFIX):].isdigit():
+        return text[len(FM_FORMULA_PREFIX):]
+    return None
+
+
+def formulation_versions(rd: Reader) -> dict[str, Any]:
+    """The formulation records, their bulk products, and each version's previous version:
+    of one bulk product's versions that state ingredient lines, ordered by formula number
+    (``F-YY-NNNN``: one fixed version per number, a change takes the next number), the one
+    before it. A formulation record with no line states no formula to compare (live 12-05:
+    the Portal holds a line-less DRAFT copy beside each of DVS-5002's FileMaker versions),
+    so it is no one's previous version and has none."""
+    return rd.memo("formulations", lambda: _formulation_versions(rd))
+
+
+def _formulation_versions(rd: Reader) -> dict[str, Any]:
+    recs = rd.records(FORMULATION, FORMULATION_PROPS, include_empty=True)
+    products, pthings = product_things(rd)
+    makes = _one(rd, f"{FORMULATION}.bulk_product", recs, products)
+    with_lines = {f for ends in rd.linked(f"{INGREDIENT}.formulation", rd.ids(INGREDIENT),
+                                          recs).values() for f, _m in ends}
+    by_product: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for oid, rec in recs.items():
+        p_oid = makes.get(oid, (None,))[0]
+        code = _text(rec.cell("formula_code").value) if rec.cell("formula_code") else None
+        if p_oid in pthings and code and oid in with_lines:
+            by_product[pthings[p_oid].rep.object_id].append((code, oid))
+    previous: dict[str, str] = {}
+    for versions in by_product.values():
+        versions.sort()
+        for (code, oid), (prev_code, prev_oid) in zip(versions[1:], versions):
+            if code != prev_code:   # one number held twice: neither is the other's prior
+                previous[oid] = prev_oid
+    return {"recs": recs, "makes": makes, "pthings": pthings, "previous": previous}
+
+
+@view("formulations", "Every formulation version once (the Portal's formulations: each "
+      "FileMaker formula number F-YY-NNNN is one fixed version of a bulk product; a change "
+      "takes a new number), with its bulk product, status, the version before it and the "
+      "FileMaker formula id batches name (batches.formula_id = fm_formula_id: the batches "
+      "made to this version). Its ingredient lines: formulation_ingredients.",
+      [("formula_code", "text", "formula number (F-YY-NNNN), one per version"),
+       ("name", "text", "formulation name as stated"),
+       ("version_number", "text", "the Portal's version number field, as stated"),
+       ("status", "text", "DRAFT, APPROVED or OBSOLETE as the Portal states it"),
+       ("total_percentage", "numeric", "the sum of its ingredient percentages as stated"),
+       ("product", "text", "the bulk product it makes"),
+       ("item_code", "text", "that product's item code"),
+       ("product_handle", "text", "the bulk product (join products on handle)"),
+       ("previous_formula_code", "text", "the version before it of the same bulk product "
+        "(the next lower formula number), empty for the first"),
+       ("previous_handle", "text", "that version (join formulations on handle)"),
+       ("fm_formula_id", "text", "the FileMaker formula id (batches.formula_id), empty for a "
+        "formulation made in the Portal"),
+       ("project_key", "text", "the R&D project it belongs to, as stated"),
+       ("created_date", "date", "the day the record was made")],
+      reads=(FORMULATION, INGREDIENT, "Product"), memos=("products", "formulations"), version=2)
+def _formulations(rd: Reader, as_of: dt.date) -> Iterator[Row]:
+    got = formulation_versions(rd)
+    recs, makes, pthings, previous = got["recs"], got["makes"], got["pthings"], got["previous"]
+    for oid, rec in recs.items():
+        thing = Thing([rec])
+        row = Row(thing)
+        for column, prop in (("formula_code", "formula_code"), ("name", "name"),
+                             ("version_number", "formula_version"), ("status", "status"),
+                             ("project_key", "project_key")):
+            fill(row, thing, column, prop)
+        _number(row, thing, "total_percentage", "total_percentage")
+        fill(row, thing, "created_date", "created_at", to_date)
+        fill(row, thing, "fm_formula_id", "external_id", _fm_formula_id)
+        p_oid, p_marks = makes.get(oid, (None, None))
+        product = _thing_of(pthings, p_oid)
+        _join(row, product, p_marks)
+        _product(row, product, "product", "item_code", "product_handle")
+        prev = previous.get(oid)
+        if prev is not None:
+            pthing = Thing([recs[prev]])
+            row.add_thing(pthing)
+            fill(row, pthing, "previous_formula_code", "formula_code")
+            set_col_handle(row, "previous_handle", pthing)
+        else:
+            row.values.update(previous_formula_code=None, previous_handle=None)
+        yield row
+
+
+INGREDIENT_PROPS = ("phase", "percentage", "order_of_addition", "is_active", "sort_order")
+
+
+@view("formulation_ingredients", "Every ingredient line of every formulation version once: "
+      "the raw material, its percentage, phase and order of addition, and the same "
+      "material's percentage in the version before (formulations.previous_handle): "
+      "change says added (not in the previous version), changed, same, or first (no "
+      "previous version). A material the previous version had and this one dropped is a "
+      "line of the previous version whose material no line of this version names.",
+      [("formulation_handle", "text", "the version (join formulations on handle)"),
+       ("formula_code", "text", "its formula number"),
+       ("material", "text", "raw material name"),
+       ("material_code", "text", "raw material item code"),
+       ("material_handle", "text", "the raw material (join products on handle)"),
+       ("percentage", "numeric", "percentage of the formula, as stated"),
+       ("phase", "text", "the phase it is added in (A, B, ...; OTHER as stated)"),
+       ("order_of_addition", "integer", "order of addition as stated"),
+       ("active", "boolean", "the line's active flag as stated"),
+       ("previous_percentage", "numeric", "the same material's percentage in the previous "
+        "version (summed when it has several lines there)"),
+       ("change", "text", "first, added, changed or same against the previous version")],
+      reads=(INGREDIENT, FORMULATION, "Product"), memos=("products", "formulations"), version=2)
+def _formulation_ingredients(rd: Reader, as_of: dt.date) -> Iterator[Row]:
+    lines = rd.records(INGREDIENT, INGREDIENT_PROPS, include_empty=True)
+    if not lines:
+        return
+    got = formulation_versions(rd)
+    frecs, previous = got["recs"], got["previous"]
+    products, pthings = product_things(rd)
+    of_formula = _one(rd, f"{INGREDIENT}.formulation", lines, frecs)
+    of_material = _one(rd, f"{INGREDIENT}.material", lines, products)
+    # per version: material -> (summed percentage, the lines read)
+    pct: dict[str, dict[str, Decimal]] = defaultdict(lambda: defaultdict(Decimal))
+    for oid, rec in lines.items():
+        f_oid = of_formula.get(oid, (None,))[0]
+        m_oid = of_material.get(oid, (None,))[0]
+        cell = rec.cell("percentage")
+        value = to_decimal(cell.value) if cell is not None else None
+        if f_oid and m_oid in pthings and value is not None:
+            pct[f_oid][pthings[m_oid].rep.object_id] += value
+    lines_of: dict[str, list[str]] = defaultdict(list)
+    for oid, (f_oid, _m) in of_formula.items():
+        lines_of[f_oid].append(oid)
+    for oid, rec in lines.items():
+        line = Thing([rec])
+        row = Row(line)
+        f_oid, f_marks = of_formula.get(oid, (None, None))
+        formulation = Thing([frecs[f_oid]]) if f_oid in frecs else None
+        _join(row, formulation, f_marks)
+        if formulation is not None:
+            fill(row, formulation, "formula_code", "formula_code")
+            set_col_handle(row, "formulation_handle", formulation)
+        else:
+            row.values.update(formula_code=None, formulation_handle=None)
+        m_oid, m_marks = of_material.get(oid, (None, None))
+        material = _thing_of(pthings, m_oid)
+        _join(row, material, m_marks)
+        _product(row, material, "material", "material_code", "material_handle")
+        _number(row, line, "percentage", "percentage")
+        fill(row, line, "phase", "phase")
+        order = _number(row, line, "order_of_addition", "order_of_addition")
+        row.values["order_of_addition"] = int(order) if order is not None and order == int(order) else None
+        fill(row, line, "active", "is_active", _flag)
+        prev = previous.get(f_oid) if f_oid else None
+        mat = pthings[m_oid].rep.object_id if m_oid in pthings else None
+        if prev is None or mat is None:
+            row.values["previous_percentage"] = None
+            row.values["change"] = "first" if f_oid and prev is None else None
+        else:
+            # the previous version's lines are read for this column: they join its class
+            for p_line in lines_of.get(prev, ()):
+                row.read_record(p_line, "*", column="previous_percentage")
+                row.read_record(p_line, "*", column="change")
+            before = pct[prev].get(mat)
+            row.values["previous_percentage"] = before
+            now = row.values.get("percentage")
+            row.values["change"] = ("added" if before is None else
+                                    None if now is None else
+                                    "same" if pct[f_oid].get(mat) == before else "changed")
+        yield row
+
+
+def _flag(raw: Any) -> bool | None:
+    text = (_text(raw) or "").lower()
+    return True if text in ("true", "t", "1", "yes") else False if text in (
+        "false", "f", "0", "no") else None
+
+
+# --------------------------------------------------------------------------- material specs
+
+SPEC_COLS = (("appearance_spec", "appearance", "appearance specification"),
+             ("ph_spec", "ph", "pH specification"),
+             ("specific_gravity_spec", "specificgravity", "specific gravity specification"),
+             ("viscosity_spec", "viscosity", "viscosity specification"),
+             ("solids_spec", "solidsspec", "solids specification"),
+             ("melting_point_spec", "meltingpoint", "melting point specification"),
+             ("other_1", "other1", "a further test's name"), ("other_1_spec", "other1spec", "its specification"),
+             ("other_2", "other2", "a further test's name"), ("other_2_spec", "other2spec", "its specification"),
+             ("other_3", "other3", "a further test's name"), ("other_3_spec", "other3spec", "its specification"),
+             ("testing_notes", "testingnotes", "QC testing notes"),
+             ("inci_name", "inci_name", "INCI name"), ("trade_name", "tradename", "the supplier's trade name"),
+             ("status", "status", "the material-supplier record's status as stated"))
+
+
+@view("raw_material_specs", "Every raw material as one supplier supplies it once (FileMaker's "
+      "material-supplier records) with the specifications QC tests a received lot of it "
+      "against: appearance, pH, specific gravity, viscosity, solids, melting point and up to "
+      "three further tests, as written, with the INCI and trade names.",
+      [("material", "text", "raw material name"),
+       ("material_code", "text", "raw material item code"),
+       ("material_handle", "text", "the raw material (join products on handle)"),
+       ("supplier", "text", "the supplier"),
+       ("supplier_handle", "text", "the supplier (join suppliers on handle)"),
+       *((c, "text", d) for c, _p, d in SPEC_COLS)],
+      reads=(SPEC, "Product", "Supplier"), memos=("products", "suppliers"), version=2)
+def _raw_material_specs(rd: Reader, as_of: dt.date) -> Iterator[Row]:
+    recs = rd.records(SPEC, tuple(p for _c, p, _d in SPEC_COLS), include_empty=True)
+    if not recs:
+        return
+    products, pthings = product_things(rd)
+    srecs, sthings = supplier_things(rd)
+    of_material = _one(rd, f"{SPEC}.material", recs, products)
+    of_supplier = _one(rd, f"{SPEC}.supplier", recs, srecs)
+    for oid, rec in recs.items():
+        thing = Thing([rec])
+        row = Row(thing)
+        m_oid, m_marks = of_material.get(oid, (None, None))
+        material = _thing_of(pthings, m_oid)
+        _join(row, material, m_marks)
+        _product(row, material, "material", "material_code", "material_handle")
+        s_oid, s_marks = of_supplier.get(oid, (None, None))
+        supplier = _thing_of(sthings, s_oid)
+        _join(row, supplier, s_marks)
+        if supplier is not None:
+            fill(row, supplier, "supplier", "name")
+            set_col_handle(row, "supplier_handle", supplier)
+        else:
+            row.values.update(supplier=None, supplier_handle=None)
+        for column, prop, _d in SPEC_COLS:
+            fill(row, thing, column, prop)
+        yield row
+
+
+# --------------------------------------------------------------------------- R&D samples
+
+RD_COLS = (("formula_code", "formulacode", "formula number as written"),
+           ("name", "name", "the record's name"), ("status", "status", "status as stated"),
+           ("reason", "reason", "why the formula was made or revised"),
+           ("project", "projectdescrp", "the project it was made for"),
+           ("notes", "notes", "R&D notes"),
+           ("sample_ph", "sampleph", "the sample's pH as read"),
+           ("sample_ph_comment", "samplephcomm", "R&D's comment on the sample's pH"),
+           ("sample_viscosity", "samplevisc", "the sample's viscosity as read"),
+           ("sample_viscosity_comment", "samplevisccomm", "R&D's comment on its viscosity"),
+           ("sample_solids", "samplesolids", "the sample's solids"),
+           ("sample_solids_comment", "samplesolidscomm", "comment on its solids"),
+           ("sample_specific_gravity", "samplesg", "the sample's specific gravity"),
+           ("sample_specific_gravity_comment", "samplesgcomm", "comment on its specific gravity"),
+           ("sample_appearance", "samplead", "the sample's appearance"),
+           ("sample_appearance_comment", "sampleadcomm", "comment on its appearance"),
+           ("sample_ph_24h", "sampleph24", "pH 24 h after making the sample"),
+           ("sample_viscosity_24h", "samplevisc24", "viscosity 24 h after"),
+           ("ph_spec", "phsp", "pH specification set for the formula"),
+           ("viscosity_spec", "viscosp", "viscosity specification"),
+           ("solids_spec", "solidsp", "solids specification"),
+           ("appearance_spec", "apptextsp", "appearance specification"),
+           ("fragrance_spec", "fragsp", "fragrance specification"))
+RD_DATES = (("sample_date", "datesample", "the day the sample was made"),
+            ("revised_date", "daterevised", "the day the formula was last revised"),
+            ("final_date", "datefinal", "the day the formula was made final"))
+
+
+@view("rd_samples", "Every R&D formula and sample record of FileMaker's bulk formulas once: "
+      "the formula number, the bulk product, status, why it was made, the sample's "
+      "readings (pH, viscosity, solids, specific gravity, appearance, at making and 24 h "
+      "after) with R&D's comments on each, the specifications set, and its dates.",
+      [("product", "text", "the bulk product"),
+       ("item_code", "text", "its item code"),
+       ("product_handle", "text", "the bulk product (join products on handle)"),
+       *((c, "text", d) for c, _p, d in RD_COLS),
+       *((c, "date", d) for c, _p, d in RD_DATES)],
+      reads=(RD_FORMULA, "Product"), memos=("products",), version=2)
+def _rd_samples(rd: Reader, as_of: dt.date) -> Iterator[Row]:
+    props = tuple(p for _c, p, _d in RD_COLS) + tuple(p for _c, p, _d in RD_DATES)
+    recs = rd.records(RD_FORMULA, props, include_empty=True)
+    if not recs:
+        return
+    products, pthings = product_things(rd)
+    of_product = _one(rd, f"{RD_FORMULA}.bulk_product", recs, products)
+    for oid, rec in recs.items():
+        thing = Thing([rec])
+        row = Row(thing)
+        p_oid, p_marks = of_product.get(oid, (None, None))
+        product = _thing_of(pthings, p_oid)
+        _join(row, product, p_marks)
+        _product(row, product, "product", "item_code", "product_handle")
+        for column, prop, _d in RD_COLS:
+            fill(row, thing, column, prop)
+        for column, prop, _d in RD_DATES:
+            fill(row, thing, column, prop, to_date)
+        yield row
+
+
+__all__: Sequence[str] = ("formulation_versions",)

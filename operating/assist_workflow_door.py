@@ -8,10 +8,12 @@ Contract (strictly fail-closed):
   regardless of department or title; or any non-excluded reader in minimal fixtures without
   ``biz.staff``) hold ordinary unmarked business classes (``api:*``, ``bc:*``, ``mc:*``,
   ``sharepoint-list:*``, ``org:chart`` with ``rec_marks = ['[]']`` and no ``doc_marks``).
-* **Finance / sensitive markings** (``finance``, ``purchasing_prices``, ``pii``, ``l5``,
-  ``quality_controlled``, ``hr``, etc.) stay strictly withheld from ordinary staff. Only an
-  explicitly configured full reader (``PLX_FULL_READERS``, not excluded) or a caller-supplied
-  verified marking set holds ``FULL_READ_MARKINGS`` (``finance``, ``purchasing_prices``).
+* **Markings**: ordinary staff hold what every staff reader holds on every other route
+  (``operating.ontology_host.STAFF_MARKINGS``: ``quality_controlled`` and the supply-cost
+  ``purchasing_prices``); ``finance``, ``pii``,
+  ``l5`` and the rest stay strictly withheld from them. Only an explicitly configured full
+  reader (``PLX_FULL_READERS``, not excluded) or a caller-supplied verified marking set holds
+  ``FULL_READ_MARKINGS`` (``finance``, ``purchasing_prices``).
 * **Private, blocked, owner-only, and people-excluded** rows (``blocked IS TRUE``,
   ``access_classes.OWNER_KEY``, ``private IS TRUE``, ``mailbox IS NOT NULL``,
   ``cardinality(units) > 0``, or ``ontology.people_excluded_objects``) never pass.
@@ -347,7 +349,9 @@ def workflow_door(
     elif is_full:
         held = frozenset(ep.FULL_READ_MARKINGS)
     else:
-        held = frozenset()
+        # the one definition of a staff reader's markings (Ask, pages and exports read it too)
+        from operating.ontology_host import STAFF_MARKINGS
+        held = frozenset(STAFF_MARKINGS)
 
     units = _load_audience_units(pg)
 

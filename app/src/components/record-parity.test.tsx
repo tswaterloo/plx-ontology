@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { isRawGuid, recordLabel } from "@/lib/format";
 import { recordHead } from "@/lib/record";
 import type { BizPage, ObjectPage } from "@/lib/types";
-import { ObjectView, withDoor } from "./object-view";
+import { ObjectView, orderedOn, withDoor } from "./object-view";
 
 vi.mock("next/navigation", () => ({
   useParams: () => ({}),
@@ -78,6 +78,61 @@ describe("record page parity across all business record kinds", () => {
     expect(screen.getByRole("link", { name: "SKU-1" })).toHaveAttribute("href", "/records?q=SKU-1");
     expect(screen.getByRole("button", { name: /Save/ })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "History" })).toBeInTheDocument();
+  });
+
+  it("titles a PO by its own identity and reads only its own lifecycle, never another supplier's under one number", async () => {
+    // Portal PO5447 (12-05): the Portal record's own series number PO100380 is BC's number for
+    // Compagnie Parento's order; FileMaker's PO5447 is the order's, and the lifecycle is keyed to it
+    const portal = (text: string, field: string) => ({
+      text,
+      sources: [{ system: "Portal" as const, handle: "api://public.app_purchase_order/x@1", label: "Portal", fields: { [field]: "v" } }],
+      check: "read_from_record",
+    });
+    // the server titles the record by the number its supplier quotes (operator_api.titles)
+    const po = base("PurchaseOrder", "PO5447", {
+      object_id: 'PurchaseOrder:portal.app_purchase_order:{"id":"c1"}',
+      facts: [portal("PO number: PO100380", "po_number"), portal("PO number (FileMaker): PO5447", "fm_po_number"), portal("Status: Pending", "status")],
+    });
+    const door = {
+      kind: "purchase_order",
+      title: "PO5447",
+      subtitle: "Purchase order",
+      sources: "Sources: FileMaker, Portal",
+      facts: [{ label: "Supplier", value: { text: "NINGBO SOMEWANG PACKAGING CO.,LTD" } }, { label: "Also numbered", value: { text: "PO100380" } },
+        { label: "Total", value: { money: { amount: "3135.75", currency: "USD" } } }, { label: "Lines total", value: { money: { amount: "2775.00", currency: "USD" } } }],
+      sections: [],
+    } as unknown as BizPage;
+    const head = withDoor(recordHead(po), door);
+    expect(head.title).toBe("PO5447");
+    expect(head.askLabel).toBe("PO5447");
+    // each number under its own system's name: PO5447 is never called the Portal's
+    expect(head.keyFacts.filter((k) => k.value).map((k) => `${k.label}: ${k.value}`)).toContain("Portal number: PO100380");
+    expect(JSON.stringify(head.keyFacts)).not.toContain("Portal number\",\"value\":\"PO5447");
+    const urls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        urls.push(String(url));
+        return Promise.resolve(String(url).includes("/api/po/lifecycle") ? json({ as_of: "2026-12-05", events_status: "ok", items: [] }) : json(po));
+      }),
+    );
+    render(<ObjectView type="PurchaseOrder" id={po.object_id} door={door} />);
+    expect(await screen.findByTestId("object-title")).toHaveTextContent("PO5447");
+    // the header and its lines disagree: both said, never one silently
+    expect(screen.getByTestId("lines-vs-header")).toHaveTextContent(/Lines.*2,775\.00.*Order header says \$3,135\.75/);
+    await vi.waitFor(() => expect(urls.some((u) => u.includes("/api/po/lifecycle"))).toBe(true));
+    const lifecycle = new URL(urls.find((u) => u.includes("/api/po/lifecycle"))!, "http://x");
+    expect(lifecycle.searchParams.get("record")).toBe(po.object_id);
+  });
+
+  it("dates a PO by the original record's day the date conflict trusts when the order's door is not read", () => {
+    const po = base("PurchaseOrder", "PO4344", {
+      conflicts: [{ field: "order date", values: [
+        { value: "28 Mar 2026", trusted: false, why: "The Portal copy shows its migration day.", source: { system: "Portal", handle: "api://a@1", label: "Purchase order" } },
+        { value: "11 Jun 2025", trusted: true, why: "Original FileMaker date. The Portal copy shows its migration day.", source: { system: "FileMaker", handle: "api://b@1", label: "Generated purchase order" } },
+      ] }],
+    });
+    expect(orderedOn(po, null)).toEqual({ at: "2025-06-11", system: "FileMaker" });
   });
 
   it("never shows $0.00 when SalesOrder value is unknown", () => {
@@ -164,6 +219,26 @@ describe("record page parity across all business record kinds", () => {
     expect(inv.counterpart?.label).toBe("Polyrheo");
     expect(inv.badges).toEqual([{ status: "ok", label: "Paid" }]);
     expect(inv.stats.find((s) => s.label === "Amount")).toMatchObject({ value: "$3,200.00", caption: "CAD" });
+  });
+
+  it("heads an item from its business row: on hand in its stated unit, cost per that unit, no raw copy's EACH or zero price", () => {
+    const raw = recordHead(
+      base("Product", "DVS-5002", {
+        facts: [fact("Quantity on hand: 23987.6", "quantity_on_hand"), fact("Unit cost: 0.644", "unit_cost"), fact("Unit price: 0.00", "unit_price"), fact("Unit: EACH", "uom")],
+      }),
+    );
+    const door = {
+      kind: "product", title: "Terra Pure - Desert Breeze - Conditioner", subtitle: "Item", sources: "",
+      facts: [{ label: "On hand", value: { number: "23987.6 EACH", why: "Business Central states this quantity per EACH; the item's unit in the Portal is kg." } }, { label: "Item code", value: { text: "DVS-5002" } },
+        { label: "Unit", value: { text: "kg" } }, { label: "Unit cost", value: { money: { amount: "0.644", currency: "CAD" } } },
+        { label: "Unit price", value: { money: { amount: "0.00", currency: "CAD" } } }],
+      sections: [],
+    } as unknown as BizPage;
+    const head = withDoor(raw, door);
+    expect(head.stats).toEqual([
+      { label: "On hand", value: "23,987.6 EACH", caption: "BC's unit; the item is in kg" },
+      { label: "Unit cost", value: "CAD 0.644", caption: "per EACH" },
+    ]);
   });
 
   it("never shows raw GUIDs as record titles or link labels", () => {

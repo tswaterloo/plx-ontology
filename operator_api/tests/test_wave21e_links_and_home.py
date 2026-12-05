@@ -316,7 +316,7 @@ class AskEvidenceSchemesAndSystemsTests(unittest.TestCase):
         self.assertEqual(by_h[sp_list_h]["kind"], "SharePoint list item")
         self.assertEqual(by_h[sp_list_h]["system"], "File")
 
-        inv_item = by_h["record://sales_invoices/INV-SYNTH-900"]
+        inv_item = by_h[ask_evidence.row_handle("sales_invoices", "INV-SYNTH-900", "Synth Co")]
         self.assertEqual(inv_item["system"], "Sage")
 
         rec_item = by_h["record://records/REC-SYNTH-44"]

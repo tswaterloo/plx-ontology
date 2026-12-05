@@ -13,8 +13,8 @@ unit) admits every file to both; the item permissions are the per-file check's
 returns, walked by its cursor at limits 1, 3 and 50, is exactly the files the item gate
 serves among the matches, each once (none refused, none lost); the Freightcom file like any
 other (owner, 11-23: Freightcom is read like any other source);
-the text-less file found by its name; and a reader who is not full searches no file at all
-(its files go to the documents search, as before).
+the text-less file found by its name; a reader who is not full gets exactly the files the
+item gate serves it (12-04), and a host without a gate searches none here.
 
 Evidence label: injected-transport (no network, made-up ids and addresses)."""
 from __future__ import annotations
@@ -277,15 +277,25 @@ class FilesTableThroughTheGate(unittest.TestCase):
         got, _ = self.walk(self.tool(gate), QUALITY, "Dandylion", 20)
         self.assertEqual(got, image)
 
-    def test_a_reader_who_is_not_full_or_a_host_without_a_gate_searches_no_file(self):
+    def test_a_reader_who_is_not_full_gets_exactly_the_gates_files_and_no_gate_none(self):
+        """12-04: a staff reader's search read no file (a QA/QC reader counted 0). A reader
+        who is not full searches the table too and gets exactly the files the item gate
+        serves it, each once; a host without an item gate searches no file here (not
+        served: plx.search reads them through the documents search)."""
         gate = item_gate_from_case_runtime(self.runtime())
-        for tool, full in ((self.tool(gate), False), (self.tool(None), True)):
-            with self.subTest(full=full):
-                # asked for files alone, nothing here is searched: not served (plx.search
-                # then reads them through the documents search)
-                with self.assertRaises(ts.ToolError) as caught:
-                    self.walk(tool, QUALITY, "widget", 20, full=full)
-                self.assertEqual(caught.exception.code, "not_served")
+        matches = self.matching("widget")
+        for actor in (QUALITY, EMPLOYEE):
+            served = {h for h in matches if gate(actor, h)}
+            for limit in (1, 50):
+                with self.subTest(actor=sorted(actor.principals), limit=limit):
+                    got, searched = self.walk(self.tool(gate), actor, "widget", limit,
+                                              full=False)
+                    self.assertIn("sharepoint", searched["sources"])
+                    self.assertEqual(len(got), len(set(got)), "a file came back twice")
+                    self.assertEqual(set(got), served)
+        with self.assertRaises(ts.ToolError) as caught:
+            self.walk(self.tool(None), QUALITY, "widget", 20, full=True)
+        self.assertEqual(caught.exception.code, "not_served")
 
     def count(self, tool, actor, *, full):
         with mock.patch.object(ts, "_people_tag", return_value=self.tag), \

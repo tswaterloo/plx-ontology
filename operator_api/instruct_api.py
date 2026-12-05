@@ -875,7 +875,10 @@ class InstructMixin(ia.InstructAssistMixin):
                           charts: Sequence[Mapping[str, Any]] = (),
                           tables: Sequence[Mapping[str, Any]] = (),
                           citations: Sequence[Mapping[str, Any]] = (),
-                          sheets: Sequence[Mapping[str, Any]] = ()) -> m.InstructDocument:
+                          sheets: Sequence[Mapping[str, Any]] = (),
+                          figures: Sequence[Mapping[str, Any]] = (),
+                          summary: Sequence[str] = (),
+                          next_steps: Sequence[str] = ()) -> m.InstructDocument:
         from .feedback import clean
         kind = doc["kind"]
         raw = str(doc.get("content") or "")
@@ -891,8 +894,13 @@ class InstructMixin(ia.InstructAssistMixin):
         content = _clean_text(raw)
         charts = [_clean_chart(c, _clean_text) for c in charts]
         # a table's rows and statement (read as the person, ``doc_tables``) cleaned as the words are
+        from operating.doc_house import cleaned_inputs
+        _clean_cell, clean_sheets, clean_figures = cleaned_inputs(sheets, figures, _clean_text)
         tables = [dict(t, title=_clean_text(t.get("title"), 300),
                        lines=_clean_text(t.get("lines")),
+                       **({"columns": [_clean_text(c, 200) for c in t["columns"]],
+                           "rows": [[_clean_cell(v) for v in r] for r in t.get("rows") or ()]}
+                          if isinstance(t.get("columns"), list) else {}),
                        **({"sql": _clean_text(t["sql"])} if t.get("sql") else {}),
                        **({"measure": _clean_measure(t["measure"], _clean_text)}
                           if isinstance(t.get("measure"), Mapping) else {}))
@@ -905,30 +913,25 @@ class InstructMixin(ia.InstructAssistMixin):
             **({"measure": _clean_measure(c["measure"], _clean_text)}
                if isinstance(c.get("measure"), Mapping) else {}),
         } for c in citations if isinstance(c, Mapping) and (c.get("sql") or c.get("measure"))]
-        clean_sheets = []
-        for sh in sheets:
-            if not isinstance(sh, Mapping):
-                continue
-            clean_sheets.append({
-                "name": _clean_text(sh.get("name"), 120),
-                "title": _clean_text(sh.get("title"), 300),
-                "subtitle": _clean_text(sh.get("subtitle"), 500),
-                "headers": [_clean_text(h, 200) for h in (sh.get("headers") or ())],
-                "rows": [
-                    [_clean_text(cell, 2000) for cell in r]
-                    for r in (sh.get("rows") or ())
-                    if isinstance(r, (list, tuple))
-                ],
-                "totals": bool(sh.get("totals", True)),
-            })
-        if not content and not charts and not tables and not (kind == "xlsx" and clean_sheets):
+        if not content and not charts and not tables and not (kind in ("xlsx", "pptx")
+                                                              and clean_sheets):
             raise _refuse("no_draft")
+        title = _clean_text(doc.get("name"), 300)
+        clean_summary = [_clean_text(x, 400) for x in summary][:3]
+        clean_steps = [_clean_text(x, 400) for x in next_steps]
         try:
-            data = files.make(kind, content, charts, tables, citations=clean_cites, sheets=clean_sheets)
+            data = files.make(kind, content, charts, tables, citations=clean_cites,
+                              sheets=clean_sheets, title=title, figures=clean_figures,
+                              summary=clean_summary, next_steps=clean_steps)
         except files.FileRefused as refused:
             if refused.code != "pdf_unavailable":
                 raise _refuse("no_draft") from None
             kind, data = "docx", files.make("docx", content, charts, tables, citations=clean_cites)
+        # the report page's model of the same inputs (``report_model``): one reading for
+        # the workbook and the page
+        report = files.report_of(kind, content, charts, tables, citations=clean_cites,
+                                 sheets=clean_sheets, title=title, figures=clean_figures,
+                                 summary=clean_summary, next_steps=clean_steps)
         folder = next((f for f in folders if f.key == doc.get("folder")), None)
         target = None
         if folder is not None:
@@ -944,8 +947,11 @@ class InstructMixin(ia.InstructAssistMixin):
         texts = [content]
         for sh in clean_sheets:
             texts.extend([sh["name"], sh["title"], sh["subtitle"], *sh["headers"]])
-            for r in sh["rows"]:
-                texts.extend(r)
+            texts.extend(str(c.get("name") or "") for c in sh.get("columns") or ())
+            texts.extend(str(c.get("text") or "") if isinstance(c, Mapping) else str(c)
+                         for r in sh["rows"] for c in r if c is not None)
+        texts.extend([*(str(v) for f in clean_figures for v in f.values() if isinstance(v, str)),
+                      *summary, *next_steps])
         for item in (*tables, *charts, *clean_cites):
             for key in ("label", "title", "lines", "sql"):
                 if item.get(key):
@@ -968,6 +974,7 @@ class InstructMixin(ia.InstructAssistMixin):
         people = sorted({a.lower() for a in _ADDRESS.findall("\n".join(texts))})
         row = self._uploads().prepare(reader.key, name=name, kind=kind, data=data,
                                       target=target, people=people)
+        self._uploads().keep_report(row["file_id"], report)
         return m.InstructDocument(name=name, kind=kind, size=row["size"],
                                   digest=row["digest"], upload_id=row["upload_id"],
                                   download_url=f"/api/instruct/files/{row['file_id']}",
@@ -1206,6 +1213,17 @@ class InstructMixin(ia.InstructAssistMixin):
             raise UserFacing("not_found", "That file can't be opened now.", 404)
         kind = rows[-1]["kind"] if rows else "docx"
         return data, kind, str(rows[-1].get("name") or "") if rows else f"{file_id}.{kind}"
+
+    def instruct_file_report(self, reader: Reader, file_id: str) -> dict[str, Any]:
+        """A made file's report page model, through the file's own door (``instruct_file``);
+        a file made before reports were kept: 404 saying so, never a guessed page."""
+        _data, kind, name = self.instruct_file(reader, file_id)
+        report = self._uploads().report(file_id)
+        if report is None:
+            raise UserFacing("no_report", "This file was made before report pages were "
+                             "kept: open the file itself.", 404)
+        return {"file_id": file_id, "name": name, "kind": kind,
+                "download_url": f"/api/instruct/files/{file_id}", **report}
 
     # ---- SharePoint folder discovery & artifact upload -----------------------------------
 

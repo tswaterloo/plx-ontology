@@ -274,6 +274,132 @@ class BusinessViewsDataIntegrityTest(unittest.TestCase):
         self.assertEqual(by_oid[ln_fm.object_id].values["unit_price"], Decimal("12.00"))
         self.assertEqual(by_oid[ln_fm.object_id].values["unit_price_currency"], "USD")
 
+    def test_a_migrated_lines_zero_never_overrides_the_origin_systems_line(self) -> None:
+        """Portal PO4344 (12-05): the Portal's migrated line read 0 ordered / 0.00 where
+        FileMaker's own line of the same product holds 2 at 1,387.50. The line's numbers
+        come as one group from FileMaker's line (its unit price, no unit it never stated, its
+        quantity x item cost as the total FileMaker states none of), cited to it and in its
+        permission class; a real Portal value, a Portal-native line and an ambiguous pairing
+        keep their own."""
+        from operating.pg import business_views_supply as bvs
+
+        def cell(value: Any, lineage: str, handle: str, *, currency: str | None = None,
+                 unit: str | None = None) -> bv.Cell:
+            num = Decimal(str(value)) if isinstance(value, (int, float, Decimal)) else None
+            return bv.Cell(value=value, num=num, currency=currency, field_path="row.x", rank=1,
+                           marks="[]", handle=handle, unit=unit, tax_basis=None,
+                           lineage=lineage)
+
+        def rec(oid: str, otype: str, binding: str, lineage: str, aud: str,
+                cells: dict[str, Any]) -> bv.Rec:
+            r = bv.Rec(oid, otype, binding, aud)
+            handle = f"test://{oid}"
+            r.handles[handle] = "[]"
+            r.lineages.add(lineage)
+            for prop, value in cells.items():
+                cur, unit = (value[1], None) if isinstance(value, tuple) else (None, None)
+                if prop == "ordered_quantity" and isinstance(value, tuple):
+                    cur, unit = None, value[1]
+                raw = value[0] if isinstance(value, tuple) else value
+                r.cells[prop] = [cell(raw, lineage, handle, currency=cur, unit=unit)]
+            return r
+
+        mig, fm, native = "gold_etl_from_fm", "fm_bronze", "gold_native_staging"
+        sup = rec("Supplier:portal.app_supplier:9", "Supplier", "portal.app_supplier", mig,
+                  "aud:portal", {"name": "Robertet"})
+        prods = {k: rec(f"Product:portal.app_product:{k}", "Product", "portal.app_product",
+                        mig, "aud:portal", {"code": f"R-{k}"}) for k in "abcd"}
+        po_p = rec("PurchaseOrder:portal.app_purchase_order:fm-po-1", "PurchaseOrder",
+                   "portal.app_purchase_order", mig, "aud:portal",
+                   {"po_number": "PO4344", "fm_po_number": "PO4344", "currency": "USD",
+                    "total_cost": (3135.75, "USD"), "status": "Complete"})
+        po_f = rec("PurchaseOrder:portal.fm_generated_purchase_order:1", "PurchaseOrder",
+                   "portal.fm_generated_purchase_order", fm, "aud:fm",
+                   {"fm_po_number": "PO4344", "currency": "USD$", "fm_status": "Complete"})
+        lp = {  # the Portal's (carrier) lines
+            "a": rec("PurchaseOrderLine:portal.app_purchase_order_line:fm-pol-a",
+                     "PurchaseOrderLine", "portal.app_purchase_order_line", mig, "aud:portal",
+                     {"ordered_quantity": (0, "kg"), "received_quantity": 0,
+                      "unit_price": (2011.875, "USD"), "line_total": (0, "USD")}),
+            "b": rec("PurchaseOrderLine:portal.app_purchase_order_line:fm-pol-b",
+                     "PurchaseOrderLine", "portal.app_purchase_order_line", mig, "aud:portal",
+                     {"ordered_quantity": (600, "kg"), "unit_price": (5.99, "USD"),
+                      "line_total": (3594, "USD")}),
+            "c": rec("PurchaseOrderLine:portal.app_purchase_order_line:cnat",
+                     "PurchaseOrderLine", "portal.app_purchase_order_line", native, "aud:portal",
+                     {"ordered_quantity": (0, "kg"), "line_total": (0, "USD")}),
+            "d": rec("PurchaseOrderLine:portal.app_purchase_order_line:fm-pol-d",
+                     "PurchaseOrderLine", "portal.app_purchase_order_line", mig, "aud:portal",
+                     {"ordered_quantity": (0, "kg"), "line_total": (0, "USD")}),
+        }
+        lf = {  # FileMaker's own lines (d: two of one product, so neither pairs)
+            "a": [{"ordered_quantity": 2.0, "fm_item_cost": (1387.5, "USD")}],
+            "b": [{"ordered_quantity": 20.0, "fm_item_cost": (5.99, "USD")}],
+            "c": [{"ordered_quantity": 4.0, "fm_item_cost": (9.0, "USD")}],
+            "d": [{"ordered_quantity": 1.0}, {"ordered_quantity": 3.0}],
+        }
+        fm_lines = {k: [rec(f"PurchaseOrderLine:portal.fm_generated_purchase_order_item:{k}{i}",
+                            "PurchaseOrderLine", "portal.fm_generated_purchase_order_item", fm,
+                            "aud:fm", cells) for i, cells in enumerate(v)]
+                    for k, v in lf.items()}
+        every = {**{r.object_id: r for r in lp.values()},
+                 **{r.object_id: r for v in fm_lines.values() for r in v}}
+
+        class _Read:
+            need = None
+            promise = None
+            status = type("S", (), {"cls": "closed", "reason": None, "code": "RECEIVED"})()
+
+        po = bvs.Purchase(
+            bv.Thing([po_p, po_f]), _Read(), "neither", None, None, set(),
+            sorted((r.object_id, "[]") for r in lp.values()), bvs.Sources(), {},
+            carrier=po_p.object_id,
+            copy_lines={po_p.object_id: sorted((r.object_id, "[]") for r in lp.values()),
+                        po_f.object_id: sorted((r.object_id, '["fm-line"]')
+                                               for v in fm_lines.values() for r in v)})
+        for_item = {r.object_id: [(prods[k].object_id, "[]")] for k, r in lp.items()}
+        for_item.update({r.object_id: [(prods[k].object_id, "[]")]
+                         for k, v in fm_lines.items() for r in v})
+        rd = _FakeReader(
+            {"Supplier": {sup.object_id: sup},
+             "Product": {p.object_id: p for p in prods.values()},
+             "PurchaseOrder": {po_p.object_id: po_p, po_f.object_id: po_f},
+             "PurchaseOrderLine": every},
+            {"PurchaseOrder.ordered_from": {po_p.object_id: [(sup.object_id, "[]")]},
+             "PurchaseOrderLine.for_item": for_item})
+        rd._memos["purchase_orders"] = {"orders": {po_p.object_id: po}}
+
+        lines = {r.objects[0]: r for r in bv.VIEWS["purchase_order_lines"].build(rd, self.AS_OF)}
+        self.assertEqual(len(lines), 4)   # every Portal line once, none added or lost
+        a = lines[lp["a"].object_id]
+        twin = fm_lines["a"][0]
+        self.assertEqual(a.values["ordered_quantity"], Decimal("2.0"))
+        self.assertEqual((a.values["unit_price"], a.values["unit_price_currency"]),
+                         (Decimal("1387.5"), "USD"))
+        # FileMaker states no unit: none, never the Portal's kg; its total is 2 x 1,387.50
+        self.assertIsNone(a.values["uom"])
+        self.assertEqual((a.values["line_total"], a.values["line_total_currency"]),
+                         (Decimal("2775.00"), "USD"))
+        self.assertIsNone(a.values["received_quantity"])
+        self.assertEqual(a.cites["ordered_quantity"][0], f"test://{twin.object_id}")
+        self.assertIn(twin.object_id, a.reads)        # FileMaker's line joins the row's class
+        self.assertIn('["fm-line"]', a.marks)          # and its link's markings
+        self.assertIn("aud:fm", a.audience)
+        # a real Portal value stands (another unit: 600 kg beside FileMaker's 20 drums)
+        self.assertEqual(lines[lp["b"].object_id].values["ordered_quantity"], Decimal("600"))
+        self.assertEqual(lines[lp["b"].object_id].values["uom"], "KG")
+        # a Portal-native line is no migration's copy; two FileMaker lines of one product
+        # pair with nothing: both keep their own 0
+        for k in "cd":
+            self.assertEqual(lines[lp[k].object_id].values["ordered_quantity"], Decimal("0"))
+            self.assertNotIn(fm_lines[k][0].object_id, lines[lp[k].object_id].reads)
+        head = bv.VIEWS["purchase_orders"].build(rd, self.AS_OF)
+        (row,) = list(head)
+        # the shown lines sum FileMaker's 2,775.00, never the migration's 0.00 for that line
+        self.assertEqual((row.values["lines_total"], row.values["lines_total_currency"]),
+                         (Decimal("6369.00"), "USD"))
+        self.assertEqual(row.values["total"], Decimal("3135.75"))
+
     def test_sales_order_lines_uom_falls_back_to_ordered_quantity_unit(self) -> None:
         cust = _rec("Customer:portal.sage_ar_customer:1", "Customer",
                     "portal.sage_ar_customer",

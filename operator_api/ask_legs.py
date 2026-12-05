@@ -101,6 +101,37 @@ class Seen:
     reads: int = 0
     found: int = 0
     windows: list[str] = field(default_factory=list)
+    first: int = 0          # the read it was first touched by (rows keep the reads' order)
+
+
+@dataclass
+class Searched:
+    """The searches of one set of sources (``plx.search`` reads them together, so what it
+    found belongs to the set, never to each source): the items read (each once, by its
+    citation), the most any one read said matched, and whether more matched than were
+    read (a page not counted, or more than one page)."""
+    sources: list[str]
+    reads: int = 0
+    items: set[str] = field(default_factory=set)
+    matched: Optional[int] = None
+    more: bool = False
+    windows: list[str] = field(default_factory=list)
+    first: int = 0
+
+
+def _search_more(got: Mapping[str, Any], shown: int) -> tuple[Optional[int], bool]:
+    """``(matched, more)`` of one search result: how many items its coverage says matched
+    (None when not counted) and whether that is more than it returned (a cursor that
+    continues the list counts as more, ``ontology_tools_search.continuations``)."""
+    cover = got.get("coverage") if isinstance(got.get("coverage"), Mapping) else {}
+    matched = cover.get("matched")
+    matched = matched if type(matched) is int else None
+    more = bool(ontology_tools_search.continuations(got.get("completeness")))
+    if matched is not None and matched > shown:
+        more = True
+    if cover and matched is None:
+        more = True
+    return matched, more
 
 
 NO_WINDOW = "no window recorded by the read"
@@ -127,6 +158,8 @@ def window_of(cover: Any, asked: Any) -> str:
 class Ledger:
     legs: list[Leg] = field(default_factory=list)
     seen: dict[str, Seen] = field(default_factory=dict)
+    searched: dict[tuple[str, ...], Searched] = field(default_factory=dict)
+    legs_more: set[int] = field(default_factory=set)   # legs a search read only part of
 
     def payload(self) -> list[dict[str, Any]]:
         """Every leg, read or not, for the answer's "What was read" (A3b-4), then one row
@@ -134,15 +167,27 @@ class Ledger:
         the reads themselves, so an answer with no ``plx.legs`` call still says what it read,
         with the window each read covered."""
         rows = [{"part": leg.part, "sources": list(leg.sources), "period": leg.period,
-                 "reads": leg.reads, "found": leg.found} for leg in self.legs]
+                 "reads": leg.reads, "found": leg.found, "more": k in self.legs_more}
+                for k, leg in enumerate(self.legs)]
         listed = {s for leg in self.legs for s in leg.sources}
+        read: list[tuple[int, dict[str, Any]]] = []
         for source, got in self.seen.items():
             if source in listed:
                 continue
-            rows.append({"part": f"Read: {source}", "sources": [source],
-                         "period": "; ".join(dict.fromkeys(got.windows)) or NO_WINDOW,
-                         "reads": got.reads, "found": got.found})
-        return rows
+            read.append((got.first, {"part": f"Read: {source}", "sources": [source],
+                                     "period": "; ".join(dict.fromkeys(got.windows)) or NO_WINDOW,
+                                     "reads": got.reads, "found": got.found}))
+        # a search's sources were read together: one row for them, with the items read
+        # (each once) and whether more matched, never the page size credited to each source
+        for key, got in self.searched.items():
+            if set(key) <= listed:
+                continue
+            read.append((got.first, {"part": "Read: " + ", ".join(got.sources),
+                                     "sources": got.sources,
+                                     "period": "; ".join(dict.fromkeys(got.windows)) or NO_WINDOW,
+                                     "reads": got.reads, "found": len(got.items),
+                                     "matched": got.matched, "more": got.more}))
+        return rows + [row for _first, row in sorted(read, key=lambda r: r[0])]
 
     @property
     def unread(self) -> list[Leg]:
@@ -297,7 +342,7 @@ def ledger(events: Sequence[Mapping[str, Any]]) -> Ledger:
                 out = Ledger([Leg(str(leg.get("part") or ""), list(leg.get("sources") or []),
                                   str(leg.get("period") or ""))
                               for leg in legs if isinstance(leg, Mapping)])
-    for event in events:
+    for n_event, event in enumerate(events):
         if event.get("type") != "tool_call" or event.get("is_error"):
             continue
         name = str(event.get("name") or "")
@@ -308,6 +353,7 @@ def ledger(events: Sequence[Mapping[str, Any]]) -> Ledger:
         touched: set[str] = set()
         found = 0
         window = NO_WINDOW
+        touched_search = False
         if name.endswith("plx.sql") or name.endswith("plx_sql"):
             touched = set(got.get("views") or ())
             prof = got.get("profile") if isinstance(got.get("profile"), Mapping) else {}
@@ -320,8 +366,27 @@ def ledger(events: Sequence[Mapping[str, Any]]) -> Ledger:
             if not said:
                 LOG.warning("ask_legs_no_coverage")
             touched = set(said or ())
-            found = len(got.get("documents") or got.get("hits") or ())
+            docs = list(got.get("documents") or got.get("hits") or ())
+            found = len(docs)
             window = window_of(got.get("coverage") or got.get("searched"), args)
+            matched, more = _search_more(got, found)
+            if touched:
+                key = tuple(sorted(touched))
+                one = out.searched.setdefault(key, Searched(
+                    [s for s in dict.fromkeys((*SEARCH_SOURCES, *key)) if s in touched],
+                    first=n_event))
+                one.reads += 1
+                for n, d in enumerate(docs):
+                    cite = d.get("citation") or d.get("ref") if isinstance(d, Mapping) else None
+                    one.items.add(str(cite) if cite else f"{one.reads}:{n}")
+                if matched is not None:
+                    one.matched = max(one.matched or 0, matched)
+                one.more = one.more or more
+                one.windows.append(window)
+            for k, leg in enumerate(out.legs):
+                if more and touched & set(leg.sources):
+                    out.legs_more.add(k)
+            touched_search = True
         elif any(name.endswith(t) for t in ("plx.open", "plx_open", "plx.read_document",
                                              "plx_read_document")):
             touched = _opened_sources(got)
@@ -333,8 +398,8 @@ def ledger(events: Sequence[Mapping[str, Any]]) -> Ledger:
             if pkg_touched:
                 touched = pkg_touched
                 found = pkg_found
-        for source in sorted(touched):
-            seen = out.seen.setdefault(source, Seen())
+        for source in sorted(touched) if not touched_search else ():
+            seen = out.seen.setdefault(source, Seen(first=n_event))
             seen.reads += 1
             seen.found += int(found or 0)
             seen.windows.append(window)

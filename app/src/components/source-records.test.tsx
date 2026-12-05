@@ -28,9 +28,10 @@ describe("a source's records: what it was read into and what links to those", ()
     expect(citedLine(got)).toBe("Read into PO 90412; linked to Maple Leaf Soapworks and SO 77120");
   });
 
-  it("says when no record the reader can open cites it, when the list was cut, and when it couldn't be read", () => {
+  it("shows nothing when no record the reader can open cites it, and says when the list was cut or couldn't be read", () => {
+    // an empty "On records" heading read as a fault (12-04 review): no section at all
     const { unmount } = render(<SourceRecordsPanel got={{ ...got, records: [] }} />);
-    expect(screen.getByTestId("source-records")).toHaveTextContent("No record you can open cites it.");
+    expect(screen.queryByTestId("source-records")).toBeNull();
     expect(citedLine({ ...got, records: [] })).toBeNull();
     unmount();
     const cut = render(<SourceRecordsPanel got={{ ...got, truncated: true }} />);

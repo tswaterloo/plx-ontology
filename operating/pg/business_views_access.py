@@ -293,10 +293,13 @@ def build_view(name: str, reader: Any, write: Any, *, as_of: dt.date,
 
     try:
         with write.transaction():
+            # both staged UNLOGGED: no WAL for the build itself (12-05: whole rebuilds were
+            # ~60% of the box's WAL, every byte of it streamed off AWS); only the rows that
+            # differ reach the served tables, which stay logged for the standbys
             write.execute(f"DROP TABLE IF EXISTS {S}.{nxt}")
-            write.execute(bv._ddl(v, nxt))
+            write.execute(bv._ddl(v, nxt, unlogged=True))
             write.execute(f"DROP TABLE IF EXISTS {S}.{lin}")
-            write.execute(f"CREATE TABLE {S}.{lin} (LIKE {S}.lineage)")
+            write.execute(f"CREATE UNLOGGED TABLE {S}.{lin} (LIKE {S}.lineage)")
         chunk: list[Any] = []
         for row in v.build(reader, as_of):
             chunk.append(row)
@@ -340,6 +343,29 @@ def build_view(name: str, reader: Any, write: Any, *, as_of: dt.date,
                                                  "people_excluded_cells":
                                                      notes["people_excluded_cells"]})))
 
+            if same_shape(write, S, name, nxt):
+                # the served table stays; only its changed rows move, in this transaction
+                # (a reader sees the old rows or the new ones, and never waits on a lock)
+                changed = apply_changed(write, S, name, nxt, cols)
+                if guarded is not None:
+                    # as the swap's ``create`` without its drop: the views are kept (they
+                    # read the same table), the door follows the exclusion set when it moved
+                    # after the staged decision, and every reader's door is decided again
+                    # when a row changed (as after a swap)
+                    from operating.pg import door
+                    made = guarded.make(write, v, S, follow=not _still_decided(write, decided))
+                    if made is not None and door.present(write, S):
+                        if revoked:
+                            door.bump_revoked(write, S)
+                        if any(changed.values()):
+                            door._bump(write, S)
+                write.execute(f"UPDATE {S}.state SET notes = notes || %s::jsonb WHERE view = %s",
+                              (json.dumps({"applied": "changed rows", **changed}), name))
+                write.execute(f"DROP TABLE {S}.{nxt}")
+                return {"view": name, "rows": rows, "seconds": seconds, **changed}
+            # a new or reshaped table (or a first build): swapped in whole, logged first
+            write.execute(f"ALTER TABLE {S}.{nxt} SET LOGGED")
+
             def swap() -> None:
                 follow = not _still_decided(write, decided)
                 if guarded is not None:   # plx.sql's guarded view reads the live table
@@ -360,6 +386,34 @@ def build_view(name: str, reader: Any, write: Any, *, as_of: dt.date,
         _drop_leftovers(write, S, (nxt, lin))
         raise
     return {"view": name, "rows": rows, "seconds": seconds}
+
+
+def same_shape(write: Any, schema: str, name: str, nxt: str) -> bool:
+    """Whether the served ``<schema>.<name>`` exists, is logged and has exactly the staged
+    table's columns (names, types, order): then only the changed rows are applied to it;
+    else (a first build, a column change) the staged table is swapped in whole."""
+    def shape(table: str) -> Any:
+        return write.execute(
+            "SELECT c.relpersistence, array_agg(a.attname || ' ' || format_type(a.atttypid, "
+            "a.atttypmod) ORDER BY a.attnum) FROM pg_class c JOIN pg_namespace n ON n.oid = "
+            "c.relnamespace JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT "
+            "a.attisdropped WHERE n.nspname = %s AND c.relname = %s GROUP BY 1",
+            (schema, table)).fetchone()
+    live, staged = shape(name), shape(nxt)
+    return live is not None and staged is not None and live[0] == "p" and live[1] == staged[1]
+
+
+def apply_changed(write: Any, schema: str, name: str, nxt: str, cols: str) -> dict[str, int]:
+    """Make the served table hold exactly the staged rows, touching only rows that differ
+    (by ``handle``, the whole row compared as text): a row gone or changed is deleted, a row
+    new or changed is inserted. Unchanged rows write nothing to WAL. Returns the counts."""
+    gone = write.execute(
+        f"DELETE FROM {schema}.{name} l WHERE NOT EXISTS (SELECT 1 FROM {schema}.{nxt} n "
+        "WHERE n.handle = l.handle AND n::text = l::text)").rowcount
+    added = write.execute(
+        f"INSERT INTO {schema}.{name} ({cols}) SELECT {cols} FROM {schema}.{nxt} n "
+        f"WHERE NOT EXISTS (SELECT 1 FROM {schema}.{name} l WHERE l.handle = n.handle)").rowcount
+    return {"rows_deleted": gone, "rows_inserted": added}
 
 
 def _decide_staged(write: Any, schema: str, name: str, nxt: str, lin: str,

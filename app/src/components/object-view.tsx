@@ -18,7 +18,7 @@ import { doorKey, formatDate, groupDigits, isRawGuid, money, objectHref, plural,
 import { activityTitle, emptyFactValue, extractMessageRecord, factMap, fixBrokenSingular, groupLinked, groupRelated, identifierLabel, isAccountingLinkGroup, linkSections, moneyText, plainLinkedHeading, productionSteps, receivedOf, recordHead, resolveLinkedDate, technicalFactsOf, type MessageRecordView, type RecordHead, type Thread } from "@/lib/record";
 import { rememberOpened, toggleSaved, useSaved } from "@/lib/saved";
 import { viewingAs } from "@/lib/view-as";
-import { lateness, recordState, type Shown } from "@/lib/status";
+import { lateness, recordState, statusWord, type Shown } from "@/lib/status";
 import type { ActionResult, BizPage, BizTable, Conflict, CustomerAmount, CustomerSummary, LandedCost, LateLine, KnownRecord, LinkedItem, LinkGroup, LinkRef, ObjectPage, ObjectSection, PersonKnows, ProductFormula, MaterialCost, ObjectRef, OrderRow, Person, ProactiveSuggestion, Profitability, SectionName, Source, TimelineEvent, Tone } from "@/lib/types";
 import { conflictSentence, ConflictCard, HiddenNotice, isRealConflict, missingText, SourceLine } from "./answer-parts";
 import { CustodyRail } from "./custody-rail";
@@ -463,7 +463,8 @@ function ActivityRow({ e, count }: { e: TimelineEvent; count: number }) {
     <>
       <SystemCode system={e.system} size={16} className="mt-[2px]" />
       <span className="min-w-0 flex-1">
-        <span className="block text-[13px] leading-5">{title}</span>
+        {/* one line per row; the whole subject on hover */}
+        <span className="block truncate text-[13px] leading-5" title={title}>{title}</span>
         {e.summary && count === 1 && <span className="block truncate text-[12px] leading-4 text-muted">{readable(e.summary)}</span>}
         <span className="sr-only">{SYSTEM_LABEL[e.system] ?? e.system}</span>
       </span>
@@ -731,7 +732,7 @@ export function PossiblyRelated({ items, leftOut, olderUnchecked = false, label 
       )}
       {leftOut > 0 && (
         <p className="mt-1 text-[12px] text-muted" data-testid="system-files-left-out">
-          {leftOut === 1 ? "1 system file (a log, code or app output) that mentions it is left out." : `${leftOut} system files (logs, code or app output) that mention it are left out.`}
+          {leftOut === 1 ? "1 more file names it, a program or log file: not shown." : `${leftOut} more files name it, program or log files: not shown.`}
         </p>
       )}
     </section>
@@ -1116,20 +1117,16 @@ function FulfilmentCard({ sections }: { sections: LinkSection[] }) {
   );
 }
 
-/** How many records only a suggested (lead or disputed) link reaches in a group. */
-const suggestedIn = (s: LinkSection) => Math.max(s.group.possible ?? 0, s.records.filter((r) => r.possible).reduce((n, r) => n + (r.times ?? 1), 0));
 /** How many records a confirmed link reaches in a group. */
 const confirmedIn = (s: LinkSection) => Math.max(s.group.count ?? 0, s.records.filter((r) => !r.possible).length);
 
-/** Everything else one hop away, grouped by link kind: the confirmed links first; the
- * suggested ones (a lead or disputed link only) behind one toggle, never mixed in. */
+/** Everything else one hop away that a confirmed link reaches, grouped by link kind. Suggested
+ * ones (a lead or disputed link only: 102 on PO4344, mostly mail naming the number) are not
+ * listed here: "Explore what this links to" reaches them. */
 function LinkGroupsCard({ sections }: { sections: LinkSection[] }) {
-  const [suggested, setSuggested] = useState(false);
   if (sections.length === 0) return null;
-  const hidden = sections.reduce((n, s) => n + suggestedIn(s), 0);
-  const shown = suggested ? sections : sections.filter((s) => confirmedIn(s) > 0);
-  // nothing confirmed and nothing suggested: no heading over an empty box
-  if (shown.length === 0 && hidden === 0) return null;
+  const shown = sections.filter((s) => confirmedIn(s) > 0);
+  if (shown.length === 0) return null;
   const primary = shown.filter((s) => !isAccountingLinkGroup(s.group, s.heading));
   const accounting = shown.filter((s) => isAccountingLinkGroup(s.group, s.heading));
   return (
@@ -1137,7 +1134,7 @@ function LinkGroupsCard({ sections }: { sections: LinkSection[] }) {
       <SectionTitle>Linked</SectionTitle>
       <div className="space-y-3">
         {primary.map((s) => (
-          <LinkGroupRows key={`${s.group.link_type}-${s.group.direction}`} s={s} max={6} evidence={false} suggested={suggested} />
+          <LinkGroupRows key={`${s.group.link_type}-${s.group.direction}`} s={s} max={6} evidence={false} suggested={false} />
         ))}
         {accounting.length > 0 && (
           <details className="rounded-md border border-border bg-surface/40 px-3 py-2" data-testid="accounting-records">
@@ -1147,15 +1144,10 @@ function LinkGroupsCard({ sections }: { sections: LinkSection[] }) {
             </summary>
             <div className="mt-2.5 space-y-3 border-t border-border pt-2.5">
               {accounting.map((s) => (
-                <LinkGroupRows key={`${s.group.link_type}-${s.group.direction}`} s={s} max={6} evidence={false} suggested={suggested} />
+                <LinkGroupRows key={`${s.group.link_type}-${s.group.direction}`} s={s} max={6} evidence={false} suggested={false} />
               ))}
             </div>
           </details>
-        )}
-        {hidden > 0 && (
-          <button type="button" onClick={() => setSuggested((v) => !v)} className="cursor-pointer text-[12px] text-muted underline decoration-border-strong underline-offset-2 hover:text-fg" data-testid="suggested-toggle" aria-expanded={suggested}>
-            {suggested ? "Hide suggested links" : `Show ${plural(hidden, "suggested link")}`}
-          </button>
         )}
       </div>
     </section>
@@ -1719,14 +1711,16 @@ export function withDoor(head: RecordHead, door: BizPage | null | undefined): Re
       : totalText
         ? [{ label: totalText.label, value: "Not recorded" }, ...head.stats.filter((s) => !s.label.startsWith("Total") && s.label !== "Value")]
         : head.stats;
-    const keyFacts = status ? head.keyFacts.map((k) => (k.label === "Status" ? { ...k, value: status, source: undefined } : k)) : head.keyFacts;
+    const keyFacts = status ? head.keyFacts.map((k) => (k.label === "Status" ? { ...k, value: statusWord(status), source: undefined } : k)) : head.keyFacts;
+    // the order's own identity (its number staff quote, ``record_identity``), never one copy's
+    const title = cleanOrderTitle(door.title || "") || head.title;
     const counterpart =
       head.counterpart && ("object_id" in head.counterpart && head.counterpart.object_id)
         ? head.counterpart
         : partyFact?.value.text
           ? { label: partyFact.value.text, open_url: partyFact.value.href ?? undefined }
           : head.counterpart;
-    return { ...head, stats, keyFacts, counterpart };
+    return { ...head, title, askLabel: title, stats, keyFacts, counterpart };
   }
   if (door.kind === "supplier_invoice") {
     const supplier = door.facts.find((f) => f.label === "Supplier" && f.value.text);
@@ -1753,12 +1747,25 @@ export function withDoor(head: RecordHead, door: BizPage | null | undefined): Re
     return { ...head, title: door.title || head.title, subline: head.subline ?? tag };
   }
   if (door.kind === "product") {
+    // the business row speaks for the header: on hand in the unit its source states, the
+    // unit cost as money per that unit, never one copy's raw fields (a BC card's "EACH" beside
+    // the item's kg, a zero price)
     const onHand = door.facts.find((f) => f.label === "On hand" && f.value.number);
     const code = door.facts.find((f) => f.label === "Item code" && f.value.text)?.value.text;
-    const stats = onHand?.value.number
-      ? [{ label: "On hand", value: onHand.value.number }, ...head.stats.filter((s) => s.label !== "On hand")]
-      : head.stats;
-    return { ...head, subline: head.subline ?? code ?? null, stats: stats.slice(0, 4) };
+    const cost = door.facts.find((f) => f.label === "Unit cost" && f.value.money);
+    const stockUnit = /\s(\S+)$/.exec(onHand?.value.number ?? "")?.[1];
+    const itemUnit = door.facts.find((f) => f.label === "Unit" && f.value.text)?.value.text;
+    // the figure as its source states it, grouped ("23,987.6 EACH"); when that unit is not the
+    // item's own, said once beside it (no conversion is on record)
+    const onHandText = onHand?.value.number?.replace(/^-?\d+(?:\.\d+)?/, (n) => Number(n).toLocaleString("en-CA", { maximumFractionDigits: 6 }));
+    const unitNote = onHand?.value.why && stockUnit && itemUnit ? `BC's unit; the item is in ${itemUnit}` : undefined;
+    const stats: RecordHead["stats"] = [];
+    if (onHandText) stats.push({ label: "On hand", value: onHandText, ...(unitNote ? { caption: unitNote } : {}) });
+    if (cost?.value.money && Number(cost.value.money.amount) !== 0) {
+      stats.push({ label: "Unit cost", value: `${cost.value.money.currency} ${Number(cost.value.money.amount).toLocaleString("en-CA", { maximumFractionDigits: 4 })}`, caption: stockUnit ? `per ${stockUnit}` : undefined });
+    }
+    const merged = door.facts.length ? stats : head.stats;
+    return { ...head, subline: head.subline ?? code ?? null, stats: merged.slice(0, 4) };
   }
   if (door.kind === "batch") {
     const prod = door.facts.find((f) => f.label === "Product" && f.value.text);
@@ -2036,10 +2043,13 @@ export function ObjectView({
   const [obj, setObj] = useState<ObjectPage | null>(null);
   // a PO's steps its mail states (sent, acknowledged, the supplier's date, shipped, delivered,
   // invoiced) are drawn on the custody line and listed in the lifecycle card
-  // only this order's: the business row it was opened by, else the order of its supplier
-  const ownSupplier = (obj?.related ?? []).find((r) => r.type === "Supplier")?.label;
-  const lifecycle = usePoLifecycle(obj?.type === "PurchaseOrder" ? poNumberOf(obj.label) : null, (po) =>
-    filesFor ? po.po_handle === filesFor : !ownSupplier || po.supplier.toLowerCase() === ownSupplier.toLowerCase(),
+  // only this order's: the server keys the read to the business row this record was read into
+  // (a number alone is several suppliers' orders: Portal PO100380 is FileMaker PO5447 at
+  // Ningbo, BC's PO100380 is Compagnie Parento's), and the row it was opened by when given
+  const lifecycle = usePoLifecycle(
+    obj?.type === "PurchaseOrder" ? poNumberOf(obj.label) : null,
+    filesFor ? (po) => po.po_handle === filesFor : undefined,
+    { record: obj?.type === "PurchaseOrder" ? obj.object_id : null },
   );
   const [error, setError] = useState<string | null>(null);
   const [notFound, setNotFound] = useState(false);
@@ -2531,11 +2541,15 @@ export function ObjectView({
 
   // a supplier invoice's page over the business tables names the invoice (not the record's raw type)
   const invoiceDoor = door?.kind === "supplier_invoice" ? door : null;
-  const head = withDoor(invoiceDoor ? { ...recordHead(obj), title: invoiceDoor.title } : recordHead(obj), door);
+  const doorHead = withDoor(invoiceDoor ? { ...recordHead(obj), title: invoiceDoor.title } : recordHead(obj), door);
+  // a PO's status is its business row's (the door's, else the lifecycle's read of the same
+  // row), one word everywhere; a copy's own header word ("Complete") never stands beside it
+  const rowStatus = obj.type === "PurchaseOrder" && !door ? lifecycle.data?.items[0]?.status : undefined;
+  const head = rowStatus ? { ...doorHead, keyFacts: doorHead.keyFacts.map((k) => (k.label === "Status" ? { ...k, value: statusWord(rowStatus), source: undefined } : k)) } : doorHead;
   // an order's life drawn as one line (PO, sales order, assembly); none for a customer or supplier
   const isPo = obj.type === "PurchaseOrder";
   const custody = /^(PurchaseOrder|SalesOrder|AssemblyOrder|ManufacturingOrder)$/.test(obj.type)
-    ? custodyOf(obj, undefined, isPo && lifecycle.data ? custodyExtra(lifecycle.data.items) : undefined)
+    ? custodyOf(obj, undefined, isPo ? { ...(lifecycle.data ? custodyExtra(lifecycle.data.items) : { events: [], promises: [] }), ordered: orderedOn(obj, door) } : undefined)
     : null;
   const isCustomer = obj.type === "Customer";
   const isSalesOrder = obj.type === "SalesOrder";
@@ -2605,7 +2619,17 @@ export function ObjectView({
   const got = isPo ? receivedAcrossLines(doorLines, trailGot) : null;
   const total = head.stats.find((s) => s.label.startsWith("Total"));
   const so = isSalesOrder ? salesFigures(obj) : null;
-  const ordered = isPo ? dayOf(f.get("order_date")?.value ?? f.get("document_date")?.value) : (so?.ordered ?? null);
+  // a PO's order day is the order's (the business row's: the earliest day any copy states, as
+  // a migration or a posting is never earlier than the order it copies), else this copy's own
+  // the order's lines and its header disagree (the door says "Lines total" only then): both shown
+  const doorLinesTotal = (() => {
+    if (!isPo || door?.kind !== "purchase_order") return null;
+    const lines = door.facts.find((x) => x.label === "Lines total" && x.value.money)?.value.money;
+    const header = door.facts.find((x) => x.label === "Total" && x.value.money)?.value.money;
+    return lines && header ? { lines, header } : null;
+  })();
+  const doorOrdered = isPo ? orderedOn(obj, door)?.at : undefined;
+  const ordered = isPo ? dayOf(doorOrdered ?? f.get("order_date")?.value ?? f.get("document_date")?.value) : (so?.ordered ?? null);
   const trailNeeded = isPo ? neededOf(obj) : null;
   const doorNeeded = isPo && !trailNeeded ? doorNeededOf(door) : null;
   const neededIso = trailNeeded ?? doorNeeded?.iso ?? null;
@@ -2847,7 +2871,13 @@ export function ObjectView({
   const figures = hasFigures && (
     <section className="space-y-4 rounded-[14px] border border-border/70 bg-surface/50 px-5 py-4" data-testid="detail-stats">
       <div className="flex flex-wrap gap-x-10 gap-y-4 empty:hidden">
-        {(isPo ? total : null) && <Figure label={total!.label} value={total!.value} unit={total!.caption} />}
+        {(isPo ? total : null) && !doorLinesTotal && <Figure label={total!.label} value={total!.value} unit={total!.caption} />}
+        {isPo && doorLinesTotal && (
+          // the header and its lines disagree (freight, tax, a header not updated): both, said plainly
+          <Figure label="Lines" value={money(doorLinesTotal.lines).replace(/\s+[A-Z]{3}$/, "")} unit={doorLinesTotal.lines.currency} testId="lines-vs-header">
+            <span className="mt-1 block text-[12px] leading-4 text-muted">Order header says {money(doorLinesTotal.header)}</span>
+          </Figure>
+        )}
         {showSoTotal && <Figure label={so!.totalLabel} value={so!.total!.replace(/\s+[A-Z]{3}$/, "")} unit={/[A-Z]{3}$/.exec(so!.total!)?.[0]} source={so!.totalSource} />}
         {so && so.needed == null && so.ordered != null && <Figure label="Ordered" value={formatDate(new Date(so.ordered).toISOString().slice(0, 10))} />}
         {got && (
@@ -3547,6 +3577,20 @@ export function receivedAcrossLines(
 
 /** Fallback needed-by date from the PO's business page: its header fact, its line-derived fact,
  * or the earliest expected receipt date across open lines (falling back to all lines). */
+/** A PO's order day as its business row holds it (the door's "Ordered": the earliest day any copy
+ * states, never a migration's load day) and the system that states it: the copy a date conflict
+ * trusts, else the record's own order-date fact's; null without the door's day. */
+export function orderedOn(obj: ObjectPage, door: BizPage | null | undefined): { at: string; system?: string | null } | null {
+  // the date conflict's trusted side (the original record's day over a migrated copy's)
+  const won = (obj.conflicts ?? []).filter((c) => /order date/i.test(c.field)).flatMap((c) => c.values).find((v) => v.trusted && dayOf(String(v.value)) !== null);
+  const doorDay = door?.kind === "purchase_order" ? door.facts.find((x) => x.label === "Ordered" && x.value.day)?.value.day : undefined;
+  const at = doorDay ?? (won ? new Date(dayOf(String(won.value))!).toISOString().slice(0, 10) : undefined);
+  if (!at) return null;
+  const own = factMap(obj.facts).get("order_date");
+  const same = (v: string | undefined) => !!v && dayOf(v) !== null && dayOf(v) === dayOf(at);
+  return { at, system: (won && same(String(won.value)) ? won.source.system : null) ?? (own && same(own.value) ? own.source?.system : null) };
+}
+
 export function doorNeededOf(door: BizPage | null | undefined): { iso: string; fromLines: boolean } | null {
   if (!door || door.kind !== "purchase_order") return null;
   const headerDay = door.facts.find((f) => f.label === "Needed by" && f.value.day)?.value.day;

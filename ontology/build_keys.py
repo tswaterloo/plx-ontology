@@ -749,8 +749,12 @@ def rows_slice(parts: SchemaParts, unit: str, deps: Iterable[str],
       dependency binding names (its lineage hops). Not its ends' other properties, their
       event types or the other link types touching them: a property added to an end type
       changes no link of this unit unless a compared path feeds it.
-    * Any other unit (``same_record`` compares values and writes conflicts, gaps only,
-      unknown kinds): :func:`unit_slice`'s declarations, without documentation."""
+    * A ``same_record`` link unit (it pairs records and compares their values, writing
+      conflicts): its own link type, its end types whole but for their bindings (every
+      property it may compare), the dependency bindings' declarations and the link types
+      those name; a link type merely touching an end type is not read.
+    * Any other unit (gaps only, unknown kinds): :func:`unit_slice`'s declarations,
+      without documentation."""
     deps = set(deps)
     kind = rows[0] if rows else None
     link_kind = rows[4] if kind == "links" and len(rows) > 4 else None
@@ -819,6 +823,21 @@ def rows_slice(parts: SchemaParts, unit: str, deps: Iterable[str],
         sliced = {"rows": "links", "own": _undoc(links[own]),
                   "types": {t: head(t) for t in sorted(tids)},
                   "order": order, "bindings": decls, "marks": dict(sorted(marks.items())),
+                  "hops": {lid: _undoc(links[lid]) for lid in sorted(named - {own})}}
+    elif kind == "links" and link_kind == "same_record":
+        # a same_record unit pairs its ends' records and compares their values
+        # (``Projector._link_pairs``, ``_conflicts``): its own link type, its ends' types
+        # whole (every property it may compare) and bindings, and the link types those
+        # name (lineage hops, marking rules); never a link type merely touching an end type
+        own = unit[2:].split("|")[0]
+        if own not in links:
+            return _sha(_canonical({"rows": "whole", "unknown": unknown, "etl": etl,
+                                    **_whole_selection(parts, unit, deps, undoc=True)}))
+        whole = {t: _undoc({k: v for k, v in types[t].items() if k != "bindings"})
+                 for t in sorted(tids)}
+        named = {s for s in _strings([decls, whole]) if s in links}
+        sliced = {"rows": "same_record", "own": _undoc(links[own]), "types": whole,
+                  "order": order, "bindings": decls,
                   "hops": {lid: _undoc(links[lid]) for lid in sorted(named - {own})}}
     else:
         sliced = {"rows": "whole", **_whole_selection(parts, unit, deps, undoc=True)}

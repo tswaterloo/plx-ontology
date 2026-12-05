@@ -261,6 +261,24 @@ class Evidence(unittest.TestCase):
         self.assertIsNotNone(rev._filename_contradicts_root(
             so_root, rev.Doc("sp://bad", name="Order #OR1000999999.PDF")))
 
+    def test_a_file_reached_only_through_its_mail_and_naming_another_order_is_not_this_orders(self):
+        """PO4344 (12-05) listed a Sidia "Commerical invoice PO-00212.pdf" attached to the same
+        mail as its own POD: a file reached only by its message's firm link whose own name
+        names another order is "in the same email", never this order's file; a sibling
+        naming this order, or naming none, stays the order's."""
+        sibling = attachment("gm://m1#a=2", "Attachment:other", (2026, 10, 2),
+                             "Commerical invoice PO-00212.pdf", "Email:m1")
+        own = attachment("gm://m1#a=1", "Attachment:own", (2026, 10, 2),
+                         "250718-PO5508-POD.pdf", "Email:m1")
+        plain = attachment("gm://m1#a=3", "Attachment:plain", (2026, 10, 2),
+                           "packing list.pdf", "Email:m1")
+        pg = Pg([sibling, own, plain], [("Email:m1", "verified", "[]")], holders={})
+        got = assess(pg, ["gm://m1#a=2", "gm://m1#a=1", "gm://m1#a=3"])
+        self.assertEqual(got["gm://m1#a=2"].shown, rev.POSSIBLE)
+        self.assertIn("in the same email", got["gm://m1#a=2"].basis)
+        self.assertEqual(got["gm://m1#a=1"].shown, rev.EVIDENCE)
+        self.assertEqual(got["gm://m1#a=3"].shown, rev.EVIDENCE)
+
     def test_an_unknown_document_is_never_evidence(self):
         pg = Pg([], [])
         got = assess(pg, ["gm://gone"])

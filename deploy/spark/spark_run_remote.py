@@ -7,15 +7,12 @@ environment), checks out the sha, then execs ``bwrap`` with:
 * ``/data/plx-state``: the Spark's state copy (deploy/spark/spark_state_sync.py) for
   ``state=copy``, an empty folder for ``state=none``;
 * each shipped path at its own absolute path (~/plx-run/files/<path>);
-* ``/run/postgresql``: ~/plx-ai/run, whose socket is spark_pg_balance.py (spread over the
-  box's reverse tunnels), so ``postgresql:///plx`` reaches the box's Postgres. The box end
-  maps every login to ``plx_eval`` (read-only);
-  with ``pg: standby`` (spark_run.sh ``--pg standby``) and standby_guard.py's check passed
-  (in recovery, its slot on the box kept, replay within 10 min), the Spark's standby socket folder (~/plx-ai/standby.json, default ~/plx-ai/standby-run)
-  instead: the Spark's own hot standby of the box (read-only by being one), the box's
-  socket then at ``/run/plx-primary`` (``PLX_PG_KEYSET_DSN``: a reader asks the box to keep
-  a long key list's shared set there, migration 0050); a failed check reads the box, said
-  on stderr;
+* ``/run/postgresql``: the socket folder of the hot standby this Spark reads (its own, or
+  sb4ec's LAN forward to s7d3d's; ~/plx-ai/standby.json, default ~/plx-ai/standby-run), as
+  ``plx_eval``, read-only by being a standby, once standby_guard.py's check passed (in
+  recovery, last replayed commit within 10 min). Spark runs never read the box's Postgres
+  (every byte back is AWS egress): no usable standby fails the run, said on stderr; a run
+  that needs to write uses the Spark's own scratch Postgres (~/plx-tests, port 5433);
 * ``/usr/local/bin/claude``: the same Claude Code version as the box, for this CPU;
   ``/var/lib/plx-workbench`` and ``/var/lib/plx-autopilot/claude-home``: their Spark copies,
   holding only the access token the box syncs (deploy/spark/spark_cred_sync.sh);
@@ -201,33 +198,36 @@ def run_tmp(spec: dict) -> str:
     return str(tmp)
 
 
-PRIMARY_IN_SANDBOX = "/run/plx-primary"
+NO_STANDBY_EXIT = 94   # spark_run.sh: the run did not start, the Spark has no usable standby
 
 
 def database(spec: dict, pick: Callable[[], tuple[bool, str]] | None = None
              ) -> tuple[Path, dict[str, str]]:
-    """(the socket folder the run reads as /run/postgresql, environment it adds): the box's
-    balancer unless the run asks for the standby (``pg: standby``) and its guard passes."""
-    if spec.get("pg", "box") != "standby":
-        return AI / "run", {}
+    """(the socket folder the run reads as /run/postgresql, environment it adds): the
+    Spark's standby (``standby_guard``) when its check passes; else the run fails. There is
+    no box path any more (``pg`` other than ``standby`` fails: an old caller's ``box`` is
+    said, not silently changed)."""
+    if spec.get("pg", "standby") != "standby":
+        _fail(f"--pg {spec.get('pg')!r}: Spark runs read only their standby, never the box "
+              "(AWS egress); use --pg standby", NO_STANDBY_EXIT)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import standby_guard
     if pick is None:
         pick = standby_guard.pick
     try:
         use, why = pick()
-    except Exception as exc:  # noqa: BLE001 - a failed guard reads the box
+    except Exception as exc:  # noqa: BLE001 - a failed guard fails the run
         use, why = False, f"standby guard failed ({type(exc).__name__})"
-    print(f"spark_run: postgres = {'the standby' if use else 'the box'}: {why}", file=sys.stderr)
-    if not use:
-        return AI / "run", {}
-    try:
-        socket = standby_guard.host_standby()[0]
-    except standby_guard.StandbySettingsError as exc:  # a broken settings file reads the box, said
-        print(f"spark_run: postgres = the box: {standby_guard.MARKER} {exc}", file=sys.stderr)
-        return AI / "run", {}
-    return Path(socket), {
-        "PLX_PG_KEYSET_DSN": f"host={PRIMARY_IN_SANDBOX} dbname=plx user=plx_eval"}
+    if use:
+        try:
+            socket = standby_guard.host_standby()[0]
+        except standby_guard.StandbySettingsError as exc:
+            use, why = False, f"{standby_guard.MARKER} {exc}"
+    if not use:   # the line standby_settings_alarm.py reads; the run never reads the box
+        print(f"spark_run: postgres = none: {why}", file=sys.stderr)
+        _fail("no usable standby on this Spark; Spark runs never read the box", NO_STANDBY_EXIT)
+    print(f"spark_run: postgres = the standby: {why}", file=sys.stderr)
+    return Path(socket), {}
 
 
 USERNS_REFUSED = re.compile(r"namespace|uid map|gid map|Operation not permitted|Permission denied|apparmor",
@@ -262,7 +262,7 @@ def sandbox_available(run: Callable[..., subprocess.CompletedProcess] = subproce
 def mounts(spec: dict, wt: Path, pg: Path | None = None, sandbox: bool = True
            ) -> list[tuple[str, str, bool]]:
     """(source on the Spark, path in the sandbox, read-only) for every bind of the run;
-    ``pg``: the socket folder read as /run/postgresql (the box's balancer by default);
+    ``pg``: the socket folder read as /run/postgresql (the Spark's standby, ``database``);
     ``sandbox`` False: the same list drives the path map, and /tmp is not remapped (the run's
     own tmp goes through TMPDIR, so a path handed to a process outside the map still holds)."""
     out: list[tuple[str, str, bool]] = []
@@ -292,10 +292,9 @@ def mounts(spec: dict, wt: Path, pg: Path | None = None, sandbox: bool = True
         out.append((str(src), p, p not in outs))
     if sandbox:
         out.append((run_tmp(spec), "/tmp", False))
-    pg = pg or AI / "run"
+    if pg is None:   # no socket folder: the run has no Postgres (never a path to the box)
+        _fail("no standby socket folder given for /run/postgresql")
     out.append((str(pg), "/run/postgresql", True))
-    if pg != AI / "run":
-        out.append((str(AI / "run"), PRIMARY_IN_SANDBOX, True))
     claude = AI / "bin" / "claude"
     if claude.exists():
         out.append((str(claude.resolve()), "/usr/local/bin/claude", True))
@@ -465,10 +464,6 @@ def main() -> int:
     sandboxed = sandbox_available() and spec.get("sandbox") != "never"
     if not sandboxed and spec.get("sandbox") == "always":
         _fail("the sandbox is required (--sandbox) but bwrap cannot start on this Spark")
-    if not sandboxed and spec.get("pg", "box") == "box":
-        # a Spark that cannot sandbox reads its own hot standby of the box (plx_eval, read-only by
-        # being a standby); the box's balancer stays the fallback when the standby guard fails
-        spec = {**spec, "pg": "standby"}
     pg, pg_env = database(spec)
     state_copy_checked(spec, STATE_COPY)
     binds = mounts(spec, wt, pg, sandbox=sandboxed)

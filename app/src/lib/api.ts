@@ -183,6 +183,23 @@ async function headers(extra: Record<string, string>): Promise<Record<string, st
   return h;
 }
 
+/** True when requests carry a Microsoft token (Entra mode): a plain `<a href="/api/...">` then
+ * reaches the server without identity and is refused (401), so `api-links.ts` fetches it. */
+export function usesBearerToken(): boolean {
+  return tokenProvider !== null;
+}
+
+/** A same-origin `/api/` file (a download, an original) fetched with this session's identity,
+ * as the session owner (a plain link never carried View-As either). A refusal is an ApiError
+ * (a 401 ends the session like any other settled read). */
+export async function fetchApiFile(path: string, signal?: AbortSignal): Promise<Response> {
+  if (authPending) await waitForAuthSettled(5000);
+  const res = await fetch(path, { credentials: "same-origin", signal, headers: await headers({}) });
+  if (res.status === 401 && !authPending) notifyUnauthorized();
+  if (!res.ok) throw await apiErrorFrom(res);
+  return res;
+}
+
 /** Headers for the session owner's own stream (never a view-as one): the Microsoft token
  * when Entra mode uses one, else just `extra` and the cookie. */
 export function ownerStreamHeaders(extra: Record<string, string>): Promise<Record<string, string>> {
@@ -893,9 +910,15 @@ const inflight = new Map<string, { result: Promise<unknown>; ctl: AbortControlle
 
 // A read under way belongs to the person who started it: sign-out or another sign-in stops it,
 // so a later caller (the next person, a hover read-ahead) never joins it and gets its answer.
-onSessionReset(() => {
+// A moved permission door (or a refused-session header) for the same person only lets go of
+// them: a later caller starts a fresh read, and the reads under way finish with the answer the
+// server gave under the door it holds now. Aborting them failed the very read that brought the
+// new door (12-05: a chat that had just finished said "couldn't be opened" on the first click,
+// its thread and the chat list both aborted mid-body; a reload opened it).
+onSessionReset((reason) => {
   const under = [...inflight.values()];
   inflight.clear();
+  if (reason === "reads") return;
   for (const e of under) e.ctl.abort();
 });
 
@@ -3740,8 +3763,17 @@ export async function uploadArtifactToSharePoint(
   return (await res.json()) as SharePointUploadResponse;
 }
 
+export interface SpreadsheetDocumentBlock {
+  type: "title" | "heading" | "text" | "fields";
+  text?: string;
+  cells?: string[];
+}
+
 export interface SpreadsheetPreviewSheetData {
   name: string;
+  /** "document": a Read Me / notes sheet laid out as text, shown as blocks, not a table. */
+  kind?: "document";
+  blocks?: SpreadsheetDocumentBlock[];
   title: string;
   subtitle: string;
   headers: string[];
@@ -3764,6 +3796,67 @@ export function getSpreadsheetPreview(
     `/api/instruct/files/${encodeURIComponent(fileId)}/preview`,
     signal,
   );
+}
+
+export type ReportColumnType = "text" | "id" | "integer" | "number" | "money" | "percent" | "date" | "link";
+
+export interface ReportColumn {
+  name: string;
+  type: ReportColumnType;
+  currency?: string | null;
+  symbol?: string | null;
+  total?: boolean | null;
+}
+
+/** A cell: blank, its words (a number as exact decimal text, a date as ISO) or a link. */
+export type ReportCell = string | null | { text: string; url: string };
+
+export interface ReportSection {
+  name: string;
+  title: string;
+  note: string;
+  columns: ReportColumn[];
+  rows: ReportCell[][];
+  totals: Record<string, string>;
+  totals_note: string;
+}
+
+export interface ReportFigure {
+  label: string;
+  value: ReportCell | number;
+  type: string;
+  currency?: string | null;
+  note?: string | null;
+  /** Where the file's own tables hold it ("sum of Amount in Invoices"); absent: as the answer states it. */
+  basis?: string | null;
+}
+
+export interface InstructReport {
+  file_id: string;
+  name: string;
+  kind: string;
+  download_url: string;
+  title: string;
+  subtitle: string;
+  as_of?: string | null;
+  figures: ReportFigure[];
+  notes: { text: string; heading: boolean }[];
+  sections: ReportSection[];
+  charts: Record<string, unknown>[];
+  sources: { item: string; records: string; as_of: string; measure: string; statement: string }[];
+  summary?: string[];
+  next_steps?: string[];
+}
+
+/** The report page of a made file (its tables, charts and figures in the app, printable as PDF). */
+export function reportHref(downloadUrl: string): string | null {
+  const m = /^\/api\/instruct\/files\/(f_[0-9a-f]{24})$/.exec(downloadUrl || "");
+  return m ? `/ask/report/${m[1]}` : null;
+}
+
+/** A document made for you as a report page: the same tables, charts, key figures and sources as the file. */
+export function getInstructReport(fileId: string, signal?: AbortSignal): Promise<InstructReport> {
+  return getJson<InstructReport>(`/api/instruct/files/${encodeURIComponent(fileId)}/report`, signal);
 }
 
 // ---- Predictive route data prefetcher (pointer-hover/focus intent only, capped <= 2 in flight) ----

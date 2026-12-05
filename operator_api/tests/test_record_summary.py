@@ -1,0 +1,104 @@
+"""A record opened from an answer leads with what a person needs, from its governed view.
+
+12-04 record-view walk: a Sage supplier invoice showed "Amount due 0.00" but not its amount and
+named its supplier by code; a Portal PO named no supplier and listed no lines. The summary is
+read from the governed business views (``record_summary.summary_on``) on a throwaway database
+built with the declared views' columns; the reader's door is ``scoped_read``'s job, here the
+statements run as written.
+
+SYNTHETIC rows. Evidence label: ``isolated-fixture``.
+"""
+from __future__ import annotations
+
+import unittest
+
+from operating.pg import business_views as bv
+from operating.pg import scratch_db
+from operator_api import record_summary as rs
+
+scratch_db.use_test_cluster()
+
+PO = "api://public.app_purchase_order/%7B%22id%22%3A%22cm1%22%7D@v1-2"
+PO_OLD = "api://public.app_purchase_order/%7B%22id%22%3A%22cm1%22%7D@v1-1"   # a cited older version
+SUPP = "bc://production/co/vendors/v1@v1"
+INV = "api://sage.ap_open_document/%7B%22pk%22%3A%22O%27NEIL%7C55%22%7D@v1"   # a quote in it
+TWICE = "api://public.app_sales_order/%7B%22id%22%3A%22so2%22%7D@v1"
+
+
+class RecordSummary(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        import psycopg
+        cls.name, cls.dsn = scratch_db.create_db()
+        views = set(rs.SPECS) | {s.lines.view for s in rs.SPECS.values() if s.lines}
+        with psycopg.connect(cls.dsn, autocommit=True) as pg:
+            pg.execute("CREATE SCHEMA biz")
+            for v in sorted(views):
+                cols = [c.name for c in bv.VIEWS[v].cols]
+                kinds = {c: ("text[]" if c == "party_handles" else "text") for c in cols}
+                pg.execute(f"CREATE TABLE biz.{v} ({', '.join(f'{c} {kinds[c]}' for c in cols)}"
+                           + (", handle text" if "handle" not in cols else "") + ")")
+            pg.execute("INSERT INTO biz.purchase_orders (po_number, supplier, supplier_handle, status, "
+                       "order_date, total, total_currency, handle) VALUES "
+                       "('PO5447', 'Ningbo Packaging', %s, 'open', '2026-09-14', '37600', 'USD', %s)",
+                       (SUPP, PO))
+            for i in (2, 1):
+                pg.execute("INSERT INTO biz.purchase_order_lines (po_handle, item_code, ordered_quantity, "
+                           "line_total, line_total_currency, handle) VALUES (%s, %s, '12500', '9400', 'USD', %s)",
+                           (PO, f"P-0245{i}", f"api://line/{i}@v1"))
+            # the reader may not see the amount still owed: the door returns it empty
+            pg.execute("INSERT INTO biz.supplier_invoices (document_number, document_type, supplier, "
+                       "supplier_handle, document_date, original_amount, original_amount_currency, "
+                       "amount_due, handle) VALUES ('5099056', 'invoice', 'Robertet, Inc.( (EFT)', %s, "
+                       "'2025-07-16', '2775', 'USD', NULL, %s)",
+                       (SUPP, INV))
+            pg.execute("INSERT INTO biz.suppliers (name, supplier_code, party_handles, handle) VALUES "
+                       "('Ningbo Packaging', 'V07830', ARRAY['api://public.app_supplier/x@v1'], %s)", (SUPP,))
+            for _ in range(2):   # two rows hold one handle: not one record
+                pg.execute("INSERT INTO biz.sales_orders (order_number, handle) VALUES ('OR1', %s)", (TWICE,))
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        scratch_db.drop_db(cls.name)
+
+    def summary(self, handle):
+        # the door (the reader's grant on the person views) is scoped_read's: here the views
+        # are read as written
+        import psycopg
+        with psycopg.connect(self.dsn) as pg:
+            return rs.summary_on(pg, handle, "biz")
+
+    def test_a_po_leads_with_its_supplier_dates_amount_and_every_line(self) -> None:
+        for h in (PO, PO_OLD):
+            with self.subTest(h=h):
+                got = self.summary(h)
+                self.assertEqual((got.kind, got.number, got.party), ("Purchase order", "PO5447", "Ningbo Packaging"))
+                self.assertEqual(got.party_url, "/source?handle=" + "bc%3A%2F%2Fproduction%2Fco%2Fvendors%2Fv1%40v1")
+                facts = {f.label: f.value for f in got.facts}
+                self.assertEqual(facts["Ordered"], "14 Sep 2026")
+                self.assertEqual(facts["Total"], "37,600.00 USD")
+                self.assertEqual([l.cells[0] for l in got.lines], ["P-02451", "P-02452"])
+                self.assertEqual(got.lines[0].cells[got.line_columns.index("Line total")], "9,400.00 USD")
+
+    def test_an_invoice_shows_its_amount_and_supplier_name_never_a_hidden_cell(self) -> None:
+        got = self.summary(INV)
+        # its own kind and its party as a person reads it (the ledger's EFT suffix dropped)
+        self.assertEqual((got.kind, got.party), ("Invoice", "Robertet, Inc."))
+        facts = {f.label: f.value for f in got.facts}
+        self.assertEqual(facts["Amount"], "2,775.00 USD")
+        self.assertNotIn("Still owed", facts)   # empty for this reader: left out, never 0.00
+
+    def test_a_merged_party_is_found_by_its_copies_handle(self) -> None:
+        got = self.summary("api://public.app_supplier/x@v1")
+        self.assertEqual((got.kind, got.number), ("Supplier", "V07830"))
+
+    def test_unknown_or_ambiguous_records_get_no_summary(self) -> None:
+        for h in (TWICE, "api://public.nothing/%7B%7D@v1", "graph-mail://m/1", "sql://abc", "",
+                  "api://x/'; drop table biz.purchase_orders; --@v1"):
+            with self.subTest(h=h):
+                self.assertIsNone(self.summary(h))
+        self.assertIsNotNone(self.summary(PO))   # the table is still there
+
+
+if __name__ == "__main__":
+    unittest.main()

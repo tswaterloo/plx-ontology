@@ -3192,6 +3192,12 @@
             }
           ]
         },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "The key of the content the record holds where its type declares one (a file's bytes: content_sha256; a mail message's own id: internet_message_id): two records with one key are the same file or message held in two places (two mailboxes, two messages attaching one PDF). Absent for business records."
+        },
         "lineage": {
           "$ref": "#/$defs/lineage"
         },

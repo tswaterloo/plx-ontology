@@ -923,57 +923,9 @@ def _result_snapshot(result: Mapping[str, Any], col_names: Sequence[str], rows: 
     return (text[:_SNAPSHOT_CHARS - 1] + "…") if len(text) > _SNAPSHOT_CHARS else (text or None)
 
 
-_IDENT = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
-
-
-# The columns a row read without its handle is named by (its record's number or code), in
-# the order they are tried: one definition for the evidence list and the source page.
-NUMBER_COLUMNS = ("po_number", "so_number", "order_number", "invoice_number", "quote_number",
-                  "document_number", "batch_code", "batch_number", "customer_code", "vendor_code",
-                  "supplier_code", "item_code", "sku", "number", "code")
-
-
-def paired_handle(number_column: str, columns: Sequence[str]) -> Optional[str]:
-    """The column holding the handle of the record a ``<x>_number`` or ``<x>_code`` column
-    names, when the view has one (``<x>_handle``: ``order_number`` / ``order_handle`` on an
-    order's lines, ``po_number`` / ``po_handle`` on a receipt's, ``customer_code`` /
-    ``customer_handle`` on ``customer_balances``): the schema's own pairing, one rule for
-    the evidence list and the source page."""
-    for suffix in ("_number", "_code"):
-        if number_column.endswith(suffix):
-            stem = number_column[:-len(suffix)]
-            pair = stem + "_handle"
-            if pair in columns:
-                return pair
-            if stem == "vendor" and "supplier_handle" in columns:
-                return "supplier_handle"
-            if stem == "item" and "product_handle" in columns:
-                return "product_handle"
-            return None
-    return None
-
-
-def _one(find: Any, views: Sequence[str], columns: Sequence[str], number: str) -> Optional[str]:
-    """The one record ``number`` names across ``views`` (each ``column`` of each that has
-    it, ``find``): None when none or several do."""
-    found: set[str] = set()
-    for view in dict.fromkeys(views):
-        if not _IDENT.match(str(view)):
-            continue
-        for col in columns:
-            if not _IDENT.match(str(col)):
-                continue
-            try:
-                got = [h for h in (find(str(view), str(col), str(number)) or ())
-                       if isinstance(h, str) and "://" in h]
-            except Exception as error:  # noqa: BLE001 - said in the log; the row's snapshot stands
-                LOG.warning("row record: %s.%s = %r not read (%s: %s)", view, col, number,
-                            type(error).__name__, error)
-                got = []
-            found.update(got)
-            if len(found) > 1:
-                return None
-    return next(iter(found)) if len(found) == 1 else None
+from .row_identity import (  # noqa: F401 - the row identity rule, one definition (row_identity)
+    NUMBER_COLUMNS, NUMBER_KINDS, PARTY_COLUMNS, _one, _row_parts, paired_handle,
+    resolve_rows, resolved_row_system, row_finder, row_handle, row_record)
 
 
 # A record Business Central holds a copy of: the system it is the business's record in. BC is a
@@ -992,6 +944,27 @@ _BC_SEGMENT_TO_TYPE: dict[str, str] = {
 }
 LIVE_COPY_NO_LINK = ("Sage 300 has no web page to link to; this is the record as the Sage "
                      "ledger has it, opened here.")
+
+
+CALCULATION_KIND = "Calculation"
+_COMPUTED = "Computed from "
+
+
+def calculation_item(item: dict[str, Any]) -> dict[str, Any]:
+    """A query result of ours (``sql://``) as the evidence list shows it: a calculation, never
+    a record of a system (12-04: 13 of 22 items cited in one answer were our own calculations
+    shown as FileMaker lots, receipts and batches). Its kind is ``Calculation`` and its title
+    says what it was computed from (the views it read, how many rows); it opens as how it was
+    worked out, where each record it was computed from links to its original
+    (``ask_queries.open_source``). Its ``system`` stays where its records are held."""
+    if not str(item.get("handle") or "").startswith("sql://"):
+        return item
+    title = str(item.get("title") or "").strip() or "business records"
+    if not title.startswith(_COMPUTED):
+        title = _COMPUTED + title[:1].lower() + title[1:]
+    item["kind"] = CALCULATION_KIND
+    item["title"] = title[:220]
+    return item
 
 
 def _bc_record_type(handle: Any, record_type: Any) -> str:
@@ -1219,42 +1192,6 @@ def _item_for(handle: str, ref_map: Mapping[str, str], events: Sequence[Mapping[
                                  fallback_handle=handle)
 
 
-def resolve_rows(items: list[dict[str, Any]], find: Any) -> int:
-    """Give each row read without its handle (``record://<view>/<number>``) the handle of the
-    record its number names (``find(view, column, number)``: the row's own record when one
-    row holds that number, else the one record all of them are lines of), looked for in
-    every view the row's statement read. That handle opens through ``/source`` (the reader's
-    own gate decides it there); none or several leave the row's snapshot. Returns how many
-    were resolved."""
-    done = 0
-    for it in items:
-        view, col, num = it.get("_view"), it.get("_num_col"), it.get("_number")
-        if not str(it.get("handle") or "").startswith("record://") or not (view and col and num):
-            continue
-        got = _one(find, [str(view), *[str(v) for v in it.get("_views") or ()]], [str(col)],
-                   str(num))
-        if got:
-            it["handle"] = got
-            it["open_url"] = source_open_url(got)
-            if not it.get("system") or it.get("system") not in _VALID_SYSTEMS:
-                it["system"] = _system_for_handle(got, fallback="File")
-            done += 1
-    return done
-
-
-def row_record(find: Any, handle: str) -> Optional[str]:
-    """The record a ``record://<view>/<number>`` handle names (``resolve_rows``' rule, its
-    number looked for in each of the view's ``NUMBER_COLUMNS``); None without a database
-    or when no single record is named."""
-    if find is None or not isinstance(handle, str) or not handle.startswith("record://"):
-        return None
-    view, _, number = handle[len("record://"):].partition("/")
-    number = unquote(number)
-    if not view or not number or "/" in number:
-        return None
-    return _one(find, [view], NUMBER_COLUMNS, number)
-
-
 _BRACES = re.compile(r"\{\{(.*?)\}\}", re.S)
 _STATEMENT_END = re.compile(r"(?:[.!?](?=\s)|\n)")
 _SAID_CHARS = 200
@@ -1350,6 +1287,9 @@ class Answered:
             if len(words) == 1 and not any(ch.isdigit() for ch in words[0]):
                 title = None
         return self.names(item.get("_number")) or self.names(title)
+
+
+from .sheet_rows import sheet_row_words  # noqa: E402  (a sheet row in words; split out for size)
 
 
 def evidence_items(
@@ -1729,12 +1669,19 @@ def evidence_items(
                         "oldest_due", "date", "as_of",
                     )) or as_of
                     kind_label = view_kind or bare_view.replace("_", " ").capitalize()
+                    row_type, row_views = view_type, [v.split(".")[-1] for v in views]
+                    named = NUMBER_KINDS.get(str(num_col or ""))
+                    if named and bare_view not in named[2]:
+                        # the number names another kind's record (a batch row's item code is
+                        # a product's): titled and looked for as that kind
+                        row_type, kind_label = named[0], named[1]
+                        row_views += [v for v in named[2] if v not in row_views]
                     title = (
                         f"{kind_label} {num} · {who}"[:220]
                         if who and who.lower() not in num.lower()
                         else f"{kind_label} {num}"[:220]
                     )
-                    syn_handle = f"record://{bare_view}/{quote(num, safe='')}"
+                    syn_handle = row_handle(bare_view, num, who)
                     row_candidates.append({
                         "_row": _row_ref(result, row),
                         "handle": syn_handle,
@@ -1752,13 +1699,13 @@ def evidence_items(
                         # (``resolve_rows``), else the row's snapshot is what is shown
                         "open_url": None,
                         "_fields": {},
-                        "_record_type": view_type,
+                        "_record_type": row_type,
                         "_number": num,
                         "_from_search": False,
                         "_view": bare_view,
                         # every view the statement read: the number may be another view's
                         # column than the first one named (a receipt row with its PO's number)
-                        "_views": [v.split(".")[-1] for v in views],
+                        "_views": row_views,
                         "_num_col": num_col,
                     })
                 if row_candidates:
@@ -1783,7 +1730,7 @@ def evidence_items(
                     row_noun = "row" if total_rows == 1 else "rows"
                     res_id = _unwrap(result.get("result")) or f"{bare_view}:{total_rows}"
                     sql_handle = res_id if res_id.startswith("sql://") else f"sql://{res_id}"
-                    add({
+                    add(calculation_item({
                         "handle": sql_handle,
                         "system": _rows_system(col_names, rows, view_sys),
                         "kind": view_kind or "Business records",
@@ -1800,7 +1747,7 @@ def evidence_items(
                         "_record_type": view_type,
                         "_number": None,
                         "_from_search": False,
-                    })
+                    }))
 
     items = [by_key[k] for k in order]
     if answer is not None and answer.sources:
@@ -1840,9 +1787,10 @@ def evidence_items(
     for it in items:
         it["_share"] = 0.0
         if answer_keys and it.get("_text"):
-            passage, _shown, share = _quote(_HTML_TAG_RE.sub(" ", str(it["_text"])), answer_keys)
+            text = _HTML_TAG_RE.sub(" ", str(it["_text"]))
+            passage, _shown, share = _quote(text, answer_keys)
             if passage and share > 0:
-                it["excerpt"], it["_share"] = passage, share
+                it["excerpt"], it["_share"] = sheet_row_words(text, passage) or passage, share
 
     def _rank_key(it: Mapping[str, Any]) -> tuple[int, int, float]:
         # Neon's tiers (read and named, read, named unread, the rest; unread search hits last),
@@ -1904,6 +1852,7 @@ def evidence_items(
                             state_dir=state_dir) if reader is not None else {}
     out: list[dict[str, Any]] = []
     for it in items:
+        calculation_item(it)   # however a query result came in (a mark, a reference): ours
         ext_url, ext_label = links.get(it["handle"], (None, None))
         if it.get("_live_copy"):
             ext_url, ext_label = None, None     # the BC copy's page is not this record's
@@ -1987,51 +1936,3 @@ def link_reader_for(backend: Any, reader: Any) -> Optional[Any]:
         return LinkReader(mailboxes=frozenset())
 
 
-def row_finder(backend: Any) -> Optional[Any]:
-    """``find(view, column, number)``: the record ``biz.<view>``'s rows whose ``column`` is
-    ``number`` name (``ask_evidence.resolve_rows``): for a ``<x>_number`` column the view
-    pairs with a ``<x>_handle`` (the schema's own pairing: ``order_number`` / ``order_handle``
-    on an order's lines, ``po_number`` / ``po_handle`` on a receipt's), the one record that
-    column holds when every matching row holds the same (a line opens as its order, focused
-    on the record the number is); else the row's own handle when one row holds the number;
-    else the distinct handles (several: not one record). Names are checked identifiers and the
-    table must exist; every matching row is counted. None without a database."""
-    from . import assist_routes
-
-    pool = assist_routes._pool(backend)
-    if pool is None:
-        return None
-
-    columns: dict[str, set[str]] = {}   # each view's columns, read once per finder
-
-    def find(view: str, column: str, number: str) -> list[str]:
-        from psycopg import sql
-        with pool.connection() as pg:
-            pg.execute("SET LOCAL statement_timeout = '5s'")
-            if view not in columns:
-                columns[view] = {r[0] for r in pg.execute(
-                    "SELECT column_name FROM information_schema.columns WHERE table_schema = "
-                    "'biz' AND table_name = %s", (view,)).fetchall()}
-            have = columns[view]
-            if column not in have or "handle" not in have:
-                pg.rollback()
-                return []
-            pair = paired_handle(column, sorted(have))
-            got = pg.execute(sql.SQL(
-                "SELECT count(DISTINCT handle), min(handle), max(handle), "
-                "count(DISTINCT {p}), min({p}), count(*) FILTER (WHERE {p} IS NULL) "
-                "FROM {t} WHERE {c}::text = %s").format(
-                    p=sql.Identifier(pair) if pair else sql.SQL("NULL::text"),
-                    t=sql.Identifier("biz", view), c=sql.Identifier(column)),
-                (number,)).fetchone()
-            pg.rollback()
-        own, first, last, parents, parent, unlinked = got
-        if not own:
-            return []
-        if pair and parents == 1 and not unlinked:
-            return [str(parent)]   # the number is that record's, however many rows hold it
-        if own == 1:
-            return [str(first)]
-        return [str(first), str(last)]
-
-    return find

@@ -54,7 +54,7 @@ class MadeFilesTest(unittest.TestCase):
         p = parts(files.make("xlsx", "Open items\nDoc|Due|Amount|Code\n"
                              "IN1|2024-09-29|5645.00|00123\nPY2|2024-11-25|(3,223.31)|7\n"
                              "IN3|2025-03-13|$90|8\n**Total**||**2511.69**|"))
-        sheet = p["xl/worksheets/sheet1.xml"]
+        sheet = p["xl/worksheets/sheet2.xml"]   # the Read Me is first
         cell = lambda ref: re.search(rf'<c r="{ref}"[^>]*?(?:/>|>.*?</c>)', sheet).group(0)
         self.assertIn("<v>45564</v>", cell("B3"))           # 2024-09-29 as a date serial
         self.assertIn("<v>-3223.31</v>", cell("C4"))
@@ -221,17 +221,18 @@ class DocumentCitationsTest(unittest.TestCase):
         self.assertNotIn("[table-cite", wbody)
 
         # PowerPoint: source on slide face, full statements in speaker notes (never on slide face)
+        # (a deck of a table: the title slide, the table's slide, the Sources slide)
         pparts = parts(files.make("pptx", "# Open POs\n[table 1]", tables=[tbl], citations=cites))
-        self.assertNotIn("SELECT supplier", pparts["ppt/slides/slide1.xml"])
-        self.assertIn("Source: 1 record, as of 2026-11-24.", pparts["ppt/slides/slide1.xml"])
-        self.assertIn("Statement: " + sql, pparts["ppt/notesSlides/notesSlide1.xml"])
-        self.assertIn("Sources", pparts["ppt/slides/slide2.xml"])
-        self.assertIn("Statement: " + fig_sql, pparts["ppt/notesSlides/notesSlide2.xml"])
+        self.assertNotIn("SELECT supplier", pparts["ppt/slides/slide2.xml"])
+        self.assertIn("Source: 1 record, as of 2026-11-24.", pparts["ppt/slides/slide2.xml"])
+        self.assertIn("Statement: " + sql, pparts["ppt/notesSlides/notesSlide2.xml"])
+        self.assertIn("Sources", pparts["ppt/slides/slide3.xml"])
+        self.assertIn(fig_sql, pparts["ppt/notesSlides/notesSlide3.xml"])
 
         # Excel: Sources sheet carries both table and figure statements whole
         xparts = parts(files.make("xlsx", "[table 1]", tables=[tbl], citations=cites))
         self.assertIn('name="Sources"', xparts["xl/workbook.xml"])
-        src_sheet = xparts["xl/worksheets/sheet2.xml"]
+        src_sheet = xparts["xl/worksheets/sheet3.xml"]   # Read Me, the table, Sources
         self.assertIn(sql, src_sheet)
         self.assertIn(fig_sql, src_sheet)
         self.assertIn("Purchases ordered (Purchasing, v12345678)", src_sheet)
@@ -313,19 +314,20 @@ class DocumentCitationsTest(unittest.TestCase):
             citations=[{"title": "AP query", "sql": "SELECT 1", "as_of": "2026-12-03"}],
         )
         xparts = parts(data)
-        names = _re.findall(r'name="([^"]+)"', xparts["xl/workbook.xml"])
-        self.assertEqual(names, ["Invoices", "Freight", "Sources"])
+        names = _re.findall(r'<sheet name="([^"]+)"', xparts["xl/workbook.xml"])
+        self.assertEqual(names, ["Read Me", "Invoices", "Freight", "Sources"])
         preview = files.parse_xlsx_preview(data, "Reconciliation.xlsx", kind="xlsx")
-        self.assertEqual([s["name"] for s in preview["sheets"]], ["Invoices", "Freight", "Sources"])
-        # Title banner is cleanly carried onto the first real data sheet
-        self.assertEqual(preview["sheets"][0]["title"], "Vendor AP Reconciliation 2025-2026")
-        self.assertEqual(preview["sheets"][0]["headers"], ["Document no.", "Date", "USD"])
-        self.assertEqual(len(preview["sheets"][0]["rows"]), 2)
+        self.assertEqual([s["name"] for s in preview["sheets"]],
+                         ["Read Me", "Invoices", "Freight", "Sources"])
+        # the document's title heads the Read Me; each table its own tab, no stub tab
+        self.assertEqual(preview["sheets"][0]["blocks"][0]["text"], "Vendor AP Reconciliation 2025-2026")
+        self.assertEqual(preview["sheets"][1]["headers"], ["Document no.", "Date", "USD"])
+        self.assertEqual(len(preview["sheets"][1]["rows"]), 2)
 
-        # Without citations, produces strictly the 2 real data tabs
+        # Without citations, the Read Me and the 2 real data tabs only
         data_no_cite = files.make("xlsx", md)
-        names_no_cite = _re.findall(r'name="([^"]+)"', parts(data_no_cite)["xl/workbook.xml"])
-        self.assertEqual(names_no_cite, ["Invoices", "Freight"])
+        names_no_cite = _re.findall(r'<sheet name="([^"]+)"', parts(data_no_cite)["xl/workbook.xml"])
+        self.assertEqual(names_no_cite, ["Read Me", "Invoices", "Freight"])
 
         # Structured sheets with title-only content also fold title onto sheet 1 with ZERO empty Summary stub
         struct_data = files.make(
@@ -345,8 +347,9 @@ class DocumentCitationsTest(unittest.TestCase):
             ],
         )
         struct_preview = files.parse_xlsx_preview(struct_data, "Struct.xlsx", kind="xlsx")
-        self.assertEqual([s["name"] for s in struct_preview["sheets"]], ["Invoices", "Freight"])
-        self.assertEqual(struct_preview["sheets"][0]["title"], "Vendor AP Reconciliation 2025-2026")
+        self.assertEqual([s["name"] for s in struct_preview["sheets"]],
+                         ["Read Me", "Invoices", "Freight"])
+        self.assertEqual(struct_preview["sheets"][0]["blocks"][0]["text"], "Vendor AP Reconciliation 2025-2026")
 
         # When an intro section DOES have real summary bullets, Summary stays as a rich first tab
         rich_md = (
@@ -361,9 +364,15 @@ class DocumentCitationsTest(unittest.TestCase):
             "## Open points\n"
             "- Verify customs charge on bill 1752\n"
         )
-        rich_preview = files.parse_xlsx_preview(files.make("xlsx", rich_md), "Rich.xlsx", kind="xlsx")
-        self.assertEqual([s["name"] for s in rich_preview["sheets"]], ["Summary", "Invoices", "Open points"])
-        self.assertGreaterEqual(len(rich_preview["sheets"][0]["rows"]), 3)
+        # the summary bullets and the open points are on the Read Me, every line of them
+        rich_data = files.make("xlsx", rich_md)
+        rich_preview = files.parse_xlsx_preview(rich_data, "Rich.xlsx", kind="xlsx")
+        self.assertEqual([s["name"] for s in rich_preview["sheets"]], ["Read Me", "Invoices"])
+        readme = parts(rich_data)["xl/worksheets/sheet1.xml"]
+        for line in ("Total USD invoiced: $5,677.65 across 2 invoices",
+                     "Total CAD freight: $650.00 across 1 bill", "Open balance: $0.00",
+                     "Verify customs charge on bill 1752"):
+            self.assertIn(line, readme)
 
     def test_xlsx_preserves_one_paragraph_sections_and_names_consecutive_empty_h2_correctly(self):
         # Trailing 1-paragraph prose section MUST NOT be dropped; truly empty trailing heading IS dropped
@@ -377,10 +386,12 @@ class DocumentCitationsTest(unittest.TestCase):
             "Verify customs surcharge on bill 1752 before month-end close.\n\n"
             "## Empty appendix\n"
         )
-        prev_trailing = files.parse_xlsx_preview(files.make("xlsx", md_trailing), "Trailing.xlsx", kind="xlsx")
-        self.assertEqual([s["name"] for s in prev_trailing["sheets"]], ["Invoices", "Open points"])
-        open_rows = " ".join(" ".join(r) for r in prev_trailing["sheets"][1]["rows"])
-        self.assertIn("Verify customs surcharge on bill 1752", open_rows)
+        trailing = files.make("xlsx", md_trailing)
+        prev_trailing = files.parse_xlsx_preview(trailing, "Trailing.xlsx", kind="xlsx")
+        self.assertEqual([s["name"] for s in prev_trailing["sheets"]], ["Read Me", "Invoices"])
+        readme = parts(trailing)["xl/worksheets/sheet1.xml"]
+        self.assertIn("Open points", readme)
+        self.assertIn("Verify customs surcharge on bill 1752", readme)
 
         # structured_sheets[0] already having title+subtitle MUST NOT silently drop a 1-paragraph intro note
         struct_with_note = files.make(
@@ -397,9 +408,10 @@ class DocumentCitationsTest(unittest.TestCase):
             ],
         )
         prev_note = files.parse_xlsx_preview(struct_with_note, "WithNote.xlsx", kind="xlsx")
-        self.assertEqual([s["name"] for s in prev_note["sheets"]], ["Reconciliation note", "Invoices"])
-        note_rows = " ".join(" ".join(r) for r in prev_note["sheets"][0]["rows"])
-        self.assertIn("matched bank remittances", note_rows)
+        self.assertEqual([s["name"] for s in prev_note["sheets"]], ["Read Me", "Invoices"])
+        readme = parts(struct_with_note)["xl/worksheets/sheet1.xml"]
+        self.assertIn("Reconciliation note", readme)
+        self.assertIn("matched bank remittances", readme)
 
         # Two consecutive empty H2 headings before a table name the sheet after the actual table heading ("Invoices")
         md_consec = (
@@ -411,8 +423,9 @@ class DocumentCitationsTest(unittest.TestCase):
             "| 5099056 | 2775.00 |\n"
         )
         prev_consec = files.parse_xlsx_preview(files.make("xlsx", md_consec), "Consec.xlsx", kind="xlsx")
-        self.assertEqual([s["name"] for s in prev_consec["sheets"]], ["Invoices"])
-        self.assertEqual(prev_consec["sheets"][0]["title"], "Vendor Reconciliation")
+        self.assertEqual([s["name"] for s in prev_consec["sheets"]], ["Read Me", "Invoices"])
+        self.assertEqual(prev_consec["sheets"][0]["blocks"][0]["text"], "Vendor Reconciliation")
+        self.assertEqual(prev_consec["sheets"][1]["title"], "Invoices")
 
 
 if __name__ == "__main__":

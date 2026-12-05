@@ -465,6 +465,33 @@ export function kpiDeltas(f: { currency: string | null; running: boolean; delta:
   return out;
 }
 
+/** A KPI card's change in plain words, the comparison it makes said with it: "Down 4% on
+ * October"; one change per currency when the card holds more than one ("CAD up 29%, USD down
+ * 29% on October"). null when the card shows no change (a month still running, no month before). */
+export function kpiCompareText(deltas: readonly KpiDelta[]): string | null {
+  const shown = deltas.filter((d) => Number.isFinite(d.pct));
+  if (shown.length === 0) return null;
+  const word = (pct: number) => {
+    const r = Math.round(pct);
+    return r === 0 ? "no change" : `${r > 0 ? "up" : "down"} ${Math.abs(r)}%`;
+  };
+  const on = (d: KpiDelta) => d.vs.replace(/^vs\s+/i, "");
+  const sameBase = shown.every((d) => d.vs === shown[0].vs);
+  const text = sameBase
+    ? `${shown.map((d) => `${d.cur ? `${d.cur} ` : ""}${word(d.pct)}`).join(", ")} on ${on(shown[0])}`
+    : shown.map((d) => `${d.cur ? `${d.cur} ` : ""}${word(d.pct)} on ${on(d)}`).join(", ");
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/** The direction a KPI card's comparison is drawn in: one change only (a card with a change per
+ * currency that disagree is drawn neutral, never in one currency's colour). */
+export function kpiCompareTone(deltas: readonly KpiDelta[]): "up" | "down" | "flat" {
+  const signs = new Set(deltas.filter((d) => Number.isFinite(d.pct)).map((d) => Math.sign(Math.round(d.pct))));
+  if (signs.size !== 1) return "flat";
+  const [only] = [...signs];
+  return only > 0 ? "up" : only < 0 ? "down" : "flat";
+}
+
 /** One month's figure from a by-month (and by-currency) measure, as a Home card shows it. */
 export type MonthFigure = {
   /** the month shown ("2026-11-01"), its value in the main (largest) currency */
@@ -660,7 +687,7 @@ export function latePoBadgeState(p: {
   if (isAnomalyOrStale) {
     return {
       tone: "stale",
-      label: p.stale ? `Stale · ${p.days_late}d` : `Review · ${p.days_late}d`,
+      label: p.stale ? `${p.days_late} days · may be closed` : `${p.days_late} days · check dates`,
       title: p.stale
         ? "Flagged for review — very old due date with no recent open activity; likely already closed or needs date cleanup."
         : "Flagged for review — due date is over 180 days old or dates look out of order; check whether the PO is already received or needs closing.",
@@ -671,3 +698,35 @@ export function latePoBadgeState(p: {
     label: `${p.days_late} days`,
   };
 }
+
+/** One total per currency for each money column of a list whose rows are in more than one
+ *  currency (12-05 walk: CA$ and US$ rows with no total). Sums are taken in whole cents; a list in
+ *  one currency, or with no currency column, has none (its rows already say one currency). */
+export function totalsPerCurrency(rows: readonly (readonly unknown[])[], moneyCols: readonly { c: string; j: number }[], curCol: number): { currency: string; rows: number; sums: Record<string, number | null> }[] {
+  if (curCol < 0) return [];
+  const money = moneyCols.filter(({ c }) => MONEY_COL.test(c));
+  if (money.length === 0) return [];
+  const cents = new Map<string, Record<string, number>>();
+  const counted = new Map<string, number>();
+  for (const row of rows) {
+    const cur = String(row[curCol] ?? "").trim().toUpperCase();
+    if (!cur) continue;
+    counted.set(cur, (counted.get(cur) ?? 0) + 1);
+    const acc = cents.get(cur) ?? {};
+    for (const { c, j } of money) {
+      const n = numOf(row[j]);
+      if (n == null) continue;
+      acc[c] = (acc[c] ?? 0) + Math.round(n * 100);
+    }
+    cents.set(cur, acc);
+  }
+  if (cents.size < 2) return [];
+  return [...cents.entries()].sort(([a], [b]) => (a === "CAD" ? -1 : b === "CAD" ? 1 : a.localeCompare(b))).map(([currency, acc]) => ({
+    currency,
+    rows: counted.get(currency) ?? 0,
+    sums: Object.fromEntries(money.map(({ c }) => [c, acc[c] == null ? null : acc[c] / 100])),
+  }));
+}
+export const MONEY_COL = /^(overdue|owed|amount|total|value|revenue|balance)/;
+
+const numOf = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v.trim()) ? Number(v) : null);

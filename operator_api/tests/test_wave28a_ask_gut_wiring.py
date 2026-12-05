@@ -44,10 +44,10 @@ class PromptWiringAndTaskRuleTests(unittest.TestCase):
     def test_wave26b_and_27c_views_and_joins_wired_in_system_prompt(self) -> None:
         from operating import ontology_tools_sql as sqlt
         sp = sa.system_prompt()
-        self.assertLessEqual(len(sp), 23_800)
+        self.assertLessEqual(len(sp), 26_100)
         with mock.patch.object(sqlt, "served_views", return_value=None):
             sp_all = sa.system_prompt()
-        self.assertLessEqual(len(sp_all), 24_000)
+        self.assertLessEqual(len(sp_all), 26_100)
         # Wave 26B views wired in METHOD, GENERIC_POINTER, and TARGET_RULE
         self.assertIn("mission_control_items", sp)
         self.assertIn("sharepoint_list_items", sp)

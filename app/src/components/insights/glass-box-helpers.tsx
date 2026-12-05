@@ -1,9 +1,8 @@
 "use client";
 
-import { Code2, DollarSign, RotateCw } from "@/lib/icons";
+import { Check, Code2, DollarSign, RotateCw } from "@/lib/icons";
 import { createContext, useContext, useMemo } from "react";
 import { ago, formatDate } from "@/lib/format";
-import { cn } from "@/lib/cn";
 import type { InsightInfo, InsightResult, MeasureInfo } from "@/lib/types";
 
 const SQL_SOURCE_RE = /\b(?:from|join)\s+((?:[a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*)/gi;
@@ -182,20 +181,35 @@ export function TrustFaceLine({ item, onOpen }: { item: InsightInfo; onOpen?: ()
   const tier = deriveTrustTier(item, checked);
   const words = trustWords(item, checked);
   if (words.tone === "unchecked") return null;
+  const said = `${words.label}${words.note ? ` · ${words.note}` : ""}`;
+  // trusted: a quiet mark beside the title, its words in its name and on hover (12-05 owner: no
+  // "Trusted · matched the database..." line under every chart); a figure that differs from the
+  // check keeps its words in sight, a warning is never only a mark
+  if (words.tone === "trusted") {
+    return (
+      <button
+        type="button"
+        onClick={onOpen}
+        className="inline-grid size-4 shrink-0 cursor-pointer place-items-center rounded-full text-ok hover:bg-hover"
+        data-testid={`trust-face-${item.id}`}
+        data-tier={tier.kind}
+        aria-label={said}
+        title={`${said}. ${tier.detail} Open How it's calculated for the definition.`}
+      >
+        <Check className="size-3" strokeWidth={2.6} aria-hidden />
+      </button>
+    );
+  }
   return (
     <button
       type="button"
       onClick={onOpen}
-      className={cn(
-        "text-left text-[11px] leading-4 hover:underline cursor-pointer",
-        words.tone === "trusted" ? "text-accent" : "text-late",
-      )}
+      className="shrink-0 cursor-pointer text-left text-[12px] leading-4 text-late hover:underline"
       data-testid={`trust-face-${item.id}`}
       data-tier={tier.kind}
       title={`${tier.detail} Open How it's calculated for the definition.`}
     >
-      <span className="font-medium">{words.label}</span>
-      {words.note && <span className="text-muted">{` · ${words.note}`}</span>}
+      {said}
     </button>
   );
 }

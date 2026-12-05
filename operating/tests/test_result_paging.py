@@ -3,6 +3,8 @@ ruling 11-23: no refusal on Ask reads). plx.search: a smaller page whose legs' o
 continue it. plx.sql: the first rows that fit and the page pointer of the rest."""
 import json
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from operating import ontology_tools_search as s
 from operating.case_tools_host_labels import _LabelsMixin
@@ -189,6 +191,40 @@ class SqlPagedTests(unittest.TestCase):
             offset += len(page["rows"])
         self.assertEqual(seen, [f"sql://abc#row={i}" for i in range(total)])
 
+
+
+class RecordLeadsFitTests(unittest.TestCase):
+    """A record whose missing-in-record leads push its labelled card over the bound opens with
+    as many leads as fit and a gap counting the rest, never refused whole (Portal PO4344's
+    page read "Object" on 12-05: 11 KB of leads, result_too_large). Its own values are never
+    cut for the leads; a card nothing fits under is still refused (None)."""
+
+    def host(self, bound: int):
+        from operating import case_tools_host_labels as hl
+        contracts = json.loads((Path(hl.__file__).parent / "ontology_tool_contracts.json")
+                               .read_text(encoding="utf-8"))
+        host = hl._LabelsMixin.__new__(hl._LabelsMixin)
+        host.tools = mock.Mock(contracts=contracts)
+        host._fits = lambda result: len(json.dumps(result)) <= bound
+        return host
+
+    def test_leads_are_cut_to_fit_and_counted_never_the_values(self):
+        values = [{"property": f"p{i}", "value": f"v{i}"} for i in range(16)]
+        leads = [{"kind": "missing_in_record", "subject": f"s{i}", "pad": "x" * 400}
+                 for i in range(30)]
+        card = {"object": {"object_id": "PurchaseOrder:p:1"}, "values": values, "gaps": [],
+                "leads": leads}
+        whole = len(json.dumps(card))
+        fitted = self.host(whole - 4000)._trimmed_object(card)
+        self.assertIsNotNone(fitted)
+        self.assertLessEqual(len(json.dumps(fitted)), whole - 4000)
+        self.assertEqual(fitted["values"], values)
+        shown = len(fitted["leads"])
+        self.assertTrue(0 < shown < 30)
+        self.assertEqual(fitted["leads"], leads[:shown])
+        (gap,) = [g for g in fitted["gaps"] if g["reason"] == "leads_truncated"]
+        self.assertIn(f"30 missing-in-record leads, the first {shown} shown", gap["detail"])
+        self.assertIsNone(self.host(200)._trimmed_object(card))
 
 if __name__ == "__main__":
     unittest.main()

@@ -1026,35 +1026,6 @@
    ]
   },
   {
-   "id": "RelPublicAppBatchRecordMaterial",
-   "description": "Generated not_served type: the Portal table public.app_batch_record_material (Prisma model BatchRecordMaterial). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_batch_record_material (Prisma model BatchRecordMaterial) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_batch_record_material is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "BatchRecordMaterial",
-     "lines": "2988-3011",
-     "note": "model BatchRecordMaterial @@map(\"app_batch_record_material\")"
-    }
-   ]
-  },
-  {
    "id": "RelPublicAppBatchRecordStep",
    "description": "Generated not_served type: the Portal table public.app_batch_record_step (Prisma model BatchRecordStep). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
    "availability": {

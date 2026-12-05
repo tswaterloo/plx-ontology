@@ -51,6 +51,8 @@ class Inspection:
     checks: list[Check] = field(default_factory=list)
     seconds: float = 0.0
     why: Optional[str] = None
+    worked_out: list[str] = field(default_factory=list)   # figures worked out from reads
+    not_found: list[str] = field(default_factory=list)    # figures no read holds
 
     @property
     def plain(self) -> str:
@@ -68,7 +70,8 @@ class Inspection:
 
     def payload(self) -> dict[str, Any]:
         return {"status": self.status, "plain": self.plain, "detail": self.detail,
-                "seconds": round(self.seconds, 1)}
+                "seconds": round(self.seconds, 1), "worked_out": list(self.worked_out),
+                "not_found": list(self.not_found)}
 
 
 def _value(cell: Any) -> Any:
@@ -786,28 +789,167 @@ def numeric_grounding_prompt(issues: Sequence[str]) -> str:
     )
 
 
-def with_trace(got: Inspection, traced: int, untraced: Sequence[str]) -> Inspection:
+def _answer_figures(text: str, back: Any, near: set[Decimal]) -> list[tuple[str, Decimal]]:
+    """The figures written in the answer ``text`` that the rows read hold (as read, or
+    rounded to the places printed): ``(as written, magnitude)``, each place once."""
+    from . import ask_refs
+    numbers = getattr(back, "numbers", None) or set()
+    plain = ask_refs.signs(ask_refs._SKIP_BLOCKS.sub(" ", str(text or "")))
+    out: list[tuple[str, Decimal]] = []
+    for m in ask_refs._NUMBER.finditer(plain):
+        try:
+            d = abs(Decimal(m.group(0).replace(",", "")))
+        except InvalidOperation:
+            continue
+        if d and (d in numbers or d in near):
+            out.append((m.group(0).lstrip("-"), d))
+    return out
+
+
+def _worked_from(val: Decimal, dp: int, pct: bool, shown: Sequence[tuple[str, Decimal]]
+                 ) -> Optional[str]:
+    """How ``val`` (a magnitude printed to ``dp`` places) is worked out from two other
+    figures of the answer the rows read hold (``shown``, as printed): exactly ``a + b`` or
+    ``a - b``, or, for a percentage (``pct``), ``a / b`` as a share rounded to ``dp``
+    places; None when no two of them give it. Only the
+    answer's own held figures are operands (never every number read: over a whole result
+    almost any small figure is some sum or ratio of two)."""
+    if dp > 2:
+        return None
+    for i, (sa, a) in enumerate(shown):
+        for j, (sb, b) in enumerate(shown):
+            if i == j:
+                continue
+            # as printed, a sum or difference is exact (19 + 71.9 is 90.9, never 91)
+            if i < j and a + b == val:
+                return f"{sa} + {sb}"
+            if a > b and a - b == val:
+                return f"{sa} \u2212 {sb}"
+            if pct and b and _rounded_eq(Decimal(100) * a / b, val, dp):
+                return f"{sa} of {sb}"
+    return None
+
+
+def sort_figures(untraced: Sequence[str], back: Any, text: str = ""
+                 ) -> tuple[list[str], list[str], list[str]]:
+    """``untraced`` (figures typed in an answer that no result holds as written) sorted by
+    what the rows read (``back``: ``ask_refs.Backing``) say of each: ``(held, worked_out,
+    missing)``.
+
+    * held: a value read, rounded to the places the answer prints (776.91699 as 776.9,
+      -640.613 as -640.6; ``_build_rounded_back``, the grounding check's own test), a sum
+      of one result column (``Backing`` holds those), or a code the rows read hold;
+    * worked_out: the sum or difference of two other figures of the answer ``text`` that
+      the rows read hold, or for a percentage their share (``_worked_from``), said with how
+      ("91 = 150 \u2212 59");
+    * missing: anything else (a code or date no read holds included)."""
+    held: list[str] = []
+    worked: list[str] = []
+    missing: list[str] = []
+    numbers = getattr(back, "numbers", None)
+    if not numbers and not getattr(back, "codes", None):
+        return held, worked, [str(u) for u in untraced]
+    near, _floats = _build_rounded_back(numbers or ())
+    shown: Optional[list[tuple[str, Decimal]]] = None
+    from . import ask_refs
+    plain = ask_refs.signs(str(text or ""))
+    for tok in untraced:
+        t = str(tok or "").strip()
+        val: Optional[Decimal] = None
+        if _PURE_NUM_RX.match(t) and t[-1] not in "KkMm":
+            try:
+                val = Decimal(t.replace(",", ""))
+            except InvalidOperation:
+                val = None
+        if val is None:
+            # a code: held when the rows read hold it (``Backing.codes``, the way a system
+            # writes it with spaces round its hyphen too); a kept turn's list predates that
+            codes = getattr(back, "codes", None) or set()
+            (held if t.lower() in codes else missing).append(t)
+            continue
+        if val in near or abs(val) in near:
+            held.append(t)
+            continue
+        if shown is None:
+            shown = _answer_figures(text, back, near)
+        num = t.lstrip("-")
+        dp = len(num.split(".", 1)[1]) if "." in num else 0
+        pct = bool(re.search(rf"(?<![0-9.,]){re.escape(num)}\s*%", plain))
+        how = _worked_from(abs(val), dp, pct, shown)
+        if how:
+            worked.append(f"{t} = {how}")
+        else:
+            missing.append(t)
+    return held, worked, missing
+
+
+def with_trace(got: Inspection, traced: int, untraced: Sequence[str], back: Any = None,
+               text: str = "") -> Inspection:
     """``got`` with the figure trace of the shown answer: ``traced`` figures tied to the
-    rows read (the host's own working), ``untraced`` ones no read holds. An answer with no
-    measure is still checked this far (status ``partial``); none of either: as it was."""
+    rows read (the host's own working), and ``untraced`` ones no read holds as written,
+    sorted by ``sort_figures`` against the rows read (``back``; without it every one is
+    said as not found) and the answer's own ``text``. Each figure is named once, in the payload's ``worked_out`` or
+    ``not_found`` list; the line says how many of each. An answer with no measure is still
+    checked this far (status ``partial``); none of either: as it was."""
+    held, worked, missing = sort_figures(untraced, back, text) if untraced else ([], [], [])
     checks = list(got.checks)
-    if traced:
-        checks.append(Check("trace", True, f"{_count(traced, 'figure')} tied to the rows read",
-                            f"{_count(traced, 'printed figure')} recomputed from the rows "
-                            "read (see each under the answer)"))
-    if untraced:
-        shown = ", ".join(str(u) for u in untraced)   # every one named, none cut
+    matched = traced + len(held)
+    if matched:
+        checks.append(Check("trace", True, f"{_count(matched, 'figure')} "
+                            f"{'matches' if matched == 1 else 'match'} the rows read", ""))
+    if worked:
+        checks.append(Check("trace", None, f"{_count(len(worked), 'figure')} worked out from "
+                            "other figures of the answer", ""))
+    if missing:
         checks.append(Check("trace", False,
-                            f"{_count(len(untraced), 'figure')} not tied to any read ({shown})",
-                            f"not in any result read: {', '.join(map(str, untraced))}"))
+                            f"{_count(len(missing), 'figure')} not found in any read", ""))
     if checks == got.checks:
         return got
     status = got.status
     if status == "not_checked":
         status = "partial"
-    elif status == "agrees" and untraced:
+    elif status == "agrees" and (missing or worked):
         status = "partial"
-    return Inspection(status, checks, got.seconds, None if status != "not_checked" else got.why)
+    return Inspection(status, checks, got.seconds, None if status != "not_checked" else got.why,
+                      worked_out=worked, not_found=missing)
+
+
+# The figure trace as a turn kept before ``sort_figures`` said it (this module's own words,
+# ``with_trace`` up to 2026-12-05): its line named every untraced figure, its detail again.
+_KEPT_TRACED = re.compile(r"^([0-9][0-9,]*) figures? tied to the rows read$")
+_KEPT_UNTRACED = re.compile(r"^[0-9][0-9,]* figures? not tied to any read \(.*\)$")
+_KEPT_DETAIL = re.compile(r"^(?:not in any result read: |[0-9][0-9,]* printed figures? "
+                          r"recomputed from the rows read)")
+
+
+def kept(payload: Any, untraced: Sequence[str], back: Any, text: str = "") -> Any:
+    """A kept turn's inspection (``payload``) said as ``with_trace`` says it now: a payload
+    from before the figures were sorted (no ``not_found``) has its trace taken out of its
+    line and detail and made again from the turn's ``untraced`` figures sorted against
+    ``back`` (the rows the turn kept, ``ask_refs.backing``: fewer than the session read, so
+    a figure found there was read, and one not found there is said as before). Its other
+    checks and its status stay; a payload already sorted is as it was; one whose line this
+    module did not write keeps its line, with every untraced figure as not found."""
+    if not isinstance(payload, Mapping) or "not_found" in payload:
+        return payload
+    plain = str(payload.get("plain") or "")
+    head = next((h for h in ("Checked: ", "Check found a problem: ") if plain.startswith(h)), None)
+    status = str(payload.get("status") or "")
+    if head is None or status not in ("agrees", "disagrees", "partial"):
+        # not a line this module wrote: every untraced figure stays said as not found
+        return {**payload, "worked_out": [], "not_found": [str(u) for u in untraced]}
+    traced, others = 0, []
+    for part in plain[len(head):].rstrip(".").split("; "):
+        m = _KEPT_TRACED.match(part)
+        if m:
+            traced = int(m.group(1).replace(",", ""))
+        elif part and not _KEPT_UNTRACED.match(part):
+            others.append(part)
+    detail = [d for d in payload.get("detail") or () if not _KEPT_DETAIL.match(str(d))]
+    got = Inspection(status, [Check("kept", None, p, "") for p in others],
+                     float(payload.get("seconds") or 0))
+    out = with_trace(got, traced, list(untraced), back, text)
+    return {**out.payload(), "status": status, "detail": detail}
 
 
 def _rows(got: Mapping[str, Any]) -> tuple[list[str], list[list[Any]]]:

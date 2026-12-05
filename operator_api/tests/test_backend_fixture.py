@@ -139,37 +139,33 @@ class FixtureBackend(unittest.TestCase):
         self.assertEqual([n for n, _ in seen], ["status", "error"])
         self.assertIn("ask_no_agent", json.dumps(seen[-1][1]))
 
-    def test_after_a_deploy_a_kept_page_is_served_only_while_the_new_code_reads_its_records(
+    def test_after_a_deploy_a_record_page_is_read_again_never_served_as_the_old_rendering(
             self):
-        """A record page kept on disk by the code before a deploy is served (marked stale)
-        while the page cannot be read in time, only after the code serving it decides every
-        record the page shows readable for the reader again, through the case host's own
-        visibility read (``HostAccess.visible_objects``). A deploy whose visibility read
-        (here ``operating/ontology_tools.py``'s, a module no list names) withholds one of
-        them serves nothing kept."""
-        from operating import ontology_tools
-        from operator_api.page_parts import shown_objects
-        from operator_api.page_store import PageStore
+        """#79 (12-05): a record page kept on disk by the code before a deploy is the old
+        code's rendering (its title, its conflict wording, its labels): PO4344 still showed
+        the pre-deploy conflict wording and "Last updated 12:57 AM" an hour after a 2:20 AM
+        release. After a deploy the page is read again by the code serving it; while that
+        read cannot finish nothing kept is served (the app's retry reads it), and once read
+        it is the new code's page, never marked stale. Under the same code the kept page
+        is still served while a read is slow (the data's freshness stays as it was)."""
+        from operator_api.page_store import PageStore, kept_code
         backend = self.ops.app.state.backend
         store = PageStore(self.tmp / "deploy-pages", "the-code-before")
         kept = mock.patch.object(backend.page_cache, "store", store)
         kept.start()
         self.addCleanup(kept.stop)
-        from operator_api.page_store import kept_code
 
         def new_process():   # nothing in memory: an earlier test's copy is not this one's
             with backend._lock:
                 backend._good.clear()
                 backend._snap_inputs().clear()
                 backend.__dict__.pop("_decision_memo", None)   # decisions shared for seconds
+            backend.page_cache._items.clear()
 
         path = f"/api/object/PurchaseOrder/{case_fixtures.PO_NUMBER}"
         new_process()
         fresh = self.ops.client.get(path)
         self.assertEqual(fresh.status_code, 200, fresh.text)
-        records = shown_objects(m.ObjectPage.model_validate(fresh.json()))
-        self.assertIn(fresh.json()["object_id"], records)
-        self.assertGreater(len(records), 1)
         disk = ("last-good", "staff:operations,staff:purchasing,staff:quality", "dev",
                 ("page", "PurchaseOrder", case_fixtures.PO_NUMBER, False))
         for _ in range(400):   # kept off the request
@@ -181,26 +177,25 @@ class FixtureBackend(unittest.TestCase):
         def busy(*_args, **_kwargs):
             raise TimeoutError("workbench_busy")
 
-        def deployed():
-            new_process()   # a deploy: a new process, the disk copy only
-            with mock.patch.object(store, "code", "a-deployed-code-version"), \
-                    mock.patch.object(be, "object_page", busy):
-                return self.ops.client.get(path)
+        # the same code: the kept page is served, marked stale, while the read is slow
+        new_process()
+        with mock.patch.object(be, "object_page", busy):
+            same = self.ops.client.get(path)
+        self.assertEqual(same.status_code, 200, same.text)
+        self.assertIsNotNone(same.json()["stale_since"])
 
-        served = deployed()
-        self.assertEqual(served.status_code, 200, served.text)
-        self.assertIsNotNone(served.json()["stale_since"])
-        self.assertEqual(served.json()["object_id"], fresh.json()["object_id"])
-        withheld = sorted(r for r in records if r != fresh.json()["object_id"])[0]
-        read = ontology_tools.StoreReader._visible_versions_read
-
-        def new_code(reader, scope, ids):   # the deploy's visibility read withholds one
-            return [row for row in read(reader, scope, ids) if row["object_id"] != withheld]
-
-        with mock.patch.object(ontology_tools.StoreReader, "_visible_versions_read", new_code):
-            refused = deployed()
+        # a deploy: the old rendering is never served, marked stale or otherwise
+        new_process()
+        with mock.patch.object(store, "code", "a-deployed-code-version"), \
+                mock.patch.object(be, "object_page", busy):
+            refused = self.ops.client.get(path)
         self.assertNotEqual(refused.status_code, 200, refused.text)
-        self.assertNotIn(withheld, refused.text)
+        new_process()
+        with mock.patch.object(store, "code", "a-deployed-code-version"):
+            again = self.ops.client.get(path)
+        self.assertEqual(again.status_code, 200, again.text)
+        self.assertIsNone(again.json()["stale_since"])   # read by the code serving it
+        self.assertEqual(again.json()["object_id"], fresh.json()["object_id"])
 
     def test_object_page_and_suggest_for_the_reader(self):
         found = self.ops.client.get("/api/suggest",

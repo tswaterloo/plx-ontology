@@ -184,6 +184,14 @@ class Pillar1EntraDirectoryWebResolverTests(unittest.TestCase):
             self.assertIn("--entra-directory", argv_on)
             self.assertNotIn("--entra-directory", argv_off)
 
+    def test_batch_runner_console_args_make_the_directory_optional(self) -> None:
+        """A Spark plan runner holds no Graph credentials: its console arguments carry
+        --directory-optional, so it starts (directory absent, gated principals withheld)."""
+        from operator_api import plan_batch
+        with mock.patch("operator_api.cli.console_argv", return_value=["--entra-directory"]):
+            argv = plan_batch.console_args("/nonexistent/host.json", "postgresql:///x")
+        self.assertIn("--directory-optional", argv)
+
     def test_entra_directory_missing_credentials_fails_closed_unless_not_required(self) -> None:
         oid = "22222222-2222-4222-8222-222222222222"
         with tempfile.TemporaryDirectory() as td:

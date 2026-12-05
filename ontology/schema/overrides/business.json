@@ -46,6 +46,57 @@
      "id"
     ]
    },
+   "public.app_batch_record_material": {
+    "decision": "extends",
+    "label": "Batch material line",
+    "about": "a raw material a Portal batch record weighs: its theoretical and actual quantity and the PLX lab ID of the lot used",
+    "extends": "Batch",
+    "display": [
+     "batch_id",
+     "raw_material_id"
+    ],
+    "joins": [
+     {
+      "name": "batch",
+      "to_binding": "portal.app_batch_record",
+      "pairs": [
+       {
+        "from": "batch_id",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the batch record the line belongs to"
+     },
+     {
+      "name": "material",
+      "to_binding": "portal.app_product",
+      "pairs": [
+       {
+        "from": "raw_material_id",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the raw material weighed"
+     },
+     {
+      "name": "lab_lot",
+      "to_binding": "gen.public.inventory_lab_test",
+      "pairs": [
+       {
+        "from": "lab_id",
+        "to": "idlab",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the received lot under the PLX lab ID written on the line"
+     }
+    ]
+   },
    "public.app_batch_schedule": {
     "decision": "links",
     "label": "Portal batch schedule entry",
@@ -64,6 +115,67 @@
     "decision": "skip",
     "label": "Portal department",
     "reason": "system: Portal access-control departments (pii)"
+   },
+   "public.app_formulation": {
+    "decision": "type",
+    "label": "Formulation version",
+    "about": "one formula version (formula number F-YY-NNNN, one fixed version per number) of a bulk product in the Portal",
+    "display": [
+     "formula_code"
+    ],
+    "joins": [
+     {
+      "name": "bulk_product",
+      "to_binding": "portal.app_product",
+      "pairs": [
+       {
+        "from": "bulk_product_id",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the bulk product the version makes"
+     }
+    ]
+   },
+   "public.app_formulation_ingredient": {
+    "decision": "extends",
+    "label": "Formulation ingredient line",
+    "about": "an ingredient line of a Portal formulation version: raw material, percentage, phase, order of addition",
+    "extends": "RelPublicAppFormulation",
+    "display": [
+     "formula_id",
+     "raw_material_id"
+    ],
+    "joins": [
+     {
+      "name": "formulation",
+      "to_binding": "gen.public.app_formulation",
+      "pairs": [
+       {
+        "from": "formula_id",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the formulation version the line belongs to"
+     },
+     {
+      "name": "material",
+      "to_binding": "portal.app_product",
+      "pairs": [
+       {
+        "from": "raw_material_id",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the raw material of the line"
+     }
+    ]
    },
    "public.app_manufacturer": {
     "decision": "links",
@@ -117,6 +229,110 @@
     "decision": "skip",
     "label": "Portal department membership",
     "reason": "system: Portal access-control membership (pii)"
+   },
+   "public.bulk_formula": {
+    "decision": "type",
+    "label": "R&D formula sample",
+    "about": "a FileMaker R&D formula and sample record of a bulk product: the sample's readings with R&D's comments on each, the specifications set, why it was made",
+    "display": [
+     "formulacode",
+     "id"
+    ],
+    "text": [
+     "notes",
+     "reason",
+     "samplephcomm",
+     "samplevisccomm"
+    ],
+    "joins": [
+     {
+      "name": "bulk_product",
+      "to_binding": "portal.fm_bulk_product",
+      "pairs": [
+       {
+        "from": "idbulk",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the bulk product the formula is for"
+     }
+    ]
+   },
+   "public.inventory_lab_test": {
+    "decision": "type",
+    "label": "Raw material lab lot",
+    "about": "a received raw-material lot under its PLX lab ID in FileMaker: the supplier's lot number, its material-supplier item, expiry and status",
+    "display": [
+     "idlab"
+    ],
+    "joins": [
+     {
+      "name": "supplier_item",
+      "to_binding": "portal.fm_raw_material_supplier",
+      "pairs": [
+       {
+        "from": "idrawsupp",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the material-supplier item the lot was received as"
+     },
+     {
+      "name": "material",
+      "to_binding": "portal.fm_raw_material",
+      "pairs": [
+       {
+        "from": "idraw",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the raw material of the lot"
+     }
+    ]
+   },
+   "public.rawsupp": {
+    "decision": "extends",
+    "label": "Raw material supplier spec",
+    "about": "a raw material as one supplier supplies it in FileMaker, with the specifications QC tests its lots against (appearance, pH, specific gravity, viscosity, solids, melting point, further tests)",
+    "extends": "Product",
+    "display": [
+     "idraw",
+     "idsupplier"
+    ],
+    "joins": [
+     {
+      "name": "material",
+      "to_binding": "portal.fm_raw_material",
+      "pairs": [
+       {
+        "from": "idraw",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the raw material the spec is for"
+     },
+     {
+      "name": "supplier",
+      "to_binding": "portal.fm_supplier",
+      "pairs": [
+       {
+        "from": "idsupplier",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the supplier the spec is for"
+     }
+    ]
    },
    "sage.ap_aged": {
     "decision": "type",
@@ -1357,7 +1573,10 @@
     "label": "AR open document",
     "about": "a Sage AR open (posted) customer document: invoice, credit or debit note, receipt or prepayment, with balance, due date and status",
     "identifiers": {
-     "idinvc": {"kind": "sage_ar_document", "identifies": "reference"}
+     "idinvc": {
+      "kind": "sage_ar_document",
+      "identifies": "reference"
+     }
     },
     "display": [
      "idinvc",

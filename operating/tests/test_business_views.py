@@ -358,6 +358,50 @@ def party_fixture(s):
     cust(s, "portal.app_customer", "excl", "Excluded Person Co", "EXC")
 
 
+def production_fixture(s):
+    """One of each production/QC record (business_views_production): a batch's material
+    line from a lab-ID lot of a Croda supplier item, a formulation version with one line, a
+    raw-material spec of Croda's and an R&D sample, so every view has a row the door checks
+    run over (operating.tests.test_production_views proves the views themselves)."""
+    sup = "Supplier:portal.app_supplier:cro"
+    bulk = obj(s, "Product", "portal.app_product", "base-bulk", {"name": "Base Lotion",
+                                                                 "code": "DVS-0001"})
+    raw = obj(s, "Product", "portal.app_product", "base-raw", {
+        "name": "Base Oil Hint: Jojoba", "code": "RM-BASE", "bc_unit_price": ("0", "CAD")})
+    batch = "Batch:portal.app_batch_record:b1"   # BC-1A, the fixture's held batch
+    s.val(batch, "qc_viscosity_24h", "text", "2,500")
+    item = obj(s, "SupplierItem", "portal.fm_raw_material_supplier", "base-si",
+               {"is_preferred": "true"})
+    s.val(item, "system_cost_per_kg", "money", "2.50", currency="CAD", markings='["finance"]')
+    s.link("base-si-sup", "SupplierItem.offered_by", item, sup, "verified")
+    s.link("base-si-item", "SupplierItem.for_item", item, raw, "verified")
+    # a duplicate placeholder BC blocks: found by its exact code only
+    obj(s, "Product", "portal.app_product", "base-dup", {
+        "name": "[DUP-AUTOSEQ 9] Base Lotion", "code": "DUP-9", "blocked": "true"})
+    lot = obj(s, "RelPublicInventoryLabTest", "gen.public.inventory_lab_test", "base-lot",
+              {"idlab": "BASE-LAB", "lotno": "BASE-SUP-LOT"})
+    s.link("base-lot-si", "RelPublicInventoryLabTest.supplier_item", lot, item, "verified")
+    m = "RelPublicAppBatchRecordMaterial"
+    line = obj(s, m, "gen.public.app_batch_record_material", "base-m", {
+        "qty_theoretical": "1.00", "qty_actual": "1.00", "lab_id": "BASE-LAB"})
+    s.link("base-m-b", f"{m}.batch", line, batch, "verified")
+    s.link("base-m-p", f"{m}.material", line, raw, "verified")
+    s.link("base-m-l", f"{m}.lab_lot", line, lot, "verified")
+    f = obj(s, "RelPublicAppFormulation", "gen.public.app_formulation", "base-f", {
+        "formula_code": "F-20-0001", "status": "APPROVED"})
+    s.link("base-f-p", "RelPublicAppFormulation.bulk_product", f, bulk, "verified")
+    i = obj(s, "RelPublicAppFormulationIngredient", "gen.public.app_formulation_ingredient",
+            "base-i", {"percentage": "100", "phase": "A"})
+    s.link("base-i-f", "RelPublicAppFormulationIngredient.formulation", i, f, "verified")
+    s.link("base-i-m", "RelPublicAppFormulationIngredient.material", i, raw, "verified")
+    spec = obj(s, "RelPublicRawsupp", "gen.public.rawsupp", "base-spec", {"ph": "6 - 8"})
+    s.link("base-spec-m", "RelPublicRawsupp.material", spec, raw, "verified")
+    s.link("base-spec-s", "RelPublicRawsupp.supplier", spec, sup, "verified")
+    rd = obj(s, "RelPublicBulkFormula", "gen.public.bulk_formula", "base-rd", {
+        "formulacode": "F-20-0001"})
+    s.link("base-rd-p", "RelPublicBulkFormula.bulk_product", rd, bulk, "verified")
+
+
 def build():
     s = tab.Store()
     acme_p = cust(s, "portal.app_customer", "acme", "Acme Ltd", "ACME")
@@ -755,6 +799,7 @@ def build():
                    "(?, ?, ?, ?, ?, ?, ?, ?, ?)", (ev.T0, gone_doc, gone, o3, s3, b_gone,
                                                 "SalesOrderLine:portal.app_sales_order_line:o3-a",
                                                 p_gone, a_gone, p_gone_item))
+    production_fixture(s)
     s.conn.commit()
     return s
 
@@ -1888,9 +1933,10 @@ class BusinessViews(unittest.TestCase):
     def test_products_once_and_stock_by_unit(self):
         out = self.call({"view": "products", "select": ["name", "item_code", "on_hand"]})
         rows = {self.text(r["values"]["name"]["value"]): r for r in out["rows"]}
-        self.assertEqual(sorted(rows), ["Comb Large", "Comb Small", "Costly", "Label",
-                                        "Shampoo Base", "Tape", "Wax Stick"])
-        self.assertEqual(len(out["rows"]), 8)   # the two Sage "Tape" items stay two
+        self.assertEqual(sorted(rows), ["Base Lotion", "Base Oil", "Comb Large", "Comb Small",
+                                        "Costly", "Label", "Shampoo Base", "Tape", "Wax Stick",
+                                        "[DUP-AUTOSEQ 9] Base Lotion"])
+        self.assertEqual(len(out["rows"]), 11)   # the two Sage "Tape" items stay two
         self.assertEqual(rows["Shampoo Base"]["copies"], 2)
         self.assertEqual(rows["Wax Stick"]["copies"], 2)   # a lead link + same code and name
         stock = self.call({"view": "stock", "measures": [{"fn": "sum", "field": "on_hand"}]})
@@ -2039,6 +2085,11 @@ class BusinessViews(unittest.TestCase):
                 write.execute(f"CREATE VIEW {schema}_sql.{v.name} WITH (security_barrier) "
                               f"AS SELECT name FROM {schema}.{v.name}")
                 made.append(v.name)
+
+            @staticmethod
+            def make(write, v, schema, follow=False):   # the changed-rows apply keeps the view
+                made.append(v.name)
+                return False
 
         with mock.patch.object(bv, "SCHEMA", "biz_scratch"):
             try:
@@ -2335,17 +2386,60 @@ class BusinessViews(unittest.TestCase):
         self.assertIn("Excluded Person Co", names[True])
         self.assertNotIn("Excluded Person Co", names[False])
 
-    def test_rebuild_swaps_whole(self):
+    def test_rebuild_applies_only_changed_rows(self):
+        """A rebuild of an unchanged-shape view leaves the served table in place and moves
+        only the rows that differ (12-05: whole rebuilds were ~60% of the box's WAL, all of
+        it streamed off AWS); the result is exactly what a whole build gives."""
         import psycopg
+        with psycopg.connect(self.dsn) as c:
+            node = c.execute("SELECT relfilenode FROM pg_class WHERE oid = 'biz.customers'::regclass"
+                             ).fetchone()[0]
+            want = c.execute("SELECT md5(string_agg(t::text, '|' ORDER BY handle)) "
+                             "FROM biz.customers t").fetchone()[0]
+            # a served row gone, another edited: the rebuild must put both back as built
+            gone, edited = [r[0] for r in c.execute(
+                "SELECT handle FROM biz.customers ORDER BY handle LIMIT 2")]
+            c.execute("DELETE FROM biz.customers WHERE handle = %s", (gone,))
+            c.execute("UPDATE biz.customers SET name = 'tampered' WHERE handle = %s", (edited,))
+            kept = dict(c.execute("SELECT handle, ctid::text FROM biz.customers "
+                                  "WHERE handle <> %s", (edited,)).fetchall())
         again = bv.build(self.dsn, ["customers"], schema=SCHEMA, as_of=AS_OF)
         self.assertEqual(again[0]["rows"], self.built[0]["rows"])
+        self.assertEqual((again[0]["rows_deleted"], again[0]["rows_inserted"]), (1, 2))
         with psycopg.connect(self.dsn) as c:
+            self.assertEqual(c.execute("SELECT relfilenode FROM pg_class WHERE oid = "
+                                       "'biz.customers'::regclass").fetchone()[0], node)
+            self.assertEqual(c.execute("SELECT md5(string_agg(t::text, '|' ORDER BY handle)) "
+                                       "FROM biz.customers t").fetchone()[0], want)
+            now = dict(c.execute("SELECT handle, ctid::text FROM biz.customers").fetchall())
+            self.assertEqual({h: now[h] for h in kept}, kept)   # unchanged rows untouched
             tables = sorted(r[0] for r in c.execute(
                 "SELECT tablename FROM pg_tables WHERE schemaname = 'biz'"))
             state = dict(c.execute("SELECT view, rows FROM biz.state").fetchall())
+            persistence = c.execute("SELECT relpersistence FROM pg_class WHERE oid = "
+                                    "'biz.customers'::regclass").fetchone()[0]
+        self.assertEqual(persistence, "p")   # the served table stays logged (the standbys)
         self.assertEqual(tables, sorted([*bv.VIEWS, "state", "access_classes", "col_classes",
                                          "lineage", "class_counts", "comms_units"]))
         self.assertEqual(state["customers"], 21)   # 20 + the owner's alone
+
+    def test_a_reshaped_view_is_staged_unlogged_and_swapped_in_logged(self):
+        import psycopg
+        from operating.pg import business_views_access as acc
+        seen = []
+
+        def reshaped(write, schema, name, nxt):
+            seen.append(write.execute("SELECT relpersistence FROM pg_class WHERE oid = %s::regclass",
+                                      (f"{schema}.{nxt}",)).fetchone()[0])
+            return False
+        with mock.patch.object(acc, "same_shape", reshaped):
+            again = bv.build(self.dsn, ["customers"], schema=SCHEMA, as_of=AS_OF)
+        self.assertEqual(seen, ["u"])          # staged without WAL
+        self.assertNotIn("rows_deleted", again[0])
+        with psycopg.connect(self.dsn) as c:
+            self.assertEqual(c.execute("SELECT relpersistence FROM pg_class WHERE oid = "
+                                       "'biz.customers'::regclass").fetchone()[0], "p")
+            self.assertEqual(c.execute("SELECT count(*) FROM biz.customers").fetchone()[0], 21)
 
     def test_swap_waits_out_a_reader_and_no_other_reader_waits_long(self):
         """Behaviour at the swap's boundary: a reader holding the served table open (a
@@ -2366,9 +2460,12 @@ class BusinessViews(unittest.TestCase):
         holder.execute("SELECT count(*) FROM biz.customers")   # ACCESS SHARE, held open
         out: dict = {}
 
-        def rebuild():
+        from operating.pg import business_views_access as acc
+
+        def rebuild():   # the whole-table swap (a reshaped view): its locks wait out readers
             try:
-                with mock.patch.object(swap_lock, "swap_in", watched):
+                with mock.patch.object(swap_lock, "swap_in", watched), \
+                        mock.patch.object(acc, "same_shape", lambda *a: False):
                     out["got"] = bv.build(self.dsn, ["customers"], schema=SCHEMA, as_of=AS_OF)
             except BaseException as exc:  # noqa: BLE001 - reported by the assertion
                 out["err"] = exc
@@ -2451,6 +2548,11 @@ class BusinessViews(unittest.TestCase):
             @staticmethod
             def create(write, v, schema, **kw):
                 seen.append(kw)
+
+            @staticmethod
+            def make(write, v, schema, **kw):
+                seen.append(kw)
+                return False
         with psycopg.connect(self.dsn, autocommit=True) as c:
             prior_pes = c.execute("SELECT exclusion, built_at, objects, handles, covered_ver FROM ontology.people_excluded_state").fetchall()
             c.execute("DELETE FROM ontology.people_excluded_state")
@@ -2477,7 +2579,9 @@ class BusinessViews(unittest.TestCase):
                 for rp in prior_pes:
                     c.execute("INSERT INTO ontology.people_excluded_state (exclusion, built_at, objects, handles, covered_ver) VALUES (%s,%s,%s,%s,%s)", rp)
                 c.execute("DROP TABLE IF EXISTS biz.door_state, biz.door_views")
-        self.assertEqual(seen, [{"follow": False}, {}])
+        # both builds apply changed rows to the served table (it exists, same shape): the
+        # first was decided on the staged table, the second's set moved after: it follows
+        self.assertEqual(seen, [{"follow": False}, {"follow": True}])
 
 
 def currency_store():
@@ -2673,133 +2777,6 @@ class PurchaseOrderIdentity(unittest.TestCase):
         for col in ("promised_date", "requested_date", "verdict"):
             self.assertTrue({"Email:graph_mail.messages:m1", "Email:graph_mail.messages:m2"}
                             <= set(col_objects.get(col) or ()), (col, col_objects))
-
-
-class OrderCurrency(unittest.TestCase):
-    """The order's currency is the one its source of record states: the invoice's when
-    invoiced, else the Sage order header's, else the customer's; a Portal or FileMaker
-    copy's own currency cell (an entry default) never speaks."""
-    @classmethod
-    def setUpClass(cls):
-        from operating.tests import pg_store_mode
-        import tempfile
-        cls._org_dir = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(cls._org_dir.cleanup)
-        org_capture(cls._org_dir.name)
-        env = mock.patch.dict(os.environ, {"PLX_STATE_DIR": cls._org_dir.name})
-        env.start()
-        cls.addClassCleanup(env.stop)
-        cls.store = currency_store()
-        cls.dsn = pg_store_mode._load("", cls.store.conn)
-        import psycopg
-        from operating.pg.migrate import MIGRATIONS_DIR
-        with psycopg.connect(cls.dsn, autocommit=True) as c:
-            for mig in ("0038_own_issued_documents.sql", "0040_people_excluded_objects.sql", "0041_business_views.sql"):
-                c.execute((MIGRATIONS_DIR / mig).read_text())
-        bv.build(cls.dsn, None, schema=SCHEMA, as_of=AS_OF)
-
-    base, call = BusinessViews.base, BusinessViews.call
-    text, sums = staticmethod(BusinessViews.text), BusinessViews.sums
-    EVERY = BusinessViews.EVERY
-
-    def rows(self, view="sales_orders", actor=FULL, key="order_number", select=(
-            "order_number", "value", "value_basis", "value_note")):
-        out = self.call({"view": view, "where": [self.EVERY], "select": list(select),
-                         "limit": 200}, actor)
-        return out, {self.text(r["values"][key]["value"]): r["values"] for r in out["rows"]}
-
-    def test_the_source_of_record_states_the_currency(self):
-        _out, rows = self.rows()
-
-        def got(n):
-            v = rows[n]
-            return (v["value"]["value"], v["value"].get("currency"),
-                    v["value_basis"]["value"], v["value_note"]["value"])
-        # closed in Sage, its header zeroed: the USD invoice billing it
-        self.assertEqual(got("SO-C1"), ("11970", "USD", "invoices", None))
-        self.assertEqual(got("SO-C2"), ("500", "USD", "source_total", None))
-        self.assertEqual(got("SO-C9"), ("25113.6", "USD", "source_total", None))
-        self.assertEqual(got("SO-C3"), ("20", "USD", "order_lines", None))
-        self.assertEqual(got("SO-C4"), (None, None, None, "no_currency_stated"))
-        self.assertEqual(got("SO-C5"), (None, None, None, "currency_mismatch"))
-        self.assertEqual(got("SO-C6"), (None, None, None, "currencies_differ"))
-        self.assertEqual(got("SO-C8"), (None, None, None, "customer_currency_unreadable"))
-        # no CAD anywhere: the Portal copies' CAD cells never label an amount
-        out = self.call({"view": "sales_orders", "where": [self.EVERY],
-                         "measures": [{"fn": "sum", "field": "value"}]})
-        self.assertEqual(self.sums(out), {"USD": "37673.6", None: None})
-        # the currency is cited to the record that stated it (SO-C3: its customer's Sage
-        # account, while its value rests on the Portal copy's line)
-        import psycopg
-        with psycopg.connect(self.dsn) as c:
-            cites, col_objects = c.execute(
-                "SELECT l.cites, l.col_objects FROM biz.sales_orders t JOIN "
-                "biz.lineage l ON l.view = 'sales_orders' AND l.handle = t.handle "
-                "WHERE t.order_number = 'SO-C3'").fetchone()
-        self.assertIn("Customer:portal.sage_ar_customer:usd",
-                      col_objects.get("value_currency") or (), col_objects)
-        self.assertIn("sage_ar_customer", json.dumps(cites.get("value_currency")))
-
-    def test_lines_of_a_copy_stating_none_are_in_the_currency_of_record(self):
-        _out, lines = self.rows("sales_order_lines", select=(
-            "order_number", "unit_price", "line_amount"))
-        c3 = lines["SO-C3"]
-        self.assertEqual((c3["unit_price"]["value"], c3["unit_price"].get("currency"),
-                          c3["line_amount"]["value"], c3["line_amount"].get("currency")),
-                         ("10", "USD", "20", "USD"))
-        c4 = lines["SO-C4"]
-        self.assertEqual((c4["unit_price"]["value"], c4["line_amount"]["value"]), (None, None))
-
-    def test_a_reader_closed_to_the_stating_invoice_never_gets_the_currency(self):
-        _out, full = self.rows()
-        self.assertEqual(full["SO-C7"]["value"].get("currency"), "USD")
-        out, ops = self.rows(actor=OPS)
-        dumped = json.dumps(ops.get("SO-C7", {}))
-        self.assertNotIn("USD", dumped, dumped)
-        self.assertNotIn("IN-C7", json.dumps(out))
-
-    def test_every_surface_states_a_changed_order_alike(self):
-        """The business view, plx.object (``for_reader``) and the engine's cards
-        (``for_store``) state each order at one value in one currency: a Portal copy CAD
-        labels (SO-C1 invoiced in USD, SO-C2 Sage-stated USD, SO-C9 the stale Portal copy
-        Sage values) and a Portal-only order in its customer's currency (SO-C3); an order
-        withheld in the view (SO-C6, invoices in two currencies) is withheld on each."""
-        import sqlite3
-        import tempfile
-        from pathlib import Path
-        from operating import order_value as ov
-        from operating.proactive_engine import _Store
-        _out, rows = self.rows()
-        tools = self.base()
-        scope = tools._scope(FULL, ev.NOW)
-        portal = {n: f"SalesOrder:portal.app_sales_order:{k}"
-                  for n, k in (("SO-C1", "c1"), ("SO-C2", "c2"), ("SO-C3", "c3"),
-                               ("SO-C9", "c9"), ("SO-C6", "c6"))}
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "store.sqlite"
-            dst = sqlite3.connect(path)
-            self.store.conn.backup(dst)
-            dst.close()
-            st = _Store(path, file_only=True)
-            try:
-                cards = ov.for_store(st, sorted(portal.values()))
-            finally:
-                st.close()
-        for n, oid in portal.items():
-            view = rows[n]["value"]
-            if n == "SO-C6":   # withheld (invoices in two currencies) on every surface
-                self.assertIsNone(view["value"], n)
-                for surface, got in (("plx.object", ov.for_reader(tools, scope, oid)),
-                                     ("cards", cards[oid])):
-                    self.assertEqual((got.amount, got.currency), (None, None), (n, surface))
-                    self.assertTrue(got.reason, (n, surface))
-                continue
-            want = (Decimal(view["value"]), view.get("currency"))
-            self.assertEqual(want[1], "USD", n)
-            for surface, got in (("plx.object", ov.for_reader(tools, scope, oid)),
-                                 ("cards", cards[oid])):
-                self.assertEqual((got.amount, got.currency), want, (n, surface, got.reason))
-
 
 
 if __name__ == "__main__":

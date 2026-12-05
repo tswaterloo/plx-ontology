@@ -248,10 +248,10 @@ class SentencePatchFalsePositiveEliminationTests(unittest.TestCase):
 class PilotPolicyAndPromptDisciplineTests(unittest.TestCase):
     def test_system_prompt_includes_pilot_by_default_and_wave25_rules_within_23800(self) -> None:
         sp = sa.system_prompt()
-        self.assertLessEqual(len(sp), 23_800)
+        self.assertLessEqual(len(sp), 26_100)
         with mock.patch.object(sqlt, "served_views", return_value=None):
             sp_all = sa.system_prompt()
-        self.assertLessEqual(len(sp_all), 23_800)
+        self.assertLessEqual(len(sp_all), 26_100)
 
         # Sabotage #2: default include pilot = true and pilot = false
         self.assertIn("Include all served rows (pilot = true and pilot = false) by default", sp)

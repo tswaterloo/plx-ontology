@@ -11,7 +11,7 @@ import secrets
 import threading
 import time
 from concurrent.futures import Future, TimeoutError as FutureTimeout
-from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
+from typing import get_args, Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
 from urllib.parse import quote
 
 from operating import currency_display
@@ -575,9 +575,20 @@ class AskMixin:
                         why_text = f"Disagrees with the {winner_label} record, which is trusted here."
                 items.append(m.ConflictValue(
                     value=v["value"], trusted=v["trusted"], why=why_text[:600],
-                    source=self._source(view, v["source"], fields={found["field"]: v["value"]})))
+                    source=value_source(self._source(view, v["source"],
+                                                     fields={found["field"]: v["value"]}), v)))
             out.append(m.Conflict(field=found["field"], subject=subject, values=items))
         return out
+
+
+def value_source(source: m.Source, value: Mapping[str, Any]) -> m.Source:
+    """A conflict value's source named by the system the value is from
+    (``answer_conflicts.Reading.system``: a FileMaker table the Portal's database holds is
+    FileMaker's, by its lineage), never by the database that serves its handle."""
+    system = value.get("system")
+    if isinstance(system, str) and system != source.system and system in get_args(m.System):
+        return source.model_copy(update={"system": system})
+    return source
 
 
 def _attached_kept(backend: Any, reader: Reader, f: "ask_attachments.Attached", guard: Any

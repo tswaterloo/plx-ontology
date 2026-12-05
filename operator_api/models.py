@@ -649,6 +649,10 @@ class MeasureCited(_Model):
     period: Optional[str] = Field(None, json_schema_extra=_optional, description="The time "
                                   "window the answer's run of it read, in words (a period "
                                   "and the date column it is read on, or 'now').")
+    plain: Optional[str] = Field(None, json_schema_extra=_optional, description="The "
+                                 "definition as a person reads it (no column or parameter "
+                                 "names), from the catalogue's own ``plain`` wording; absent "
+                                 "when ``definition`` is already plain.")
 
 
 class QueryFilter(_Model):
@@ -663,6 +667,15 @@ class QueryWork(_Model):
     filters: list[QueryFilter] = Field(description="Each AND-part of its WHERE and HAVING "
                                        "clauses: what can be changed or taken out.")
     more_filters: int = Field(0, ge=0, description="Filters past the ones listed.")
+    said: Optional[list[str]] = Field(None, json_schema_extra=_optional, description="Its "
+                                      "conditions in plain words (``ask_queries.worded``), "
+                                      "for people: never the statement's text.")
+    grouped: Optional[list[str]] = Field(None, json_schema_extra=_optional, description="What "
+                                         "it totals by, in words (``ask_queries.worded``).")
+    parts: Optional[list[str]] = Field(None, json_schema_extra=_optional, description="Its "
+                                       "conditions per table when different parts of it narrow "
+                                       "different reads (\"lots where ...\"), "
+                                       "``ask_queries.worded_parts``; empty otherwise.")
 
 
 class FilterEdit(_Model):
@@ -792,6 +805,12 @@ class AnswerPart(_Model):
     period: str = ""
     reads: int = Field(0, ge=0)
     found: int = Field(0, ge=0)
+    matched: Optional[int] = Field(None, ge=0, json_schema_extra=_optional, description=(
+        "A search: the most items any one of its reads said matched (so at least this "
+        "many match); null when not counted or not a search."))
+    more: Optional[bool] = Field(None, json_schema_extra=_optional, description="A search: "
+                                 "more items matched than were read (``found`` is what was "
+                                 "read, never the total).")
 
 
 class WorkItem(_Model):
@@ -835,6 +854,12 @@ class AnswerInspect(_Model):
     plain: str
     detail: list[str] = Field(default_factory=list)
     seconds: float = Field(0, ge=0)
+    worked_out: list[str] = Field(default_factory=list, description="Figures the answer "
+                                  "worked out from two of its own figures the rows read hold "
+                                  "(a sum or difference, a share for a percentage), each once "
+                                  "with how (\"91 = 150 \u2212 59\"); ``plain`` only counts them.")
+    not_found: list[str] = Field(default_factory=list, description="Figures (and codes) no "
+                                 "read holds, each once; ``plain`` only counts them.")
 
 
 class AnswerStateCard(_Model):
@@ -1850,6 +1875,9 @@ class LinkRef(ObjectRef):
     evidence: list[Source] = Field(default_factory=list, description=(
         "The records and messages the link was read from that this reader may open, mail "
         "and documents first; one the reader may not open is left out."))
+    content: Optional[str] = Field(None, json_schema_extra=_optional, description=(
+        "The key of the content the record holds (a file's bytes, a mail message's own id): "
+        "records of one key are the same file or message in two places, listed once."))
     possible: bool = Field(False, json_schema_extra=_optional, description="Reached only through a lead or disputed "
                                               "link (possibly related): a suggested link, "
                                               "never in the group's count.")
@@ -2629,6 +2657,39 @@ class SourceQuery(_Model):
         "How many lines the records hold in all (documents or not)."))
 
 
+class RecordFact(_Model):
+    """One fact of a record's summary (``record_summary``): a label and its value as shown; a
+    related record also carries its handle and the app page that opens it."""
+    label: str
+    value: str
+    handle: Optional[str] = None
+    open_url: Optional[str] = None
+
+
+class RecordLine(_Model):
+    """One line of a record (a PO's, an order's, an invoice's, a receipt's): its cells in
+    ``RecordSummary.line_columns`` order, and the line's own handle."""
+    cells: list[Optional[str]] = Field(default_factory=list)
+    handle: Optional[str] = None
+
+
+class RecordSummary(_Model):
+    """A business record as its governed view holds it, for this reader (``record_summary``):
+    what it is, its number, its party (linked), its key facts (dates in words, money with its
+    currency), its related records (linked) and every one of its lines."""
+    kind: str
+    view: str
+    handle: str
+    number: Optional[str] = None
+    party_label: Optional[str] = None
+    party: Optional[str] = None
+    party_url: Optional[str] = None
+    facts: list[RecordFact] = Field(default_factory=list)
+    related: list[RecordFact] = Field(default_factory=list)
+    line_columns: list[str] = Field(default_factory=list)
+    lines: list[RecordLine] = Field(default_factory=list)
+
+
 class SourceView(_Model):
     """One cited source opened for this reader (``open_url`` of a Source is the app page
     ``/source?handle=<handle>``, which reads this). Not found reads the same as no access."""
@@ -2671,6 +2732,14 @@ class SourceView(_Model):
         description="A Teams message the sender wrote as one of several in a row (their messages just "
                     "before and after it, nobody else between): each of them in time order, ``text`` "
                     "holding them all. Empty for a message on its own.")
+    summary: Optional[RecordSummary] = Field(
+        None, json_schema_extra=_optional,
+        description="A business record as its governed view holds it (number, party, dates, "
+                    "status, amounts the reader may see, related records, lines); None when no "
+                    "governed view holds it.")
+    summary_note: Optional[str] = Field(
+        None, json_schema_extra=_optional,
+        description="Why the record's summary is not shown when it could not be read.")
 
 
 class SourceRecord(_Model):
@@ -6126,12 +6195,22 @@ class AskRunStop(_Model):
     conversation_id: str
 
 
+class AskInterruptedRun(_Model):
+    """An Ask run of this conversation that an API restart cut off before it answered:
+    the question as asked, to ask again (nothing of its answer was kept)."""
+    question: str
+    started_at: str
+
+
 class WorkLogResume(_Model):
     href: str
     turns: list[WorkLogTurn] = Field(default_factory=list, description="An Ask session's "
                                      "turns, oldest first, as you saw them.")
     active_run: Optional[AskActiveRun] = Field(
         None, description="In-flight Ask run for this conversation, when still running.")
+    interrupted_run: Optional[AskInterruptedRun] = Field(
+        None, description="The last question of this conversation, when a restart of the "
+        "Workbench cut its answer off: ask it again.")
 
 
 class SharedByInfo(_Model):
@@ -6170,6 +6249,9 @@ class AskChat(_Model):
     questions: int
     last_at: str
     running: bool = False
+    interrupted: Optional[bool] = Field(None, description="True when its last question's "
+                                        "answer was cut off by a restart of the Workbench: "
+                                        "open it to ask again.")
 
 
 class AskChats(_Model):
@@ -6227,9 +6309,18 @@ class AskSharedChats(_Model):
     chats: list[AskSharedChat] = Field(default_factory=list)
 
 
+class SpreadsheetDocumentBlock(_Model):
+    """One block of a document sheet: a title, heading or text line, or a row of fields."""
+    type: Literal["title", "heading", "text", "fields"]
+    text: Optional[str] = None
+    cells: Optional[list[str]] = None
+
+
 class SpreadsheetPreviewSheet(_Model):
     """One parsed worksheet of a spreadsheet made for you."""
     name: str
+    kind: Optional[Literal["document"]] = None   # a Read Me / notes sheet: ``blocks``, not a table
+    blocks: Optional[list[SpreadsheetDocumentBlock]] = None
     title: str = ""
     subtitle: str = ""
     headers: list[str] = Field(default_factory=list)
@@ -6242,6 +6333,72 @@ class SpreadsheetPreview(_Model):
     """Parsed multi-tab preview of an Excel or CSV file made for you."""
     name: str
     sheets: list[SpreadsheetPreviewSheet] = Field(default_factory=list)
+
+
+class ReportColumn(_Model):
+    """One column of a report table: its name and type (``report_model.TYPES``)."""
+    name: str
+    type: Literal["text", "id", "integer", "number", "money", "percent", "date", "link"]
+    currency: Optional[str] = None
+    symbol: Optional[str] = None
+    total: Optional[bool] = None
+
+
+class ReportSection(_Model):
+    """One table of a report: every row, typed by its columns (a number as its exact
+    decimal text, a date as ISO, a link as {text, url}); totals by column index."""
+    name: str = ""
+    title: str = ""
+    note: str = ""
+    columns: list[ReportColumn] = Field(default_factory=list)
+    rows: list[list[Any]] = Field(default_factory=list)
+    totals: dict[str, str] = Field(default_factory=dict)
+    totals_note: str = ""
+
+
+class ReportFigure(_Model):
+    label: str
+    value: Any = None
+    type: str = "text"
+    currency: Optional[str] = None
+    note: Optional[str] = None
+    basis: Optional[str] = Field(None, description="Where the file's own tables hold the "
+                                 "figure; None: as the answer states it.")
+    of: Optional[dict[str, str]] = Field(None, description="Where its writer said the file's "
+                                         "tables hold it: {table, column, how}.")
+
+
+class ReportNote(_Model):
+    text: str
+    heading: bool = False
+
+
+class ReportSource(_Model):
+    item: str = ""
+    records: str = ""
+    as_of: str = ""
+    measure: str = ""
+    statement: str = ""
+
+
+class InstructReport(_Model):
+    """A made document as a report page (``report_model``): the same tables, charts, key
+    figures and sources as the file, from one model."""
+    file_id: str
+    name: str
+    kind: str
+    download_url: str
+    version: int = 1
+    title: str = ""
+    subtitle: str = ""
+    as_of: Optional[str] = None
+    figures: list[ReportFigure] = Field(default_factory=list)
+    notes: list[ReportNote] = Field(default_factory=list)
+    sections: list[ReportSection] = Field(default_factory=list)
+    charts: list[dict[str, Any]] = Field(default_factory=list)
+    sources: list[ReportSource] = Field(default_factory=list)
+    summary: list[str] = Field(default_factory=list)
+    next_steps: list[str] = Field(default_factory=list)
 
 
 class WorkLogSave(_Model):

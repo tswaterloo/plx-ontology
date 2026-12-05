@@ -56,7 +56,6 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-STALE_DAYS = 30            # a value older than this has its age stated
 # Readings first seen within a day of each other are not ordered by date: one build
 # records every value of a source within minutes, which is no "newer" fact.
 NEWER_BY = dt.timedelta(days=1)
@@ -79,6 +78,9 @@ SYSTEM_NAMES = {"BC": "BC", "Portal": "the Portal", "Sage": "Sage",
 # po_status names the governing system by its lineage word.
 _GOVERNS = {"bc": "BC", "portal": "Portal", "sage": "Sage", "fm": "FileMaker",
             "filemaker": "FileMaker"}
+
+
+_LINEAGE_SYSTEMS = {"filemaker": "FileMaker", "sage": "Sage"}
 
 
 def system_of(handle: str) -> str:
@@ -130,7 +132,10 @@ class Reading:
 
     @property
     def system(self) -> str:
-        return system_of(self.handle)
+        """The system the value is from: a record a system keeps in another's database (a
+        FileMaker or Sage table the Portal holds) is that system's, by its lineage."""
+        from operating.source_precedence import source_of
+        return _LINEAGE_SYSTEMS.get(source_of(self.lineage) or "", None) or system_of(self.handle)
 
 
 def value_key(value: Any) -> str | None:
@@ -205,6 +210,36 @@ def _agreeing(readings: Sequence[Reading]) -> bool:
     return len({value_key(r.value) for r in readings}) == 1
 
 
+def _origin_day(readings: Sequence[Reading]) -> tuple[str, list[Reading], str] | None:
+    """A day a migrated copy states (the Portal's copy of a FileMaker or Sage record,
+    ``source_precedence.ORIGIN``) against the day the record it was copied from states: the
+    origin's day is the record's (the migration stamps its own day: Portal PO4344 read
+    "ordered 28 Mar 2026", the Portal's load day, over FileMaker's 11 Jun 2025). Decides
+    only when every reading is a day, each side agrees within itself, and the readings are
+    exactly the migrated copies and their origin's."""
+    from operating.source_precedence import ORIGIN, SOURCE_WORDS, source_of
+    if not all(isinstance(r.lineage, str) for r in readings) \
+            or not all(_DAY.match(str(_envelope_text(r.value) if isinstance(r.value, Mapping)
+                                      else r.value or "").strip()) for r in readings):
+        return None
+    copies = [r for r in readings if r.lineage in ORIGIN]
+    origins = {ORIGIN[r.lineage] for r in copies}
+    if len(origins) != 1:
+        return None
+    origin = origins.pop()
+    held = [r for r in readings if r.lineage == origin]
+    if not held or len(held) + len(copies) != len(readings) or not _agreeing(held) \
+            or not _agreeing(copies):
+        return None
+    words = SOURCE_WORDS.get(source_of(origin) or "", origin)
+    return ("system_of_record", held, f"original {words} date. {MIGRATED_DAY}")
+
+
+# what a migrated copy's day is, said beside the original's (``_origin_day``)
+MIGRATED_DAY = "The Portal copy shows its migration day"
+_DAY = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ].*)?$")
+
+
 def _by_rule(readings: Sequence[Reading], governs: str | None,
              measured_as: str | None = None) -> tuple[str, list[Reading], str] | None:
     """(rule, trusted readings, why) of the first rule that decides, else None."""
@@ -213,6 +248,9 @@ def _by_rule(readings: Sequence[Reading], governs: str | None,
         found = decide(measured_as, readings)
         if found is not None:
             return "measured_agreement", found[0], found[1]
+    found = _origin_day(readings)
+    if found is not None:
+        return found
     if governs:
         system = _GOVERNS.get(str(governs).lower(), governs)
         held = [r for r in readings if r.system == system]
@@ -432,14 +470,16 @@ def resolve(field: str, readings: Iterable[Reading], *, governs: str | None = No
                    "be ordered by date, so both are shown; check with the owner.")
         elif r in trusted:
             why = decided[2][0].upper() + decided[2][1:] + "."
+        elif decided[2].endswith(MIGRATED_DAY):
+            why = MIGRATED_DAY + "."
         else:
             why = (f"Disagrees with {source_label(trusted[0].handle)}, which is trusted "
                    f"here: {decided[2]}.")
         age = None
         if r.as_of is not None:
             age = age_words(r.as_of, now)
-            if rule == "newest" or (now - r.as_of).days > STALE_DAYS:
-                why += f" Read {age}."
+            if rule == "newest":
+                why += f" Read {age}."   # the age is the reason; else it stays in as_of/age
         values.append({"value": display_value(r.value), "source": r.handle,
                        "trusted": r in trusted,
                        "why": why, "system": r.system,

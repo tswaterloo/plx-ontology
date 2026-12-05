@@ -1,0 +1,665 @@
+{
+ "note": "Piece list for tools/board.py: edit when a spec changes. files = paths a branch may touch (tests/ dirs always allowed; empty = no list). branch_glob: newest origin branch matching it is the piece's branch; set 'branch' to pin one.",
+ "pieces": [
+  {
+   "lane": "SERVE",
+   "piece": "SV0",
+   "title": "SV0 cold probe and scale helper (new step 0; SERVE, 2 h; nothing else waits on review of i",
+   "branch_glob": "lane/serve*-1123*",
+   "files": [
+    "operator_api/cold_probe.py",
+    "operator_api/tests/test_cold_probe.py",
+    "tests/scale.py",
+    "tools/page_equiv.py"
+   ],
+   "done": "on s7d3d, `python3 -m operator_api.cold_probe --routes all --n 20 --readers owner --fresh-process` prints `COLD PROBE FAIL` and lists `/api/brief/weekly`, `/api/object/...`, `/api/object-section/...` among the failing routes with p99 values within 2x of the live log's (weekly ~53 s, object p95 ~2.4 ",
+   "pass_line": "",
+   "live": "none (a tool). ",
+   "expected_hours": 4
+  },
+  {
+   "lane": "SERVE",
+   "piece": "SV1",
+   "title": "SV1 stop losing ground (done on lane/genie3-1123@492549cb03; PASS)",
+   "branch_glob": "lane/serve*-1123*",
+   "files": [],
+   "done": "(after its deploy): `sudo -n journalctl -u plx-api --since -1h | grep -c",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "SERVE",
+   "piece": "SV2",
+   "title": "SV2 the served store and read path",
+   "branch_glob": "lane/serve*-1123*",
+   "files": [
+    "app.py",
+    "operating/pg/page_items.py",
+    "operating/pg/pool.py",
+    "operating/tests/test_page_items.py",
+    "operator_api/doors.py",
+    "operator_api/route_budgets.py",
+    "operator_api/routes/page.py",
+    "operator_api/served.py",
+    "operator_api/tests/test_doors.py",
+    "operator_api/tests/test_route_rule.py",
+    "operator_api/tests/test_served_read.py"
+   ],
+   "done": "on s7d3d: `python3 -m operator_api.cold_probe --routes \"/api/page/record\" --n 50 --readers owner,lead,l3,l2 --fresh-process` -> `COLD PROBE PASS ... p99=<=60 ... inline_door=0`; and `python3 tools/page_equiv.py --kind record:PurchaseOrder --n 50` ->",
+   "pass_line": "",
+   "live": "(lead, after deploy): `for id in <3 PO record ids never opened>; do curl -s -o /dev/null -w '%{time_total}\\n' -b \"$MEASURE_COOKIE\" \"$BASE/api/page/record/$id\"; done` -> each <= 0.060; `sudo -n journalctl -u plx-api --since -10min | grep -c door_not_ahead` -> 0. ",
+   "expected_hours": 4
+  },
+  {
+   "lane": "SERVE",
+   "piece": "SV3",
+   "title": "SV3 record pages, every kind",
+   "branch_glob": "lane/serve*-1123*",
+   "files": [
+    "app/src/components/object-view.tsx",
+    "app/src/lib/api.ts",
+    "app/src/lib/record.ts",
+    "operating/pg/record_pages.py",
+    "operator_api/served.py"
+   ],
+   "done": "`python3 -m operator_api.cold_probe --routes \"/api/page/record,/api/object\" --n 50 --readers owner,lead,l3,l2 --fresh-process` -> `COLD PROBE PASS`; `page_equiv` per kind `different=0`; `grep -rn \"first_partial\\|object_core\\|quick=\" operator_api/app.py | wc -l` -> 0 for the object route; `SELECT pag",
+   "pass_line": "",
+   "live": "the 7 record URLs of the plan's 3.13 through `walk.mjs`: api requests 1 each, network idle <= 0.3 s, 0 loading text; latency log for `/api/object/...` over the next hour: p99 <= 100 ms, `src=items` share 100%. ",
+   "expected_hours": 4
+  },
+  {
+   "lane": "SERVE",
+   "piece": "SV4",
+   "title": "SV4, speed side (FLOOR builds; lane/speedb-1123 is the base)",
+   "branch_glob": "lane/serve*-1123*",
+   "files": [],
+   "done": "`python3 -m operator_api.cold_probe --routes \"/api/object-section,/api/page/record\" --n 50 --readers owner,lead,l3,l2` -> `COLD PROBE PASS` with `not_run=0` on open orders;",
+   "pass_line": "",
+   "live": "latency log `object-section` p99 <= 50 ms over 1 h; a PO page shows the four sections with the page. ",
+   "expected_hours": 4
+  },
+  {
+   "lane": "SERVE",
+   "piece": "SV5",
+   "title": "SV5 Home and personal items (after AS3 and AL1's alert rows; reads C5 and biz.alerts)",
+   "branch_glob": "lane/serve*-1123*",
+   "files": [
+    "app/src/app/",
+    "components/shell.tsx",
+    "lib/home.ts",
+    "needs-me.tsx",
+    "operating/pg/alerts.py",
+    "operating/pg/page_items.py"
+   ],
+   "done": "cold probe `/api/page/home` p99 <= 60 ms, 4 readers, fresh process; `walk.mjs --route /` -> api requests 1, loading 0; for the owner and one staff reader, `counts` = `SELECT count(*)` of the lists they open (0 different).",
+   "pass_line": "",
+   "live": "Home fully loaded <= 0.3 s in the harness cold run; latency log shows no `/api/home/bundle` requests after the app deploy. ",
+   "expected_hours": 4
+  },
+  {
+   "lane": "SERVE",
+   "piece": "SV6",
+   "title": "SV6 numbers (after MODEL's S1 fills `biz.measure_values`; SERVE writes no measure SQL)",
+   "branch_glob": "lane/serve*-1123*",
+   "files": [
+    "operator_api/briefs.py",
+    "operator_api/number_pages.py",
+    "operator_api/served.py",
+    "operator_api/team_view.py"
+   ],
+   "done": "cold probe `/api/brief/weekly,/api/team,/api/labour,/api/workload,/api/trust` p99 <= 50 ms; `python3 tools/truth/run.py --pages weekly,team --readers owner,l3` (G2;",
+   "pass_line": "",
+   "live": "`/api/brief/weekly` as the measure session <= 0.05 s; \"shipped on time\" shows a number or `unknown` with its reason, not \"0 of 0\". ",
+   "expected_hours": 4
+  },
+  {
+   "lane": "SERVE",
+   "piece": "SV7",
+   "title": "SV7 the tail (one family per commit; order = measured time, largest first)",
+   "branch_glob": "lane/serve*-1123*",
+   "files": [],
+   "done": "`python3 -m operator_api.cold_probe --routes all --n 50 --readers owner,lead,l3,l2 --fresh-process` -> `COLD PROBE PASS routes=87 ...`; `python3 - <<< \"from operator_api import route_budgets as r; print(sum(b.family == 'computed' for b in r.ROUTES.values()))\"` -> 0.",
+   "pass_line": "",
+   "live": "the API sweep of the plan's 3.13: 0 of 48 over 100 ms; latency log 24 h: share of GET requests <= 100 ms >= 99% with the count stated. ",
+   "expected_hours": 4
+  },
+  {
+   "lane": "SERVE",
+   "piece": "SV8",
+   "title": "SV8 app loading",
+   "branch_glob": "lane/serve*-1123*",
+   "files": [
+    "/_next/static",
+    "app/next.config.*",
+    "app/src/app/",
+    "app/src/lib/api.ts",
+    "app/src/lib/early-reads.ts",
+    "app/src/lib/route-reads.ts",
+    "app/src/lib/use-read.ts",
+    "components/shell.tsx",
+    "desktop/",
+    "route-reads.ts"
+   ],
+   "done": "`/data/scratch/perf-1122/run.sh sv8 cold` -> every screen `full_ms <= 300` and the count of screens with `full_ms <= 100` reported; `api_requests` = 1 per screen (2 where a page has a personal part and a record part).",
+   "pass_line": "",
+   "live": "`walk.mjs` on every shown route: api requests per route <= 2, 0 loading text after settle. ",
+   "expected_hours": 4
+  },
+  {
+   "lane": "SERVE",
+   "piece": "SV9",
+   "title": "SV9 gates hard, the live alarm, the deletes",
+   "branch_glob": "lane/serve*-1123*",
+   "files": [
+    "backend_serving.py",
+    "deploy/release/plx-release",
+    "deploy/systemd/plx-latency-watch.service",
+    "operator_api/backend_warm.py",
+    "page-cache/page-cache.sqlite",
+    "serving.py",
+    "tests/test_deploy_probe.py",
+    "warm_process.py"
+   ],
+   "done": "`grep -rn \"ReaderCache\\|FIRST_WAIT_SECONDS\\|warm_known\\|_held_good\\|first_partial\" operator_api | wc -l` -> 0; `PLX_ROUTE_RULE=fail python3 -m unittest operator_api.tests.test_route_rule` -> OK; one deploy log shows `COLD PROBE PASS`.",
+   "pass_line": "",
+   "live": "`systemctl list-timers plx-latency-watch.timer` active; a planted 300 ms sleep in a test route on a Spark copy raises the alarm within 10 min. ",
+   "expected_hours": 4
+  },
+  {
+   "lane": "SERVE",
+   "piece": "SV10",
+   "title": "SV10 process split",
+   "branch_glob": "lane/serve*-1123*",
+   "files": [],
+   "done": "`/api/health` max < 50 ms over 1 h on the box while an Ask and a refresh run (latency log); `systemctl restart plx-pages@b` during a 50 req/s probe: 0 failed requests.",
+   "pass_line": "",
+   "live": "a deploy of an Ask-only change shows `units restarted: plx-api` only. ",
+   "expected_hours": 4
+  },
+  {
+   "lane": "SERVE",
+   "piece": "SV11",
+   "title": "SV11 two-site reads (post-bar; do not start before all four hold)",
+   "branch_glob": "lane/serve*-1123*",
+   "files": [],
+   "done": "stop both box page instances for 60 s under a 20 req/s probe: 0 failed GETs, p99 <= 150 ms; partners' mail equivalence on the standby path `different=0`. ",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "ASK",
+   "piece": "M1b",
+   "title": "M1b key countersign and exclusion rule (lead + unit U1)",
+   "branch_glob": "lane/ask*-1123*",
+   "files": [],
+   "done": "",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "ASK",
+   "piece": "M2",
+   "title": "M2 bench keeps whole results (built in scratch) - into the repo",
+   "branch_glob": "lane/ask*-1123*",
+   "files": [],
+   "done": "",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "ASK",
+   "piece": "M3",
+   "title": "M3 stable strict (built)",
+   "branch_glob": "lane/ask*-1123*",
+   "files": [],
+   "done": "",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "ASK",
+   "piece": "M4",
+   "title": "M4 plain arm, same day",
+   "branch_glob": "lane/ask*-1123*",
+   "files": [],
+   "done": "a claim row \"plain A: stable n/a (1 run), strict x/20, wrong y, p50 z\" beside each Ask F. ",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "ASK",
+   "piece": "M5",
+   "title": "M5 Ask rows of the truth harness (unit U4; harness itself = master specs G2, FLOOR)",
+   "branch_glob": "lane/ask*-1123*",
+   "files": [],
+   "done": "",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "ASK",
+   "piece": "M6",
+   "title": "M6 real-question set (units U2, U5; lead approves)",
+   "branch_glob": "lane/ask*-1123*",
+   "files": [],
+   "done": "set.json has 50 approved items with keys; run #1 graded; claim row posted.",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "ASK",
+   "piece": "S2",
+   "title": "S2 stated exclusions (ASK owns measures.py and the result shape; MODEL owns measures.json)",
+   "branch_glob": "lane/ask*-1123*",
+   "files": [],
+   "done": "`python3 evals/ask_measure_truth.py` -> 64 of 64 with excluded counts equal. Live: the late-PO tile reads \"1\" with \"1 more held only in Business Central\"; Ask p01 says the same. Until R1 lands in measures.json the lane tests with a fixture registry only; it does not edit measures.json. ",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "ASK",
+   "piece": "A4",
+   "title": "A4 checker",
+   "branch_glob": "lane/ask*-1123*",
+   "files": [],
+   "done": "replay line + pilot line posted as claim rows. Live: ask h12's question; the answer either names the 20 L items or says how far it looked; the check badge reads checked or repaired. ",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "ASK",
+   "piece": "A6",
+   "title": "A6 reader sub-sessions (build only if F#1 shows >= 2 items failing for unread threads)",
+   "branch_glob": "lane/ask*-1123*",
+   "files": [],
+   "done": "",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "ASK",
+   "piece": "A7",
+   "title": "A7 decision run",
+   "branch_glob": "lane/ask*-1123*",
+   "files": [],
+   "done": "",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "ASK",
+   "piece": "A8",
+   "title": "A8 upload and history caps (limits audit rows 24-26; code landed with ask2 e535e965bc)",
+   "branch_glob": "lane/ask*-1123*",
+   "files": [],
+   "done": "",
+   "pass_line": "",
+   "live": "(lead): paste a 40,000-character question with a 12-file upload; the answer names every file as read or not read. ",
+   "expected_hours": 4
+  },
+  {
+   "lane": "ASK",
+   "piece": "V1",
+   "title": "V1 tiles from measure_values (Tue, after R2)",
+   "branch_glob": "lane/ask*-1123*",
+   "files": [],
+   "done": "`python3 evals/ask_measure_truth.py --tiles` -> 64 of 64; cold probe row for /api/insights/<measure tile> p99 <= 100 ms (master specs G6 probe). Live: /insights loads every measure tile with its definition, version and as-of; a tile on a column below its fill reads \"not measurable\" with the reason.",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "MODEL",
+   "piece": "M1",
+   "title": "M1. C6 freshness and health tables (lands with P2+P6).",
+   "branch_glob": "lane/model*-1123*",
+   "files": [
+    "operating/pg/business_views.py",
+    "operating/pg/column_health.py",
+    "operating/pg/view_state.py"
+   ],
+   "done": "on the standby after one refresh: `select count(*) from biz.view_state` = number of views in biz.state; `select count(*) from biz.column_health where rows > 0` > 0 for every",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "MODEL",
+   "piece": "M2",
+   "title": "M2. S1 + S3: the measure registry and C3 `biz.measure_values`.",
+   "branch_glob": "lane/model*-1123*",
+   "files": [
+    "operating/measures.json",
+    "operating/measures.py",
+    "operating/pg/alerts.py",
+    "operating/pg/measure_values.py",
+    "operating/pg/page_reads.py",
+    "operating/tests/test_measure_values.py",
+    "operator_api/insights_builtin.json"
+   ],
+   "done": "`python3 -m operating.pg.measure_values check --readers owner,staff` on the standby -> \"32 of 32 equal\" (more after the splits). Live: Home, sidebar, Records filter, Insights tile and the alert count for late purchase orders show one number plus \"1 more held only in Business Central\"; batches on hol",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "MODEL",
+   "piece": "M3",
+   "title": "M3. G5 the fill contract.",
+   "branch_glob": "lane/model*-1123*",
+   "files": [
+    "deploy/ops/column_health_export.sh",
+    "devloop/column-health.json",
+    "operating/pg/alerts.py",
+    "tests/test_requires_fill.py"
+   ],
+   "done": "test green; a planted measure on `sales_invoices.due_date` (0% filled) is refused.",
+   "pass_line": "",
+   "live": "Data health lists features reading \"not measurable\" with the column and its fill. ",
+   "expected_hours": 4
+  },
+  {
+   "lane": "MODEL",
+   "piece": "M4",
+   "title": "M4. Train B (one Spark-built train; started Monday by ~9 PM ET; swap Tuesday morning).",
+   "branch_glob": "lane/model*-1123*",
+   "files": [],
+   "done": "(on the box after the swap): `select count(*) from biz.attachments where ai_ok is null` -> 0; `select count(*) from biz.emails where length(own_text) = 255` -> not above the natural share (compare with 251-254 neighbours); channel messages > 0; `biz.state.notes->>'code'` = deployed print for the 4 v",
+   "pass_line": "",
+   "live": "Ask \"did Croda confirm PO 5597\" is answered from one thread row. ",
+   "expected_hours": 4
+  },
+  {
+   "lane": "MODEL",
+   "piece": "M5",
+   "title": "M5. D1 identity (C7).",
+   "branch_glob": "lane/model*-1123*",
+   "files": [
+    "business_views_supply.py",
+    "operating/pg/business_views.py",
+    "operating/pg/parties.py"
+   ],
+   "done": "`select count(*) from biz.customers where party_id is null` -> 0 (same for suppliers, sales_orders, purchase_orders, invoices, balances); counts posted: parties, merges by tier,",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "MODEL",
+   "piece": "M6",
+   "title": "M6. D2, D3, D4 (non-comms views, in place; one view per commit; each commit lists the",
+   "branch_glob": "lane/model*-1123*",
+   "files": [],
+   "done": "",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "MODEL",
+   "piece": "M7",
+   "title": "M7. D10 status classes, D11 sender kind consumers, D12 people.",
+   "branch_glob": "lane/model*-1123*",
+   "files": [],
+   "done": "",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "MODEL",
+   "piece": "M8",
+   "title": "M8. AL1-AL4: one alert engine (alerts.py).",
+   "branch_glob": "lane/model*-1123*",
+   "files": [],
+   "done": "per step: (a) `/api/replies` total = open reply alerts for that reader; (c) `grep -rn gap_inbox operator_api | wc -l` falling to 0; AL2: `systemctl list-timers 'plx-proactive*'`",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "MODEL",
+   "piece": "M9",
+   "title": "M9. D7, D8, D15 and after the bar.** D7: meetings attendee -> party via party_members",
+   "branch_glob": "lane/model*-1123*",
+   "files": [],
+   "done": "",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "FLOOR",
+   "piece": "F1",
+   "title": "F1. G2 truth harness.",
+   "branch_glob": "lane/floor*-1123*",
+   "files": [
+    "compare_alerts.py",
+    "compare_ask.py",
+    "compare_measure.py",
+    "tools/truth/compare_served.py",
+    "tools/truth/run.py",
+    "tools/truth/seeds.sql",
+    "tools/truth/walk.mjs"
+   ],
+   "done": "on a Spark copy with one measure's `where` edited: run exits 1 naming the measure;",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "FLOOR",
+   "piece": "F2",
+   "title": "F2. G3 ledger (C9).",
+   "branch_glob": "lane/floor*-1123*",
+   "files": [
+    "ExecCondition=/usr/local/sbin/plx-hold",
+    "deploy/ops/plx-hold",
+    "operating/ops_health.py",
+    "tools/claim.py",
+    "tools/et_now.py",
+    "tools/work.py",
+    "work.py"
+   ],
+   "done": "`tools/work.py digest` -> counts by state; total rows >= the ids of section 3; a test timer stopped without a hold raises `held_or_dead` within 5 min on a Spark copy; a hold with `until` in the past is released by the next ops pass. ",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "FLOOR",
+   "piece": "F3",
+   "title": "F3. G4 box and usage enforcement.** Files: C `deploy/systemd/plx-lanes.slice` (CPUQuota",
+   "branch_glob": "lane/floor*-1123*",
+   "files": [
+    "deploy/systemd/plx-lanes.slice",
+    "lane_slot.sh",
+    "tools/testslot.py"
+   ],
+   "done": "a unit test run started on the box exits 75; a sixth `lane_slot.sh take` fails. ",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "FLOOR",
+   "piece": "F4",
+   "title": "F4. Surfaces registry.** Files: C `operating/surfaces.json` (one entry per nav item, page",
+   "branch_glob": "lane/floor*-1123*",
+   "files": [
+    "app/src/lib/surfaces.ts",
+    "components/shell.tsx",
+    "operating/surfaces.json",
+    "operating/surfaces.py"
+   ],
+   "done": "`python3 -m operating.surfaces --list --reader staff` equals the PB board's passing",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "FLOOR",
+   "piece": "F5",
+   "title": "F5. U1-U13 UI conversion.** Preconditions: G1's TS components on main. Shared files, made",
+   "branch_glob": "lane/floor*-1123*",
+   "files": [],
+   "done": "for U as a whole: `node tools/truth/walk.mjs --all` -> every shown route: loading 0, overflow 0, failed reads 0, unnamed buttons 0, clipped only inside elements that have an",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "FLOOR",
+   "piece": "F6",
+   "title": "F6. G7 claims and eval hygiene (FLOOR's part).** `work.claims` + `tools/claim.py` (F2);",
+   "branch_glob": "lane/floor*-1123*",
+   "files": [],
+   "done": "",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "FLOOR",
+   "piece": "F7",
+   "title": "F7. D13 capability reconcile.** Input: the line list of the plan's 3.9. For each line one",
+   "branch_glob": "lane/floor*-1123*",
+   "files": [],
+   "done": "",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "ASSIST",
+   "piece": "AS1",
+   "title": "shadow scoring",
+   "branch_glob": "lane/assist*-1123*",
+   "files": [],
+   "done": "",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "ASSIST",
+   "piece": "AS2",
+   "title": "readings",
+   "branch_glob": "lane/assist*-1123*",
+   "files": [],
+   "done": "",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "ASSIST",
+   "piece": "AS3",
+   "title": "C5 tables, matters",
+   "branch_glob": "lane/assist*-1123*",
+   "files": [],
+   "done": "",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "ASSIST",
+   "piece": "AS4",
+   "title": "pilot and backfill",
+   "branch_glob": "lane/assist*-1123*",
+   "files": [],
+   "done": "",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "ASSIST",
+   "piece": "AS5",
+   "title": "action log + precedents",
+   "branch_glob": "lane/assist*-1123*",
+   "files": [],
+   "done": "",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "ASSIST",
+   "piece": "AS6",
+   "title": "worker, fresh-20",
+   "branch_glob": "lane/assist*-1123*",
+   "files": [],
+   "done": "",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "ASSIST",
+   "piece": "AS7",
+   "title": "timing",
+   "branch_glob": "lane/assist*-1123*",
+   "files": [],
+   "done": "",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "ASSIST",
+   "piece": "AS8",
+   "title": "routines",
+   "branch_glob": "lane/assist*-1123*",
+   "files": [],
+   "done": "",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  },
+  {
+   "lane": "ASSIST",
+   "piece": "AS10",
+   "title": "one desk + class invariant",
+   "branch_glob": "lane/assist*-1123*",
+   "files": [],
+   "done": "",
+   "pass_line": "",
+   "live": "",
+   "expected_hours": 4
+  }
+ ],
+ "active": {
+  "SERVE": "SV3",
+  "ASK": "A2",
+  "ASSIST": "AS3",
+  "MODEL": "M1",
+  "FLOOR": "F1"
+ },
+ "pb": {
+  "PB1": "M1",
+  "PB2": "SV9",
+  "PB3": "F1",
+  "PB4": "F1",
+  "PB5": "M6",
+  "PB6": "AS1",
+  "PB7": "A7",
+  "PB8": "M2",
+  "PB9": "F1",
+  "PB10": null,
+  "PB11": "F5"
+ }
+}

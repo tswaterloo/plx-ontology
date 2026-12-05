@@ -124,3 +124,11 @@ export function shortLabel(text: string | null | undefined): string | null {
   if (words.length === 0) return null;
   return words.slice(0, 3).join(" ").replace(/[,:;.]+$/, "");
 }
+
+/** An order's status as one word everywhere (Details, the lifecycle card, lists): the governed
+ * class its business row states (open, closed, draft, unknown) said with a capital ("Closed"),
+ * never a copy's own word beside it ("Complete" in one place, "closed" in another). */
+export function statusWord(status: string | null | undefined): string {
+  const s = (status ?? "").trim();
+  return s ? s[0].toUpperCase() + s.slice(1).toLowerCase() : "";
+}

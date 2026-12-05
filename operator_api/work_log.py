@@ -185,13 +185,18 @@ def exclusion() -> Any:
     return fb.exclusion()
 
 
+def _actor_ids(reader: Any) -> list[str]:
+    """The identities that name ``reader`` (object ids, addresses, principal keys)."""
+    session = getattr(reader, "session", None)
+    ids = [*getattr(session, "identities", ()), getattr(session, "subject_oid", None),
+           getattr(reader, "email", None), *fb._UUID.findall(str(getattr(reader, "key", "") or ""))]
+    return [str(v) for v in ids if v]
+
+
 def _actor_excluded(guard: Any, reader: Any) -> bool:
     """Whether the reader is (or cannot be told from) an excluded person: fail closed
     (``feedback.person_excluded``: their object id decides)."""
-    session = reader.session
-    ids = [*getattr(session, "identities", ()), getattr(session, "subject_oid", None),
-           reader.email, *fb._UUID.findall(reader.key)]
-    return fb.person_excluded(guard, [v for v in ids if v])
+    return fb.person_excluded(guard, _actor_ids(reader))
 
 
 def _person_excluded(guard: Any, value: str) -> bool:
@@ -717,21 +722,32 @@ class WorkLog:
     # -- thread shares (ACL-safe Ask sharing) --
 
     def _owner_key_excluded(self, guard: Any, owner_key: str) -> bool:
+        """Whether a share's owner (their reader key's object ids and addresses) is excluded:
+        an object id in the key decides, an address counts where the guard decides it or
+        when the key holds no object id (``feedback.person_excluded``; an address alone
+        before shut out an owner whose key named both under a guard of object ids)."""
         if guard is None or getattr(guard, "unavailable", "absent"):
             return True
         if any(fb._excluded_id(guard, o.lower()) for o in fb._UUID.findall(owner_key or "")):
             return True
-        for part in str(owner_key or "").split(","):
-            if "@" in part and fb._excluded_address(guard, part.strip().lower()):
-                return True
-        return False
+        parts = [p.strip().lower() for p in str(owner_key or "").split(",") if p.strip()]
+        return fb.person_excluded(guard, [*parts, *fb._UUID.findall(owner_key or "")])
 
-    def _share_row_excluded(self, guard: Any, row: Mapping[str, Any]) -> bool:
-        """True if either the owner or recipient on a share row is excluded (fail closed)."""
+    def _share_row_excluded(self, guard: Any, row: Mapping[str, Any],
+                            recipient_ids: Iterable[Any] = ()) -> bool:
+        """True if either the owner or recipient on a share row is excluded (fail closed).
+        ``recipient_ids``: the recipient's own identities when known (their object id, as
+        the reader reading it or from the directory): the object id then decides and the
+        address counts only where the guard decides it (``feedback.person_excluded``); a
+        guard of object ids alone would otherwise withhold every colleague's address."""
         if self._owner_key_excluded(guard, str(row["owner_key"] or "")):
             return True
         rec_email = str(row["recipient_email"] or "").strip().lower()
-        if rec_email and _person_excluded(guard, rec_email):
+        ids = [str(v) for v in recipient_ids if v]
+        if ids:
+            if fb.person_excluded(guard, [*ids, *([rec_email] if rec_email else [])]):
+                return True
+        elif rec_email and _person_excluded(guard, rec_email):
             return True
         rec_key = str(row["recipient_key"] or "").strip().lower()
         if any(fb._excluded_id(guard, o.lower()) for o in fb._UUID.findall(rec_key)):
@@ -757,8 +773,10 @@ class WorkLog:
     def share_thread(self, owner_reader: Any, thread: str, *, recipient_key: str,
                      recipient_email: str = "", recipient_name: str = "",
                      owner_name: Optional[str] = None,
-                     note: Optional[str] = None) -> dict[str, Any]:
-        """Share one of ``owner_reader``'s own Ask threads with a cleared colleague.
+                     note: Optional[str] = None,
+                     recipient_oid: str = "") -> dict[str, Any]:
+        """Share one of ``owner_reader``'s own Ask threads with a cleared colleague
+        (``recipient_oid``: their object id, which decides them; else their address does).
         Raises KeyError if ``owner_reader`` does not own a valid non-excluded Ask turn in
         the thread; PermissionError if the people exclusion is unavailable or blocks either person."""
         if not valid_thread(thread) or not thread.startswith("ask:"):
@@ -771,7 +789,10 @@ class WorkLog:
         rec_email = str(recipient_email or "").strip().lower()
         if not rec_key:
             raise ValueError("recipient_required")
-        if rec_email and _person_excluded(guard, rec_email):
+        rec_oid = str(recipient_oid or "").strip().lower()
+        if rec_oid and fb.person_excluded(guard, [rec_oid, *([rec_email] if rec_email else [])]):
+            raise PermissionError("recipient_excluded")
+        if not rec_oid and rec_email and _person_excluded(guard, rec_email):
             raise PermissionError("recipient_excluded")
         clean_note = fb.clean(note, guard, 300) if note and str(note).strip() else None
         resolved_owner = owner_name or owner_reader.display_name
@@ -842,8 +863,11 @@ class WorkLog:
             )
             return cur.rowcount > 0
 
-    def thread_shares_by_owner(self, owner_key: str, thread: str) -> list[dict[str, Any]]:
-        """Active shares created by ``owner_key`` on ``thread`` (re-checked against exclusion)."""
+    def thread_shares_by_owner(self, owner_key: str, thread: str, *,
+                               recipient_oid_of: Optional[Callable[[str], Optional[str]]] = None
+                               ) -> list[dict[str, Any]]:
+        """Active shares created by ``owner_key`` on ``thread`` (re-checked against exclusion;
+        ``recipient_oid_of``: a recipient key's object id, from the directory, which decides)."""
         guard = self.guard()
         if guard is None or getattr(guard, "unavailable", "absent"):
             return []
@@ -857,7 +881,14 @@ class WorkLog:
             ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
-            if self._share_row_excluded(guard, r):
+            oid = None
+            if recipient_oid_of is not None:
+                try:
+                    oid = recipient_oid_of(str(r["recipient_key"] or ""))
+                except Exception as error:  # noqa: BLE001 - unknown: the address decides, as before
+                    log.warning("share recipient object id not read: %s", type(error).__name__)
+                    oid = None
+            if self._share_row_excluded(guard, r, [oid] if oid else ()):
                 continue
             rec_email = str(r["recipient_email"] or "").strip().lower()
             out.append({
@@ -902,8 +933,9 @@ class WorkLog:
                 "ORDER BY shared_at DESC",
                 args,
             ).fetchall()
+        reader_ids = _actor_ids(recipient_reader) if recipient_reader is not None else []
         for r in rows:
-            if self._share_row_excluded(guard, r):
+            if self._share_row_excluded(guard, r, reader_ids):
                 continue
             return {
                 "id": r["id"],
@@ -942,6 +974,7 @@ class WorkLog:
         if emails:
             clauses.append("lower(recipient_email) IN (SELECT value FROM json_each(?))")
             args.append(json.dumps(emails))
+        reader_ids = _actor_ids(recipient_reader) if recipient_reader is not None else []
         with self._lock:
             share_rows = self._conn.execute(
                 "SELECT id, thread, owner_key, owner_name, recipient_key, recipient_email, "
@@ -956,7 +989,7 @@ class WorkLog:
                 thread = str(sh["thread"])
                 if not thread.startswith("ask:") or thread in seen_threads:
                     continue
-                if self._share_row_excluded(guard, sh):
+                if self._share_row_excluded(guard, sh, reader_ids):
                     continue
                 owner_key = str(sh["owner_key"])
                 ev_rows = self._conn.execute(

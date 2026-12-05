@@ -26,6 +26,11 @@ from .errors import UserFacing
 
 _NON_PERSONAL_PREFIXES = ("group:", "role:", "dept:", "department:", "scope:", "tenant:", "link-scope:")
 _UNIFORM_SHARE_404 = "That conversation or colleague is not available for sharing."
+# Each refusal says what went wrong (the app words each code, lib/errors.ts). The thread is
+# checked first, so a colleague is only ever told apart on a conversation that is yours.
+_STILL_ANSWERING = "This conversation is still being answered. Share it when the answer is finished."
+_NO_COLLEAGUE = "That colleague cannot be found among the people you can share with."
+_PAUSED = "Sharing is paused while access rules cannot be verified."
 
 
 def _is_personal_ident(val: str) -> bool:
@@ -89,9 +94,22 @@ def _self_ids(backend: Any, who: Reader) -> set[str]:
     return keys | emails
 
 
-def _resolve_colleague(backend: Any, who: Reader, to_key: str) -> Optional[tuple[str, str, str]]:
+def _oid_of_key(backend: Any) -> Callable[[str], Optional[str]]:
+    """A share recipient key's object id, from the people directory (``view_as`` table);
+    None when it holds no such key."""
+    def oid_of(key: str) -> Optional[str]:
+        viewing = getattr(backend, "view_as", None)
+        table = viewing._table() if viewing is not None and hasattr(viewing, "_table") else {}
+        found = table.get(str(key or "").strip().lower())
+        return str(found[0]).strip().lower() if found and found[0] else None
+    return oid_of
+
+
+def _resolve_colleague(backend: Any, who: Reader, to_key: str, guard: Any
+                       ) -> Optional[tuple[str, str, str, str]]:
     """Resolve ``to_key`` against ``backend.view_as`` (re-checking ``people_exclusion`` fail
-    closed and refusing self-sharing). Returns ``(colleague_key, email, name)`` or None."""
+    closed and refusing self-sharing; ``guard``: the work log's exclusion, which decides the
+    colleague's address). Returns ``(colleague_key, email, name, object_id)`` or None."""
     viewing = getattr(backend, "view_as", None)
     if viewing is None or not getattr(viewing, "available", False):
         return None
@@ -111,10 +129,17 @@ def _resolve_colleague(backend: Any, who: Reader, to_key: str) -> Optional[tuple
     col_key = str(matched["key"]).strip().lower()
     email = str(matched.get("email") or "").strip().lower()
     name = str(matched.get("name") or email or "Colleague").strip()
-    # Double-check against raw table + exclusion fail closed
+    oid = ""
+    # Double-check against raw table + exclusion fail closed. ``viewing.excluded()`` decides
+    # object ids only (the env-loaded list has no directory: an address put to it raises,
+    # which refused EVERY colleague with an email, pilot 12-04); the person's object id
+    # decides, and the address is put to the work log's guard, which decides addresses
+    # where its directory does (``feedback.person_excluded``), as ``share_thread`` and every
+    # read of the share do.
     table_entry = viewing._table().get(col_key) if hasattr(viewing, "_table") else None
     if table_entry is not None:
         t_oid, t_email, _t_display = table_entry
+        oid = str(t_oid or "").strip().lower()
         if not email and t_email:
             email = str(t_email).strip().lower()
         try:
@@ -124,11 +149,24 @@ def _resolve_colleague(backend: Any, who: Reader, to_key: str) -> Optional[tuple
         if excluded_fn is None:
             return None
         try:
-            if excluded_fn(t_oid) or (email and excluded_fn(email)):
+            if excluded_fn(t_oid):
                 return None
         except Exception:  # noqa: BLE001 - fail closed
             return None
-    return col_key, email, name
+        if wl.fb.person_excluded(guard, [v for v in (t_oid, email) if v]):
+            return None
+    return col_key, email, name, oid
+
+
+def _not_yours(app: Any, who: Reader, conversation_id: str) -> UserFacing:
+    """The refusal for a thread with no finished turn of ``who``'s: still answering when a
+    run of theirs is under way in it (its first turn is logged when it finishes), else the
+    uniform not found."""
+    runs = getattr(getattr(app, "state", None), "ask_runs", None)
+    live = runs.get(who.key, conversation_id) if runs is not None else None
+    if live is not None and not live.done:
+        return UserFacing("share_still_answering", _STILL_ANSWERING, 409)
+    return UserFacing("not_found", _UNIFORM_SHARE_404, 404)
 
 
 def install(app: Any, backend: Any, work: Any, reader: Callable[..., Reader], *,
@@ -147,9 +185,11 @@ def install(app: Any, backend: Any, work: Any, reader: Callable[..., Reader], *,
     ) -> JSONResponse:
         """Active shares you created for one of your own Ask conversations."""
         thread = f"ask:{conversation_id}"
-        if not wl.valid_thread(thread) or not work.owns_ask_thread(who.key, thread):
+        if not wl.valid_thread(thread):
             raise UserFacing("not_found", _UNIFORM_SHARE_404, 404)
-        shares = work.thread_shares_by_owner(who.key, thread)
+        if not work.owns_ask_thread(who.key, thread):
+            raise _not_yours(app, who, conversation_id)
+        shares = work.thread_shares_by_owner(who.key, thread, recipient_oid_of=_oid_of_key(backend))
         out = m.AskThreadShares(shares=[
             m.AskThreadShare(**{k: v for k, v in s.items() if k != "thread"}) for s in shares
         ])
@@ -174,12 +214,17 @@ def install(app: Any, backend: Any, work: Any, reader: Callable[..., Reader], *,
         """Share one of your own Ask conversations with a colleague (ACL-checked on every read)."""
         thread = f"ask:{conversation_id}"
         # Check thread ownership FIRST (uniform 404) so unowned threads cannot enumerate colleagues
-        if not wl.valid_thread(thread) or not work.owns_ask_thread(who.key, thread):
+        if not wl.valid_thread(thread):
             raise UserFacing("not_found", _UNIFORM_SHARE_404, 404)
-        resolved = _resolve_colleague(backend, who, body.to)
+        if not work.owns_ask_thread(who.key, thread):
+            raise _not_yours(app, who, conversation_id)
+        guard = work.guard()
+        if guard is None or getattr(guard, "unavailable", "absent"):
+            raise UserFacing("share_paused", _PAUSED, 403)   # nobody can be decided now
+        resolved = _resolve_colleague(backend, who, body.to, guard)
         if resolved is None:
-            raise UserFacing("not_found", _UNIFORM_SHARE_404, 404)
-        col_key, col_email, col_name = resolved
+            raise UserFacing("share_colleague_unavailable", _NO_COLLEAGUE, 404)
+        col_key, col_email, col_name, col_oid = resolved
         owner_name = who.display_name
         viewing = getattr(backend, "view_as", None)
         if viewing is not None and (not owner_name or owner_name == "Demo reader"):
@@ -195,20 +240,19 @@ def install(app: Any, backend: Any, work: Any, reader: Callable[..., Reader], *,
                 recipient_name=col_name,
                 owner_name=owner_name,
                 note=body.note,
+                recipient_oid=col_oid,
             )
         except KeyError:
             raise UserFacing("not_found", _UNIFORM_SHARE_404, 404) from None
-        except PermissionError:
-            raise UserFacing(
-                "share_refused",
-                "Sharing is paused while access rules cannot be verified.",
-                403,
-            ) from None
+        except PermissionError as refused:
+            if str(refused.args[0] if refused.args else "") == "recipient_excluded":
+                raise UserFacing("share_colleague_unavailable", _NO_COLLEAGUE, 404) from None
+            raise UserFacing("share_paused", _PAUSED, 403) from None
         except ValueError:
             raise UserFacing("invalid_request", "That conversation cannot be shared.", 422) from None
         if on_change is not None:
             on_change(conversation_id)
-        shares = work.thread_shares_by_owner(who.key, thread)
+        shares = work.thread_shares_by_owner(who.key, thread, recipient_oid_of=_oid_of_key(backend))
         out = m.AskThreadShares(shares=[
             m.AskThreadShare(**{k: v for k, v in s.items() if k != "thread"}) for s in shares
         ])
@@ -235,7 +279,7 @@ def install(app: Any, backend: Any, work: Any, reader: Callable[..., Reader], *,
             raise UserFacing("not_found", "That share was not found.", 404)
         if on_change is not None:
             on_change(conversation_id)
-        shares = work.thread_shares_by_owner(who.key, thread)
+        shares = work.thread_shares_by_owner(who.key, thread, recipient_oid_of=_oid_of_key(backend))
         out = m.AskThreadShares(shares=[
             m.AskThreadShare(**{k: v for k, v in s.items() if k != "thread"}) for s in shares
         ])

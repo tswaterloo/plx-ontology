@@ -233,10 +233,14 @@ def twin_groups(conn: Any, objects: Iterable[str]) -> dict[str, str]:
 
     if len(objects) > 1:
         for a, b in conn.execute(
+                # two index scans (from, to) joined by UNION: an OR across both columns of a
+                # partitioned table plans one slow scan per partition (4x slower measured)
                 "SELECT from_object, to_object FROM ontology.link_rows WHERE binding_kind = "
                 "'same_record' AND tier = ANY(%s) AND superseded_at IS NULL AND "
-                "(from_object = ANY(%s) OR to_object = ANY(%s))",
-                (list(TWIN_TIERS), objects, objects)).fetchall():
+                "from_object = ANY(%s) UNION SELECT from_object, to_object FROM "
+                "ontology.link_rows WHERE binding_kind = 'same_record' AND tier = ANY(%s) AND "
+                "superseded_at IS NULL AND to_object = ANY(%s)",
+                (list(TWIN_TIERS), objects, list(TWIN_TIERS), objects)).fetchall():
             ra, rb = root(a), root(b)
             if ra != rb:
                 parent[max(ra, rb)] = min(ra, rb)

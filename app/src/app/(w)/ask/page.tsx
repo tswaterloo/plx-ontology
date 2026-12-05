@@ -529,7 +529,7 @@ function Ask() {
             withheld: x.withheld,
             rechecked: x.rechecked,
           })),
-          { conversationId: resumeId, activeRun: t.resume?.active_run ?? null },
+          { conversationId: resumeId, activeRun: t.resume?.active_run ?? null, interruptedRun: t.resume?.interrupted_run ?? null },
         );
         setLoadingChatId((cur) => (cur === resumeId ? null : cur));
       })
@@ -561,15 +561,16 @@ function Ask() {
           withheld: x.withheld,
           rechecked: x.rechecked,
         }));
-        if (prior.length > 0 || t.resume?.active_run) {
-          seed(prior, { conversationId: savedId, activeRun: t.resume?.active_run ?? null });
+        if (prior.length > 0 || t.resume?.active_run || t.resume?.interrupted_run) {
+          seed(prior, { conversationId: savedId, activeRun: t.resume?.active_run ?? null, interruptedRun: t.resume?.interrupted_run ?? null });
         }
       })
       .catch(() => undefined);
     return () => c.abort();
   }, [resumeId, q, turns.length, seed]);
 
-  const { shortcut } = useShortcut();
+  const { shortcut, mod } = useShortcut();
+  const newChatShortcut = mod === "⌘" ? "⌘⇧O" : "Ctrl+Shift+O";
 
   // the chat open now: explicit ?c= URL target wins while switching, else the live store's conversation
   const liveConversationId = conversationId ?? conversationOf(turns);
@@ -1058,9 +1059,12 @@ function Ask() {
                 <ToolbarButton onClick={() => setChatsOpen(true)} title="Chats" aria-label="Chats" className="md:hidden">
                   <MessagesSquare strokeWidth={2} aria-hidden />
                 </ToolbarButton>
+                {/* an open chat always offers a new one: the rail's button when it shows, else this
+                    (12-05 walk: with the rail folded a desktop had no visible New chat) */}
                 {!empty && (
-                  <ToolbarButton onClick={newChat} title="New chat" aria-label="New chat" className="md:hidden">
+                  <ToolbarButton onClick={newChat} title={`New chat (${newChatShortcut})`} aria-label="New chat" data-testid="ask-header-new-chat" className={railOpen ? "md:hidden" : undefined}>
                     <SquarePen strokeWidth={2} aria-hidden />
+                    <span className="hidden text-[12.5px] md:inline">New chat</span>
                   </ToolbarButton>
                 )}
               </>

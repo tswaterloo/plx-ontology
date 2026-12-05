@@ -61,6 +61,31 @@ PRISMA_FACTS_PATH = (Path(__file__).resolve().parent.parent / "ontology" / "sche
                      "generated" / "meta" / "portal_prisma.json")
 
 
+# Column names that carry credentials, bank or card data, government ids or pay (owner
+# 2026-12-04: no payroll or bank account data; review: a card vault the deny list missed):
+# such a column is never requested or stored, whatever relation serves it, so a column the
+# Portal adds later cannot land by default. The name must END with such a word (an
+# id-like suffix and digits allowed): routing_id (a production route), token_count,
+# temp_password_sent (a flag), a BC invoice line's account_number (its G/L account) and a
+# lot's expdate stay. A key or since column that matches refuses
+# the relation (``sensitive_key``) rather than storing it.
+SENSITIVE_COLUMN = re.compile(
+    r"(?:^|_)(?:password|passwd|pwd|secret|client_secret|api_?key|apikey|"
+    r"(?:access|refresh|id|auth|api|session|bearer|reset|verification)_?token|token|"
+    r"iban|swift(?:_?code)?|bic(?:_?code)?|bank_?(?:account|acct)(?:_?(?:number|no|num))?|"
+    r"acct_?no|account_?no|routing_?(?:number|no|num)|transit(?:_?(?:number|no|num))?|"
+    r"sin(?:_?(?:number|no))?|ssn|salary|salaries|pay_?rate|hourly_?rate|wages?|"
+    r"card_?(?:number|no|num)|cardno|pan|cvv|cvc|last_?4|last_?four|vault_?id|vaultid|"
+    r"vault|name_?on_?card|nameoncard|card_?exp(?:iry|date)?|expiry_?card)"
+    r"(?:_(?:number|no|num|id|value|hash|enc|encrypted|text|code|c))?\d*$",
+    re.IGNORECASE)
+
+
+def sensitive_columns(columns: Sequence[str]) -> list[str]:
+    """The columns of ``columns`` :data:`SENSITIVE_COLUMN` names (never stored)."""
+    return [c for c in columns if SENSITIVE_COLUMN.search(c)]
+
+
 def soft_delete_columns(rules: Sequence[Mapping[str, Any]], relation: str,
                         columns: Iterable[str]) -> list[str]:
     """The declared soft-delete columns ``relation``'s catalog ``columns`` carry."""

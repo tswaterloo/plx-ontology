@@ -70,7 +70,8 @@ export function staleLine(staleSince?: string | null, readAt?: string | null, no
   if (!staleSince) return `As of ${clock} ET`;
   // read again when the person comes back to the window, not on a timer (useStaleRefreshOnReturn)
   // the page says its age only once it is old enough to matter, in plain words
-  if (onReturn) return now - t.getTime() < STALE_SAY_AFTER_MS ? null : `Last updated ${clock} ET.`;
+  // the time is when what is shown was read (the data's as-of), never when the page was drawn
+  if (onReturn) return now - t.getTime() < STALE_SAY_AFTER_MS ? null : `Data as of ${clock} ET.`;
   return now - t.getTime() < STALE_CLOCK_AFTER_MS ? "Refreshing" : `Showing the read from ${clock} ET · refreshing`;
 }
 

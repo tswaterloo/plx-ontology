@@ -213,11 +213,11 @@ export function GenieOneBar({ mode, onModeChange, onSubmitPrompt, roles, owner, 
         </button>
       </form>
 
-      <p data-testid="genie-mode-hint" className="mt-2 text-[12px] leading-5 text-muted">
-        {deep
-          ? DEEP_HELP
-          : "Each answer shows a chart, the table behind it and how it was worked out. Switch on Deep for why or what-next questions."}
-      </p>
+      {deep && (
+        <p data-testid="genie-mode-hint" className="mt-2 text-[12px] leading-5 text-muted">
+          {DEEP_HELP}
+        </p>
+      )}
 
       <div className="mt-2 space-y-2 border-t border-border/50 pt-2" data-testid="insights-samples">
         {deep ? (

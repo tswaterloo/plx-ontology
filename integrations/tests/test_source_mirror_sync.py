@@ -11,6 +11,7 @@ services/workbench-api/src/core/query.mjs).
 import contextlib
 import io
 import json
+import re
 from hashlib import sha256
 from pathlib import Path
 import sqlite3
@@ -21,8 +22,9 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from integrations.http import SourceHttpError, SourceUnavailable, get_json, retry_after_seconds
-from integrations.source_mirror import (SourceMirror, full_coverage_probe, load_ingest_config,
-                                        make_citation)
+from integrations.source_mirror import (AudienceMap, SourceMirror, full_coverage_probe,
+                                        load_ingest_config, make_citation)
+from ontology.core import Actor
 from integrations.source_mirror_query import _matches, _sql_prefilter, mirror_options
 from integrations.source_mirror_rules import LINEAGES, MAX_ROWS_PER_RELATION_CAP
 from integrations.source_mirror_values import MirrorError
@@ -153,8 +155,17 @@ class FullSyncTests(SyncTestCase):
         self.fake.catalog["public.not_served"] = {"columns": ["id"], "key": None,
                                                   "domain": "orders", "since": None}
         self.fake.tables["public.not_served"] = []
-        mirror = self.mirror(page_size=4)
+        # The audience's exact and family denials are what the served set leaves out
+        # (2026-12-04: capture every served relation but the internal plumbing).
+        generated_relation(self.fake, "public.gen_secret", 2)
+        generated_relation(self.fake, "public.gen_plumbing_a", 2)
+        audience = {**ALL, "public.gen_secret": [], "public.gen_plumbing_*": []}
+        mirror = self.mirror(audience, page_size=4)
         report = mirror.sync(OPS)
+        self.assertEqual(report["not_served"], ["public.not_served"])
+        for name in ("public.gen_secret", "public.gen_plumbing_a"):
+            self.assertEqual(self.fake.queries_for(name), [], name)
+            del self.fake.catalog[name], self.fake.tables[name]
         coverage = report["coverage"]
         served = [name for name, entry in self.fake.catalog.items() if entry["key"]]
         self.assertEqual(coverage["catalog_relation_count"], len(self.fake.catalog))
@@ -170,8 +181,8 @@ class FullSyncTests(SyncTestCase):
         # Paging: 40 rows at 4 per page is 10 pages for gen_rel_13.
         self.assertEqual(by_name["public.gen_rel_13"]["latest_capture"]["pages"], 10)
         self.assertEqual(len(self.fake.queries_for("public.gen_rel_13")), 10)
-        self.assertEqual({run["outcome"] for run in report["runs"]},
-                         {"captured", "unavailable"})
+        # never held and not served: listed, not run (no unit, no failure every cycle)
+        self.assertEqual({run["outcome"] for run in report["runs"]}, {"captured"})
         self.assertFalse(by_name["public.not_served"]["served"])
         self.assertFalse(coverage["atomic_upstream_snapshot"])
         self.assertFalse(coverage["deletions_proven"])
@@ -185,6 +196,112 @@ class FullSyncTests(SyncTestCase):
         modes = {run["mode"] for run in mirror.sync(OPS, full=True)["runs"]
                  if run["outcome"] == "captured"}
         self.assertEqual(modes, {"full_traversal"})
+        # A held relation the catalog stops serving still runs: its own failed run.
+        self.fake.catalog["public.gen_rel_05"]["unavailable"] = "no usable pagination key"
+        report = mirror.sync(OPS)
+        runs = {run["relation"]: run["outcome"] for run in report["runs"]}
+        self.assertEqual(runs["public.gen_rel_05"], "unavailable")
+        self.assertEqual(report["not_served"], ["public.not_served"])
+
+    def test_shipped_audience_and_projections_never_capture_plumbing_bank_or_pay(self):
+        """Owner 2026-12-04: capture every served relation except the internal plumbing
+        and any payroll or bank account data. The served set is read through the shipped
+        mirror audience and ingest projections: a denied relation is never requested, a
+        bank or pay-rate column never stored, a business relation captured whole."""
+        root = Path(__file__).resolve().parents[2]
+        shipped = json.loads((root / "examples" /
+                              "host.all-sources.mirror-audience.live-check.json").read_text())
+        host = Actor("plx", frozenset(shipped["audiences"]["public.*"]))
+
+        def relation(name, columns):
+            self.fake.catalog[name] = {"columns": ["id", *columns], "key": ["id"],
+                                       "domain": "full-read", "since": None}
+            self.fake.tables[name] = [{"id": 1, **{c: "v" for c in columns}}]
+        for name in ("public.app_api_key", "public.app_security_event", "public.app_session",
+                     "public.app_agent_run", "public.app_uat_agent_run", "sage.bk_acct",
+                     "sage.xm_users", "public.app_employee_rate", "public.inventoryitem"):
+            relation(name, ["code"])   # each denied by an exact or a family entry
+        relation("public.app_agent_access", ["min_role"])
+        relation("public.app_batch_record_material", ["lot_number", "lab_id", "qty_actual"])
+        relation("public.app_credit_application", ["company_legal_name", "bank_account_number",
+                                                   "bank_name", "credit_limit"])
+        relation("public.people", ["name", "ratea", "rateb", "adjustmentrate", "dept"])
+        mirror = self.mirror(AudienceMap.from_json(shipped),
+                             **{**mirror_options(load_ingest_config()), "page_size": 4})
+        report = mirror.sync(host)
+        captured = {run["relation"] for run in report["runs"] if run["outcome"] == "captured"}
+        requested = {relation for relation, _ in self.fake.queries}
+        self.assertEqual(requested, captured)
+        denied = {"public.app_api_key", "public.app_security_event", "public.app_session",
+                  "public.app_agent_run", "public.app_uat_agent_run", "sage.bk_acct",
+                  "sage.xm_users", "public.app_employee_rate", "public.inventoryitem"}
+        self.assertFalse(denied & requested, sorted(denied & requested))
+        self.assertLessEqual({"public.app_agent_access", "public.app_batch_record_material",
+                              "public.app_credit_application", "public.people"}, captured)
+        self.assertEqual(captured, set(self.fake.catalog) - denied)
+        for name, gone, kept in (
+                ("public.app_credit_application", {"bank_account_number", "bank_name"},
+                 {"company_legal_name", "credit_limit"}),
+                ("public.people", {"ratea", "rateb", "adjustmentrate"}, {"name", "dept"})):
+            row = mirror.rows(host, name, limit=5)["rows"][0]["row"]
+            self.assertFalse(gone & set(row), (name, sorted(row)))
+            self.assertTrue(kept <= set(row), (name, sorted(row)))
+
+    def test_no_captured_relation_or_column_of_the_live_catalog_is_card_bank_or_pay(self):
+        """Review 12-04: Sage's card vault (sage.hp_*: vault ids, last four digits, name on
+        card) was captured by default. Every relation of the recorded live catalog
+        (1,178, structure only) the shipped audience grants, with the columns the mirror
+        would request (ingest projections and the sensitive-column rule applied), is
+        scanned with a wider pattern than the rule's own; each hit left is one read and
+        explained below. A relation or column the Portal adds that looks like credentials,
+        card, bank, pay or government-id data fails here until denied or explained."""
+        root = Path(__file__).resolve().parents[2]
+        live = json.loads((root / "integrations" / "tests" / "fixtures" /
+                           "portal_catalog_live_20261204.json").read_text())["relations"]
+        shipped = AudienceMap.from_file(
+            root / "examples" / "host.all-sources.mirror-audience.live-check.json")
+        host = Actor("plx", frozenset({"svc:workbench-host"}))
+        wide = re.compile(r"card|vault|cvv|cvc|iban|swift|passw|secret|token|salar|wage|"
+                          r"pay_?rate|hourly|ssn|(^|_)sin($|_)|bank|transit|routing|"
+                          r"last_?4|api_?key|apikey|credential|preauth", re.I)
+        # read 12-04 (values sampled through the read API): not what the pattern fears
+        explained = {
+            "token_count": "a text chunk's model token count",
+            "routing_id": "a production routing", "routing_version": "a production routing",
+            "pinned_routing_id": "a production routing",
+            "pinned_routing_version": "a production routing",
+            "rate_card_id": "a 3PL price list", "three_pl_rate_card_id": "a 3PL price list",
+            "transitioned_by": "a project gate move", "transitionedBy": "a project gate move",
+            "discard_reason": "a lead's reason (dis-CARD)", "sessnbr": "a Sage AP session no.",
+            "idbank": "PLX's own Sage bank code (B1111x), no account number",
+            "bankcode": "PLX's own Sage bank code (B1111x, BANK, BOA)",
+            "bankcurn": "the bank code's currency", "bankrate": "its exchange rate",
+            "bankrectyp": "the card brand (VISA, MC, AMEX) or CHECK",
+            "bankpaymnt": "a prepayment amount", "idcard": "empty on every sampled row",
+            "fromassnum": "an assembly number", "mastassnum": "an assembly number",
+            "prnassnum": "an assembly number", "assnumberl": "an assembly number length"}
+        explained_relations = {   # production routing and 3PL price lists, gate moves
+            "public.app_fg_routing", "public.app_work_routing_identity_map",
+            "public.app_work_routing_outbox", "public.app_work_routing_run",
+            "public.app_three_pl_rate_card", "public.app_gate_transition",
+            "public.gate_transitions"}
+        mirror = SourceMirror(self.path, None, shipped, **mirror_options(load_ingest_config()))
+        self.addCleanup(mirror.close)
+        found = []
+        for name, entry in sorted(live.items()):
+            if not shipped.allows(host, name) or entry["unavailable"]:
+                continue
+            if wide.search(name) and name not in explained_relations:
+                found.append(name)
+            found += [f"{name}.{column}" for column in mirror._projection(name, entry)
+                      if wide.search(column) and column not in explained]
+        self.assertEqual(found, [])
+        # and the rule itself drops what the review found, wherever it is served
+        entry = {"columns": ["id", "vaultid", "last4", "nameoncard", "bank_account_number",
+                             "hourly_rate", "access_token", "routing_id", "token_count"],
+                 "key": ["id"], "since": None}
+        self.assertEqual(mirror._projection("public.anything_new", entry),
+                         ["id", "routing_id", "token_count"])
 
     def test_sync_without_coverage_captures_the_same_and_never_counts(self):
         """Live 11-13: the host ingest's Portal child spent its timeout on the coverage

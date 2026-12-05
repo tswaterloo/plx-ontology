@@ -1,0 +1,224 @@
+"""Box egress (AWS, $0.09/GB): every box-to-Spark path has a budget, and the meter's alarm and
+kill switch act on the measured pace (deploy/ops/egress/egress_meter.py,
+deploy/spark/egress_budget.json, operating/ops_alarms_egress.py)."""
+from __future__ import annotations
+
+import json
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "deploy" / "ops" / "egress"))
+import egress_meter as meter  # noqa: E402
+
+REGISTRY = json.loads((ROOT / "deploy/spark/egress_budget.json").read_text())
+# what makes a unit move data from the box to a Spark (the Petra tailnet and its tools)
+SPARK_PATH = re.compile(r"ts-petra/ssh_config|PLX_SPARK_SSH_CONFIG|127\.0\.0\.1:1055|"
+                        r"spark_run\.sh|spark_test\.sh|offbox_copy")
+
+
+def tracked_units() -> list[Path]:
+    out = subprocess.run(["git", "ls-files", "deploy"], cwd=ROOT, capture_output=True,
+                         text=True, check=True).stdout.split()
+    return [ROOT / p for p in out if p.endswith(".service")]
+
+
+def _code(text: str) -> str:
+    """Lines that run: no comments, no docstring prose (a module's doc naming another
+    file is not a call of it)."""
+    out, in_doc = [], False
+    for line in text.splitlines():
+        stripped = line.strip()
+        quotes = stripped.count('"""') + stripped.count("'''")
+        if in_doc:
+            in_doc = quotes % 2 == 0
+            continue
+        if quotes % 2 == 1:
+            in_doc = True
+            continue
+        if stripped.startswith("#") or (quotes and stripped[:3] in ('"""', "'''")):
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def unit_text(path: Path, depth: int = 3) -> str:
+    """The unit's Exec lines and the code they run, followed through the repository: scripts
+    named on Exec lines, then scripts those run and Python modules they import (by file name
+    under deploy/), ``depth`` levels, comments and docstrings left out (12-05:
+    restore_test.sh -> plx_backup.py -> spark_restore.py streamed the nightly dump to a Spark
+    and was in no budget)."""
+    text = "\n".join(line for line in path.read_text().splitlines() if line.startswith("Exec"))
+    seen: set[Path] = set()
+    frontier = text
+    for _ in range(depth):
+        names = set(re.findall(r"([A-Za-z0-9_.-]+\.(?:sh|py))\b", frontier))
+        names |= {f"{m}.py" for m in re.findall(
+            r"^\s*(?:import|from)\s+(?:[\w.]+\s+import\s+)?([a-z_][a-z0-9_]*)", frontier, re.M)}
+        frontier = ""
+        for name in names:
+            for hit in ROOT.joinpath("deploy").rglob(name):
+                if hit not in seen:
+                    seen.add(hit)
+                    body = _code(hit.read_text(errors="replace"))
+                    text += "\n" + body
+                    frontier += "\n" + body
+    return text
+
+
+class BudgetRatchet(unittest.TestCase):
+    def test_every_box_to_spark_unit_has_a_budget(self):
+        paths = REGISTRY["paths"]
+        missing = sorted(p.name for p in tracked_units()
+                         if SPARK_PATH.search(unit_text(p)) and p.name not in paths)
+        self.assertEqual(missing, [], "a unit moves box data to a Spark without an egress budget "
+                         "in deploy/spark/egress_budget.json (Spark runs never read the box)")
+        names = {p.name for p in tracked_units()}
+        for name, entry in paths.items():
+            self.assertIsInstance(entry.get("budget_gb_day"), (int, float), name)
+            self.assertGreaterEqual(entry["budget_gb_day"], 0, name)
+            self.assertIsInstance(entry.get("kill"), bool, name)
+            self.assertTrue(entry.get("what"), name)
+            self.assertTrue(name in names or entry["what"].startswith("host-only"),
+                            f"{name}: no such unit in deploy/ (or say host-only)")
+
+    def test_the_relay_to_the_box_postgres_is_gone(self):
+        for p in tracked_units():
+            self.assertNotIn("plx-spark-pg", p.name)
+        self.assertFalse((ROOT / "deploy/spark/spark_pg_balance.py").exists())
+
+
+def _ss(rows):
+    """``ss -tinpH`` text for (local, remote, comm, pid, acked)."""
+    return "".join(f"0 0 {loc} {rem} users:((\"{comm}\",pid={pid},fd=3))\n\t cubic bytes_sent:{a} "
+                   f"bytes_acked:{a} bytes_received:1\n" for loc, rem, comm, pid, a in rows)
+
+
+def _dev(tx):
+    return ("Inter-|\n face |\n" f"  enp39s0: 1 2 0 0 0 0 0 0 {tx} 9 0 0 0 0 0 0\n")
+
+
+class Meter(unittest.TestCase):
+    UNITS = {11: "plx-spark-standby-tunnel@s7d3d.service", 12: "plx-new-tunnel.service",
+             13: "user:tmux-spawn-x.scope", 14: "plx-search-follow.service", 15: "plx-api.service",
+             16: "plx-spark-cred-sync.service", 17: "plx-portal-replica-tunnel.service",
+             18: "plx-restore-test.service", 19: "plx-new-nightly.service",
+             20: "plx-standby-read-tunnel.service", 21: "user:tmux-spawn-y.scope",
+             22: "user:tmux-spawn-z.scope"}
+
+    def charges(self, rate_by_pid, minutes=12, start=1000.0):
+        """One sample a minute; each pid's socket grows by its rate (bytes/s)."""
+        out, prev = [], None
+        acked = {pid: 10**12 for pid in rate_by_pid}   # long-lived: a big history
+        for i in range(minutes + 1):
+            t = start + 60 * i
+            tx = sum(acked.values())
+            rows = [("127.0.0.1:%d" % (40000 + pid), "127.0.0.1:1055" if pid != 15 else "1.2.3.4:443",
+                     "ssh", pid, acked[pid]) for pid in rate_by_pid]
+            cur = meter.sample(_dev(tx), _ss(rows), t, lambda pid: self.UNITS[pid])
+            if prev:
+                out.append(meter.charge(prev, cur))
+            prev = cur
+            for pid, r in rate_by_pid.items():   # (rate, from minute): idle before it
+                r, start_min = r if isinstance(r, tuple) else (r, 0)
+                acked[pid] += int(r * 60) if i >= start_min else 0
+        return out, prev
+
+    def test_cost_and_first_seen_sockets(self):
+        self.assertAlmostEqual(meter.usd_day(1e6, 0.09), 7.776)
+        prev = meter.sample(_dev(0), _ss([]), 0, lambda p: "a.service")
+        cur = meter.sample(_dev(5000), _ss([("1.1.1.1:5", "2.2.2.2:443", "ssh", 11, 10**12)]), 60,
+                           lambda p: "a.service")
+        got = meter.charge(prev, cur)
+        self.assertEqual(got["units"], {})             # a socket's history is never charged
+        self.assertEqual(got["unattributed"], 5000)    # but the interface's bytes are, said
+        self.assertFalse(meter.is_egress("10.201.0.1:5", "10.201.0.2:1055"))   # proxy leg
+        self.assertFalse(meter.is_egress("127.0.0.1:1055", "127.0.0.1:5"))     # proxy server side
+
+    def test_alarm_and_kill_switch(self):
+        # 3 MB/s of WAL ($23/day, kill:false) keeps the box over the kill line; beside it an
+        # unlisted plx- service, a listed job over budget, a small session ssh (0.2 MB/s),
+        # a session ssh streaming 2 MB/s, a spark_test push at 2 MB/s and a runaway read tunnel
+        charges, cur = self.charges({11: 3e6, 12: 5e5, 13: 2e5, 14: 1e5, 15: 1e4, 16: 50, 17: 1e5,
+                                     18: 2e5, 19: 1e5, 20: 1e5, 21: 2e6, 22: 2e6})
+        lineage = {22: "ssh -F cfg s7d3d git-receive-pack | git push | bash deploy/spark/spark_test.sh abc"}
+        status = meter.decide(charges, cur["t"], REGISTRY, cur, lambda pid: lineage.get(pid, "ssh x"))
+        self.assertTrue(status["alarm"])
+        self.assertTrue(status["kill_due"])
+        stop = {s["unit"] for s in status["stop"]}
+        # scheduled jobs are never killed, listed or not: their bytes are needed anyway
+        for unit in ("plx-spark-standby-tunnel@s7d3d.service", "plx-api.service",
+                     "plx-new-tunnel.service", "plx-new-nightly.service", "plx-search-follow.service",
+                     "plx-restore-test.service", "plx-spark-cred-sync.service",
+                     "plx-portal-replica-tunnel.service"):
+            self.assertNotIn(unit, stop)
+        self.assertNotIn("user:tmux-spawn-x.scope", stop)       # small: the box pace alone never ends it
+        self.assertIn("user:tmux-spawn-y.scope", stop)          # its own 2 MB/s for 5 min: ended
+        self.assertNotIn("user:tmux-spawn-z.scope", stop)       # a spark_test push: logged only
+        self.assertEqual([e["pid"] for e in status["exempt"]], [22])
+        self.assertIn("plx-standby-read-tunnel.service", stop)  # a kill:true read path over budget
+        flagged = " ".join(status["over_budget"])
+        for unit in ("plx-new-tunnel.service", "plx-new-nightly.service", "plx-search-follow.service"):
+            self.assertIn(unit, flagged)
+        calls, killed = [], []
+
+        def run(args, user=False):
+            calls.append((tuple(args), user))
+            return 1 if args[0] == "is-active" else 0
+        done = meter.enforce(status, cur, run, lambda pid, sig: killed.append((pid, sig)))
+        self.assertIn((("stop", "plx-standby-read-tunnel.service"), False), calls)
+        self.assertFalse(any("tmux-spawn" in " ".join(a) for a, _ in calls))   # a session never stopped
+        self.assertEqual(killed, [(21, signal.SIGTERM)])                       # only that runaway ssh
+        self.assertEqual(len(done), 2)
+
+    def test_a_short_burst_is_not_a_runaway(self):
+        # the box over the kill line for 12 minutes; a session ssh at 2 MB/s for its last 3
+        charges, cur = self.charges({11: 3e6, 21: (2e6, 9)})
+        status = meter.decide(charges, cur["t"], REGISTRY, cur, lambda pid: "ssh x")
+        self.assertTrue(status["kill_due"])
+        self.assertEqual(status["stop"], [])
+
+    def test_quiet_box_does_nothing(self):
+        charges, cur = self.charges({11: 2e5, 15: 1e4})           # ~$1.5/day
+        status = meter.decide(charges, cur["t"], REGISTRY, cur)
+        self.assertFalse(status["alarm"] or status["kill_due"] or status["stop"])
+        self.assertAlmostEqual(status["pace_10m"], 1.63, places=1)
+        short, cur = self.charges({11: 9e6}, minutes=3)          # 3 minutes: not a 10-min pace
+        self.assertIsNone(meter.decide(short, cur["t"], REGISTRY, cur)["pace_10m"])
+
+
+class InAppAlarm(unittest.TestCase):
+    def test_states(self):
+        from operating import ops_alarms_egress as egress
+        now = datetime(2026, 12, 5, 6, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d)
+            self.assertIsNone(egress.egress_check(state, now, False))
+            self.assertEqual(egress.egress_check(state, now, True)["level"], "critical")
+            (state / "egress").mkdir()
+            f = state / "egress" / "status.json"
+            base = {"checked_at": now.timestamp() - 60, "pace_15m": 2.0, "pace_60m": 1.5,
+                    "alarm": False, "alarm_usd_per_day": 5.0,
+                    "units": [{"unit": "plx-spark-standby-tunnel@s7d3d.service", "usd_day": 1.4}]}
+            f.write_text(json.dumps(base))
+            self.assertEqual(egress.egress_check(state, now, True)["state"], "ok")
+            f.write_text(json.dumps({**base, "pace_15m": 22.0, "alarm": True}))
+            got = egress.egress_check(state, now, True)
+            self.assertEqual((got["state"], got["level"]), ("breach", "high"))
+            self.assertIn("$22.0/day", got["detail"])
+            f.write_text(json.dumps({**base, "stopped_log": [{"at": now.timestamp() - 300,
+                                                               "what": ["stopped plx-x.service"]}]}))
+            got = egress.egress_check(state, now, True)
+            self.assertEqual((got["state"], got["level"]), ("breach", "critical"))
+            f.write_text(json.dumps({**base, "checked_at": now.timestamp() - 3600}))
+            self.assertIn("last reported", egress.egress_check(state, now, True)["detail"])
+
+
+if __name__ == "__main__":
+    unittest.main()

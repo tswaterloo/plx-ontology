@@ -2620,6 +2620,27 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/instruct/files/{file_id}/report": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Instruct File Report
+         * @description A document made for you as a report page: its key figures, tables, charts and
+         *     sources, from the same model as the file (printable as PDF from the page).
+         */
+        get: operations["instruct_file_report_api_instruct_files__file_id__report_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/instruct/uploads/{upload_id}": {
         parameters: {
             query?: never;
@@ -3214,6 +3235,9 @@ export type paths = {
          *     number): each step recorded, found in its mail (the exact words, opening the
          *     original) or missing, and the changes the mail supports. Optional ``handle``,
          *     ``supplier``, and ``system`` key the lookup to one canonical PO (fail closed).
+         *     ``record``: a record id (a record page's own); the one PO whose business row that
+         *     record was read into, never another order under the same number (none when the
+         *     record is no PO's).
          */
         get: operations["po_lifecycle_api_po_lifecycle_get"];
         put?: never;
@@ -5279,6 +5303,11 @@ export type components = {
         AnswerInspect: {
             /** Detail */
             detail?: string[];
+            /**
+             * Not Found
+             * @description Figures (and codes) no read holds, each once; ``plain`` only counts them.
+             */
+            not_found?: string[];
             /** Plain */
             plain: string;
             /**
@@ -5291,6 +5320,11 @@ export type components = {
              * @enum {string}
              */
             status: "agrees" | "disagrees" | "partial" | "not_checked";
+            /**
+             * Worked Out
+             * @description Figures the answer worked out from two of its own figures the rows read hold (a sum or difference, a share for a percentage), each once with how ("91 = 150 − 59"); ``plain`` only counts them.
+             */
+            worked_out?: string[];
         };
         /**
          * AnswerPart
@@ -5303,6 +5337,16 @@ export type components = {
              * @default 0
              */
             found: number;
+            /**
+             * Matched
+             * @description A search: the most items any one of its reads said matched (so at least this many match); null when not counted or not a search.
+             */
+            matched?: number | null;
+            /**
+             * More
+             * @description A search: more items matched than were read (``found`` is what was read, never the total).
+             */
+            more?: boolean | null;
             /** Part */
             part: string;
             /**
@@ -5879,6 +5923,11 @@ export type components = {
         AskChat: {
             /** Conversation Id */
             conversation_id: string;
+            /**
+             * Interrupted
+             * @description True when its last question's answer was cut off by a restart of the Workbench: open it to ask again.
+             */
+            interrupted?: boolean | null;
             /** Last At */
             last_at: string;
             /**
@@ -6087,6 +6136,17 @@ export type components = {
              * @description Only for the owner.
              */
             question?: string | null;
+        };
+        /**
+         * AskInterruptedRun
+         * @description An Ask run of this conversation that an API restart cut off before it answered:
+         *     the question as asked, to ask again (nothing of its answer was kept).
+         */
+        AskInterruptedRun: {
+            /** Question */
+            question: string;
+            /** Started At */
+            started_at: string;
         };
         /**
          * AskObserved
@@ -13207,6 +13267,54 @@ export type components = {
              */
             open_url: string | null;
         };
+        /**
+         * InstructReport
+         * @description A made document as a report page (``report_model``): the same tables, charts, key
+         *     figures and sources as the file, from one model.
+         */
+        InstructReport: {
+            /** As Of */
+            as_of?: string | null;
+            /** Charts */
+            charts?: {
+                [key: string]: unknown;
+            }[];
+            /** Download Url */
+            download_url: string;
+            /** Figures */
+            figures?: components["schemas"]["ReportFigure"][];
+            /** File Id */
+            file_id: string;
+            /** Kind */
+            kind: string;
+            /** Name */
+            name: string;
+            /** Next Steps */
+            next_steps?: string[];
+            /** Notes */
+            notes?: components["schemas"]["ReportNote"][];
+            /** Sections */
+            sections?: components["schemas"]["ReportSection"][];
+            /** Sources */
+            sources?: components["schemas"]["ReportSource"][];
+            /**
+             * Subtitle
+             * @default
+             */
+            subtitle: string;
+            /** Summary */
+            summary?: string[];
+            /**
+             * Title
+             * @default
+             */
+            title: string;
+            /**
+             * Version
+             * @default 1
+             */
+            version: number;
+        };
         /** InstructStep */
         InstructStep: {
             /** Kind */
@@ -13980,6 +14088,11 @@ export type components = {
         /** LinkRef */
         LinkRef: {
             /**
+             * Content
+             * @description The key of the content the record holds (a file's bytes, a mail message's own id): records of one key are the same file or message in two places, listed once.
+             */
+            content?: string | null;
+            /**
              * Evidence
              * @description The records and messages the link was read from that this reader may open, mail and documents first; one the reader may not open is left out.
              */
@@ -14379,6 +14492,11 @@ export type components = {
              * @description The time window the answer's run of it read, in words (a period and the date column it is read on, or 'now').
              */
             period?: string | null;
+            /**
+             * Plain
+             * @description The definition as a person reads it (no column or parameter names), from the catalogue's own ``plain`` wording; absent when ``definition`` is already plain.
+             */
+            plain?: string | null;
             /** Version */
             version: string;
         };
@@ -17071,11 +17189,26 @@ export type components = {
              */
             filters: components["schemas"]["QueryFilter"][];
             /**
+             * Grouped
+             * @description What it totals by, in words (``ask_queries.worded``).
+             */
+            grouped?: string[] | null;
+            /**
              * More Filters
              * @description Filters past the ones listed.
              * @default 0
              */
             more_filters: number;
+            /**
+             * Parts
+             * @description Its conditions per table when different parts of it narrow different reads ("lots where ..."), ``ask_queries.worded_parts``; empty otherwise.
+             */
+            parts?: string[] | null;
+            /**
+             * Said
+             * @description Its conditions in plain words (``ask_queries.worded``), for people: never the statement's text.
+             */
+            said?: string[] | null;
             /**
              * Views
              * @description The business views it reads.
@@ -17197,6 +17330,21 @@ export type components = {
             lists?: components["schemas"]["DocList"][];
         };
         /**
+         * RecordFact
+         * @description One fact of a record's summary (``record_summary``): a label and its value as shown; a
+         *     related record also carries its handle and the app page that opens it.
+         */
+        RecordFact: {
+            /** Handle */
+            handle?: string | null;
+            /** Label */
+            label: string;
+            /** Open Url */
+            open_url?: string | null;
+            /** Value */
+            value: string;
+        };
+        /**
          * RecordFilter
          * @description One filter of a Records list: its choices (value '' is "all"), as the data holds them.
          */
@@ -17249,6 +17397,17 @@ export type components = {
             partial: boolean;
             /** Type */
             type: string;
+        };
+        /**
+         * RecordLine
+         * @description One line of a record (a PO's, an order's, an invoice's, a receipt's): its cells in
+         *     ``RecordSummary.line_columns`` order, and the line's own handle.
+         */
+        RecordLine: {
+            /** Cells */
+            cells?: (string | null)[];
+            /** Handle */
+            handle?: string | null;
         };
         /**
          * RecordList
@@ -17415,6 +17574,36 @@ export type components = {
             outcome: "not_found" | "unreadable" | "not_looked_up";
             /** Record */
             record: string;
+        };
+        /**
+         * RecordSummary
+         * @description A business record as its governed view holds it, for this reader (``record_summary``):
+         *     what it is, its number, its party (linked), its key facts (dates in words, money with its
+         *     currency), its related records (linked) and every one of its lines.
+         */
+        RecordSummary: {
+            /** Facts */
+            facts?: components["schemas"]["RecordFact"][];
+            /** Handle */
+            handle: string;
+            /** Kind */
+            kind: string;
+            /** Line Columns */
+            line_columns?: string[];
+            /** Lines */
+            lines?: components["schemas"]["RecordLine"][];
+            /** Number */
+            number?: string | null;
+            /** Party */
+            party?: string | null;
+            /** Party Label */
+            party_label?: string | null;
+            /** Party Url */
+            party_url?: string | null;
+            /** Related */
+            related?: components["schemas"]["RecordFact"][];
+            /** View */
+            view: string;
         };
         /**
          * RecordView
@@ -17735,6 +17924,126 @@ export type components = {
              * @default
              */
             purpose: string;
+        };
+        /**
+         * ReportColumn
+         * @description One column of a report table: its name and type (``report_model.TYPES``).
+         */
+        ReportColumn: {
+            /** Currency */
+            currency?: string | null;
+            /** Name */
+            name: string;
+            /** Symbol */
+            symbol?: string | null;
+            /** Total */
+            total?: boolean | null;
+            /**
+             * Type
+             * @enum {string}
+             */
+            type: "text" | "id" | "integer" | "number" | "money" | "percent" | "date" | "link";
+        };
+        /** ReportFigure */
+        ReportFigure: {
+            /**
+             * Basis
+             * @description Where the file's own tables hold the figure; None: as the answer states it.
+             */
+            basis?: string | null;
+            /** Currency */
+            currency?: string | null;
+            /** Label */
+            label: string;
+            /** Note */
+            note?: string | null;
+            /**
+             * Of
+             * @description Where its writer said the file's tables hold it: {table, column, how}.
+             */
+            of?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Type
+             * @default text
+             */
+            type: string;
+            /** Value */
+            value?: unknown;
+        };
+        /** ReportNote */
+        ReportNote: {
+            /**
+             * Heading
+             * @default false
+             */
+            heading: boolean;
+            /** Text */
+            text: string;
+        };
+        /**
+         * ReportSection
+         * @description One table of a report: every row, typed by its columns (a number as its exact
+         *     decimal text, a date as ISO, a link as {text, url}); totals by column index.
+         */
+        ReportSection: {
+            /** Columns */
+            columns?: components["schemas"]["ReportColumn"][];
+            /**
+             * Name
+             * @default
+             */
+            name: string;
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+            /** Rows */
+            rows?: unknown[][];
+            /**
+             * Title
+             * @default
+             */
+            title: string;
+            /** Totals */
+            totals?: {
+                [key: string]: string;
+            };
+            /**
+             * Totals Note
+             * @default
+             */
+            totals_note: string;
+        };
+        /** ReportSource */
+        ReportSource: {
+            /**
+             * As Of
+             * @default
+             */
+            as_of: string;
+            /**
+             * Item
+             * @default
+             */
+            item: string;
+            /**
+             * Measure
+             * @default
+             */
+            measure: string;
+            /**
+             * Records
+             * @default
+             */
+            records: string;
+            /**
+             * Statement
+             * @default
+             */
+            statement: string;
         };
         /**
          * RoutineHealthSummary
@@ -18720,6 +19029,13 @@ export type components = {
             opens_copy?: boolean;
             /** @description A query result an answer cites (``sql://``): how it was worked out and the records behind it; ``text_offset`` pages its records. */
             query?: components["schemas"]["SourceQuery"] | null;
+            /** @description A business record as its governed view holds it (number, party, dates, status, amounts the reader may see, related records, lines); None when no governed view holds it. */
+            summary?: components["schemas"]["RecordSummary"] | null;
+            /**
+             * Summary Note
+             * @description Why the record's summary is not shown when it could not be read.
+             */
+            summary_note?: string | null;
             /**
              * System
              * @enum {string}
@@ -18746,6 +19062,21 @@ export type components = {
             sources: components["schemas"]["Source"][];
         };
         /**
+         * SpreadsheetDocumentBlock
+         * @description One block of a document sheet: a title, heading or text line, or a row of fields.
+         */
+        SpreadsheetDocumentBlock: {
+            /** Cells */
+            cells?: string[] | null;
+            /** Text */
+            text?: string | null;
+            /**
+             * Type
+             * @enum {string}
+             */
+            type: "title" | "heading" | "text" | "fields";
+        };
+        /**
          * SpreadsheetPreview
          * @description Parsed multi-tab preview of an Excel or CSV file made for you.
          */
@@ -18760,8 +19091,12 @@ export type components = {
          * @description One parsed worksheet of a spreadsheet made for you.
          */
         SpreadsheetPreviewSheet: {
+            /** Blocks */
+            blocks?: components["schemas"]["SpreadsheetDocumentBlock"][] | null;
             /** Headers */
             headers?: string[];
+            /** Kind */
+            kind?: "document" | null;
             /** Name */
             name: string;
             /** Rows */
@@ -20820,6 +21155,8 @@ export type components = {
             active_run?: components["schemas"]["AskActiveRun"] | null;
             /** Href */
             href: string;
+            /** @description The last question of this conversation, when a restart of the Workbench cut its answer off: ask it again. */
+            interrupted_run?: components["schemas"]["AskInterruptedRun"] | null;
             /**
              * Turns
              * @description An Ask session's turns, oldest first, as you saw them.
@@ -28129,6 +28466,55 @@ export interface operations {
             };
         };
     };
+    instruct_file_report_api_instruct_files__file_id__report_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                file_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InstructReport"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     upload_preview_api_instruct_uploads__upload_id__get: {
         parameters: {
             query?: never;
@@ -29645,6 +30031,7 @@ export interface operations {
                 handle?: string | null;
                 supplier?: string | null;
                 system?: string | null;
+                record?: string | null;
             };
             header?: never;
             path?: never;

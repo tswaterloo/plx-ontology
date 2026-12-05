@@ -111,7 +111,9 @@ def console_args(host: str, dsn: str) -> list[str]:
     ns = parser.parse_args(["--dev", "--dev-ticket-login", "--state-dir", state,
                             "--host-config", host, "--pg-dsn", dsn, "--app-data-dir",
                             os.path.join(state, "app-data")])
-    return console_argv(parser, ns, "dev")
+    # a Spark holds no Graph credentials (they never travel there): without the directory the
+    # department-gated principals stay withheld; the batch reader is a full reader
+    return console_argv(parser, ns, "dev") + ["--directory-optional"]
 
 
 def stamps_of(pg: Any, schema: str = "biz", quick: bool = False) -> dict[str, str]:

@@ -5,6 +5,7 @@
 // rows. Hover shows exact values; colours come from one palette for light and dark.
 
 import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { displayNames } from "@/lib/plain-working";
 import type { Answer } from "@/lib/types";
 import { cn } from "@/lib/cn";
 import {
@@ -17,6 +18,10 @@ export interface ChartReference {
   value: number;
   label?: string;
   semantic?: boolean;
+  /** The range a reading should be in (a limit or spec the answer states): drawn as a band,
+   * and each point outside it is marked. */
+  low?: number | null;
+  high?: number | null;
 }
 export interface ChartPointSelection {
   label: string;
@@ -52,6 +57,26 @@ function resolveReference(
     return { value: 80, label: "80%", semantic: true };
   }
   return undefined;
+}
+
+/** Readings against a stated range (a reference with ``low``/``high``): the value axis spans
+ * the readings and the range, not from zero (4.12 beside 4.39 is a reading, not a quantity). */
+function readingsRange(chart: AskChart, reference?: ChartReference): [number, number] | undefined {
+  if (chart.kind !== "line" || !reference || (reference.low == null && reference.high == null)) return undefined;
+  const vals = chart.series.flatMap((s) => s.values).filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+  const all = [...vals, reference.value, ...(reference.low != null ? [reference.low] : []), ...(reference.high != null ? [reference.high] : [])];
+  if (all.length === 0) return undefined;
+  const lo = Math.min(...all), hi = Math.max(...all);
+  const pad = (hi - lo || Math.abs(hi) || 1) * 0.06;
+  return [lo - pad, hi + pad];
+}
+
+/** A value label with the decimals its series uses ("4.00" beside "4.12", never "4"), for
+ * values under 1,000; larger ones as ``short`` (12k). */
+export function sameDecimals(v: number, values: readonly (number | null | undefined)[]): string {
+  if (!Number.isFinite(v) || Math.abs(v) >= 1000) return short(v);
+  const dp = Math.min(2, Math.max(0, ...values.map((x) => (typeof x === "number" && Number.isFinite(x) && Math.abs(x) < 1000 ? (String(Number(x.toFixed(2))).split(".")[1] ?? "").length : 0))));
+  return dp > 0 ? v.toFixed(dp) : short(v);
 }
 
 const FONT = "var(--font-sans), Inter, 'Segoe UI', Helvetica, Arial, sans-serif";
@@ -150,11 +175,13 @@ type Plot = {
   compact?: boolean;
   reference?: ChartReference;
   threshold?: number;
+  /** the caller states why the largest bar is marked ("Highest: ..."); else no bar is marked */
+  peakExplained?: boolean;
   onTip: ReturnType<typeof useTip>;
   onPointClick?: (point: ChartPointSelection) => void;
 };
 
-function Cartesian({ chart, labels: given0, series, theme, width = W, height: given = H, range, compact, reference, threshold, onTip, onPointClick }: Plot) {
+function Cartesian({ chart, labels: given0, series, theme, width = W, height: given = H, range, compact, reference, threshold, peakExplained = false, onTip, onPointClick }: Plot) {
   const uid = useId().replace(/:/g, "");
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const ink = INK[theme];
@@ -173,8 +200,11 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
   const names = steps ? [...labels, "Total"] : labels;
   const n = Math.max(1, names.length);
   const [rawLo, rawHi] = range ?? (steps ? [Math.min(0, ...steps.map((s) => Math.min(s.from, s.to))), Math.max(0, ...steps.map((s) => Math.max(s.from, s.to)))] : extent(left, stacked || (kind === "area" && stacked)));
-  const lo0 = refLine ? Math.min(rawLo, refLine.value) : rawLo;
-  const hi0 = refLine ? Math.max(rawHi, refLine.value) : rawHi;
+  const edges = [refLine?.value, refLine?.low, refLine?.high].filter((x): x is number => typeof x === "number" && Number.isFinite(x));
+  const lo0 = edges.length ? Math.min(rawLo, ...edges) : rawLo;
+  const hi0 = edges.length ? Math.max(rawHi, ...edges) : rawHi;
+  const outside = (v: number) =>
+    (typeof refLine?.low === "number" && v < refLine.low) || (typeof refLine?.high === "number" && v > refLine.high);
   const hasVerticalBarLabels = !horizontal && !compact && !steps && !stacked && kind !== "line" && kind !== "area" && left.length === 1 && n <= 16;
   const hasHorizontalBarLabels = horizontal && !compact && !steps && !stacked && left.length === 1 && n <= 16;
   const maxHorizontalLabelChars = hasHorizontalBarLabels
@@ -273,7 +303,8 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
     const active = hoverIdx === i;
     const isPartial = !steps && partial.has(i);
     const fillOpacity = hoverIdx !== null && !active ? 0.42 : isPartial ? 0.4 : 1;
-    const partialLine = isPartial ? { stroke: fill, strokeWidth: 1.5, strokeDasharray: "4 3" } : {};
+    // a period still under way is a lighter bar (12-05 owner: never read as a fall); its words are in the notes
+    const partialLine = {};
     const delay = staggerStyle(i + slot * 0.5, 20, 340);
     return horizontal ? (
       <rect
@@ -348,25 +379,31 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
       }
       if (currentSeg.length > 0) segments.push(currentSeg);
 
-      // edges that touch a partial period are drawn dashed and carry no fill; the rest as before
-      const dashedEdges: [LinePt, LinePt][] = [];
+      // a partial period (one still under way, or begun before the window) is never joined to the
+      // trend: a line from a whole month down to a few days of the next read as a collapse (12-05
+      // owner walk). It stands apart as a lighter hollow point marked "so far" (drawn below).
       const solidRuns: LinePt[][] = [];
+      const partialPts: LinePt[] = [];
       for (const seg of segments) {
         let run: LinePt[] = [];
         for (let k = 0; k < seg.length; k++) {
           const p = seg[k];
           if (partial.has(p.i)) {
-            if (k > 0) dashedEdges.push([seg[k - 1], p]);
-            if (k + 1 < seg.length && !partial.has(seg[k + 1].i)) dashedEdges.push([p, seg[k + 1]]);
+            partialPts.push(p);
             if (run.length > 0) { solidRuns.push(run); run = []; }
           } else run.push(p);
         }
         if (run.length > 0) solidRuns.push(run);
       }
-      dashedEdges.forEach(([p, q], k) => {
+      partialPts.forEach((p) => {
+        const nearRight = p.x > padL + pw - 40;
         marks.push(
-          <line key={`ld${si}-${k}`} className="chart-area chart-partial" x1={p.x} y1={p.y} x2={q.x} y2={q.y} stroke={c}
-            strokeWidth={compact ? 1.6 : 2} strokeDasharray="4 4" strokeLinecap="round" />,
+          <g key={`pp${si}-${p.i}`} className="chart-partial" data-partial-point="">
+            <circle cx={p.x} cy={p.y} r={compact ? 3 : 4} fill={ink.ground} stroke={c} strokeOpacity={0.55} strokeWidth={1.6} />
+            {si === 0 && (
+              <text x={nearRight ? p.x - 7 : p.x + 7} y={Math.max(padT + 10, p.y - 7)} textAnchor={nearRight ? "end" : "start"} fontSize={11} fill={ink.muted}>so far</text>
+            )}
+          </g>,
         );
       });
       const drawableSegments = solidRuns.filter((seg) => seg.length >= 2);
@@ -396,7 +433,7 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
             />,
           );
         });
-      } else if (allPts.length >= 2 && dashedEdges.length === 0) {
+      } else if (allPts.length >= 2 && partialPts.length === 0) {
         // Sparse series where every valid point is separated by nulls: connect with a subtle dashed guide
         marks.push(
           <polyline
@@ -414,7 +451,7 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
       }
       const isolatedIndices = new Set(segments.filter((seg) => seg.length === 1).map((seg) => seg[0].i));
       if (allPts.length <= 40 || isolatedIndices.size > 0) {
-        const dotPts = allPts.length <= 40 ? allPts : allPts.filter((p) => isolatedIndices.has(p.i));
+        const dotPts = (allPts.length <= 40 ? allPts : allPts.filter((p) => isolatedIndices.has(p.i))).filter((p) => !partial.has(p.i));
         dotPts.forEach((p, idx) => {
           const isLastOrSolo = idx === dotPts.length - 1 || isolatedIndices.has(p.i);
           marks.push(
@@ -425,7 +462,8 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
               cx={p.x}
               cy={p.y}
               r={compact ? (isLastOrSolo ? 2.5 : 2) : isLastOrSolo ? 4.5 : 3}
-              fill={partial.has(p.i) ? ink.ground : c}
+              fill={partial.has(p.i) ? ink.ground : outside(p.v) ? THRESHOLD[theme].late : c}
+              data-outside={outside(p.v) ? "true" : undefined}
               fillOpacity={hoverIdx !== null ? 0.55 : 1}
               stroke={partial.has(p.i) ? c : !compact ? ink.ground : undefined}
               strokeWidth={partial.has(p.i) ? 1.8 : !compact ? 1.5 : undefined}
@@ -474,16 +512,17 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
         }
       }
       // the latest point is marked larger, with its value, on a single-series line
-      const last = allPts[allPts.length - 1];
+      const last = [...allPts].reverse().find((p) => !partial.has(p.i));
       if (!compact && !stacked && left.length === 1 && last && last.y > padT + 14) {
-        marks.push(<text key={`lv${si}`} className="chart-value" x={Math.min(last.x, padL + pw - 14)} y={last.y - 10} textAnchor="middle" fontSize={12} fontWeight={600} fill={ink.text}>{short(last.v)}{partial.has(last.i) ? " so far" : ""}</text>);
+        marks.push(<text key={`lv${si}`} className="chart-value" x={Math.min(last.x, padL + pw - 14)} y={last.y - 10} textAnchor="middle" fontSize={12} fontWeight={600} fill={ink.text}>{short(last.v)}</text>);
       }
     });
   } else {
     const pos0 = new Array(names.length).fill(0);
     const neg0 = new Array(names.length).fill(0);
     const useSemantic = Boolean(refLine?.semantic && !stacked && left.length === 1);
-    const usePeakHighlight = !useSemantic && !stacked && left.length === 1 && kind !== "histogram";
+    // the largest bar is marked only where the chart's title says it is the largest
+    const usePeakHighlight = peakExplained && !useSemantic && !stacked && left.length === 1 && kind !== "histogram";
     const peakColor = theme === "dark" ? "#5c9ce6" : "#0a62c9";
     const baseBarColor = theme === "dark" ? "#43566e" : "#b7c9df";
     let peakMag = -1;
@@ -520,7 +559,8 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
           const barSpan = Math.abs(pos(v) - zero);
           if (!compact && left.length === 1 && n <= 16 && v >= 0) {
             const mid = band * i + band / 2;
-            const labelText = short(v);
+            // the series' own decimals; a period still under way says so on its (lighter) bar
+            const labelText = `${sameDecimals(v, s.values)}${!steps && partial.has(i) ? " so far" : ""}`;
             if (horizontal) {
               // values sit cleanly in the reserved right margin past the bar's end; fall back to inside only if truly tight
               const rightRoom = across - pos(v) + padR - 4;
@@ -613,6 +653,14 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
       }
     }
   });
+
+  // the stated range as a quiet band (vertical charts): what lies outside it is marked
+  let bandMark: ReactNode = null;
+  if (refLine && !horizontal && (typeof refLine.low === "number" || typeof refLine.high === "number")) {
+    const top = at(Math.min(hi, typeof refLine.high === "number" ? refLine.high : hi));
+    const bottom = at(Math.max(lo, typeof refLine.low === "number" ? refLine.low : lo));
+    bandMark = <rect data-reference-band="" x={padL} y={top} width={pw} height={Math.max(0, bottom - top)} fill={THRESHOLD[theme].ok} fillOpacity={0.08} />;
+  }
 
   // Optional dashed reference / threshold line with clean badge (uses <path> to stay cleanly distinct from gridlines)
   let referenceMark: ReactNode = null;
@@ -728,7 +776,7 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
       ) : (
         <g key={t}>
           <line x1={padL} x2={padL + pw} y1={at(t)} y2={at(t)} stroke={ink.grid} strokeWidth={1} opacity={0.7} strokeDasharray="3 3" />
-          <text x={padL - 6} y={at(t) + 4} textAnchor="end" fontSize={compact ? 10 : 11} fill={ink.muted} className="tabular-nums">{short(t)}</text>
+          <text x={padL - 6} y={at(t) + 4} textAnchor="end" fontSize={11} fill={ink.muted} className="tabular-nums">{short(t)}</text>
         </g>
       )))}
       {rAxis?.map((t) => (
@@ -741,6 +789,7 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
         <line x1={padL} x2={padL + pw} y1={padT + ph - zero} y2={padT + ph - zero} stroke={ink.axis} strokeWidth={1} />
       )}
       {marks}
+      {bandMark}
       {referenceMark}
       {names.map((l, i) => {
         if (i % every) return null;
@@ -761,7 +810,7 @@ function Cartesian({ chart, labels: given0, series, theme, width = W, height: gi
             key={`x${i}`}
             x={padL + band * (i + 0.5)}
             y={padT + ph + 15}
-            fontSize={compact ? 10 : 11}
+            fontSize={11}
             fill={hoverIdx === i ? ink.text : ink.muted}
             fontWeight={hoverIdx === i ? 600 : 400}
             textAnchor={rotate ? "end" : "middle"}
@@ -1377,6 +1426,8 @@ export function chartKey(chart: AskChart, theme: Theme): { items: { name: string
   const names = chart.panels?.[0]?.series ?? chart.series;
   const none = { items: [], caption: "" };
   if (["pie", "donut", "heatmap", "table", "kpi", "funnel"].includes(chart.kind)) return none;
+  // a ranking's measures each head their own small chart: no caption repeats the first
+  if (chart.spec?.facet === RANK_MEASURES) return none;
   if (names.length < 2 || chart.kind === "waterfall") {
     const one = names[0];
     if (!one) return none;
@@ -1497,10 +1548,16 @@ function Multiples({ chart, theme, onTip, fit = 0, onPointClick }: { chart: AskC
     : extent(panels.flatMap((p) => p.series));
   // panels by currency are never on one axis (400,000 USD would flatten 40,000 CAD); a
   // horizontal bar chart gives each label a row of its own, so names never overlap
-  const byCurrency = CURRENCY_COL.test(chart.spec?.facet ?? "");
+  // panels of different measures (a ranking's second measure, ``rankingForm``) each have their own scale
+  const byCurrency = CURRENCY_COL.test(chart.spec?.facet ?? "") || chart.spec?.facet === RANK_MEASURES;
   const rows = !!chart.spec?.horizontal;
+  // each panel is drawn at the width it is shown at, so its 11 px labels stay 11 px on screen (a
+  // 320-wide drawing shrunk into a half card made them ~6 px, 12-05 walk); two side by side only
+  // when the box holds two of at least 260 px
+  const twoUp = !rows && (fit === 0 || fit >= 2 * 260 + 24);
+  const panelW = rows ? (fit || 560) : fit > 0 ? (twoUp ? Math.floor((fit - 24) / 2) : fit) : 320;
   return (
-    <div className={cn("grid grid-cols-1 gap-x-6 gap-y-6", !rows && "sm:grid-cols-2")}>
+    <div className={cn("grid grid-cols-1 gap-x-6 gap-y-6", twoUp && "grid-cols-2")}>
       {panels.map((p) => (
         <div key={p.title}>
           <div className="text-[12px] font-medium">{p.title}</div>
@@ -1510,7 +1567,7 @@ function Multiples({ chart, theme, onTip, fit = 0, onPointClick }: { chart: AskC
             series={p.series}
             theme={theme}
             // a row chart is drawn at its card's width, so its 11.5 px names stay 11.5 px on screen
-            width={rows ? (fit || 560) : 320}
+            width={panelW}
             height={rows ? Math.max(170, 36 + p.labels.length * ROW_PX) : 170}
             range={byCurrency ? extent(p.series) : range}
             compact={!rows}
@@ -1612,6 +1669,43 @@ function drawKey(chart: AskChart): string {
 }
 
 const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+/** The facet name ``rankingForm`` gives the small multiples of a ranking's measures. */
+const RANK_MEASURES = "measure";
+const ORDERED_LABEL = /^(?:\d{4}(?:-\d{2}(?:-\d{2})?)?|\d{4}-?(?:Q[1-4]|W\d{1,2})|Q[1-4](?:\s+\d{4})?|W(?:eek)?\s*\d{1,2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*(?:\s+\d{4})?|\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*(?:\s+\d{4})?|-?\d+(?:\.\d+)?)$/i;
+
+/** Whether an x axis is ordered (time, or numbers): only an ordered axis may carry a line. */
+export function orderedAxis(labels: readonly string[]): boolean {
+  return labels.length > 0 && labels.every((l) => ORDERED_LABEL.test(String(l).trim()));
+}
+
+/** A ranking across categories (suppliers, customers) drawn as people read one: horizontal bars,
+ * sorted by the first measure, full names, each further measure as a small chart of its own in
+ * the same order (never a line joining unrelated categories, never a second axis). A chart over
+ * an ordered axis (time, numbers), a stack, a histogram, a waterfall or small multiples already
+ * is left as drawn. */
+export function rankingForm(c: AskChart): AskChart {
+  const k = c.kind as string;
+  if (!["bar", "line", "area", "combo"].includes(k) || c.panels?.length || c.spec?.stacked) return c;
+  if (c.labels.length < 2 || orderedAxis(c.labels) || c.series.length === 0) return c;
+  const lined = k !== "bar" || c.series.some((s) => s.axis === "right") || (c.spec?.y2?.length ?? 0) > 0;
+  const longNames = c.labels.some((l) => String(l).length > 14) || c.labels.length > 8;
+  if (!lined && !longNames && c.series.length === 1) return c;
+  const first = c.series[0].values;
+  const order = c.labels.map((_, i) => i).sort((a, b) => (Number(first[b] ?? -Infinity) - Number(first[a] ?? -Infinity)) || a - b);
+  const labels = order.map((i) => c.labels[i]);
+  const series = c.series.map((s) => ({ ...s, axis: undefined, values: order.map((i) => s.values[i] ?? null) }));
+  const spec = { ...(c.spec ?? {}), kind: "bar", horizontal: true, y2: [] } as AskChart["spec"];
+  if (series.length === 1) return { ...c, kind: "bar", labels, series, spec };
+  return {
+    ...c,
+    kind: "bar",
+    labels,
+    series: [series[0]],
+    spec: { ...spec, facet: RANK_MEASURES } as AskChart["spec"],
+    panels: series.map((s) => ({ title: human(s.name), labels, series: [s] })),
+  };
+}
+
 function monthNumbered(c: AskChart): boolean {
   const ls = c.labels ?? [];
   return ls.length > 1 && /month/i.test(String(c.x ?? "")) && ls.every((l) => /^(0?[1-9]|1[0-2])$/.test(String(l).trim()));
@@ -1621,15 +1715,23 @@ export function ChartView({
   chart: given,
   reference,
   threshold,
+  peakExplained,
   onPointClick,
 }: {
   chart: AskChart;
   reference?: ChartReference;
   threshold?: number;
+  peakExplained?: boolean;
   onPointClick?: (point: ChartPointSelection) => void;
 }) {
   // month numbers along a month axis ("01" … "12") read as month names
-  const chart = monthNumbered(given) ? { ...given, labels: given.labels.map((l) => MONTH_NAMES[Number(l) - 1]) } : given;
+  const ranked = rankingForm(monthNumbered(given) ? { ...given, labels: given.labels.map((l) => MONTH_NAMES[Number(l) - 1]) } : given);
+  // names as people say them ("P.R. Resources", not "P.R. Resources (CAD)")
+  const chart = orderedAxis(ranked.labels) ? ranked : {
+    ...ranked,
+    labels: displayNames(ranked.labels),
+    panels: ranked.panels?.map((p) => ({ ...p, labels: displayNames(p.labels) })),
+  };
   const theme = useChartTheme();
   const [first] = useState(() => {
     if (typeof window === "undefined") return true;
@@ -1682,6 +1784,8 @@ export function ChartView({
         onPointClick={onPointClick}
         reference={reference}
         threshold={threshold}
+        peakExplained={peakExplained}
+        range={readingsRange(chart, reference)}
         width={narrow || W}
         height={isHorizontalCartesian && chart.labels.length > 8 ? Math.min(520, Math.max(H, 40 + chart.labels.length * 28)) : H}
       />

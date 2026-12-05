@@ -39,13 +39,18 @@ assert _PINNED["live_added"]["ref"].startswith("live GET /v1/relations@"), _PINN
 # live_added rows count.
 from scripts.gen_ontology_skeleton import served_structure_digest  # noqa: E402
 
-_LIVE_READ_ALL = (_PINNED["live_added"].get("live_served") == len(_PINNED["relations"])
+# (``live_added.skipped``, keeps its older entry:
+# outside the live read, it is served only as a live_added row or by the 09-30 check)
+_SKIPPED = set(_PINNED["live_added"].get("skipped") or ())
+_READ = [row for row in _PINNED["relations"] if row["name"] not in _SKIPPED]
+_LIVE_READ_ALL = (_PINNED["live_added"].get("live_served") == len(_READ)
                   and _PINNED["live_added"].get("live_digest")
-                  == served_structure_digest(_PINNED["relations"]))
+                  == served_structure_digest(_READ))
 SERVED = {**{row["name"]: {"key": row["key"], "since": row["since"],
                            "unavailable": row["unavailable"]}
              for row in _PINNED["relations"]
-             if row.get("live_added") is True or _LIVE_READ_ALL}, **SERVED}
+             if row.get("live_added") is True
+             or (_LIVE_READ_ALL and row["name"] not in _SKIPPED)}, **SERVED}
 LINK_CONTRACTS = {c["id"] for c in json.loads(
     (ROOT / "operating/link_contracts.json").read_text(encoding="utf-8"))["contracts"]}
 IDENTIFIERS = ROOT / "ontology/schema/identifiers.json"
@@ -407,7 +412,7 @@ class BindingsMatchReadableSources(unittest.TestCase):
         catalog; one changed key breaks the digest, so it would not count."""
         self.assertTrue(_LIVE_READ_ALL)
         self.assertEqual(SERVED["public.app_bc_entity_map"]["key"], ["id"])
-        changed = copy.deepcopy(_PINNED["relations"])
+        changed = copy.deepcopy(_READ)
         row = next(r for r in changed if r["name"] == "public.app_bc_entity_map")
         row["key"] = ["source_id"]
         self.assertNotEqual(served_structure_digest(changed),

@@ -212,6 +212,10 @@
      "skip_h": 1,
      "why": "10 min after the last run"
     },
+    "plx-egress-meter.timer": {
+     "late_h": 0.5,
+     "why": "the box's AWS egress meter, alarm and kill switch, every minute (deploy/ops/egress)"
+    },
     "plx-ask-canary.timer": {
      "late_h": 2,
      "why": "every 20 min"

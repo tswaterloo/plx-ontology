@@ -9,8 +9,9 @@ the rule that need no database.
 - The search's item gate: a refused file row is never returned, every other row is, in
   order, and the next page starts after the last row read (N = 1, 10, 60; refused rows at
   the page edge never come back and no row is lost or repeated across pages).
-- ``plx.search``: a full reader's files come from the comms leg; when the comms leg did not
-  search them (any other reader) they go to the documents search as before.
+- ``plx.search``: every reader's files come from the comms leg on a host with an item gate
+  (staff included, each row re-gated); when the comms leg did not search them they go to the
+  documents search as before.
 
 Evidence label: fixture (no database, no network)."""
 from __future__ import annotations
@@ -233,6 +234,16 @@ class TheGate(unittest.TestCase):
         self.assertTrue(tool._files_reader("a"))
         tool.base.item_gate = None
         self.assertFalse(tool._files_reader("a"))
+
+    def test_any_reader_searches_file_rows_only_through_the_item_gate(self):
+        """12-04: a QA/QC staff reader's search found none of the QC drive's files. Every
+        reader's search reads file rows from the table (the door's drive scope) and each
+        row then passes the item gate; a host without a gate searches them the old way."""
+        tool = _tool(set())
+        tool._full = lambda actor: False
+        self.assertTrue(tool._files_searcher())
+        tool.base.item_gate = None
+        self.assertFalse(tool._files_searcher())
 
 
 def _hit(kind, date):

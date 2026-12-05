@@ -350,17 +350,18 @@ class ChainOfCustodyExtractionAndRankingTest(unittest.TestCase):
             answer_text="North Co (NORTH01) has $54,000 overdue on SO100210.",
         )
         by_h = {it["handle"]: it for it in items}
+        north = ask_evidence.row_handle("customer_balances", "NORTH01", "North Co")
         # what the answer stands on (12-02): the order and the account it names; South Ltd's
         # row was read on the way and is not linked under an answer about North Co
         self.assertEqual(set(by_h), {"SalesOrder:bc.live:so-100210",
-                                     "record://customer_balances/NORTH01"})
+                                     north})
         self.assertIn("SalesOrder:bc.live:so-100210", by_h)
         self.assertEqual(by_h["SalesOrder:bc.live:so-100210"]["open_url"], "/object/SalesOrder/SalesOrder%3Abc.live%3Aso-100210")
-        self.assertIn("record://customer_balances/NORTH01", by_h)
+        self.assertIn(north, by_h)
         # a search page is not the record (12-02 quality watch: 37 such links, none opened): no
         # link until the record's own handle is found; the row as read is shown meanwhile
-        self.assertIsNone(by_h["record://customer_balances/NORTH01"]["open_url"])
-        self.assertIn("NORTH01", by_h["record://customer_balances/NORTH01"]["excerpt"])
+        self.assertIsNone(by_h[north]["open_url"])
+        self.assertIn("NORTH01", by_h[north]["excerpt"])
         # Aggregate-only SQL (no handle, no object_id, no record number) still produces Chain of Custody
         events_agg = [
             {
@@ -383,7 +384,8 @@ class ChainOfCustodyExtractionAndRankingTest(unittest.TestCase):
         self.assertEqual(len(agg_items), 1)
         self.assertEqual(agg_items[0]["system"], "Sage")
         self.assertTrue(agg_items[0]["opened"])
-        self.assertIn("Customer balances", agg_items[0]["title"])
+        # a calculation of ours says so, never a record's title (12-04)
+        self.assertEqual(agg_items[0]["title"], "Computed from customer balances (2 rows)")
         self.assertIsNone(agg_items[0]["open_url"])
 
     def test_cached_and_repaired_answers_preserve_chain_of_custody(self) -> None:

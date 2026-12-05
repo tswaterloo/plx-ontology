@@ -140,6 +140,22 @@ class PeopleAcrossMailboxesTests(unittest.TestCase):
         sent = sum(c["count"] for c in counts if c["link_type"] == "Email.sent_by_person")
         return sent, text
 
+    def test_each_message_reached_carries_its_own_content_key(self):
+        """A record page lists a message held in several mailboxes once (PO4344's Linked
+        panel showed one "RE: PO4344" per mailbox, 12-05): each message the walk reaches
+        carries its internet message id as its content key, one per message."""
+        server = self.server(BOTH)
+        result = _client(server, "plx.around", {
+            "from": PEOPLE[SHARED],
+            "path": [{"link_type": "Email.sent_by_person", "direction": "reverse"}],
+            "response_format": "detailed"})["structuredContent"]
+        objects = result.get("objects") or []
+        self.assertGreaterEqual(len(objects), 2)
+        keys = [o.get("content") for o in objects]
+        self.assertTrue(all(isinstance(k, str) and k.startswith("internet_message_id:")
+                            for k in keys), keys)
+        self.assertEqual(len(set(keys)), len(keys))   # two messages, two keys
+
     def test_each_reader_sees_the_people_its_own_mailbox_corresponds_with(self):
         # Erin writes to B and A only writes to her: B's readers see her, A's do not
         # (that she is a contact at all is a fact of B's mail); Carol and Dave only

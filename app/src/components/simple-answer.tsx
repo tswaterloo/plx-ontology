@@ -24,6 +24,7 @@ import { ShowWork } from "./query-work";
 import { ActionDialog } from "./card-actions";
 import { ExcelExportButton } from "./excel-export-button";
 import { DefinitionLines } from "./definition-lines";
+import { conditionsClause, listed, windowsOf } from "@/lib/plain-working";
 import { AnswerCharts, pinChartSpec, type AskChart, withoutChartBlocks } from "./answer-chart";
 import { AskDrafts, AttachmentNotes } from "./ask-drafts";
 import { AskSchedulePopover } from "./ask-schedule-popover";
@@ -42,6 +43,8 @@ export { splitTables, type Segment };
 import { Inlines, RichText, checked, normalizeCurrencyTrailingZeros } from "./rich-text";
 import { recordIndexKeys } from "@/lib/record-match";
 import { artifactsFromAnswer, filterHiddenTableColumns, knownAnswerRecords, type CanvasArtifact, type Cited } from "./ask-answer-helpers";
+import { reportHref } from "@/lib/api";
+export { reportHref };
 export { artifactsFromAnswer, knownAnswerRecords, type CanvasArtifact, type Cited };
 
 const SharePointUploadPopover = dynamic(() =>
@@ -300,15 +303,17 @@ const FRIENDLY_SOURCE_NAMES: Record<string, string> = {
 
 /** Humanize raw SQL table/view names (e.g. "graph_mail" -> "Outlook mail", "sales_invoice_lines" -> "Sales invoice lines"). */
 export function humanizeSourceName(raw: string): string {
-  const trimmed = raw.trim().replace(/^["']|["']$/g, "");
+  // "Read: staff" (a coverage part) names the same thing as "staff"
+  const trimmed = raw.trim().replace(/^read:\s*/i, "").replace(/^["']|["']$/g, "");
   if (!trimmed) return "";
   const bare = trimmed.includes(".") ? trimmed.split(".").pop() ?? trimmed : trimmed;
   const key = bare.toLowerCase().replace(/\s+/g, "_");
   if (FRIENDLY_SOURCE_NAMES[key]) return FRIENDLY_SOURCE_NAMES[key];
-  if (/^[a-z0-9_]+$/i.test(bare) && bare.includes("_")) {
+  if (/^[a-z0-9_]+$/i.test(bare) && (bare.includes("_") || bare === bare.toLowerCase())) {
     return colLabel(bare);
   }
-  return trimmed;
+  // a name read in words ("supplier invoices"): sentence case, as every other label
+  return /^[a-z]/.test(trimmed) ? trimmed[0].toUpperCase() + trimmed.slice(1) : trimmed;
 }
 
 /** Strip internal "(no window recorded by the read)" filler from coverage period labels. */
@@ -327,20 +332,6 @@ export function cleanCoveragePeriod(period?: string | null): string | null {
 const RAW_SQL_FRAGMENT_RE =
   /\b(?:ILIKE|LIKE|SIMILAR\s+TO|COALESCE|TO_JSONB|DATE_TRUNC|AT\s+TIME\s+ZONE|IS\s+NOT\s+TRUE|IS\s+TRUE|IS\s+NOT\s+NULL|IS\s+NULL|SELECT|FROM|WHERE|CAST)\b|ARRAY\s*\[|ANY\s*\(|::[a-z_]+|->>|->|<>|'%[^']*%'|\b[a-z]{1,4}\.[a-z_]+\b|\(\s*pilot\s*\)|\bis_test\b/i;
 
-/** Extract a plain-English time window from raw SQL date filters if present (e.g. "interval '-12 months'" -> "last 12 months"). */
-function extractPlainTimeWindow(filters: string[]): string | null {
-  for (const f of filters) {
-    const m = /interval\s*['"]\s*-?\s*(\d+)\s+(day|week|month|year)s?\s*['"]/i.exec(f);
-    if (m) {
-      const n = Number(m[1]);
-      const unit = m[2].toLowerCase();
-      return n === 1 ? `last ${unit}` : `last ${n} ${unit}s`;
-    }
-    const since = /date\s*>=\s*'(\d{4}-\d{2}-\d{2})'/i.exec(f);
-    if (since) return `since ${formatDate(since[1], { short: true })}`;
-  }
-  return null;
-}
 
 /** True when an untraced entry is only a benign arithmetic count/sum/year/percentage rather than a genuine grounding conflict. */
 function isBenignUntracedEntry(item: string): boolean {
@@ -368,7 +359,7 @@ function SourcesCoverage({ coverage, notFound }: { coverage: NonNullable<Answer[
             return (
               <li key={i} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 border-t border-border/60 pt-1 first:border-0 first:pt-0">
                 <span className="min-w-0">
-                  {humanizeSourceName(p.part)}
+                  {partName(p)}
                   {period ? <span className="text-muted"> ({period})</span> : null}
                 </span>
                 <span className="shrink-0 text-muted tabular-nums">{partLine(p)}</span>
@@ -434,31 +425,167 @@ function CitedSource({ t }: { t: Cited }) {
 
 /** The answer as written: prose in the body face, its tables as tables. */
 /** One part of the question as read (Ask plan A3b-4): read with what it found, or not read. */
-export function partLine(p: { reads?: number; found?: number }): string {
+export function partLine(p: { reads?: number; found?: number; matched?: number | null; more?: boolean | null }): string {
   if (!p.reads) return "not read";
-  return p.found ? `read, ${p.found.toLocaleString()} found` : "read, nothing found";
+  const found = p.found ?? 0;
+  if (p.more) {
+    // a search read only some of what matched: what was read, never the page size as a count
+    const read = `${found.toLocaleString()} read`;
+    return p.matched != null && p.matched > found ? `${read}; at least ${p.matched.toLocaleString()} match` : `${read}; more match`;
+  }
+  return found ? `${found.toLocaleString()} found` : "nothing found";
+}
+
+/** A name inside a sentence: lower-case first letter, unless it is a proper name or an
+ * acronym ("Sage 300 invoices", "PO lines", "Outlook mail" stay as they are). */
+export function midName(n: string): string {
+  if (!n || /^[A-Z]{2}/.test(n) || /^(?:Outlook|Microsoft|SharePoint|Sage|Business Central|Portal|FileMaker|Mission Control|Teams)\b/.test(n)) return n;
+  return n[0].toLowerCase() + n.slice(1);
+}
+
+/** A coverage part as people name it: its business views in words ("Sales invoice lines",
+ * "Customer balances"), never a table name or the "Read:" prefix. */
+export function partName(p: { part: string; sources?: readonly string[] | null }): string {
+  const views = (p.sources ?? []).filter(Boolean);
+  if (views.length === 0) return humanizeSourceName(p.part);
+  const names = [...new Set(views.map((v) => humanizeSourceName(v)).filter(Boolean))];
+  return listed(names.map((n, i) => (i === 0 ? n : midName(n))));
 }
 
 /** The second check of the answer against the records (Ask plan A4), in one line: what it found and how long it took;
  * a claim it still disagrees with is written under the answer itself. */
 /** The answer's figures read again with no model call (server ``ask_inspect``): the one
- * "Checked: ..." line for everyone; each check with its figures for an Advanced reader. */
+ * "Checked: ..." line for everyone, marked by what it found (a figure no read holds: a
+ * warning; a disagreement: a problem; else a tick); the figures it could not find
+ * in any read, and those worked out from two values read, each named once; each check with
+ * its figures for an Advanced reader. */
 export function InspectLine({ inspect }: { inspect: NonNullable<Answer["inspect"]> }) {
   const { state } = useAuth();
   const advanced = state.status === "signed-in" && isOpsReader(state.me);
   const bad = inspect.status === "disagrees";
+  const workedOut = inspect.worked_out ?? [];
+  const notFound = inspect.not_found ?? [];
+  // a tick when nothing the check found is wrong or missing (a figure worked out from two
+  // values read is said, not warned of); a line from before the figures were sorted warns
+  // when it is partial
+  const ok = !bad && notFound.length === 0 && (Array.isArray(inspect.not_found) || inspect.status === "agrees");
+  // a turn kept before the figures had their own lists named them in its line and again in
+  // a detail line: a detail line whose list the line already says is not said twice
+  const detail = (inspect.detail ?? []).filter((d) => {
+    const list = d.includes(": ") ? d.slice(d.indexOf(": ") + 2).trim() : "";
+    return !(list && inspect.plain.includes(list));
+  });
   return (
-    <div className="space-y-1 text-[12.5px] leading-5" data-testid="simple-inspect">
+    <div className="space-y-1 text-[12.5px] leading-5" data-testid="simple-inspect" data-status={inspect.status}>
       <p className={cn("flex items-start gap-1.5", bad ? "text-risk" : "text-muted")}>
-        {bad ? <ShieldAlert className="mt-0.5 size-3.5 shrink-0" strokeWidth={2} aria-hidden /> : <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-ok" strokeWidth={2} aria-hidden />}
+        {ok ? (
+          <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-ok" strokeWidth={2} aria-hidden />
+        ) : (
+          <ShieldAlert className={cn("mt-0.5 size-3.5 shrink-0", bad ? "text-late" : "text-risk")} strokeWidth={2} aria-hidden data-testid="simple-inspect-warning" />
+        )}
         <span>{inspect.plain}</span>
       </p>
-      {advanced && (inspect.detail ?? []).length > 0 && (
+      {notFound.length > 0 && (
+        <p className="pl-5 text-fg tabular-nums" data-testid="simple-inspect-not-found">
+          Not found in any read: {notFound.join(", ")}. Check {notFound.length === 1 ? "it" : "them"} in the data tables below.
+        </p>
+      )}
+      {workedOut.length > 0 && (
+        <p className="pl-5 text-fg tabular-nums" data-testid="simple-inspect-worked-out">
+          Worked out from other figures in the answer: {workedOut.join("; ")}.
+        </p>
+      )}
+      {advanced && detail.length > 0 && (
         <ul className="space-y-0.5 pl-5 text-[12px] text-muted tabular-nums" data-testid="simple-inspect-detail">
-          {(inspect.detail ?? []).map((d, i) => <li key={i}>{d}</li>)}
+          {detail.map((d, i) => <li key={i}>{d}</li>)}
         </ul>
       )}
     </div>
+  );
+}
+
+type VerificationMeta = {
+  cov: NonNullable<Answer["coverage"]>;
+  rawUntraced: string[];
+  working: string[];
+  chk: Answer["check"];
+  showUntracedLine: boolean;
+};
+
+/** The "Sources & verification" / "Needs review" panel under an answer: the check, the
+ * steps, the figures' working, the queries (``sqlSources``: none when the same panel's
+ * data tables already show each query), what was read and any figure not traced. One body
+ * for both places the panel opens. */
+function VerificationBody({ meta, inspect, steps, sqlSources }: {
+  meta: VerificationMeta;
+  inspect: NonNullable<Answer["inspect"]> | null;
+  steps: string[];
+  sqlSources: Cited[];
+}) {
+  const shownSteps = steps.filter((st) => !meta.working.includes(st));
+  const proofSql = new Set(groupWorking(meta.working).groups.map((g) => g.sql));
+  return (
+    <>
+      {meta.chk && (
+        <p className="text-fg" data-testid="simple-check">
+          {meta.chk.status === "repaired" ? "Verified · figures reconciled against the rows read." : checkLine(meta.chk)}
+        </p>
+      )}
+      {inspect && inspect.status !== "disagrees" && <InspectLine inspect={inspect} />}
+      {shownSteps.length > 0 && (
+        <div className="space-y-1" data-testid="how-calculated-steps">
+          <p className="proof-label">How this was calculated</p>
+          <ol className="list-decimal space-y-1 pl-5 text-fg">
+            {shownSteps.map((step, i) => <li key={i}>{step}</li>)}
+          </ol>
+        </div>
+      )}
+      {meta.working.length > 0 && (
+        <div className="space-y-1.5">
+          <p className="proof-label">Figures checked against the rows read</p>
+          <Proof lines={meta.working} testId="simple-working" />
+        </div>
+      )}
+      {sqlSources.some((src) => !proofSql.has((src.query ?? "").trim())) && (
+        <details className="text-[13px]" data-testid="how-calculated-sql">
+          <summary className="cursor-pointer font-medium text-muted hover:text-fg">
+            Inspect SQL ({sqlSources.length})
+          </summary>
+          <div className="mt-1.5 space-y-2">
+            {sqlSources.map((s, i) => (
+              <div key={i} className="space-y-0.5">
+                <p className="text-[11px] text-muted">{humanizeSourceName(s.about)}</p>
+                <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg bg-surface-2 p-3 font-mono text-[12px] leading-5">{s.query}</pre>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+      {meta.cov.length > 0 && (
+        <div className="space-y-1" data-testid="simple-coverage">
+          <p className="proof-label">What was read</p>
+          <ul className="space-y-1 text-fg">
+            {meta.cov.map((p, i) => {
+              const period = cleanCoveragePeriod(p.period);
+              return (
+                <li key={i} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 border-t border-border/60 pt-1 first:border-0 first:pt-0">
+                  <span className="min-w-0">
+                    {partName(p)}
+                    {period ? <span className="text-muted"> ({period})</span> : ""}
+                  </span>
+                  <span className="shrink-0 text-[12px] text-muted tabular-nums">{partLine(p)}</span>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+      {meta.showUntracedLine && (
+        <p className="text-[12px] text-risk" data-testid="simple-untraced">
+          Not traced to a record: {meta.rawUntraced.join(", ")}.
+        </p>
+      )}
+    </>
   );
 }
 
@@ -749,7 +876,16 @@ export function AnswerText({
   );
 }
 
-/** Plain-language reasoning steps ("How this was calculated") distilled from the answer's verified measures and queried views (never dumping raw Postgres SQL). */
+function ownedBy(owner: string | null | undefined): string {
+  const o = (owner ?? "").trim();
+  if (!o) return "the agreed";
+  return o.endsWith("s") ? `${o}' agreed` : `${o}'s agreed`;
+}
+
+/** Plain-language steps ("How this was calculated"): one business sentence per agreed
+ * definition used and per read ("Read supplier invoices where document date on or after
+ * 1 Jan 2025 and supplier contains “stork” (92 rows)."), each once. Never a statement's
+ * text, a table name or a quoted list of values: the SQL is behind "Inspect SQL". */
 export function calculationSteps(answer: Answer): string[] {
   const steps: string[] = [];
   const seen = new Set<string>();
@@ -760,29 +896,47 @@ export function calculationSteps(answer: Answer): string[] {
       steps.push(clean);
     }
   };
+  const viaMeasure = new Set<string>();
+  for (const t of answer.cited ?? []) if (t.query && t.measure?.id) viaMeasure.add(t.measure.id);
   for (const d of answer.definitions ?? []) {
-    add(`Used verified measure ${d.name} (${d.owner}): ${d.definition}`);
+    if (!viaMeasure.has(d.id)) add(`Used ${ownedBy(d.owner)} definition of ${d.name}.`);
   }
   for (const t of answer.cited ?? []) {
     if (!t.query) continue;
     const views = (t.work?.views ?? []).length > 0 ? t.work!.views : (t.profile?.views ?? []);
-    const viewLabel =
-      views.length > 0
-        ? [...new Set(views.map((v) => humanizeSourceName(v)).filter(Boolean))].join(", ")
-        : humanizeSourceName(t.about);
-    const rawFilters = (t.work?.filters ?? []).map((f) => f.text).filter(Boolean);
-    const timeWindow = extractPlainTimeWindow(rawFilters);
-    const cleanFilters = rawFilters.filter((f) => !RAW_SQL_FRAGMENT_RE.test(f));
-    const midLabel = /^(?:Outlook|Microsoft|SharePoint|Sage|Business Central|Portal|FileMaker|Mission Control|PO|SO|AP|AR)\b/.test(viewLabel)
-      ? viewLabel
-      : viewLabel ? viewLabel[0].toLowerCase() + viewLabel.slice(1) : viewLabel;
-    const detailSuffix = timeWindow
-      ? ` · ${timeWindow}`
-      : cleanFilters.length > 0
-        ? ` filtered by ${cleanFilters.slice(0, 2).join(" and ")}`
-        : "";
-    const countPart = t.records > 0 ? ` (${plural(t.records, "row")})` : "";
-    add(`Read ${midLabel}${detailSuffix}${countPart}.`);
+    const names = [...new Set((views.length > 0 ? views : [t.about]).map((v) => humanizeSourceName(v)).filter(Boolean))];
+    const label = names.length > 0 ? listed(names.map(midName)) : "the records";
+    const said = t.work?.said ?? [];
+    if (t.measure?.name) {
+      // a measure is said by its name and owner; its own rules are the definition (behind the
+      // measure line), only the period it was read for is said here
+      const when = windowsOf(said);
+      const owner = (t.measure.owner ?? "").trim();
+      add(`${t.measure.name}${owner ? `, as ${owner} defines it` : ""}${when.length ? `, ${when.join(", ")}` : ""}${t.records > 0 ? ` (${plural(t.records, "row")})` : ""}.`);
+      continue;
+    }
+    // what it totals by (``work.grouped``): its rows are groups, said as such
+    const grouped = (t.work?.grouped ?? []).filter(Boolean);
+    const by = grouped.length > 0 ? ` grouped by ${listed(grouped)}` : "";
+    const found = t.records > 0 ? ` (${grouped.length > 0 ? plural(t.records, "group") : `${t.records.toLocaleString()} found`})` : "";
+    const state = said.length === 1 ? /^status is (\w[\w -]*)$/i.exec(said[0]) : null;
+    if (names.length > 2 && state) {
+      // one state looked for across several kinds of records: "open items across ..."
+      add(`Looked for ${state[1].toLowerCase()} items across ${label}${by}${found}.`);
+      continue;
+    }
+    // conditions on different reads inside one statement (``work.parts``): each with its table
+    const parts = (t.work?.parts ?? []).filter(Boolean);
+    if (names.length > 2 && parts.length > 1) {
+      add(`Looked across ${label}${by}: ${parts.join("; ")}${found}.`);
+      continue;
+    }
+    if (names.length > 2) {
+      add(`Looked across ${label}${by}${conditionsClause(said)}${found}.`);
+      continue;
+    }
+    const count = t.records > 0 ? ` (${plural(t.records, grouped.length > 0 ? "group" : "row")})` : "";
+    add(parts.length > 1 ? `Read ${label}${by}: ${parts.join("; ")}${count}.` : `Read ${label}${by}${conditionsClause(said)}${count}.`);
   }
   for (const w of answer.working ?? []) {
     if (/from the statement\b/i.test(w)) continue;
@@ -1173,8 +1327,8 @@ function ArtifactStreamCard({
         <Icon className="size-[18px]" strokeWidth={2.2} />
       </span>
       <div className="min-w-0 flex-1">
-        <p className="truncate text-[15px] leading-5 font-semibold text-fg">{artifact.title ? artifact.title[0].toUpperCase() + artifact.title.slice(1) : artifact.title}</p>
-        <p className="truncate text-[13px] leading-5 text-muted">{artifact.subtitle}</p>
+        <p className="truncate whitespace-nowrap text-[15px] leading-5 font-semibold text-fg" title={artifact.title}>{artifact.title ? artifact.title[0].toUpperCase() + artifact.title.slice(1) : artifact.title}</p>
+        <p className="truncate whitespace-nowrap text-[13px] leading-5 text-muted">{artifact.subtitle}</p>
       </div>
       <button
         type="button"
@@ -1184,7 +1338,9 @@ function ArtifactStreamCard({
         className="btn shrink-0"
       >
         <PanelRightOpen className="size-4 shrink-0" strokeWidth={2} aria-hidden />
-        <span>{active ? "Viewing in side panel" : "Open in side panel"}</span>
+        <span className="artifact-label-long">{active ? "Viewing in side panel" : "Open in side panel"}</span>
+        {/* a narrow answer column keeps a word on the button, never an unlabelled icon */}
+        <span className="artifact-label-short">{active ? "Viewing" : "Open"}</span>
       </button>
     </div>
   );
@@ -1473,11 +1629,14 @@ export function SimpleAnswer({
     if (!answer) return null;
     const cov = answer.coverage ?? [];
     const rawUntraced = answer.untraced ?? [];
-    const significantUntraced = rawUntraced.filter((u) => !isBenignUntracedEntry(u));
+    // the check sorts the untraced figures against the rows read (``inspect.not_found``):
+    // only those no read holds count; a turn kept before that has only the raw list
+    const sorted = Array.isArray(cleanInspect?.not_found);
+    const significantUntraced = (sorted ? cleanInspect?.not_found ?? [] : rawUntraced).filter((u) => !isBenignUntracedEntry(u));
     const chk = answer.check;
     // Filter out duplicate "not in any result read: ..." lines from Proof working so it never prints 3x
     const working = (answer.working ?? []).filter((w) => !/^not in any result read\s*:/i.test(w.trim()));
-    const inspectMentionsUntraced = Boolean(
+    const inspectMentionsUntraced = sorted || Boolean(
       cleanInspect?.plain && /\b(?:not tied|not traced|untraced|not in any)\b/i.test(cleanInspect.plain),
     );
     const hasConflict =
@@ -1627,69 +1786,13 @@ export function SimpleAnswer({
               className="space-y-3.5 rounded-xl border border-border bg-surface/55 px-4 py-3.5 text-[13px] leading-5"
               data-testid="simple-verification"
             >
-              {verificationMeta.chk && (
-                <p className="text-fg" data-testid="simple-check">
-                  {verificationMeta.chk.status === "repaired"
-                    ? "Verified · figures reconciled against the rows read."
-                    : checkLine(verificationMeta.chk)}
-                </p>
-              )}
-              {cleanInspect && cleanInspect.status !== "disagrees" && (
-                <InspectLine inspect={cleanInspect} />
-              )}
-              {steps.some((st) => !verificationMeta.working.includes(st)) && (
-                <div className="space-y-1" data-testid="how-calculated-steps">
-                  <p className="proof-label">How this was calculated</p>
-                  <ol className="list-decimal space-y-1 pl-5 text-fg">
-                    {steps.filter((st) => !verificationMeta.working.includes(st)).map((step, i) => <li key={i}>{step}</li>)}
-                  </ol>
-                </div>
-              )}
-              {verificationMeta.working.length > 0 && (
-                <div className="space-y-1.5">
-                  <p className="proof-label">Figures checked against the rows read</p>
-                  <Proof lines={verificationMeta.working} testId="simple-working" />
-                </div>
-              )}
-              {sqlSources.some((src) => !groupWorking(verificationMeta.working).groups.some((g) => g.sql === (src.query ?? "").trim())) && (
-                <details className="text-[13px]" data-testid="how-calculated-sql">
-                  <summary className="cursor-pointer font-medium text-muted hover:text-fg">
-                    Inspect SQL ({sqlSources.length})
-                  </summary>
-                  <div className="mt-1.5 space-y-2">
-                    {sqlSources.map((s, i) => (
-                      <div key={i} className="space-y-0.5">
-                        <p className="text-[11px] text-muted">{humanizeSourceName(s.about)}</p>
-                        <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg bg-surface-2 p-3 font-mono text-[12px] leading-5">{s.query}</pre>
-                      </div>
-                    ))}
-                  </div>
-                </details>
-              )}
-              {verificationMeta.cov.length > 0 && (
-                <div className="space-y-1" data-testid="simple-coverage">
-                  <p className="proof-label">What was read</p>
-                  <ul className="space-y-1 text-fg">
-                    {verificationMeta.cov.map((p, i) => {
-                      const period = cleanCoveragePeriod(p.period);
-                      return (
-                        <li key={i} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 border-t border-border/60 pt-1 first:border-0 first:pt-0">
-                          <span className="min-w-0">
-                            {humanizeSourceName(p.part)}
-                            {period ? <span className="text-muted"> ({period})</span> : ""}
-                          </span>
-                          <span className="shrink-0 text-[12px] text-muted tabular-nums">{partLine(p)}</span>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </div>
-              )}
-              {verificationMeta.showUntracedLine && (
-                <p className="text-[12px] text-risk" data-testid="simple-untraced">
-                  Not traced to a record: {verificationMeta.rawUntraced.join(", ")}.
-                </p>
-              )}
+              {/* the panel's data tables show each query: no second list of the same SQL */}
+              <VerificationBody
+                meta={verificationMeta}
+                inspect={cleanInspect}
+                steps={steps}
+                sqlSources={hasSourcesDisclosure && nonSearchCited.length > 0 ? [] : sqlSources}
+              />
               {hasSourcesDisclosure && nonSearchCited.length > 0 && (
                 <details className="group border-t border-border/60 pt-2.5" data-testid="simple-sources">
                   <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 text-[12px] font-medium text-muted hover:text-fg [&::-webkit-details-marker]:hidden">
@@ -1731,69 +1834,7 @@ export function SimpleAnswer({
                   <ChevronRight className="ml-0.5 size-3.5 shrink-0 text-faint transition-transform duration-150 group-open:ml-auto group-open:rotate-90" strokeWidth={2} aria-hidden />
                 </summary>
                 <div className="space-y-3.5 border-t border-border/60 px-4 py-3.5 text-[13px] leading-5">
-                  {verificationMeta.chk && (
-                    <p className="text-fg" data-testid="simple-check">
-                      {verificationMeta.chk.status === "repaired"
-                        ? "Verified · figures reconciled against the rows read."
-                        : checkLine(verificationMeta.chk)}
-                    </p>
-                  )}
-                  {cleanInspect && cleanInspect.status !== "disagrees" && (
-                    <InspectLine inspect={cleanInspect} />
-                  )}
-                  {steps.some((st) => !verificationMeta.working.includes(st)) && (
-                    <div className="space-y-1" data-testid="how-calculated-steps">
-                      <p className="proof-label">How this was calculated</p>
-                      <ol className="list-decimal space-y-1 pl-5 text-fg">
-                        {steps.filter((st) => !verificationMeta.working.includes(st)).map((step, i) => <li key={i}>{step}</li>)}
-                      </ol>
-                    </div>
-                  )}
-                  {verificationMeta.working.length > 0 && (
-                    <div className="space-y-1.5">
-                      <p className="proof-label">Figures checked against the rows read</p>
-                      <Proof lines={verificationMeta.working} testId="simple-working" />
-                    </div>
-                  )}
-                  {sqlSources.some((src) => !groupWorking(verificationMeta.working).groups.some((g) => g.sql === (src.query ?? "").trim())) && (
-                    <details className="text-[13px]" data-testid="how-calculated-sql">
-                      <summary className="cursor-pointer font-medium text-muted hover:text-fg">
-                        Inspect SQL ({sqlSources.length})
-                      </summary>
-                      <div className="mt-1.5 space-y-2">
-                        {sqlSources.map((s, i) => (
-                          <div key={i} className="space-y-0.5">
-                            <p className="text-[11px] text-muted">{humanizeSourceName(s.about)}</p>
-                            <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg bg-surface-2 p-3 font-mono text-[12px] leading-5">{s.query}</pre>
-                          </div>
-                        ))}
-                      </div>
-                    </details>
-                  )}
-                  {verificationMeta.cov.length > 0 && (
-                    <div className="space-y-1" data-testid="simple-coverage">
-                      <p className="proof-label">What was read</p>
-                      <ul className="space-y-1 text-fg">
-                        {verificationMeta.cov.map((p, i) => {
-                          const period = cleanCoveragePeriod(p.period);
-                          return (
-                            <li key={i} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 border-t border-border/60 pt-1 first:border-0 first:pt-0">
-                              <span className="min-w-0">
-                                {humanizeSourceName(p.part)}
-                                {period ? <span className="text-muted"> ({period})</span> : ""}
-                              </span>
-                              <span className="shrink-0 text-[12px] text-muted tabular-nums">{partLine(p)}</span>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    </div>
-                  )}
-                  {verificationMeta.showUntracedLine && (
-                    <p className="text-[12px] text-risk" data-testid="simple-untraced">
-                      Not traced to a record: {verificationMeta.rawUntraced.join(", ")}.
-                    </p>
-                  )}
+                  <VerificationBody meta={verificationMeta} inspect={cleanInspect} steps={steps} sqlSources={sqlSources} />
                 </div>
               </details>
             );
@@ -1856,6 +1897,11 @@ export function SimpleAnswer({
                       <span className="font-medium text-fg">{d.name}</span>
                     )}
                     <span className="text-muted">{Math.max(1, Math.round(d.size / 1024))} KB</span>
+                    {reportHref(d.download_url) && (
+                      <a className="text-muted underline decoration-border-strong underline-offset-4 hover:text-fg" href={reportHref(d.download_url) ?? undefined} target="_blank" rel="noreferrer" data-testid="document-report-link">
+                        Open as report
+                      </a>
+                    )}
                     <AskDocumentSharePointButton name={d.name} downloadUrl={d.download_url} />
                   </div>
                   {(d.changes ?? []).length > 0 && (

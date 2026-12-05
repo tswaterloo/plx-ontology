@@ -1023,13 +1023,15 @@ export function Piece({
   return (
     <article className="card overflow-clip" aria-label={piece.title} data-testid={`assist-piece-${piece.n}`}>
       <header className={`flex items-center gap-2.5 ${hideWhyTrace ? "px-4 pt-3 pb-2.5" : "px-5 pt-4 pb-3"}`}>
-        <span className="glyph g-teal">{isTeams ? <MessageSquare /> : r.isEmail ? <Mail /> : <Check />}</span>
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
             <h3 className="t-sec">{piece.title}</h3>
-            {systems.map((sys) => (
-              <span key={sys} className="rounded-md border border-[var(--w-line)] bg-[var(--w-well)] px-2 py-0.5 text-[11px] font-medium uppercase tracking-wide text-[var(--w-ink-2)]">{sys}</span>
-            ))}
+            {/* the system it goes through, in plain words, only when the title does not already say it */}
+            {systems.filter((sys) => !piece.title.toLowerCase().includes(sys.toLowerCase())).length > 0 && (
+              <span className="t-meta" data-testid="piece-systems">
+                {`via ${systems.filter((sys) => !piece.title.toLowerCase().includes(sys.toLowerCase())).map((sys) => sys.charAt(0).toUpperCase() + sys.slice(1)).join(", ")}`}
+              </span>
+            )}
             {isDirty && pending && (
               <span className="rounded-md bg-[var(--w-accent-tint)] px-2 py-0.5 text-[11px] font-semibold text-[var(--w-accent)]" data-testid="piece-edited-badge">
                 Edited
@@ -1040,7 +1042,9 @@ export function Piece({
             <p className="t-meta">{cleanSummary}</p>
           )}
         </div>
-        <span className={`badge ${badgeTone}`}>{badgeLabel}</span>
+        {/* a piece still waiting on you says nothing about it (its Approve button is the ask); a
+            decided or outdated one says where it stands */}
+        {(piece.decision || outdated) && <span className={`badge ${badgeTone}`}>{badgeLabel}</span>}
       </header>
 
       {outdated && <PremiseChanged premise={piece.premise ?? null} />}

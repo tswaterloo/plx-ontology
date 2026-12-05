@@ -345,6 +345,17 @@ def measures() -> dict[str, dict[str, Any]]:
     return _measures_at(overlay_stamp())
 
 
+def plain_of(mid: str) -> Optional[str]:
+    """The measure's definition as a person reads it: its catalogue ``plain`` wording (no
+    column, parameter or view names), else its ``definition`` when that already reads so;
+    None for a measure not in the catalogue. Shown under answers, never given to the model
+    (``listing`` and ``lines`` name their fields)."""
+    m = measures().get(mid)
+    if m is None:
+        return None
+    return m.get("plain") or m.get("definition")
+
+
 def typed() -> dict[str, dict[str, Any]]:
     """The measures over a business view (not over records or custom SQL): what the view-based
     machinery (door fixtures, stored values, the unusual scan) reads."""

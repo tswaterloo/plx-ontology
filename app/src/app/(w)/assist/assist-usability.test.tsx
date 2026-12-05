@@ -727,8 +727,9 @@ describe("Assist & Home Needs You usability: clean titles, Why + Chain of Custod
     expect(jobMeta.tagName).not.toBe("DL");
     expect(jobMeta.querySelectorAll("dt")).toHaveLength(0);
     expect(jobMeta).toHaveTextContent("Ready for your approval");
-    expect(jobMeta).toHaveTextContent("1 of 1");
-    expect(jobMeta).toHaveTextContent("3 records read");
+    // 12-05 owner: only what a person decides on (when, where it stands); no "1 of 1", no record count
+    expect(jobMeta).not.toHaveTextContent("1 of 1");
+    expect(jobMeta).not.toHaveTextContent("records read");
     expect(metaStrip).toHaveTextContent("Open in Ask");
 
     // 2. Default Draft & Act tab surfaces executive summary + editable draft + Approve immediately without checklist/why/custody walls

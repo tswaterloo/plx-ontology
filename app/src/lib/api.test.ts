@@ -868,3 +868,42 @@ describe("round-2 fetch deduplication and early-read preservation", () => {
     expect(peekPane(expectedBiz)).toMatchObject({ kind: "customer", title: "Northfield Bakery" });
   });
 });
+
+describe("a moved permission door while reads are under way (12-05)", () => {
+  it("keeps the reads under way: a chat that just finished opens on the first click", async () => {
+    const { noteAnswerHeaders } = await import("./read-store");
+    const { getWorkThread, getAskChats } = await import("./api");
+    resetSessionCaches();
+    noteAnswerHeaders(new Headers({ "X-PLX-Door": "d1" }));   // the door the page holds
+    const answer = (body: unknown) =>
+      new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json", "X-PLX-Door": "d2" } });
+    // each read honours its own abort, as the browser's fetch does
+    const f = vi.fn((url: string, init?: RequestInit) => new Promise<Response>((resolve, reject) => {
+      const signal = init?.signal;
+      signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      const body = url.includes("/api/work-log/threads/")
+        ? { thread: "ask:c1", name: "x", pinned: false, events: [], related: [], resume: { turns: [] } }
+        : { available: true, chats: [] };
+      // the thread answers first, under the moved door; the chat list is still being read
+      setTimeout(() => resolve(answer(body)), url.includes("/api/work-log/threads/") ? 0 : 25);
+    }));
+    vi.stubGlobal("fetch", f);
+    const [thread, chats] = await Promise.all([getWorkThread("ask:c1", undefined, true), getAskChats()]);
+    expect(thread.thread).toBe("ask:c1");
+    expect(chats.available).toBe(true);
+    resetSessionCaches();
+  });
+
+  it("a sign-out still stops a read under way", async () => {
+    const { getAskChats } = await import("./api");
+    resetSessionCaches();
+    const f = vi.fn((_url: string, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+    }));
+    vi.stubGlobal("fetch", f);
+    const read = getAskChats();
+    await new Promise((r) => setTimeout(r, 5));
+    resetSessionCaches("person");
+    await expect(read).rejects.toMatchObject({ name: "AbortError" });
+  });
+});

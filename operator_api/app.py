@@ -30,7 +30,7 @@ import re
 import secrets
 import threading
 import time
-from typing import Any, Callable, Iterator, Literal, Mapping, Optional
+from typing import Any, Callable, Iterator, Literal, Mapping, Optional, Sequence
 from urllib.parse import quote, urlsplit
 
 from fastapi import Body, Depends, FastAPI, Path as PathParam, Query, Request, Response
@@ -348,93 +348,11 @@ def origin_allowed(origin: str, headers: Any, allowed_origins: frozenset[str]) -
     return netloc.lower() == (headers.get("host") or "").strip().lower()
 
 
-# POST routes that change nothing the reader's screens show until they finish on their own
-# terms (the Ask counts its answer as a write itself; warming, parsing, dry-runs, previews,
-# filtered reads and exports are read-only)
-READ_POSTS = frozenset({
-    "/api/ask", "/api/ask/files", "/api/ask/warm", "/api/ask/optionality/resolve", "/api/mcp",
-    "/api/assist/workflows/parse", "/api/assist/workflows/dry-run",
-    "/api/statement/read", "/api/charts/file", "/api/export/xlsx",
-    "/api/actions/preview", "/api/watch/rules/compile", "/api/templates/propose",
-})
+from .write_screens import (  # noqa: E402,F401
+    ASK_RUN_WRITES, CHAT_WRITES, READ_POSTS, WRITE_SCREENS, _ASSIST_WORKFLOW_SCREENS,
+    _SCREEN_HOT_PATHS, _hot_paths_for_screens, _is_read_post, _write_screens_for)
 
 
-def _is_read_post(path: str) -> bool:
-    """True for POST endpoints that perform no persistent state mutation visible on screens."""
-    if path in READ_POSTS:
-        return True
-    if path.startswith("/api/view-as/"):
-        return True
-    if path.startswith("/api/assist/workflows/") and path.endswith("/dry-run"):
-        return True
-    if path.startswith("/api/insights/") and path.endswith("/filtered"):
-        return True
-    return False
-
-
-# Writes that change only some of the reader's screens (the first part of a screen's name,
-# ``WorkspaceBackend._serving``); every other write leaves none of them current. Home marks
-# the briefing seen on each visit: its "new since your visit" marks and counts move; My work,
-# Autopilot, the suggestion cards (made from the open alerts, never from the visit) and the
-# rest stay current.
-WRITE_SCREENS: dict[str, frozenset[str]] = {
-    "/api/briefing/seen": frozenset({"briefing", "briefing_items", "home"}),
-    "/api/home/item-state": frozenset({"home_needs", "home", "briefing", "briefing_items", "assist_drafts"}),
-}
-_ASSIST_WORKFLOW_SCREENS = frozenset({"assist_drafts", "autopilot", "autopilot_drafts", "home_needs"})
-# Mapping from WorkspaceBackend screen name -> _HotReadCache path prefixes invalidated on write.
-_SCREEN_HOT_PATHS: dict[str, tuple[str, ...]] = {
-    "home": ("/api/home", "/api/home/bundle"),
-    "home_needs": ("/api/home/needs", "/api/home/bundle"),
-    "briefing": ("/api/briefing",),
-    "briefing_items": ("/api/briefing/items",),
-    "sidebar": ("/api/sidebar",),
-    "late": ("/api/late",),
-    "assist_drafts": ("/api/autopilot/drafts", "/api/assist/workflows", "/api/assist/jobs"),
-    "autopilot": ("/api/autopilot", "/api/assist/workflows"),
-    "autopilot_drafts": ("/api/autopilot/drafts",),
-    "meetings": ("/api/brief/meetings",),
-    "team": ("/api/team",),
-    "workload": ("/api/workload",),
-    "suggestions": ("/api/suggestions",),
-    "approvals": ("/api/approvals",),
-    "replies": ("/api/replies",),
-}
-
-
-def _write_screens_for(path: str) -> Optional[frozenset[str]]:
-    """Return the subset of screen names affected by a write to ``path``, or None for all."""
-    exact = WRITE_SCREENS.get(path)
-    if exact is not None:
-        return exact
-    if path.startswith((CHAT_WRITES, ASK_RUN_WRITES)):
-        return frozenset()
-    if path == "/api/insights" or path.startswith("/api/insights/"):
-        return frozenset()
-    if path == "/api/saved" or path.startswith("/api/saved/"):
-        return frozenset({"sidebar"})
-    if path == "/api/home/layout":
-        return frozenset({"home"})
-    if path == "/api/ask/drafts" or path.startswith("/api/ask/drafts/"):
-        return frozenset()
-    if path == "/api/artifacts" or path.startswith("/api/artifacts/"):
-        return frozenset()
-    if path == "/api/templates" or path.startswith("/api/templates/"):
-        return frozenset()
-    if path == "/api/assist/workflows" or path.startswith("/api/assist/workflows/"):
-        return _ASSIST_WORKFLOW_SCREENS
-    return None
-
-
-def _hot_paths_for_screens(screens: frozenset[str]) -> tuple[str, ...]:
-    out: list[str] = []
-    for name in screens:
-        out.extend(_SCREEN_HOT_PATHS.get(name, ()))
-    return tuple(dict.fromkeys(out))
-# Renaming, pinning or deleting an Ask conversation changes none of the reader's screens.
-CHAT_WRITES = "/api/ask/chats/"
-# Explicitly stopping an Ask run changes none of the reader's screens.
-ASK_RUN_WRITES = "/api/ask/runs/"
 # Who besides the owner reads the reliability alarms: the Team view's readers (object ids or
 # addresses), one list for both (operator_api.team_view, 2026-11-11).
 OPS_READERS_ENV = "PLX_TEAM_VIEW_READERS"
@@ -1659,7 +1577,9 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
     # The work log (``operator_api.work_log``): every path below appends what it did.
     work = getattr(backend, "work_log", None) or wl.WorkLog.for_backend(backend)
     app.state.work_log = work
-    ask_runs = ar.AskRunRegistry()
+    # the runs under way are marked on disk, so a run a restart cut off is said, not lost
+    ask_runs = ar.AskRunRegistry(
+        marks=ar.RunMarks(ar.Path(state_dir) / "ask-runs") if state_dir else None)
     app.state.ask_runs = ask_runs
     if getattr(backend, "work_log", None) is None:
         backend.work_log = work     # the Ask drafts' cards read the reader's kept Asks
@@ -2396,9 +2316,9 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                     # the query results it cites open as long as it is kept (``ask_queries``);
                     # one that could not be kept is left without a link, said why
                     from . import ask_queries
-                    payload = ask_queries.finish(
+                    payload = ask_queries.present(ask_queries.finish(
                         payload, ask_queries.keep(backend, who, payload, dmark),
-                        ops_reader(who))
+                        ops_reader(who)))
                     notes.ask(who, payload, review={
                         "steps": steps[:40],
                         "stream_ms": stream_ms,
@@ -3287,6 +3207,15 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             raise UserFacing("preview_unreadable",
                              "That spreadsheet could not be parsed for preview.", 422) from None
         out = m.SpreadsheetPreview(**parsed)
+        return JSONResponse(out.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/instruct/files/{file_id}/report", response_model=m.InstructReport,
+             tags=["actions"], responses={401: {"model": m.ErrorResponse},
+                                          404: {"model": m.ErrorResponse}})
+    def instruct_file_report(file_id: str, who: Reader = Depends(reader)) -> Response:
+        """A document made for you as a report page: its key figures, tables, charts and
+        sources, from the same model as the file (printable as PDF from the page)."""
+        out = m.InstructReport(**backend.instruct_file_report(who, file_id))
         return JSONResponse(out.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
 
     @app.get("/api/instruct/files/{file_id}", tags=["actions"],
@@ -5011,12 +4940,15 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             return problem("not_found", 404)
         rows, total = work.events(reader=who.key, thread=thread, limit=200)
         active_run = None
+        interrupted_run = None
         if thread.startswith("ask:"):
             live = ask_runs.get(who.key, thread[len("ask:"):])
             if live is not None and not live.done:
                 active_run = m.AskActiveRun(**live.active_summary())
+            else:
+                interrupted_run = _interrupted_run(who, thread[len("ask:"):], rows)
         shared_by: Optional[m.SharedByInfo] = None
-        if not rows and active_run is None:
+        if not rows and active_run is None and interrupted_run is None:
             if not thread.startswith("ask:"):
                 return problem("not_found", 404)
             from . import ask_share_routes
@@ -5081,9 +5013,24 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             closed_at=meta["closed_at"], events=[_work_event(r, who, False) for r in rows],
             related=[_work_event(r, who, False)
                      for r in sorted(related.values(), key=lambda e: -e["seq"])[:20]],
-            resume=m.WorkLogResume(**resumed, active_run=active_run),
+            resume=m.WorkLogResume(**resumed, active_run=active_run,
+                                   interrupted_run=interrupted_run),
             shared_by=shared_by)
         return JSONResponse(out.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
+
+    def _interrupted_run(who: Reader, conversation_id: str,
+                         rows: Sequence[Mapping[str, Any]]) -> Optional[m.AskInterruptedRun]:
+        """The run of this conversation an API restart cut off, unless a turn of it was
+        logged after all (then its mark is dropped)."""
+        cut = ask_runs.interrupted(who.key, conversation_id)
+        if cut is None:
+            return None
+        if any(r.get("kind") == "ask" and str(r.get("at") or "") >= cut["started_at"]
+               for r in rows):
+            if ask_runs.marks is not None:
+                ask_runs.marks.clear(who.key, conversation_id)
+            return None
+        return m.AskInterruptedRun(question=cut["question"], started_at=cut["started_at"])
 
     def kept_turns(who: Reader, resumed: dict, *,
                    shared_owner_key: Optional[str] = None,
@@ -5129,6 +5076,9 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                 if withheld_seqs is not None and isinstance(turn_seq, int):
                     withheld_seqs.add(turn_seq)
             elif isinstance(turn.get("answer"), dict):
+                # a turn kept before its working was worded reads as people read it now
+                from . import ask_queries
+                ask_queries.present(turn["answer"])
                 if rechecked:
                     turn["rechecked"] = ask_reopen.RECHECKED
                 if turn["answer"].get("outcome") is None:
@@ -5216,6 +5166,30 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         chats_list = [dict(c) for c in (found or ())]
         if found is not None:
             active = ask_runs.active_for(who.key)
+            cut_off = ask_runs.interrupted_for(who.key)
+            if cut_off:
+                from .work_log import _clean_chat_title as clean_chat_title
+                words = [w.lower() for w in (q or "").split()]
+                by_id = {c["conversation_id"]: c for c in chats_list}
+                for cut in cut_off:
+                    existing = by_id.get(cut["conversation_id"])
+                    if existing is not None:
+                        if str(existing.get("last_at") or "") < cut["started_at"]:
+                            existing["interrupted"] = True
+                            existing["last_at"] = cut["started_at"]
+                        continue
+                    title = clean_chat_title(cut["question"], named=False)
+                    haystack = f"{title} {cut['question']}".lower()
+                    if words and any(w not in haystack for w in words):
+                        continue
+                    chats_list.append({"conversation_id": cut["conversation_id"],
+                                       "title": title, "named": False, "pinned": False,
+                                       "questions": 1, "last_at": cut["started_at"],
+                                       "interrupted": True})
+                if not active:
+                    chats_list.sort(key=lambda c: (bool(c.get("pinned")),
+                                                   str(c.get("last_at") or "")), reverse=True)
+                    chats_list = chats_list[:limit]
             if active:
                 words = [w.lower() for w in (q or "").split()[:8]]
                 by_id = {c["conversation_id"]: c for c in chats_list}
@@ -5256,7 +5230,15 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         thread = f"ask:{conversation_id}"
         try:
             if body.deleted:
-                work.hide(who.key, thread)
+                # a run a restart cut off is forgotten with its conversation
+                cut = ask_runs.interrupted(who.key, conversation_id)
+                if cut is not None and ask_runs.marks is not None:
+                    ask_runs.marks.clear(who.key, conversation_id)
+                try:
+                    work.hide(who.key, thread)
+                except KeyError:
+                    if cut is None:
+                        raise
             elif body.name is not None or body.pinned is not None:
                 work.organise(who.key, thread, name=body.name, pinned=body.pinned)
         except (KeyError, ValueError):

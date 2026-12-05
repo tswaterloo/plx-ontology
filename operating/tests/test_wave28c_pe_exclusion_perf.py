@@ -227,11 +227,12 @@ class Wave28CPostgresExclusionTests(unittest.TestCase):
             # Excludes: h_owner (already OWNER_KEY), h_clean, h_null_both, h_empty, h_null_elem.
             self.assertEqual(leaked, 4)
 
-            # Verify SQL executed uses EXISTS + unnest + people_excluded_objects, never array_agg/&&
+            # Verify SQL executed joins the unnested ids to people_excluded_objects (one
+            # lineage pass, 12-05), never array_agg/&&
             leak_sqls = [q for q, _ in proxy.calls if "people_excluded_objects" in q]
             self.assertTrue(leak_sqls)
             for q in leak_sqls:
-                self.assertIn("EXISTS", q)
+                self.assertIn("unnest(", q)
                 self.assertIn("coalesce(l.object_ids", q)
                 self.assertIn("coalesce(l.read_ids", q)
                 self.assertNotIn("array_agg", q)

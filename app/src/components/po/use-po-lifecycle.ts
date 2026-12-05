@@ -9,6 +9,8 @@ export interface PoLifecycleIdentity {
   handle?: string | null;
   supplier?: string | null;
   system?: string | null;
+  /** a record id (a record page's own): only the PO whose business row it was read into */
+  record?: string | null;
 }
 
 export function usePoLifecycle(
@@ -22,6 +24,7 @@ export function usePoLifecycle(
   const idHandle = identity?.handle ?? null;
   const idSupplier = identity?.supplier ?? null;
   const idSystem = identity?.system ?? null;
+  const idRecord = identity?.record ?? null;
   useEffect(() => {
     if (!poNumber) return;
     const ctl = new AbortController();
@@ -30,6 +33,7 @@ export function usePoLifecycle(
     if (idHandle) params.set("handle", idHandle);
     if (idSupplier) params.set("supplier", idSupplier);
     if (idSystem) params.set("system", idSystem);
+    if (idRecord) params.set("record", idRecord);
     readPath<PoLifecycle>(`/api/po/lifecycle?${params.toString()}`, ctl.signal)
       .then((d) => {
         if (ctl.signal.aborted) return;
@@ -40,6 +44,6 @@ export function usePoLifecycle(
       .catch((e) => !ctl.signal.aborted && setError(plainError(e)));
     return () => ctl.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `own` is read when the answer lands
-  }, [poNumber, idHandle, idSupplier, idSystem, n]);
+  }, [poNumber, idHandle, idSupplier, idSystem, idRecord, n]);
   return { data, error, retry: useCallback(() => setN((x) => x + 1), []) };
 }

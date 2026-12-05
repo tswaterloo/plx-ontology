@@ -11,11 +11,20 @@ import {
   type AskThreadShareItem,
 } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { plainError } from "@/lib/errors";
+import { ApiError, plainError } from "@/lib/errors";
 import { Check, Loader2, Search, Send, Trash2, Users, X } from "@/lib/icons";
 import type { ViewAsPeople } from "@/lib/types";
 
 type ColleaguePerson = NonNullable<ViewAsPeople["people"]>[number];
+
+/** What went wrong with a share, in words that fit sharing: the server's own code where it
+ * has one (still answering, colleague not found, paused), else the plain sentence. */
+export function shareError(err: unknown): string {
+  if (err instanceof ApiError && err.code === "not_found") {
+    return "Only a conversation you asked, with a finished answer, can be shared. Open it from your chats and try again.";
+  }
+  return plainError(err);
+}
 
 export function AskShareDialog({
   conversationId,
@@ -67,7 +76,7 @@ export function AskShareDialog({
         setShares(shResult.value.shares ?? []);
       } else {
         setShares([]);
-        errs.push(plainError(shResult.reason));
+        errs.push(shareError(shResult.reason));
       }
       if (errs.length > 0) setError(errs[0]);
       setLoading(false);
@@ -107,7 +116,7 @@ export function AskShareDialog({
       setSelectedKey("");
       setNote("");
     } catch (err) {
-      setError(plainError(err));
+      setError(shareError(err));
     } finally {
       setSubmitting(false);
     }

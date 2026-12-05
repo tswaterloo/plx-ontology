@@ -50,51 +50,15 @@ def _sql_event(
 
 
 class GroundingOpenerGuardTests(unittest.TestCase):
-    def test_strip_recheck_opener_removes_leaked_meta_sentence_and_preserves_normal_prose(self) -> None:
-        self.assertEqual(
-            sa._strip_recheck_opener(
-                "I rechecked both figures and both are correct. A direct count gives 133 open orders."
-            ),
-            "A direct count gives 133 open orders.",
-        )
-        self.assertEqual(
-            sa._strip_recheck_opener(
-                "I verified the totals in plx.sql and confirmed they match.\n\nTotal revenue is $50,000 CAD."
-            ),
-            "Total revenue is $50,000 CAD.",
-        )
-        self.assertEqual(
-            sa._strip_recheck_opener(
-                "I rechecked both figures in plx.sql and both are correct. A direct count gives 133."
-            ),
-            "A direct count gives 133.",
-        )
-        self.assertEqual(
-            sa._strip_recheck_opener(
-                "After verifying both figures in SQL, both are accurate. Total is 133."
-            ),
-            "Total is 133.",
-        )
-        # Normal prose and digit-bearing opening sentences must NOT be dropped or corrupted
-        for clean in (
-            "A direct count gives 133 open orders.",
-            "Verified total is 145,200.00 CAD.",
-            "I checked Alice's email and found the quote. The price is $12.",
-            "I verified with the warehouse team that PO 100432 arrived. Delivery was Tuesday.",
-            # Digit-bearing opener carries real figures: never silently drop
-            "I verified both figures — there are 133 open orders. Details follow.",
-            "I rechecked the 2 totals and confirmed 145,200.00 CAD. Breakdown below.",
-            # Single meta-sentence with nothing following is never emptied
-            "I rechecked both figures and both are correct.",
-        ):
-            with self.subTest(clean=clean):
-                self.assertEqual(sa._strip_recheck_opener(clean), clean)
+    """The corrective turn's reply replaces the answer only through its marked final answer:
+    talk about the check (pilot 12-04: "I rechecked both figures and both are correct.") never
+    reaches the reader, whatever its words."""
 
-    def test_numeric_grounding_gate_prompt_forbids_meta_talk_and_strips_leaked_opener(self) -> None:
+    def _gate_with(self, reply: str):
         ev = _sql_event([["Alpha", "70000.00"], ["Beta", "75200.00"]])
         prompts: list[str] = []
 
-        class _LeakySession:
+        class _Session:
             alive = True
 
             def turn(self, prompt: str, on_line, cancel=None, **kw):
@@ -105,22 +69,38 @@ class GroundingOpenerGuardTests(unittest.TestCase):
                     sql="SELECT SUM(total) AS total FROM sales_invoice_lines",
                     rid="sql://33333333333333333333",
                 )
-                return AgentRun(
-                    events=[ev2],
-                    final_text="I rechecked both figures and both are correct. A direct count gives 145,200.00 CAD.",
-                    usage={"subtype": "success"},
-                )
+                return AgentRun(events=[ev2], final_text=reply, usage={"subtype": "success"})
 
-        gate = sa.numeric_grounding_for(asked=())
         bad_ran = AgentRun(
             events=[ev],
             final_text="Combined total is 145,230.50 CAD.",
             usage={"subtype": "success"},
         )
-        out = gate(bad_ran, _LeakySession())
-        self.assertEqual(len(prompts), 1)
-        self.assertIn("NEVER mention that you rechecked, verified, or corrected figures", prompts[0])
-        self.assertEqual(out.final_text, "A direct count gives 145,200.00 CAD.")
+        return sa.numeric_grounding_for(asked=())(bad_ran, _Session()), prompts
+
+    def test_only_the_marked_answer_replaces_the_shown_answer(self) -> None:
+        for talk in ("I rechecked both figures and both are correct.",
+                     "Both numbers hold up after a direct count.",
+                     "Sure! Here is the corrected version:"):
+            with self.subTest(talk=talk):
+                out, prompts = self._gate_with(
+                    f"{talk}\n\n<final_answer>\nA direct count gives 145,200.00 CAD.\n</final_answer>\nDone.")
+                self.assertEqual(len(prompts), 1)
+                self.assertIn(sa.FINAL_ANSWER_OPEN, prompts[0])
+                self.assertEqual(out.final_text, "A direct count gives 145,200.00 CAD.")
+                self.assertEqual(out.usage["numeric_grounding_retry"], 1)
+
+    def test_a_reply_without_a_marked_answer_keeps_the_first_answer(self) -> None:
+        for reply in ("I rechecked both figures and both are correct. A direct count gives 145,200.00 CAD.",
+                      "<final_answer>   </final_answer>",
+                      "<final_answer>A direct count gives 145,200.00 CAD.",
+                      ""):
+            with self.subTest(reply=reply):
+                out, _ = self._gate_with(reply)
+                self.assertEqual(out.final_text, "Combined total is 145,230.50 CAD.")
+                if reply:
+                    self.assertTrue(out.usage.get("numeric_grounding_unmarked"))
+                    self.assertEqual(out.usage["numeric_grounding_retry"], 1)   # never asked twice
 
 
 class SharePointSqlZeroRowsNoteTests(unittest.TestCase):
@@ -174,7 +154,8 @@ class SourceLinksWave32ATests(unittest.TestCase):
             environ=_PORTAL_ENV,
         )
         self.assertEqual(cal_url, "https://portal.example/mrp/batching/11732")
-        self.assertEqual(cal_label, "Open in Portal")
+        # a calibration has no page of its own: it opens its batch's, and the label says so
+        self.assertEqual(cal_label, "Open its batch in Portal")
 
         # SQL query over batches selecting batch_code (without handle column) resolves via find_rows -> Portal URL
         events = [{

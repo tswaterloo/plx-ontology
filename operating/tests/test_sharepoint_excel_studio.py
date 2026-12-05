@@ -250,13 +250,14 @@ class NonDestructiveExcelStudioTests(unittest.TestCase):
             "| Pump Cap | 1000 | $0.22 | $220.00 |\n",
             charts=[chart],
         )
-        # Add a definedName and a live formula on Sheet1 to verify non-destructive preservation.
+        # Add a definedName and a live formula on the table's tab (after the Read Me) to
+        # verify non-destructive preservation.
         with zipfile.ZipFile(io.BytesIO(base), "r") as zf:
             book = zf.read("xl/workbook.xml").decode("utf-8")
-            sheet1 = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+            sheet1 = zf.read("xl/worksheets/sheet2.xml").decode("utf-8")
         book = book.replace(
-            "</workbook>",
-            '<definedNames><definedName name="LeadVendor">Sheet1!$A$2</definedName></definedNames></workbook>',
+            "</definedNames>",
+            '<definedName name="LeadVendor">\'Table 1\'!$A$2</definedName></definedNames>',
         )
         sheet1 = sheet1.replace(
             "</sheetData>",
@@ -267,7 +268,7 @@ class NonDestructiveExcelStudioTests(unittest.TestCase):
             base,
             {
                 "xl/workbook.xml": book.encode("utf-8"),
-                "xl/worksheets/sheet1.xml": sheet1.encode("utf-8"),
+                "xl/worksheets/sheet2.xml": sheet1.encode("utf-8"),
             },
         )
 
@@ -290,17 +291,19 @@ class NonDestructiveExcelStudioTests(unittest.TestCase):
 
         new_parts = _zip_parts(updated)
         # Existing tabs, charts, and drawings survive byte-for-byte intact.
-        self.assertEqual(new_parts["xl/worksheets/sheet1.xml"], orig_parts["xl/worksheets/sheet1.xml"])
-        self.assertEqual(new_parts["xl/worksheets/sheet2.xml"], orig_parts["xl/worksheets/sheet2.xml"])
+        for n in (1, 2, 3):
+            self.assertEqual(new_parts[f"xl/worksheets/sheet{n}.xml"],
+                             orig_parts[f"xl/worksheets/sheet{n}.xml"])
         self.assertEqual(new_parts["xl/charts/chart1.xml"], orig_parts["xl/charts/chart1.xml"])
-        self.assertEqual(new_parts["xl/drawings/drawing2.xml"], orig_parts["xl/drawings/drawing2.xml"])
-        self.assertIn("<f>SUM(D2:D3)</f>", new_parts["xl/worksheets/sheet1.xml"])
+        self.assertEqual(new_parts["xl/drawings/drawing3.xml"], orig_parts["xl/drawings/drawing3.xml"])
+        self.assertIn("<f>SUM(D2:D3)</f>", new_parts["xl/worksheets/sheet2.xml"])
 
         info = deo.inspect_workbook(updated)
-        self.assertEqual(info["sheet_names"], ["Sheet1", "Chart 1", "Q4 Margin Summary"])
+        self.assertEqual(info["sheet_names"],
+                         ["Read Me", "Table 1", "Chart - Monthly Volume", "Q4 Margin Summary"])
         self.assertEqual(info["chart_count"], 1)
 
-        new_sheet = new_parts["xl/worksheets/sheet3.xml"]
+        new_sheet = new_parts["xl/worksheets/sheet4.xml"]
         self.assertIn("Q4 Soapbox Margin Summary", new_sheet)
         self.assertIn('state="frozen"', new_sheet)
         self.assertIn("<autoFilter", new_sheet)
@@ -323,7 +326,7 @@ class NonDestructiveExcelStudioTests(unittest.TestCase):
         )
         updated = deo.append_rows_to_sheet(
             base,
-            "Sheet1",
+            "Table 1",
             [
                 {"vendor": "Croda", "po_number": "PO-9002", "due_date": "2026-12-10", "amount": "$6,150.50"},
                 {"PO Number": "PO-9003", "Vendor": "TricorBraun", "Amount": "$1,800.00", "Due Date": "2026-12-15"},
@@ -331,7 +334,7 @@ class NonDestructiveExcelStudioTests(unittest.TestCase):
             match_headers=True,
         )
         parts = _zip_parts(updated)
-        sheet1 = parts["xl/worksheets/sheet1.xml"]
+        sheet1 = parts["xl/worksheets/sheet2.xml"]
         self.assertIn("PO-9001", sheet1)
         self.assertIn("PO-9002", sheet1)
         self.assertIn("Croda", sheet1)
@@ -340,7 +343,7 @@ class NonDestructiveExcelStudioTests(unittest.TestCase):
         self.assertIn('ref="A1:D4"', sheet1)
 
         info = deo.inspect_workbook(updated)
-        self.assertEqual(info["sheets"][0]["row_count"], 3)
+        self.assertEqual(info["sheets"][1]["row_count"], 3)
 
         # Appending to a missing sheet creates it cleanly with formatted headers.
         with_new = deo.append_rows_to_sheet(
@@ -350,34 +353,34 @@ class NonDestructiveExcelStudioTests(unittest.TestCase):
             match_headers=True,
         )
         info2 = deo.inspect_workbook(with_new)
-        self.assertEqual(info2["sheet_names"], ["Sheet1", "QA Hold Log"])
-        self.assertEqual(info2["sheets"][1]["headers"], ["Lot", "Status", "Units"])
-        self.assertEqual(info2["sheets"][1]["row_count"], 1)
+        self.assertEqual(info2["sheet_names"], ["Read Me", "Table 1", "QA Hold Log"])
+        self.assertEqual(info2["sheets"][2]["headers"], ["Lot", "Status", "Units"])
+        self.assertEqual(info2["sheets"][2]["row_count"], 1)
 
     def test_update_named_cells_preserves_formatting_and_protects_formulas(self) -> None:
         original = self._base_workbook_with_chart_and_formula()
         updated = deo.update_named_cells(
             original,
-            {"LeadVendor": "Berlin Packaging", "Sheet1!B2": 1250},
+            {"LeadVendor": "Berlin Packaging", "'Table 1'!B2": 1250},
         )
         parts = _zip_parts(updated)
-        sheet1 = parts["xl/worksheets/sheet1.xml"]
+        sheet1 = parts["xl/worksheets/sheet2.xml"]
         self.assertIn("Berlin Packaging", sheet1)
         self.assertIn("<v>1250</v>", sheet1)
         self.assertIn("<f>SUM(D2:D3)</f>", sheet1)
 
         # Formula cells are protected unless allow_formula_overwrite=True.
         with self.assertRaises(deo.ExcelOpError):
-            deo.update_named_cells(updated, {"Sheet1!D4": 999})
+            deo.update_named_cells(updated, {"'Table 1'!D4": 999})
 
     def test_instruct_files_excel_helpers_round_trip(self) -> None:
         wb = inf.make("xlsx", "Item | Qty\nBottle | 100")
-        wb2 = inf.add_excel_sheet(wb, "Summary", ["Metric", "Value"], [["Total", "=Sheet1!B2"]])
-        wb3 = inf.append_excel_rows(wb2, "Sheet1", [{"Item": "Cap", "Qty": 200}])
+        wb2 = inf.add_excel_sheet(wb, "Summary", ["Metric", "Value"], [["Total", "='Table 1'!B2"]])
+        wb3 = inf.append_excel_rows(wb2, "Table 1", [{"Item": "Cap", "Qty": 200}])
         summary = inf.inspect_excel(wb3)
-        self.assertEqual(summary["sheet_names"], ["Sheet1", "Summary"])
-        self.assertEqual(summary["sheets"][0]["row_count"], 2)
-        self.assertEqual(summary["sheets"][1]["formula_count"], 1)
+        self.assertEqual(summary["sheet_names"], ["Read Me", "Table 1", "Summary"])
+        self.assertEqual(summary["sheets"][1]["row_count"], 2)
+        self.assertEqual(summary["sheets"][2]["formula_count"], 1)
 
 
 class DocumentStudioVisualPolishTests(unittest.TestCase):
@@ -391,7 +394,8 @@ class DocumentStudioVisualPolishTests(unittest.TestCase):
             "| PO-1 | Berlin | 1250.00 |\n| PO-2 | Croda | 3400.50 |\n",
         )
         wparts = _zip_parts(docx_bytes)
-        self.assertIn("F1F5F9", wparts["word/document.xml"])
+        from operating.doc_render import HOUSE_NAVY
+        self.assertIn(f'w:fill="{HOUSE_NAVY}"', wparts["word/document.xml"])   # the house header
         self.assertIn("F8FAFC", wparts["word/document.xml"])
         self.assertIn("0F172A", wparts["word/styles.xml"])
         self.assertNotIn("\u2014", "".join(wparts.values()))
@@ -402,9 +406,10 @@ class DocumentStudioVisualPolishTests(unittest.TestCase):
             "| Item | Amount | Margin |\n| --- | --- | --- |\n| SKU-1 | $1,250.00 | 32.5% |\n",
         )
         xparts = _zip_parts(xlsx_bytes)
-        self.assertIn("F1F5F9", xparts["xl/styles.xml"])
-        self.assertIn('fitToPage="1"', xparts["xl/worksheets/sheet1.xml"])
-        self.assertIn('customHeight="1"', xparts["xl/worksheets/sheet1.xml"])
+        from operating import xlsx_house
+        self.assertIn(f'rgb="FF{xlsx_house.NAVY}"', xparts["xl/styles.xml"])   # the header fill
+        self.assertIn('fitToPage="1"', xparts["xl/worksheets/sheet2.xml"])
+        self.assertIn('customHeight="1"', xparts["xl/worksheets/sheet2.xml"])
         self.assertNotIn("\u2014", "".join(xparts.values()))
 
         # PPTX polish + pagination for > 8 bullets
@@ -478,13 +483,13 @@ class AssistSharePointAndExcelPromptTests(unittest.TestCase):
         self.assertEqual(art["sheet_name"], "Q4 Soapbox")
         self.assertEqual(art["destination_folder"], "Customers/Soapbox/Q4")
         self.assertFalse(art.get("workbook_template_needed", False))
-        self.assertEqual(art["workbook_sheets"], ["Sheet1", "Q4 Soapbox"])
+        self.assertEqual(art["workbook_sheets"], ["Read Me", "Table 1", "Q4 Soapbox"])
 
         out_bytes = Path(art["path"]).read_bytes()
         info = deo.inspect_workbook(out_bytes)
-        self.assertEqual(info["sheet_names"], ["Sheet1", "Q4 Soapbox"])
-        self.assertEqual(info["sheets"][0]["row_count"], 2)
-        self.assertEqual(info["sheets"][1]["formula_count"], 2)
+        self.assertEqual(info["sheet_names"], ["Read Me", "Table 1", "Q4 Soapbox"])
+        self.assertEqual(info["sheets"][1]["row_count"], 2)
+        self.assertEqual(info["sheets"][2]["formula_count"], 2)
 
     def test_append_rows_to_existing_workbook_prompt_preserves_prior_rows(self) -> None:
         existing_wb = inf.make(
@@ -498,7 +503,7 @@ class AssistSharePointAndExcelPromptTests(unittest.TestCase):
 
         act = {
             "act": "prepare_document",
-            "about": "Append rows to Weekly Supply Tracker.xlsx on sheet Sheet1",
+            "about": "Append rows to Weekly Supply Tracker.xlsx on sheet Table 1",
             "document": {
                 "source_path": str(wb_path),
                 "headers": ["Item", "Reference", "Quantity", "Status"],
@@ -509,8 +514,8 @@ class AssistSharePointAndExcelPromptTests(unittest.TestCase):
         self.assertEqual(art["workbook_operation"], "append_rows")
         self.assertEqual(art["target_workbook"], "Weekly Supply Tracker.xlsx")
         info = deo.inspect_workbook(Path(art["path"]).read_bytes())
-        self.assertEqual(info["sheets"][0]["row_count"], 2)
-        xml = _zip_parts(Path(art["path"]).read_bytes())["xl/worksheets/sheet1.xml"]
+        self.assertEqual(info["sheets"][1]["row_count"], 2)
+        xml = _zip_parts(Path(art["path"]).read_bytes())["xl/worksheets/sheet2.xml"]
         self.assertIn("PO-1001", xml)
         self.assertIn("PO-1002", xml)
 

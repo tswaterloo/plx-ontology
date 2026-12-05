@@ -3,13 +3,18 @@ import { describe, expect, it, vi } from "vitest";
 
 const readStatement = vi.fn();
 const proposeMeasureCandidate = vi.fn();
+let ownerReader = true;
+vi.mock("@/components/auth", () => ({
+  useAuth: () => ({ state: { status: "signed-in", config: { mode: "local" }, me: { principal: "employee:o1", owner: ownerReader } } }),
+}));
 vi.mock("@/lib/api", () => ({
   readStatement: (...a: unknown[]) => readStatement(...a),
   saveInsight: vi.fn(),
   proposeMeasureCandidate: (...a: unknown[]) => proposeMeasureCandidate(...a),
 }));
 import { AnswerCharts, ANSWER_BARS, checkedLine, firstBars, withoutChartBlocks, type AskChart } from "./answer-chart";
-import { chartNotes } from "./charts/chart-view";
+import { ChartView, chartNotes, orderedAxis, rankingForm } from "./charts/chart-view";
+import { displayNames } from "@/lib/plain-working";
 import { PALETTE, axisLabels, conversion, dateLabel, extent, human, ramp, short, ticks, waterfall } from "./charts/scale";
 import { panelGrid, wrap } from "./charts/export";
 
@@ -57,26 +62,35 @@ describe("answer charts", () => {
     expect(screen.getByText(/As of/)).toBeTruthy();
   });
 
-  it("many people along the bottom: names slanted, read whole, the first inside the chart", () => {
+  it("many people: a ranking of sideways bars, each name whole on its own row, never slanted (12-05 r3)", () => {
     const labels = Array.from({ length: 30 }, (_, i) => `Vanessa Bandiera-Long ${i}`.slice(0, 20 + (i % 3)));
     const svg = drawn({ ...bars, title: "Work per person", x: "person", labels, series: [{ name: "sent", values: labels.map((_, i) => 30 - i) }] });
-    const names = Array.from(svg.querySelectorAll("text[transform]"));
-    expect(names.length).toBeGreaterThanOrEqual(10);
-    for (const t of names) expect(t.textContent).not.toContain("…");
-    const first = names[0];
-    const x = Number(first.getAttribute("x"));
-    expect(x - (first.textContent ?? "").length * 6.2 * Math.SQRT1_2).toBeGreaterThanOrEqual(-6);
-    const [, , , h] = (svg.getAttribute("viewBox") ?? "").split(" ").map(Number);
-    expect(h).toBeGreaterThan(300);   // the names take room below the plot
+    expect(svg.querySelectorAll("text[transform]")).toHaveLength(0);
+    expect(svg.querySelectorAll("rect.chart-bar-h").length).toBeGreaterThanOrEqual(10);   // the first bars; "show all" draws the rest
+    for (const t of Array.from(svg.querySelectorAll("text"))) expect(t.textContent).not.toContain("…");
+  });
+
+  it("a ranking with a second measure: sorted sideways bars and a small chart of its own, never a line across categories", () => {
+    const sup = { ...people, title: "Late POs", kind: "combo" as const, labels: ["Multi-Mold Plastics INC", "P.R. Resources (CAD)", "Ningbo Passen Packaging Co"],
+      series: [{ name: "late_pos", values: [5, 4, 3] }, { name: "avg_days_late", values: [1.4, 6.2, 92.3], axis: "right" as const }] };
+    render(<ChartView chart={sup} />);
+    expect(document.querySelectorAll("polyline")).toHaveLength(0);
+    expect(document.querySelectorAll("[data-chart-kind] svg").length).toBe(2);   // one small chart per measure
+    expect(document.body.textContent).toContain("P.R. Resources");
+    expect(document.body.textContent).not.toContain("(CAD)");                   // the currency code is not part of the name
+    expect(document.body.textContent).not.toMatch(/scale on the right/i);
+    expect(rankingForm(sup).panels?.[0].labels).toEqual(sup.labels);           // already in order of the first measure
+    expect(orderedAxis(["2026-01", "2026-02"]) && orderedAxis(["Jan 2026", "Feb 2026"]) && !orderedAxis(sup.labels)).toBe(true);
+    expect(displayNames(["A (CAD)", "B (USD)", "C (EFT)"])).toEqual(["A", "B", "C (EFT)"]);
+    expect(displayNames(["X (CAD)", "X (USD)"])).toEqual(["X (CAD)", "X (USD)"]);   // two accounts of one name keep theirs
   });
 
   it("hover shows the exact values at that label", () => {
-    const svg = drawn({ ...bars, currency: "CAD", series: [...bars.series, { name: "n_orders", values: [120, 98] }] });
+    const svg = drawn({ ...bars, currency: "CAD" });
     fireEvent.mouseMove(svg.querySelectorAll("[data-hover]")[1]);
     const tip = screen.getByRole("tooltip");
     expect(tip.textContent).toContain("USD");
     expect(tip.textContent).toContain("701,688.25 CAD");
-    expect(tip.textContent).toContain("N orders");
   });
 
   it("stacks, groups and lays bars sideways", () => {
@@ -87,9 +101,11 @@ describe("answer charts", () => {
   });
 
   it("draws a line, an area, a combo's right axis and a waterfall's total", () => {
-    const line = drawn({ ...people, title: "L", kind: "line", series: [{ name: "v", values: [1, null, 3] }] });
+    // a line only over an ordered axis (time): over people it would join unrelated names
+    const months = { x: "month", labels: ["2026-01", "2026-02", "2026-03"] };
+    const line = drawn({ ...months, title: "L", kind: "line", series: [{ name: "v", values: [1, null, 3] }] });
     expect(line.querySelector("polyline")?.getAttribute("points")?.split(" ")).toHaveLength(2);
-    const combo = drawn({ ...people, title: "C", kind: "combo", series: [{ name: "mail", values: [5, 6, 7] }, { name: "share", values: [0.1, 0.5, 0.9], axis: "right" }] });
+    const combo = drawn({ ...months, title: "C", kind: "combo", series: [{ name: "mail", values: [5, 6, 7] }, { name: "share", values: [0.1, 0.5, 0.9], axis: "right" }] });
     expect(marks(combo, "rect")).toHaveLength(3);
     expect(combo.querySelectorAll("polyline")).toHaveLength(1);
     expect(screen.getByText(/share \(scale on the right\)/i)).toBeTruthy();
@@ -384,18 +400,16 @@ describe("the work behind a chart", () => {
     const svg = screen.getByRole("img", { name: "Work sent per person" });
     const vb = (svg.getAttribute("viewBox") ?? "").split(/\s+/).map(Number);
     const svgHeight = vb[3];
-    const rotated = Array.from(svg.querySelectorAll("text[transform*='rotate(-45']"));
-    expect(rotated.length).toBeGreaterThan(0);
-    for (const label of rotated) {
-      const y = Number(label.getAttribute("y"));
-      // 18-char rotated label at 45 deg needs > 85px vertical clearance below y
-      expect(svgHeight - y).toBeGreaterThan(95);
-    }
+    // long names across categories are a ranking: one row each, read whole, never slanted
+    expect(svg.querySelectorAll("text[transform*='rotate(-45']")).toHaveLength(0);
+    for (const name of longNames) expect(svg.textContent).toContain(name);
+    expect(svgHeight).toBeGreaterThan(36 + longNames.length * 20);
   });
 
   it("offers Propose as shared definition for ad-hoc SQL charts and submits it", async () => {
     proposeMeasureCandidate.mockReset().mockResolvedValue({ id: "mc-1", status: "pending" });
     render(<AnswerCharts charts={[{ ...bars, sql: "SELECT currency, total FROM v WHERE x" }]} question="invoiced by currency" />);
+    expect(screen.getByTestId("chart-propose")).toHaveTextContent("Suggest as a company figure");
     fireEvent.click(screen.getByTestId("chart-propose"));
     await waitFor(() => expect(proposeMeasureCandidate).toHaveBeenCalledWith({
       title: "Invoiced by currency",
@@ -403,6 +417,13 @@ describe("the work behind a chart", () => {
       sql: "SELECT currency, total FROM v WHERE x",
       source_kind: "manual",
     }));
-    await waitFor(() => expect(screen.getByTestId("chart-proposed")).toHaveTextContent("Proposed for review"));
+    await waitFor(() => expect(screen.getByTestId("chart-proposed")).toHaveTextContent("Suggested"));
+    expect(screen.queryByText(/Propose as shared definition/)).toBeNull();
+    // anyone who cannot approve company figures is not offered to suggest one
+    cleanup();
+    ownerReader = false;
+    render(<AnswerCharts charts={[{ ...bars, sql: "SELECT currency, total FROM v WHERE x" }]} question="invoiced by currency" />);
+    expect(screen.queryByTestId("chart-propose")).toBeNull();
+    ownerReader = true;
   });
 });

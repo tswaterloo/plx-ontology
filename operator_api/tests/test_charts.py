@@ -658,6 +658,9 @@ class DocumentShapes(unittest.TestCase):
                 return {"size": len(kw["data"]), "digest": "d", "upload_id": "u",
                         "file_id": "f_1"}
 
+            def keep_report(self, file_id, report):   # the desk keeps the report page's model
+                made[-1]["report"] = report
+
         class B(AssistantToolsMixin, InstructMixin):
             reads = Worker()
 

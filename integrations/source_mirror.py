@@ -215,7 +215,8 @@ from .source_mirror_rules import (
     MAX_ROWS_PER_RELATION_CAP, MISSING_FROM_SOURCE, natural_text, OPEN_WRITE_RETRIES,
     pair_replacements, _pattern_matches, PRISMA_FACTS_PATH, _REPLACED_SQL, replacement_key,
     REPLACEMENT_RULE, _ROW_CURRENT_COLUMNS, _rules_digest, _seen, _SEEN_AT, _SEEN_CAPTURE,
-    _sighting_sql, SOFT_DELETE, soft_delete_columns, SOFT_DELETE_OBSERVED, SOURCE_REPLACEMENT,
+    sensitive_columns, _sighting_sql, SOFT_DELETE, soft_delete_columns, SOFT_DELETE_OBSERVED,
+    SOURCE_REPLACEMENT,
     _stage_bound, stale_replacement_relations, _successors_remapped, _superseded_outcome,
     _SYNC_KEYS, UNCLASSIFIED, UNTIL_OBSERVED, UNTIL_SOURCE_UPDATE)
 from .source_mirror_query import (
@@ -1258,7 +1259,12 @@ class SourceMirror:
                            upstream_code=failure.upstream_code if failure else None)
 
     def _projection(self, relation: str, entry: Mapping[str, Any]) -> list[str]:
-        columns = list(entry["columns"])
+        # never a credential, bank, card, government-id or pay column (SENSITIVE_COLUMN),
+        # in any relation; a key or since column that is one refuses the read (_refresh)
+        held = set(entry.get("key") or []) | (
+            {entry["since"]["column"]} if entry.get("since") else set())
+        dropped = set(sensitive_columns(entry["columns"])) - held
+        columns = [column for column in entry["columns"] if column not in dropped]
         configured = self._projections.get(relation)
         if configured is None:
             return columns
@@ -1546,6 +1552,11 @@ class SourceMirror:
             if error:
                 raise self._catalog_failed(error)
         entry = self._served_entry(relation, catalog)
+        exposed = sensitive_columns([*(entry.get("key") or []), *(
+            [entry["since"]["column"]] if entry.get("since") else [])])
+        if exposed:
+            raise MirrorError("sensitive_key", f"{relation} is keyed or dated by a sensitive "
+                              f"column ({', '.join(exposed)}): not captured")
         columns = self._projection(relation, entry)
         state = self._state(relation)
         mode, reason, since = self._plan(state, entry, columns, force_full)
@@ -3249,7 +3260,9 @@ class SourceMirror:
              relation_budget_seconds: float | None = None,
              coverage: bool = True,
              full_below_rows: int | None = None) -> dict[str, Any]:
-        """Capture every served catalog relation visible to ``actor``.
+        """Capture every served catalog relation visible to ``actor`` (``relations``:
+        only those; none given: the served set, the audience's denials excluded, and a
+        catalog relation not served and never held listed in ``not_served``).
 
         ``full_below_rows``: a mirrored relation whose last capture held at most so many
         rows is read whole (a full traversal, which also sees its absences) instead of
@@ -3333,6 +3346,17 @@ class SourceMirror:
         wanted = None if relations is None else set(relations)
         names = sorted(name for name in catalog if audience.allows(actor, name)
                        and (wanted is None or name in wanted))
+        # The served set (no ``relations``): a relation the catalog lists but does not
+        # serve (``unavailable``, no key) that this file never held is outside it, listed
+        # in ``not_served``, not run: the catalog said so before any read. A held one still
+        # runs, so a relation that stops being served is its own failed run.
+        not_served: list[str] = []
+        if wanted is None:
+            held = self._known_sizes()
+            not_served = [name for name in names if name not in held and (
+                catalog[name].get("unavailable") or not catalog[name].get("key"))]
+            skip = set(not_served)
+            names = [name for name in names if name not in skip]
         rank = {name: index for index, name in enumerate(dict.fromkeys(order or ()))}
         sizes = self._known_sizes()
         last = self._last_captured()
@@ -3408,6 +3432,7 @@ class SourceMirror:
         checkpoint(self._db)
         return {"schema": "plx-source-mirror-sync/v1", "full": full,
                 "absence_scan": absence_scan, "runs": runs, "workers": workers,
+                "not_served": not_served,
                 "full_below_rows": full_below_rows, "read_whole": len(whole),
                 "throttle_waits": {"count": len(waits), "seconds": round(sum(waits), 3)},
                 "coverage": self._coverage(actor, audience, catalog, fetched_at, None)

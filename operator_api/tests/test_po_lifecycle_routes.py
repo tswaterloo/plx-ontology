@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import date
 from types import SimpleNamespace
+import json
 import unittest
 
 from operating import purchasing_loop as pl
@@ -103,6 +104,71 @@ class LifecycleRoutes(unittest.TestCase):
         self.assertEqual((cite["snippet"], cite["open_url"][:16]),
                          ("shipped today, tracking 1Z99", "/source?handle=g"))
 
+    def test_a_record_page_reads_only_its_own_po_never_another_suppliers_under_its_number(self):
+        """Portal PO5447 (12-05): its page asked for "PO100380" and drew BC's PO100380, a
+        Compagnie Parento order, beside its own. Keyed by the page's record, the read is the
+        one row that record was read into; a record that is no PO's row gets none."""
+        from unittest import mock
+        from operator_api import page_sql
+
+        class Shared(Backend):
+            def purchasing_lifecycle_report(self, who, po_number=None):
+                r = report()   # the Portal order and BC's order share the number PO100380
+                pos = [{"handle": PORTAL, "po_number": "PO5447", "portal_po_number": "PO100380",
+                        "supplier_po_number": "PO5447", "supplier": "Ningbo Packaging",
+                        "status": "open", "source_systems": "filemaker,portal"},
+                       {"handle": BC, "po_number": "PO100380", "supplier": "Compagnie Parento",
+                        "status": "draft", "source_systems": "bc", "pilot": False}]
+                return pl.build_purchasing_loop(purchase_orders=pos, as_of=r.as_of)
+
+        rows = {'PurchaseOrder:portal.app_purchase_order:{"id":"c1"}': PORTAL}
+
+        def resolve(backend, who, kind, record):
+            self.assertEqual(kind, "purchase_order")
+            if record not in rows:
+                raise page_sql.NotFound(kind)
+            return rows[record]
+        client = _signed_in_client(Shared())
+        with mock.patch.object(page_sql, "resolve", resolve):
+            both = client.get("/api/po/lifecycle", params={"po": "PO100380"}).json()["items"]
+            own = client.get("/api/po/lifecycle", params={
+                "po": "PO100380", "record": next(iter(rows))}).json()["items"]
+            none = client.get("/api/po/lifecycle", params={
+                "po": "PO100380", "record": "PurchaseOrderLine:x:1"}).json()["items"]
+        self.assertEqual(len(both), 2)   # a bare number is both suppliers' orders
+        self.assertEqual([(p["po_handle"], p["supplier"]) for p in own],
+                         [(PORTAL, "Ningbo Packaging")])
+        self.assertEqual(none, [])
+
+    def test_two_partial_shipments_are_two_steps_each_with_its_own_facts(self):
+        """Reviewer #78 (12-05): every shipped mention was one step dated at the first and
+        carrying the last one's carrier, tracking and BOL. One step per shipment (tracking,
+        else BOL, else carrier and day); a mention naming both of one shipment's ids joins it;
+        receipts counted in words ("1 receipt posted", never "receipt(s)")."""
+        class Split(Backend):
+            def purchasing_lifecycle_report(self, who, po_number=None):
+                pos = [{"handle": PORTAL, "po_number": "PO100873", "supplier_po_number": "PO5950",
+                        "supplier": "Harbor Cartons", "order_date": "2026-11-20",
+                        "status": "open", "source_systems": "filemaker,portal"}]
+                events = [
+                    _ev(PORTAL, "shipped", "2026-11-25", "first half shipped, tracking 1Z11",
+                        date_="2026-11-25", tracking="1Z11", carrier="UPS"),
+                    _ev(PORTAL, "shipped", "2026-11-26", "BOL 4411 for 1Z11", n=2,
+                        date_="2026-11-25", tracking="1Z11", bol="4411"),
+                    _ev(PORTAL, "shipped", "2026-12-01", "balance shipped, tracking 1Z22", n=3,
+                        date_="2026-12-01", tracking="1Z22", carrier="FedEx"),
+                ]
+                return pl.build_purchasing_loop(purchase_orders=pos, events=events,
+                                                as_of=TODAY, events_status="ok")
+        client = _signed_in_client(Split())
+        (po,) = client.get("/api/po/lifecycle", params={"po": "5950"}).json()["items"]
+        shipped = [s for s in po["steps"] if s["step"] == "shipped"]
+        self.assertEqual([(s["date"], s["detail"]) for s in shipped], [
+            ("2026-11-25", "Shipped: carrier UPS, tracking 1Z11, BOL 4411"),
+            ("2026-12-01", "Shipped: carrier FedEx, tracking 1Z22")])
+        self.assertEqual([len(s["citations"]) for s in shipped], [2, 1])
+        self.assertNotIn("(s)", json.dumps(po))
+
     def test_the_review_list_prepares_only_what_the_reader_sees_now_and_writes_nothing(self):
         backend = Backend()
         client = _signed_in_client(backend)
@@ -155,6 +221,41 @@ class LifecycleRoutes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Shipments(unittest.TestCase):
+    """``operating.po_shipments.shipments`` directly: a mention naming no tracking and no BOL
+    is never a shipment of its own (PO4344 showed a phantom second shipment on 9 Jul, 12-05)."""
+
+    @staticmethod
+    def mention(day, tracking="", bol="", carrier="", n=1):
+        from datetime import datetime
+        return SimpleNamespace(day=date.fromisoformat(day), said=datetime.fromisoformat(f"{day}T12:00:{n:02d}"),
+                               tracking=tracking, bol=bol, carrier=carrier)
+
+    def test_one_identified_and_one_bare_is_one_shipment_from_the_earliest_mention(self):
+        from operating.po_shipments import shipments
+        bare = self.mention("2025-07-09")
+        known = self.mention("2025-07-16", tracking="2103677", bol="208164", carrier="HIGHLIGHT")
+        (only,) = shipments([known, bare])
+        self.assertTrue(only.identified)
+        self.assertEqual(only.mentions, [bare, known])   # its first mention is the earliest
+
+    def test_two_identified_are_two_and_a_bare_mention_beside_them_is_not_identified(self):
+        from operating.po_shipments import shipments
+        a = self.mention("2025-07-10", tracking="1Z11")
+        a2 = self.mention("2025-07-11", tracking="1Z11", bol="4411", n=2)
+        b = self.mention("2025-07-20", bol="9999")
+        bare = self.mention("2025-07-15", carrier="UPS")
+        got = shipments([a, b, bare, a2])
+        self.assertEqual([(g.identified, len(g.mentions)) for g in got],
+                         [(True, 2), (True, 1), (False, 1)])
+        self.assertEqual(got[0].mentions, [a, a2])
+
+    def test_no_identified_shipment_makes_the_bare_mentions_one(self):
+        from operating.po_shipments import shipments
+        got = shipments([self.mention("2025-07-09"), self.mention("2025-07-12", carrier="UPS")])
+        self.assertEqual([(g.identified, len(g.mentions)) for g in got], [(True, 2)])
 
 
 class NoSupplierDateInTheRequestedByField(unittest.TestCase):

@@ -295,6 +295,9 @@ def merge_live_catalog(catalog: Mapping[str, Any], dump: Mapping[str, Any], ref:
     merged["live_added"] = {"as_of": as_of, "ref": ref, "relations": sorted(added),
                             "note": LIVE_ADDED_NOTE, "live_served": len(served),
                             "live_digest": served_structure_digest(served)}
+    if skipped:
+        # A pinned one keeps its older entry
+        merged["live_added"]["skipped"] = sorted(skipped & {row["name"] for row in live})
     return merged
 
 

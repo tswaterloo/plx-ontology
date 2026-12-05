@@ -284,6 +284,7 @@ export type WorkLogThread = S["WorkLogThread"];
 export type WorkLogOrganise = S["WorkLogOrganise"];
 export type WorkLogSave = S["WorkLogSave"];
 export type AskActiveRun = S["AskActiveRun"];
+export type AskInterruptedRun = S["AskInterruptedRun"];
 export type AskRunStop = S["AskRunStop"];
 export type AskChat = S["AskChat"];
 export type AskChats = S["AskChats"];

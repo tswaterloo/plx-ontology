@@ -1294,7 +1294,29 @@ class ScreensMixin:
             if honest["opens_copy"] and honest["no_link"]:
                 update["copy_note"] = honest["no_link"]
             sv = sv.model_copy(update=update)
+        sv = self._with_summary(reader, sv, text_offset)
         return self._labelled(reader, sv, "/api/source")
+
+    def _with_summary(self, reader: Reader, sv: m.SourceView, text_offset: int) -> m.SourceView:
+        """``sv`` leading with its record as the governed view holds it (``record_summary``);
+        a read that fails is logged and said on the page, never shown as no summary."""
+        h = sv.handle or ""
+        if text_offset != 0 or not h.startswith(("api://", "bc://")):
+            return sv
+        from . import record_summary
+        try:
+            got = record_summary.summary(self, reader, h)
+        except Exception:  # noqa: BLE001 - logged; the page says the summary is unread
+            logging.getLogger(__name__).warning("record summary not read for %s", h[:80],
+                                                exc_info=True)
+            return sv.model_copy(update={"summary_note": (
+                "This record's details from the business records could not be read just now.")})
+        if got is None:
+            return sv
+        # the record named as a person knows it, never its system or table ("Sage")
+        title = " ".join(x for x in (got.kind, got.number) if x)
+        title += f" · {got.party}" if got.party else ""
+        return sv.model_copy(update={"summary": got, "title": title, "label": got.kind})
 
     def mail_conversation(self, reader: Reader, handle: str) -> Optional[str]:
         """The conversation id of a cited mail this reader may open (``view.source``, the

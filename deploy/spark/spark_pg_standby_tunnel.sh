@@ -1,9 +1,9 @@
 #!/bin/bash
 # The Spark standby's own replication path to the box's Postgres: one reverse ssh tunnel
-# (compressed; WAL compresses ~3-4x) putting the box's Postgres socket at
+# (ssh-compressed; measured 12-05: ~0.75 of the WAL bytes) putting the box's Postgres socket at
 # ~/plx-ai/standby-tun/.s.PGSQL.5432 on <spark>, a folder only the Spark login can open.
-# Separate from the 16 eval tunnels (spark_pg_tunnel.sh -> the relay): replication must
-# reach Postgres itself, not the relay, and a busy eval must not slow the WAL stream.
+# The one box-to-Spark Postgres path left: WAL to s7d3d, which feeds sb4ec over the LAN
+# (deploy/spark/egress_budget.json).
 #   spark_pg_standby_tunnel.sh <spark>          (plx-spark-standby-tunnel@<spark>.service)
 # The connection arrives at the box as a local socket connection of this unit's user, so
 # the box needs, once (a reload, no restart):

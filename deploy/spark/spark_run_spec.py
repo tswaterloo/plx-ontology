@@ -70,7 +70,7 @@ def build(argv: Sequence[str], environ: Mapping[str, str], *,
     return {"sha": environ["SPEC_SHA"], "tree": environ["SPEC_TREE"],
             "cwd": environ["SPEC_CWD"], "state": environ["SPEC_STATE"],
             "stale_ok": environ.get("SPEC_STALE_OK") == "1",
-            "pg": environ.get("SPEC_PG", "box"),
+            "pg": environ.get("SPEC_PG", "standby"),
             "sandbox": environ.get("SPEC_SANDBOX", "auto"),
             "name": environ["SPEC_NAME"], "ship": ship, "out": out, "env": env,
             "cmd": cmd}

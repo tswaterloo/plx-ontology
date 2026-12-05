@@ -29,6 +29,16 @@ PAGES = {
                          "twin": {"binding": "portal.fm_batch", "own": "batch_code",
                                   "theirs": "batch_code"}},
     "batch": {"path": "/mrp/batching/{value}", "key": "id"},
+    "generated_purchase_order": {"path": "/mrp/purchase-orders/{value}", "key": "id",
+                                 "binding": "portal.fm_generated_purchase_order"},
+    # kinds with no page of their own open their parent's, and say so
+    "app_purchase_order_line": {"binding": "portal.app_purchase_order_line",
+                                "parents": [{"link": "PurchaseOrderLine.line_of",
+                                             "table": "app_purchase_order", "label": "purchase order"}]},
+    "receipt": {"binding": "portal.fm_receipt",
+                "parents": [{"link": "Receipt.receives", "table": "generated_purchase_order",
+                             "label": "purchase order"}]},
+    "app_supplier": {"path": "/mrp/suppliers/{value}", "key": "id", "key_prefix": "fm-supp-"},
 }
 CONFIG = {"systems": {"portal": {"base_env": "PLX_PORTAL_WEB_URL", "pages": PAGES}}}
 
@@ -47,6 +57,11 @@ BR_ONE = handle("app_batch_record", {"id": "cmbr1"})         # one FileMaker bat
 BR_TWO = handle("app_batch_record", {"id": "cmbr2"})         # two FileMaker rows have its code
 BR_NONE = handle("app_batch_record", {"id": "cmbr3"})        # no FileMaker batch has it
 BR_GONE = handle("app_batch_record", {"id": "cmbr9"})        # not in the ontology at all
+LINE_FM = handle("app_purchase_order_line", {"id": "cml1"})   # a line of PO_FM
+LINE_NATIVE = handle("app_purchase_order_line", {"id": "cml2"})   # a line of PO_NATIVE
+LINE_TWO = handle("app_purchase_order_line", {"id": "cml3"})  # linked to two POs: none is it
+LINE_LEAD = handle("app_purchase_order_line", {"id": "cml4"})  # only an unverified lead
+RECEIPT = handle("receipt", {"id": 4292})                     # receives a FileMaker PO
 
 
 class PortalIdsRead(unittest.TestCase):
@@ -61,6 +76,20 @@ class PortalIdsRead(unittest.TestCase):
             (oid("Batch", "portal.app_batch_record", {"id": "cmbr2"}), "portal.app_batch_record", '{"id":"cmbr2"}'),
             (oid("Batch", "portal.app_batch_record", {"id": "cmbr3"}), "portal.app_batch_record", '{"id":"cmbr3"}'),
         ]
+        lines = [oid("PurchaseOrderLine", "portal.app_purchase_order_line", {"id": f"cml{i}"})
+                 for i in range(1, 5)]
+        receipt = oid("Receipt", "portal.fm_receipt", {"id": 4292})
+        objects += [(o, "portal.app_purchase_order_line", o.split(":", 2)[2]) for o in lines]
+        objects.append((receipt, "portal.fm_receipt", '{"id":4292}'))
+        fm_po = oid("PurchaseOrder", "portal.fm_generated_purchase_order", {"id": 3636})
+        links = [(lines[0], objects[0][0], "PurchaseOrderLine.line_of", "verified", None),
+                 (lines[1], objects[1][0], "PurchaseOrderLine.line_of", "verified", None),
+                 (lines[2], objects[0][0], "PurchaseOrderLine.line_of", "verified", None),
+                 (lines[2], objects[1][0], "PurchaseOrderLine.line_of", "verified", None),
+                 (lines[3], objects[0][0], "PurchaseOrderLine.line_of", "lead", None),
+                 # a superseded link is not the line's parent
+                 (lines[3], objects[0][0], "PurchaseOrderLine.line_of", "verified", "2026-01-01"),
+                 (receipt, fm_po, "Receipt.receives", "verified", None)]
         values = [
             (objects[0][0], "fm_generated_po_id", "5199", None),
             (objects[0][0], "fm_generated_po_id", "4000", "2026-01-01"),   # superseded: not it
@@ -86,11 +115,14 @@ class PortalIdsRead(unittest.TestCase):
                        "value text, superseded_at text)")
             pg.execute("CREATE TABLE ontology.identifiers (identifier_kind text, normalized text, "
                        "object_id text, property text, superseded_at text)")
+            pg.execute("CREATE TABLE ontology.links (from_object text, to_object text, "
+                       "link_type text, tier text, superseded_at text)")
             with pg.cursor() as cur:
                 cur.executemany("INSERT INTO ontology.objects VALUES (%s, %s, %s)", objects)
                 cur.executemany("INSERT INTO ontology.object_values VALUES (%s, %s, %s, %s)", values)
                 cur.executemany("INSERT INTO ontology.identifiers VALUES (%s, %s, %s, NULL, %s)",
                                 idents)
+                cur.executemany("INSERT INTO ontology.links VALUES (%s, %s, %s, %s, %s)", links)
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -120,12 +152,39 @@ class PortalIdsRead(unittest.TestCase):
                 self.assertIsNone(url)
                 self.assertIn("no id the live Portal shares", why)
 
+    def test_a_kind_without_a_page_opens_its_parent_and_says_so(self) -> None:
+        got = self.read([LINE_FM, LINE_NATIVE, LINE_TWO, LINE_LEAD, RECEIPT])
+        for h, url in ((LINE_FM, "https://portal.example/mrp/purchase-orders/5199"),
+                       (RECEIPT, "https://portal.example/mrp/purchase-orders/3636")):
+            with self.subTest(h=h):
+                self.assertEqual(source_links.portal_link(h, got.get(h), ENV, CONFIG),
+                                 (url, "Open its purchase order in Portal", ""))
+        # a parent with no shared id, two parents, or only a lead: no link, and it says why
+        for h in (LINE_NATIVE, LINE_TWO, LINE_LEAD):
+            with self.subTest(h=h):
+                url, why = self.link(h, got.get(h))
+                self.assertIsNone(url)
+                self.assertIn("its purchase order has no id the live Portal shares", why)
+        # the batch reads each parent: the resolver batch carries the label through
+        links = source_links.resolve_external_links_batch(
+            [{"handle": LINE_FM, "fields": got.get(LINE_FM)}], environ=ENV)
+        self.assertEqual(links[LINE_FM][1], "Open its purchase order in Portal")
+
+    def test_a_supplier_opens_by_its_filemaker_id_only(self) -> None:
+        fm = handle("app_supplier", {"id": "fm-supp-114"})
+        self.assertEqual(self.link(fm, {})[0], "https://portal.example/mrp/suppliers/114")
+        for gold in ("sage-vend-ACME01", "fm-supp-", "cmsupp1"):
+            with self.subTest(gold=gold):
+                url, why = self.link(handle("app_supplier", {"id": gold}), {})
+                self.assertIsNone(url)
+                self.assertIn("no id the live Portal shares", why)
+
     def test_cardinality_every_cited_row_is_read_once_none_lost(self) -> None:
         for n in (1, 10, 60):
             with self.subTest(n=n):
-                hs = [PO_FM, BR_ONE] * n
+                hs = [PO_FM, BR_ONE, LINE_FM] * n
                 got = self.read(hs)
-                self.assertEqual(set(got), {PO_FM, BR_ONE})
+                self.assertEqual(set(got), {PO_FM, BR_ONE, LINE_FM})
 
     def test_a_failed_read_says_so_never_no_shared_id(self) -> None:
         items = [{"handle": BR_ONE, "_fields": {}}, {"handle": "graph-mail://m/1", "_fields": {}}]

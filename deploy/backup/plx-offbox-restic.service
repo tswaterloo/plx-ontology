@@ -1,0 +1,30 @@
+# PLX off-box copy, deduplicated: sends only changed pieces (the whole-file copy re-sent
+# 31-66 GB a night, measured 2026-12-04/05, ~$3-6/day of AWS data transfer): the same files as plx-offbox-copy (newest healthy nightly set of
+# /data/backups and the capture backup), each checked against its manifest digest, backed up
+# with restic into sftp:sb4ec:plx-restic. Only chunks the repository does not hold are sent,
+# encrypted (password ~/.config/plx/offbox-restic.pass; escrow copy on s7d3d only, never on
+# the data host: refused). Exit 1 fails the unit, so the plx- OnFailure alarm fires.
+# Install: sudo install -D -m 0755 deploy/backup/offbox_restic.py deploy/backup/offbox_copy.py /usr/local/lib/plx/
+#          /usr/bin/python3 -I /usr/local/lib/plx/offbox_restic.py init-key   (as $PLX_USER, once)
+#          apt install restic
+[Unit]
+Description=PLX off-box copy of the backups to a Spark, deduplicated (restic)
+After=plx-capture-backup.service plx-backup.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@PLX_USER@
+Group=@PLX_GROUP@
+Environment=PLX_CAPTURE_BACKUP_DIR=/var/backups/plx-capture
+Environment=PLX_BACKUP_DIR=/data/backups
+Environment=PLX_OFFBOX_SSH_CONFIG=/data/plx-state/ts-petra/ssh_config
+Environment=PLX_OFFBOX_HOSTS=sb4ec
+Environment=PLX_OFFBOX_ESCROW_HOSTS=s7d3d
+ExecStart=/usr/bin/python3 -I /usr/local/lib/plx/offbox_restic.py copy
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=20
+MemoryMax=2G
+TimeoutStartSec=22h
+UMask=0077

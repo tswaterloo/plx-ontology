@@ -1,0 +1,577 @@
+{
+ "$schema": "../_format.schema.json",
+ "format": "plx-ontology-domain/v1",
+ "domain": "production_quality",
+ "origin": "curated",
+ "description": "Production and QC records the Portal serves since 2026-12-04: the batch sheet's 24 h QC and formula fields (BatchSheet) beside each Batch row. The generated row types of batch material usage, lab-ID lots, material-supplier specs, formulation versions and ingredients and R&D formulas are declared in overrides/business.json (their joins written by scripts/gen_raw_links.py).",
+ "object_types": [
+  {
+   "id": "BatchSheet",
+   "description": "The rest of a bulk batch's production sheet, beside its Batch record: the 24 h QC readings Batch does not carry (specific gravity, appearance, solids, fragrance, 24 h plate count, actives), the QC paper-record reference and the FileMaker formula version the batch was made to. One per batch row of FileMaker (public.batch) and the Portal (public.app_batch_record), linked to that row's Batch record (BatchSheet.sheet_of); the business view batches reads them as the batch's own columns. A separate type so adding these fields re-projects no Batch record and re-runs no build step reading Batch.",
+   "availability": {
+    "state": "served"
+   },
+   "bindings": [
+    {
+     "id": "portal.fm_batch.sheet",
+     "source": "portal_api",
+     "relation": "public.batch",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "fm_bronze",
+      "rules": [
+       {
+        "when": [
+         {
+          "path": "id",
+          "op": "gte",
+          "value": 9000000
+         }
+        ],
+        "lineage": "gold_native_staging",
+        "evidence": [
+         {
+          "kind": "ref",
+          "id": "context-pack.03-portal-md-4-6.test-batch"
+         }
+        ]
+       }
+      ]
+     },
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/manifest/allowlist.json",
+       "commit": "b46934a",
+       "note": "Reporting API allowlist entry public.batch: the cited columns are served.",
+       "symbol": "public.batch"
+      },
+      {
+       "kind": "ref",
+       "id": "upstream-code.silver-batches.a4b3a1"
+      }
+     ],
+     "note": "The batch sheet's later QC and formula fields of the same row Batch reads (one BatchSheet per row, joined to its Batch record by id)."
+    },
+    {
+     "id": "portal.app_batch_record.sheet",
+     "source": "portal_api",
+     "relation": "public.app_batch_record",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "gold_native_staging",
+      "rules": [
+       {
+        "when": [
+         {
+          "path": "batch_name",
+          "op": "prefix",
+          "value": "TEST-BC-"
+         }
+        ],
+        "lineage": "gold_native_staging",
+        "evidence": [
+         {
+          "kind": "ref",
+          "id": "context-pack.03-portal-md-4-6.test-batch"
+         },
+         {
+          "kind": "ref",
+          "id": "upstream-code.silver-batches.a4b3a1"
+         }
+        ]
+       },
+       {
+        "when": [
+         {
+          "path": "batch_name",
+          "op": "present"
+         }
+        ],
+        "lineage": "gold_etl_from_fm",
+        "evidence": [
+         {
+          "kind": "ref",
+          "id": "upstream-code.etlbatches.49da4d"
+         },
+         {
+          "kind": "ref",
+          "id": "upstream-code.silver-batches.a4b3a1"
+         }
+        ]
+       }
+      ]
+     },
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/manifest/allowlist.json",
+       "commit": "b46934a",
+       "note": "Reporting API allowlist entry public.app_batch_record: the cited columns are served.",
+       "symbol": "public.app_batch_record"
+      },
+      {
+       "kind": "ref",
+       "id": "upstream-code.batchrecord.c3a320"
+      }
+     ],
+     "note": "The batch sheet's later QC and formula fields of the same row Batch reads (one BatchSheet per row, joined to its Batch record by id)."
+    }
+   ],
+   "properties": [
+    {
+     "name": "qc_specific_gravity_24h",
+     "value_type": "text",
+     "description": "Specific gravity read 24 h after making, as recorded (N/A kept as stated).",
+     "markings": [
+      "quality_controlled"
+     ],
+     "sources": [
+      {
+       "binding": "portal.fm_batch.sheet",
+       "path": "samplesg24",
+       "parser": "trim"
+      },
+      {
+       "binding": "portal.app_batch_record.sheet",
+       "path": "qc_specific_gravity_24",
+       "parser": "trim"
+      }
+     ],
+     "authority": {
+      "precedence": [
+       {
+        "lineage": [
+         "fm_bronze"
+        ],
+        "evidence": [
+         {
+          "kind": "ref",
+          "id": "upstream-code.silver-batches.a4b3a1"
+         }
+        ]
+       },
+       {
+        "lineage": [
+         "gold_etl_from_fm"
+        ],
+        "evidence": [
+         {
+          "kind": "ref",
+          "id": "upstream-code.etlbatches.49da4d"
+         }
+        ]
+       }
+      ],
+      "note": "Batching reads and writes FM bronze; gold app_batch_record is the ETL copy."
+     }
+    },
+    {
+     "name": "qc_appearance_24h",
+     "value_type": "text",
+     "description": "Appearance judged 24 h after making (Conform, ...), as recorded.",
+     "markings": [
+      "quality_controlled"
+     ],
+     "sources": [
+      {
+       "binding": "portal.fm_batch.sheet",
+       "path": "samplead24",
+       "parser": "trim"
+      },
+      {
+       "binding": "portal.app_batch_record.sheet",
+       "path": "qc_appearance_24",
+       "parser": "trim"
+      }
+     ],
+     "authority": {
+      "precedence": [
+       {
+        "lineage": [
+         "fm_bronze"
+        ],
+        "evidence": [
+         {
+          "kind": "ref",
+          "id": "upstream-code.silver-batches.a4b3a1"
+         }
+        ]
+       },
+       {
+        "lineage": [
+         "gold_etl_from_fm"
+        ],
+        "evidence": [
+         {
+          "kind": "ref",
+          "id": "upstream-code.etlbatches.49da4d"
+         }
+        ]
+       }
+      ],
+      "note": "Batching reads and writes FM bronze; gold app_batch_record is the ETL copy."
+     }
+    },
+    {
+     "name": "qc_solids_24h",
+     "value_type": "text",
+     "description": "Solids read 24 h after making, as recorded.",
+     "markings": [
+      "quality_controlled"
+     ],
+     "sources": [
+      {
+       "binding": "portal.fm_batch.sheet",
+       "path": "samplesolids24",
+       "parser": "trim"
+      },
+      {
+       "binding": "portal.app_batch_record.sheet",
+       "path": "qc_solids_24",
+       "parser": "trim"
+      }
+     ],
+     "authority": {
+      "precedence": [
+       {
+        "lineage": [
+         "fm_bronze"
+        ],
+        "evidence": [
+         {
+          "kind": "ref",
+          "id": "upstream-code.silver-batches.a4b3a1"
+         }
+        ]
+       },
+       {
+        "lineage": [
+         "gold_etl_from_fm"
+        ],
+        "evidence": [
+         {
+          "kind": "ref",
+          "id": "upstream-code.etlbatches.49da4d"
+         }
+        ]
+       }
+      ],
+      "note": "Batching reads and writes FM bronze; gold app_batch_record is the ETL copy."
+     }
+    },
+    {
+     "name": "qc_fragrance_24h",
+     "value_type": "text",
+     "description": "Fragrance judged 24 h after making (Conform, ...), as recorded.",
+     "markings": [
+      "quality_controlled"
+     ],
+     "sources": [
+      {
+       "binding": "portal.fm_batch.sheet",
+       "path": "samplefrag24",
+       "parser": "trim"
+      },
+      {
+       "binding": "portal.app_batch_record.sheet",
+       "path": "qc_fragrance_24",
+       "parser": "trim"
+      }
+     ],
+     "authority": {
+      "precedence": [
+       {
+        "lineage": [
+         "fm_bronze"
+        ],
+        "evidence": [
+         {
+          "kind": "ref",
+          "id": "upstream-code.silver-batches.a4b3a1"
+         }
+        ]
+       },
+       {
+        "lineage": [
+         "gold_etl_from_fm"
+        ],
+        "evidence": [
+         {
+          "kind": "ref",
+          "id": "upstream-code.etlbatches.49da4d"
+         }
+        ]
+       }
+      ],
+      "note": "Batching reads and writes FM bronze; gold app_batch_record is the ETL copy."
+     }
+    },
+    {
+     "name": "qc_tpc_yeast_24h",
+     "value_type": "text",
+     "description": "Total plate count / yeast and mould result of the 24 h sample, as recorded.",
+     "markings": [
+      "quality_controlled"
+     ],
+     "sources": [
+      {
+       "binding": "portal.fm_batch.sheet",
+       "path": "sampletpcyeast24",
+       "parser": "trim"
+      },
+      {
+       "binding": "portal.app_batch_record.sheet",
+       "path": "qc_tpc_yeast_24",
+       "parser": "trim"
+      }
+     ],
+     "authority": {
+      "precedence": [
+       {
+        "lineage": [
+         "fm_bronze"
+        ],
+        "evidence": [
+         {
+          "kind": "ref",
+          "id": "upstream-code.silver-batches.a4b3a1"
+         }
+        ]
+       },
+       {
+        "lineage": [
+         "gold_etl_from_fm"
+        ],
+        "evidence": [
+         {
+          "kind": "ref",
+          "id": "upstream-code.etlbatches.49da4d"
+         }
+        ]
+       }
+      ],
+      "note": "Batching reads and writes FM bronze; gold app_batch_record is the ETL copy."
+     }
+    },
+    {
+     "name": "qc_active_24h",
+     "value_type": "text",
+     "description": "Actives check of the 24 h sample, as recorded.",
+     "markings": [
+      "quality_controlled"
+     ],
+     "sources": [
+      {
+       "binding": "portal.fm_batch.sheet",
+       "path": "sampleactiv24",
+       "parser": "trim"
+      },
+      {
+       "binding": "portal.app_batch_record.sheet",
+       "path": "qc_active_24",
+       "parser": "trim"
+      }
+     ],
+     "authority": {
+      "precedence": [
+       {
+        "lineage": [
+         "fm_bronze"
+        ],
+        "evidence": [
+         {
+          "kind": "ref",
+          "id": "upstream-code.silver-batches.a4b3a1"
+         }
+        ]
+       },
+       {
+        "lineage": [
+         "gold_etl_from_fm"
+        ],
+        "evidence": [
+         {
+          "kind": "ref",
+          "id": "upstream-code.etlbatches.49da4d"
+         }
+        ]
+       }
+      ],
+      "note": "Batching reads and writes FM bronze; gold app_batch_record is the ETL copy."
+     }
+    },
+    {
+     "name": "qc_record_reference",
+     "value_type": "text",
+     "description": "What QC wrote beside the 24 h specific gravity: mostly the paper record it was taken on ('See form#029, Page 319').",
+     "markings": [
+      "quality_controlled"
+     ],
+     "sources": [
+      {
+       "binding": "portal.fm_batch.sheet",
+       "path": "samplesgcomm",
+       "parser": "trim"
+      },
+      {
+       "binding": "portal.app_batch_record.sheet",
+       "path": "qc_sg_24_comment",
+       "parser": "trim"
+      }
+     ],
+     "authority": {
+      "precedence": [
+       {
+        "lineage": [
+         "fm_bronze"
+        ],
+        "evidence": [
+         {
+          "kind": "ref",
+          "id": "upstream-code.silver-batches.a4b3a1"
+         }
+        ]
+       },
+       {
+        "lineage": [
+         "gold_etl_from_fm"
+        ],
+        "evidence": [
+         {
+          "kind": "ref",
+          "id": "upstream-code.etlbatches.49da4d"
+         }
+        ]
+       }
+      ],
+      "note": "Batching reads and writes FM bronze; gold app_batch_record is the ETL copy."
+     }
+    },
+    {
+     "name": "formula_id",
+     "value_type": "text",
+     "description": "FileMaker formula (version) id the batch was made to (public.batch idform); the Portal's copy of that version is app_formulation external_id fm-form-<id>.",
+     "sources": [
+      {
+       "binding": "portal.fm_batch.sheet",
+       "path": "idform",
+       "parser": "trim"
+      }
+     ]
+    }
+   ],
+   "evidence": [
+    {
+     "kind": "upstream_code",
+     "repo": "plx-customer-portal",
+     "path": "services/workbench-api/manifest/allowlist.json",
+     "commit": "52c9116f77ab",
+     "symbol": "public.batch",
+     "note": "FileMaker batch sheet columns, served."
+    },
+    {
+     "kind": "upstream_code",
+     "repo": "plx-customer-portal",
+     "path": "services/workbench-api/manifest/allowlist.json",
+     "commit": "52c9116f77ab",
+     "symbol": "public.app_batch_record",
+     "note": "Portal ETL copy of the batch sheet, served."
+    }
+   ]
+  }
+ ],
+ "link_types": [
+  {
+   "id": "BatchSheet.sheet_of",
+   "from": "BatchSheet",
+   "to": "Batch",
+   "name": "sheet_of",
+   "reverse_name": "sheet",
+   "cardinality": "1:1",
+   "description": "A batch sheet row is its Batch record's row (the same relation, the same id).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "portal.fm_batch.sheet",
+     "to_binding": "portal.fm_batch",
+     "pairs": [
+      {
+       "from": "id",
+       "to": "id",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/domains/production_quality.json",
+       "note": "FileMaker batch row: the same id."
+      }
+     ]
+    },
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "portal.app_batch_record.sheet",
+     "to_binding": "portal.app_batch_record",
+     "pairs": [
+      {
+       "from": "id",
+       "to": "id",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/domains/production_quality.json",
+       "note": "Portal batch record row: the same id."
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "evidence_catalog": {
+  "context-pack.03-portal-md-4-6.test-batch": {
+   "kind": "context_pack",
+   "ref": "devloop/CONTEXT/03-PORTAL.md#4.6",
+   "note": "Portal acc0c53 (TASK-2351, portal/src/lib/mrp/test-receiving/batch-ids.ts:29-31, pinned in the upstream pin file): off the live customer site a batch that uses a staging test lot takes public.batch/batch_item ids >= 9000000 and a TEST-BC- number; FileMaker never issues either. silver.batches selects every public.batch row, so etlBatches copies them to app_batch_record."
+  },
+  "upstream-code.batchrecord.c3a320": {
+   "kind": "upstream_code",
+   "repo": "plx-customer-portal",
+   "path": "portal/prisma/schema.prisma",
+   "commit": "b46934a",
+   "note": "model BatchRecord @@map(\"app_batch_record\"): unique batchNumber, 1:1 manufacturingOrderId, QC result columns, statusQc, releasedAt.",
+   "symbol": "BatchRecord",
+   "lines": "2642-2776"
+  },
+  "upstream-code.etlbatches.49da4d": {
+   "kind": "upstream_code",
+   "repo": "plx-customer-portal",
+   "path": "portal/scripts/etl-silver-to-gold.ts",
+   "commit": "b46934a",
+   "note": "etlBatches: silver.batches -> app_batch_record ON CONFLICT (batch_number); batch_number = display_batch_number; mo_id via buildMoFmIdMap (usually NULL).",
+   "symbol": "etlBatches",
+   "lines": "887-1004"
+  },
+  "upstream-code.silver-batches.a4b3a1": {
+   "kind": "upstream_code",
+   "repo": "plx-customer-portal",
+   "path": "scripts/migrations/20260410_enhance_batching_detail.sql",
+   "commit": "b46934a",
+   "note": "silver.batches: display_batch_number = COALESCE(namebatch_c, lotno_c, id); namebatch_c batch_name, statusqc, idmoreq mo_id, idbulk, qty planned, qtyactual actual, QC results (phtr->qc_ph, fragtr->qc_odour, viscotr, solidtr, apptexttr, sample*24).",
+   "symbol": "silver.batches",
+   "lines": "18-110"
+  }
+ }
+}

@@ -117,6 +117,7 @@ from . import ops_alarms_invoices as _invoices
 from . import ops_alarms_numbers as _numbers
 from . import ops_alarms_timers as _timers
 from . import ops_alarms_spend as _spend
+from . import ops_alarms_egress as _egress
 from . import ops_alarms_watch as _watch
 from .ops_health import Check, _check, _minutes, targets
 
@@ -173,7 +174,7 @@ LABELS = {"disk_free": "Disk", "memory_available": "Memory",
           "ask_canary": "Live Ask canary",
           "exclusion_leak": "People exclusion leak scan",
           "maintenance_window": "Planned maintenance", _coverage.NAME: _coverage.LABEL,
-          _invoices.NAME: _invoices.LABEL, _numbers.NAME: _numbers.LABEL, _watch.NAME: _watch.LABEL, _spend.NAME: _spend.LABEL, "mounts": "Disk mounts",
+          _invoices.NAME: _invoices.LABEL, _numbers.NAME: _numbers.LABEL, _watch.NAME: _watch.LABEL, _spend.NAME: _spend.LABEL, _egress.NAME: _egress.LABEL, "mounts": "Disk mounts",
           **_backup_stores.LABELS}
 # systemd's own result words, said plainly in the alarm line
 _RESULT_WORDS = {"exit-code": "it ended with an error", "timeout": "it ran out of time",
@@ -1146,7 +1147,8 @@ def outcome_checks(state: Path, now: datetime, t: Mapping[str, float], probes: "
                   leak_check(state, now, t, _timer_enabled(units, LEAK_TIMER)),
                   _coverage.coverage_check(state, now, _timer_enabled(units, _coverage.TIMER)),
                   _numbers.numbers_check(state, now, _timer_enabled(units, _numbers.TIMER)),
-                  _watch.quality_check(state, now, _timer_enabled(units, _watch.TIMER))):
+                  _watch.quality_check(state, now, _timer_enabled(units, _watch.TIMER)),
+                  _egress.egress_check(state, now, _timer_enabled(units, _egress.TIMER))):
         if found is not None:
             out.append(found)
     return out

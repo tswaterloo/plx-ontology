@@ -128,9 +128,81 @@ class Inspect(unittest.TestCase):
         self.assertEqual(got.status, "not_checked")
         traced = ask_inspect.with_trace(got, 3, ["9,999"])
         self.assertEqual(traced.status, "partial")
-        self.assertIn("3 figures tied to the rows read", traced.plain)
-        self.assertIn("1 figure not tied to any read (9,999)", traced.plain)
+        self.assertIn("3 figures match the rows read", traced.plain)
+        self.assertIn("1 figure not found in any read", traced.plain)
+        self.assertEqual(traced.payload()["not_found"], ["9,999"])
         self.assertFalse(ask_inspect.only_measures([sql]))
+
+    def test_untraced_figures_are_sorted_against_the_rows_read_each_named_once(self):
+        # live chat 12-05: "\u2212640.6 kg" from a row's -640.613, 776.9 from 776.91699, the
+        # code "T - 7866" quoted as T-7866, 91 = 150 - 59, and one figure nothing holds
+        from operator_api import ask_refs
+        rows = [["R-0433", "-640.613", "150"], ["R-0583", "776.91699", "59"],
+                ["R-0213", "Fragrance Hint: T - 7866 (Lavender)", "3"]]
+        events = [{"type": "tool_call", "name": "plx.sql", "result": json.dumps(
+            {"columns": ["item", "on_hand", "n"], "rows": rows})}]
+        back = ask_refs.backing(events)
+        text = ("SLES is at \u2212640.6 kg, betaine 776.9 kg, lavender T-7866; only 59 of the 150 "
+                "batches have a formula, the other 91 unchecked; 4,321 kg.")
+        untraced = ask_refs.typed(text, back)
+        self.assertNotIn("T-7866", untraced)          # the code as the system spaces it
+        self.assertIn("-640.6", untraced)             # the sign kept, never 640.6
+        got = ask_inspect.with_trace(ask_inspect.Inspection("not_checked"), 0, untraced, back, text)
+        pay = got.payload()
+        self.assertEqual(pay["not_found"], ["4,321"])
+        self.assertEqual(pay["worked_out"], ["91 = 150 \u2212 59"])
+        self.assertEqual(pay["plain"], "Checked: 2 figures match the rows read; 1 figure worked "
+                                       "out from other figures of the answer; 1 figure not found "
+                                       "in any read.")
+        listed = " ".join([pay["plain"], *pay["detail"], *pay["not_found"], *pay["worked_out"]])
+        self.assertEqual(listed.count("4,321"), 1)    # never said twice
+        # 91 with no 150 and 59 in the answer: not worked out (the rows alone never explain it)
+        alone = ask_inspect.with_trace(ask_inspect.Inspection("not_checked"), 0, ["91"], back,
+                                       "the other 91 unchecked")
+        self.assertEqual(alone.payload()["not_found"], ["91"])
+        # nothing to sort against: every figure is said as not found, never dropped
+        bare = ask_inspect.with_trace(ask_inspect.Inspection("not_checked"), 0, ["12.5"], None)
+        self.assertEqual(bare.payload()["not_found"], ["12.5"])
+
+    def test_an_invented_figure_a_pool_of_read_numbers_would_explain_is_not_found(self):
+        """Review 12-05: sums and ratios over every number read explain almost any small
+        figure (91 matched a ratio by chance). Only the answer's own held figures count."""
+        from decimal import Decimal
+        from operator_api import ask_refs
+        events = [{"type": "tool_call", "name": "plx.sql", "result": json.dumps(
+            {"columns": ["boxes", "pallets", "note"], "rows": [["63", "3", "x"], ["40", "7", "y"]]})}]
+        back = ask_refs.backing(events)
+        pool = ask_inspect._build_derived_pool(back.numbers)
+        self.assertTrue(ask_inspect._matches_derived_arithmetic(Decimal(21), "21", *pool))  # 63 / 3
+        text = "21 boxes are short; 33% of 40 pallets."
+        got = ask_inspect.with_trace(ask_inspect.Inspection("not_checked"), 0, ["21", "33"], back,
+                                     text).payload()
+        self.assertEqual((got["not_found"], got["worked_out"]), (["21", "33"], []))
+        # the same 21 as the difference of two figures the answer itself states: worked out
+        said = "63 boxes ordered, 42 came, so 21 are short."
+        back2 = ask_refs.backing([{"type": "tool_call", "name": "plx.sql", "result": json.dumps(
+            {"columns": ["ordered", "came"], "rows": [["63", "42"]]})}])
+        got = ask_inspect.with_trace(ask_inspect.Inspection("not_checked"), 0, ["21"], back2,
+                                     said).payload()
+        self.assertEqual((got["worked_out"], got["not_found"]), (["21 = 63 \u2212 42"], []))
+
+    def test_a_kept_turn_is_sorted_again_against_its_kept_rows(self):
+        from operator_api import ask_refs
+        old = {"status": "partial", "seconds": 0.0,
+               "plain": "Checked: 2 kg kept apart; 2 figures not tied to any read (776.9, 4,321).",
+               "detail": ["not in any result read: 776.9, 4,321", "x: 2 kg"]}
+        events = [{"type": "tool_call", "name": "plx.sql",
+                   "result": {"columns": ["v"], "rows": [["776.91699"], ["1"]]}}]
+        got = ask_inspect.kept(old, ["776.9", "4,321"], ask_refs.backing(events))
+        self.assertEqual(got["plain"], "Checked: 2 kg kept apart; 1 figure matches the rows read; "
+                                       "1 figure not found in any read.")
+        self.assertEqual(got["not_found"], ["4,321"])
+        self.assertEqual(got["detail"], ["x: 2 kg"])
+        self.assertEqual(got["status"], "partial")
+        self.assertIs(ask_inspect.kept(got, ["1"], None), got)   # sorted already: as it was
+        # a line this module did not write fails closed: every figure stays not found
+        odd = ask_inspect.kept({"status": "partial", "plain": "Something else."}, ["7.5"], None)
+        self.assertEqual((odd["plain"], odd["not_found"]), ("Something else.", ["7.5"]))
 
     def test_a_measure_with_no_second_path_is_said_not_re_derived(self):
         args = {"measure": "units_sold", "period": "2026-11"}

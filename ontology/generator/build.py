@@ -66,6 +66,20 @@ def pascal(text: str) -> str:
     return "".join(part[:1].upper() + part[1:] for part in re.split(r"[^A-Za-z0-9]+", text) if part)
 
 
+# a C0 domain file holds at most this many object types (_format.schema.json); a served
+# domain with more is split into files by schema and the table's first letter (``app_``
+# dropped), in these bins
+FILE_MAX_TYPES = 200
+FILE_BINS = (("a", "e"), ("f", "o"), ("p", "r"), ("s", "z"))
+
+
+def file_bin(relation: str) -> str:
+    schema, table = relation.split(".", 1)
+    first = (table[4:] if table.startswith("app_") else table)[:1].lower()
+    low, high = next(((lo, hi) for lo, hi in FILE_BINS if lo <= first <= hi), FILE_BINS[0])
+    return f"{snake(schema)}_{low}_{high}"
+
+
 def snake(text: str) -> str:
     text = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", text)
     text = re.sub(r"[^A-Za-z0-9]+", "_", text).strip("_").lower()
@@ -294,11 +308,23 @@ def generate(facts: Mapping[str, Any], link_contracts: Mapping[str, Any],
                         "relation pair; add a link contract or a curated link."}
 
     files: dict[str, dict[str, Any]] = {}
+    by_domain: dict[str, list[str]] = {}
     for tid in sorted(types):
-        domain = facts["file_prefix"] + snake(
-            relations[types[tid]["bindings"][0]["relation"]].get("domain") or "unassigned")
-        files.setdefault(domain, {"object_types": [], "link_types": []})
-        files[domain]["object_types"].append(types[tid])
+        by_domain.setdefault(relations[types[tid]["bindings"][0]["relation"]].get("domain")
+                             or "unassigned", []).append(tid)
+    for rel_domain, tids in sorted(by_domain.items()):
+        for tid in tids:
+            domain = facts["file_prefix"] + snake(rel_domain)
+            if len(tids) > FILE_MAX_TYPES:
+                # a domain over the format's limit is split by schema and table letter
+                # (the not_served files' bins): a table always lands in the same file
+                domain += "_" + file_bin(types[tid]["bindings"][0]["relation"])
+            files.setdefault(domain, {"object_types": [], "link_types": []})
+            files[domain]["object_types"].append(types[tid])
+    for domain, part in files.items():
+        if len(part["object_types"]) > FILE_MAX_TYPES:
+            raise OverrideError(f"generated file {domain} holds {len(part['object_types'])} "
+                                f"object types, over the format's {FILE_MAX_TYPES}")
     domain_of_type = {t["id"]: d for d, f in files.items() for t in f["object_types"]}
     for lid in sorted(links):
         # A link from a curated type lives in the file of its generated end.

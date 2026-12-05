@@ -118,7 +118,12 @@ class TestBatchLineageTests(unittest.TestCase):
             'Batch:portal.fm_batch:{"id":12000}': "fm_bronze",
             'Batch:portal.fm_batch:{"id":9000001}': "gold_native_staging",
             'Batch:portal.app_batch_record:{"id":"r1"}': "gold_etl_from_fm",
-            'Batch:portal.app_batch_record:{"id":"r2"}': "gold_native_staging"})
+            'Batch:portal.app_batch_record:{"id":"r2"}': "gold_native_staging",
+            # each row's batch sheet (BatchSheet) carries its row's lineage
+            'BatchSheet:portal.fm_batch.sheet:{"id":12000}': "fm_bronze",
+            'BatchSheet:portal.fm_batch.sheet:{"id":9000001}': "gold_native_staging",
+            'BatchSheet:portal.app_batch_record.sheet:{"id":"r1"}': "gold_etl_from_fm",
+            'BatchSheet:portal.app_batch_record.sheet:{"id":"r2"}': "gold_native_staging"})
         self.assertEqual(codes, {"BC-26119A"})
 
 

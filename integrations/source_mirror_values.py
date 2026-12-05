@@ -354,7 +354,8 @@ _FAILURE_CLASSES = {"sync_budget_exhausted": "budget", "paging_defect": "paging_
                     "row_bound": "row_bound", "source_defect": "source_defect",
                     "statement_timeout": "source_defect", "source_throttled": "throttled",
                     "source_contract": "contract", "capture_superseded": "superseded",
-                    "mirror_store_busy": "store_busy", "internal_error": "internal_error"}
+                    "mirror_store_busy": "store_busy", "internal_error": "internal_error",
+                    "sensitive_key": "sensitive_key"}
 
 
 def failure_class(code: str | None, status: int | None) -> str:

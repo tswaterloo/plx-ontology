@@ -10,22 +10,38 @@ A reconnecting client calls ``GET /api/ask/runs/{conversation_id}/stream`` to re
 compact snapshot of the progress and streamed text so far, followed by live SSE events until
 ``answer`` or ``error``. While waiting for new events, every subscriber receives an SSE
 keep-alive comment every ``KEEP_ALIVE_SECONDS`` so proxies never drop long multi-source runs.
+
+The runs themselves live in this process's memory: an API restart ends every run under way.
+``RunMarks`` keeps a small file per run under way beside the API's state, removed when the
+run ends (answered, failed or stopped); a mark left by an earlier process is a run the
+restart cut off, which the chats list and the thread read say ("interrupted", with the
+question) instead of nothing (pilot 12-04: an ask vanished in a restart, no message).
 """
 
 from __future__ import annotations
 
 import contextvars
 from datetime import datetime, timezone
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
 import secrets
 import threading
 import time
 from typing import Any, Callable, Iterator, Optional
+
+LOG = logging.getLogger("operator_api.ask_runs")
 
 KEEP_ALIVE = ": keep-alive\n\n"
 KEEP_ALIVE_SECONDS = 15.0
 FINISHED_TTL_SECONDS = 300.0
 MAX_FINISHED_RUNS = 200
 MAX_REPLAY_STEPS = 40
+# an interrupted run's mark is said for this long, then removed when next read (a declared
+# retention: the person asks again or it stops showing after a week)
+INTERRUPTED_KEEP_SECONDS = 7 * 24 * 3600.0
 
 CURRENT_CANCEL: contextvars.ContextVar[Optional[threading.Event]] = contextvars.ContextVar(
     "plx_ask_cancel", default=None
@@ -201,13 +217,181 @@ class AskRun:
             yield KEEP_ALIVE
 
 
+def _host_boot() -> str:
+    """This machine's boot id (Linux); "" where there is none."""
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    except OSError:
+        return ""
+
+
+def _started_ticks(pid: int) -> Optional[str]:
+    """When process ``pid`` started, in clock ticks since boot (field 22 of /proc/<pid>/stat);
+    None when no such process (or no /proc)."""
+    try:
+        raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="ascii", errors="replace")
+    except (OSError, ValueError):
+        return None
+    fields = raw.rsplit(")", 1)[-1].split()   # after "(comm)", which may hold spaces
+    return fields[19] if len(fields) > 19 else None
+
+
+def this_process() -> dict[str, Any]:
+    """Who owns a mark written now: host boot, pid and the pid's start time (a reused pid is
+    another process)."""
+    pid = os.getpid()
+    return {"host_boot": _host_boot(), "pid": pid, "pid_started": _started_ticks(pid)}
+
+
+def owner_alive(owner: Any) -> bool:
+    """Whether the process that wrote a mark still runs: same host boot, the pid exists and
+    started when the mark says. A mark without an owner (an older mark) counts as gone."""
+    if not isinstance(owner, dict) or not isinstance(owner.get("pid"), int):
+        return False
+    if owner.get("host_boot") != _host_boot():
+        return False
+    started = _started_ticks(owner["pid"])
+    if started is None:
+        return False
+    return started == owner.get("pid_started")
+
+
+class RunMarks:
+    """``<state>/ask-runs/<reader digest>/<conversation id>.json``: one file per run under way
+    (0600 in 0700 folders), written when it starts and removed when it ends. Each process has
+    its own ``boot``; a mark of another boot that is still there is a run a restart cut off.
+    A newer run in the same conversation replaces the mark; an ended run removes only its own
+    (``run_id``). A mark is interrupted only when the process that wrote it is gone
+    (``owner_alive``): during a warm switch the old process still finishes its runs, and
+    workers sharing the state dir each run their own. Never raises into an Ask: a mark that
+    cannot be written is logged."""
+
+    def __init__(self, directory: Path, *, boot: Optional[str] = None,
+                 clock: Callable[[], float] = time.time,
+                 owner: Optional[dict[str, Any]] = None) -> None:
+        self.directory = Path(directory)
+        self.boot = boot or secrets.token_hex(8)
+        self.clock = clock
+        self.owner = owner if owner is not None else this_process()
+
+    def _dir(self, reader_key: str) -> Path:
+        digest = hashlib.sha256(str(reader_key).encode()).hexdigest()[:24]
+        return self.directory / digest
+
+    @staticmethod
+    def _name(conversation_id: str) -> Optional[str]:
+        cid = str(conversation_id or "")
+        if not cid or len(cid) > 80 or not all(c.isalnum() or c in "_-" for c in cid):
+            return None
+        return f"{cid}.json"
+
+    def started(self, run: "AskRun") -> None:
+        name = self._name(run.conversation_id)
+        if name is None:
+            return
+        from operating.file_modes import keep_private
+        try:
+            folder = self._dir(run.reader_key)
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            keep_private(self.directory, 0o700)
+            keep_private(folder, 0o700)
+            body = json.dumps({"run_id": run.run_id, "boot": self.boot, "owner": self.owner,
+                               "reader_key": run.reader_key,
+                               "conversation_id": run.conversation_id,
+                               "question": run.question, "started_at": run.started_at,
+                               "at": self.clock()})
+            tmp = folder / f".{name}.{run.run_id}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(body)
+            os.replace(tmp, folder / name)
+        except OSError as error:
+            LOG.warning(json.dumps({"ask_run_mark_not_written": type(error).__name__}))
+
+    def finished(self, run: "AskRun") -> None:
+        name = self._name(run.conversation_id)
+        if name is None:
+            return
+        path = self._dir(run.reader_key) / name
+        got = self._read(path)
+        if got is None or got.get("run_id") != run.run_id:
+            return   # a newer run of the conversation holds the mark now
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            LOG.warning(json.dumps({"ask_run_mark_not_removed": type(error).__name__}))
+
+    @staticmethod
+    def _read(path: Path) -> Optional[dict[str, Any]]:
+        try:
+            got = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return got if isinstance(got, dict) else None
+
+    def _interrupted(self, path: Path, reader_key: str) -> Optional[dict[str, Any]]:
+        got = self._read(path)
+        if got is None or got.get("boot") == self.boot or got.get("reader_key") != reader_key:
+            return None
+        if owner_alive(got.get("owner")):
+            return None   # its process still runs it (a warm switch's old process, another worker)
+        at = got.get("at")
+        if not isinstance(at, (int, float)) or self.clock() - at > INTERRUPTED_KEEP_SECONDS:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            return None
+        return {"run_id": str(got.get("run_id") or ""),
+                "conversation_id": str(got.get("conversation_id") or ""),
+                "question": str(got.get("question") or ""),
+                "started_at": str(got.get("started_at") or "")}
+
+    def interrupted(self, reader_key: str, conversation_id: str) -> Optional[dict[str, Any]]:
+        """The run of ``reader_key`` in this conversation an earlier process left under way."""
+        name = self._name(conversation_id)
+        if name is None:
+            return None
+        return self._interrupted(self._dir(reader_key) / name, reader_key)
+
+    def interrupted_for(self, reader_key: str) -> list[dict[str, Any]]:
+        """Every run of ``reader_key`` an earlier process left under way."""
+        folder = self._dir(reader_key)
+        try:
+            names = sorted(p for p in folder.iterdir()
+                           if p.suffix == ".json" and not p.name.startswith("."))
+        except OSError:
+            return []
+        out = [self._interrupted(p, reader_key) for p in names]
+        return [o for o in out if o is not None]
+
+    def clear(self, reader_key: str, conversation_id: str) -> None:
+        """Forget an interrupted run (its answer was logged after all, or it was asked again)."""
+        name = self._name(conversation_id)
+        if name is None:
+            return
+        path = self._dir(reader_key) / name
+        got = self._read(path)
+        if got is None or got.get("boot") == self.boot or owner_alive(got.get("owner")):
+            return
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
 class AskRunRegistry:
     """Tracks in-flight and recently-completed Ask runs per ``(reader_key, conversation_id)``."""
 
-    def __init__(self, *, finished_ttl: float = FINISHED_TTL_SECONDS) -> None:
+    def __init__(self, *, finished_ttl: float = FINISHED_TTL_SECONDS,
+                 marks: Optional[RunMarks] = None) -> None:
         self._lock = threading.Lock()
         self._runs: dict[tuple[str, str], AskRun] = {}
         self._finished_ttl = finished_ttl
+        # durable marks of the runs under way (none: a fixture with no state dir)
+        self.marks = marks
 
     def _prune_locked(self, now: float) -> None:
         expired = [
@@ -236,6 +420,9 @@ class AskRunRegistry:
             if prev is not None and not prev.done:
                 prev.stop()
             self._runs[key] = run
+        marks = self.marks if not machine else None
+        if marks is not None:
+            marks.started(run)
 
         ctx = contextvars.copy_context()
 
@@ -246,6 +433,8 @@ class AskRunRegistry:
             finally:
                 CURRENT_CANCEL.reset(token)
                 run.finish()
+                if marks is not None:
+                    marks.finished(run)
 
         threading.Thread(
             target=ctx.run, args=(entry,), daemon=True,
@@ -270,3 +459,19 @@ class AskRunRegistry:
         with self._lock:
             run = self._runs.get((reader_key, conversation_id))
         return run.stop() if run is not None else False
+
+    def interrupted(self, reader_key: str, conversation_id: str) -> Optional[dict[str, Any]]:
+        """The run of this conversation a restart cut off (none while one runs here)."""
+        if self.marks is None:
+            return None
+        live = self.get(reader_key, conversation_id)
+        if live is not None:
+            return None
+        return self.marks.interrupted(reader_key, conversation_id)
+
+    def interrupted_for(self, reader_key: str) -> list[dict[str, Any]]:
+        """Every run of ``reader_key`` a restart cut off, but for conversations running here."""
+        if self.marks is None:
+            return []
+        return [i for i in self.marks.interrupted_for(reader_key)
+                if self.get(reader_key, i["conversation_id"]) is None]

@@ -7,6 +7,8 @@ import { ApiError, plainError } from "@/lib/errors";
 import { safeNext } from "@/lib/format";
 import { clearPending } from "@/lib/pending";
 import { startEvents } from "@/lib/events";
+import { installApiLinks } from "@/lib/api-links";
+import { ApiLinkNotice } from "@/components/api-link-notice";
 import { clearSavedFor, setSavedUser } from "@/lib/saved";
 import { startReadStore, storeMayDraw, wipeStoreNow } from "@/lib/read-store";
 import { resetSessionCaches } from "@/lib/session-cache";
@@ -51,6 +53,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useLayoutEffect(() => captureTicket(), []);
   // the desktop app: answers kept on this machine fill the page's memory (a browser: nothing)
   useEffect(() => startReadStore(), []);
+  // every same-origin /api link (downloads, originals) carries the Microsoft token in Entra mode
+  useEffect(() => installApiLinks(), []);
 
   useEffect(() => {
     statusRef.current = state.status;
@@ -251,6 +255,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   return (
     <Ctx.Provider value={{ state, refresh, signOut, signOutError, redirectNext }}>
       <Fragment key={gen.current}>{children}</Fragment>
+      <ApiLinkNotice />
     </Ctx.Provider>
   );
 }

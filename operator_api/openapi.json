@@ -1283,6 +1283,14 @@
             "title": "Detail",
             "type": "array"
           },
+          "not_found": {
+            "description": "Figures (and codes) no read holds, each once; ``plain`` only counts them.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Not Found",
+            "type": "array"
+          },
           "plain": {
             "title": "Plain",
             "type": "string"
@@ -1302,6 +1310,14 @@
             ],
             "title": "Status",
             "type": "string"
+          },
+          "worked_out": {
+            "description": "Figures the answer worked out from two of its own figures the rows read hold (a sum or difference, a share for a percentage), each once with how (\"91 = 150 − 59\"); ``plain`` only counts them.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Worked Out",
+            "type": "array"
           }
         },
         "required": [
@@ -1320,6 +1336,31 @@
             "minimum": 0,
             "title": "Found",
             "type": "integer"
+          },
+          "matched": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A search: the most items any one of its reads said matched (so at least this many match); null when not counted or not a search.",
+            "title": "Matched"
+          },
+          "more": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A search: more items matched than were read (``found`` is what was read, never the total).",
+            "title": "More"
           },
           "part": {
             "title": "Part",
@@ -2676,6 +2717,18 @@
             "title": "Conversation Id",
             "type": "string"
           },
+          "interrupted": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "True when its last question's answer was cut off by a restart of the Workbench: open it to ask again.",
+            "title": "Interrupted"
+          },
           "last_at": {
             "title": "Last At",
             "type": "string"
@@ -3100,6 +3153,26 @@
           "at"
         ],
         "title": "AskFailure",
+        "type": "object"
+      },
+      "AskInterruptedRun": {
+        "additionalProperties": false,
+        "description": "An Ask run of this conversation that an API restart cut off before it answered:\nthe question as asked, to ask again (nothing of its answer was kept).",
+        "properties": {
+          "question": {
+            "title": "Question",
+            "type": "string"
+          },
+          "started_at": {
+            "title": "Started At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "question",
+          "started_at"
+        ],
+        "title": "AskInterruptedRun",
         "type": "object"
       },
       "AskObserved": {
@@ -19552,6 +19625,112 @@
         "title": "InstructRead",
         "type": "object"
       },
+      "InstructReport": {
+        "additionalProperties": false,
+        "description": "A made document as a report page (``report_model``): the same tables, charts, key\nfigures and sources as the file, from one model.",
+        "properties": {
+          "as_of": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "As Of"
+          },
+          "charts": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Charts",
+            "type": "array"
+          },
+          "download_url": {
+            "title": "Download Url",
+            "type": "string"
+          },
+          "figures": {
+            "items": {
+              "$ref": "#/components/schemas/ReportFigure"
+            },
+            "title": "Figures",
+            "type": "array"
+          },
+          "file_id": {
+            "title": "File Id",
+            "type": "string"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "next_steps": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Next Steps",
+            "type": "array"
+          },
+          "notes": {
+            "items": {
+              "$ref": "#/components/schemas/ReportNote"
+            },
+            "title": "Notes",
+            "type": "array"
+          },
+          "sections": {
+            "items": {
+              "$ref": "#/components/schemas/ReportSection"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/ReportSource"
+            },
+            "title": "Sources",
+            "type": "array"
+          },
+          "subtitle": {
+            "default": "",
+            "title": "Subtitle",
+            "type": "string"
+          },
+          "summary": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Summary",
+            "type": "array"
+          },
+          "title": {
+            "default": "",
+            "title": "Title",
+            "type": "string"
+          },
+          "version": {
+            "default": 1,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "file_id",
+          "name",
+          "kind",
+          "download_url"
+        ],
+        "title": "InstructReport",
+        "type": "object"
+      },
       "InstructStep": {
         "additionalProperties": false,
         "properties": {
@@ -21539,6 +21718,18 @@
       "LinkRef": {
         "additionalProperties": false,
         "properties": {
+          "content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The key of the content the record holds (a file's bytes, a mail message's own id): records of one key are the same file or message in two places, listed once.",
+            "title": "Content"
+          },
           "evidence": {
             "description": "The records and messages the link was read from that this reader may open, mail and documents first; one the reader may not open is left out.",
             "items": {
@@ -22586,6 +22777,18 @@
             ],
             "description": "The time window the answer's run of it read, in words (a period and the date column it is read on, or 'now').",
             "title": "Period"
+          },
+          "plain": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The definition as a person reads it (no column or parameter names), from the catalogue's own ``plain`` wording; absent when ``definition`` is already plain.",
+            "title": "Plain"
           },
           "version": {
             "title": "Version",
@@ -28968,12 +29171,57 @@
             "title": "Filters",
             "type": "array"
           },
+          "grouped": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What it totals by, in words (``ask_queries.worded``).",
+            "title": "Grouped"
+          },
           "more_filters": {
             "default": 0,
             "description": "Filters past the ones listed.",
             "minimum": 0.0,
             "title": "More Filters",
             "type": "integer"
+          },
+          "parts": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its conditions per table when different parts of it narrow different reads (\"lots where ...\"), ``ask_queries.worded_parts``; empty otherwise.",
+            "title": "Parts"
+          },
+          "said": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its conditions in plain words (``ask_queries.worded``), for people: never the statement's text.",
+            "title": "Said"
           },
           "views": {
             "description": "The business views it reads.",
@@ -29260,6 +29508,48 @@
         "title": "RecordDocuments",
         "type": "object"
       },
+      "RecordFact": {
+        "additionalProperties": false,
+        "description": "One fact of a record's summary (``record_summary``): a label and its value as shown; a\nrelated record also carries its handle and the app page that opens it.",
+        "properties": {
+          "handle": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Handle"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "open_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Open Url"
+          },
+          "value": {
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "value"
+        ],
+        "title": "RecordFact",
+        "type": "object"
+      },
       "RecordFilter": {
         "additionalProperties": false,
         "description": "One filter of a Records list: its choices (value '' is \"all\"), as the data holds them.",
@@ -29388,6 +29678,39 @@
           "label"
         ],
         "title": "RecordHistory",
+        "type": "object"
+      },
+      "RecordLine": {
+        "additionalProperties": false,
+        "description": "One line of a record (a PO's, an order's, an invoice's, a receipt's): its cells in\n``RecordSummary.line_columns`` order, and the line's own handle.",
+        "properties": {
+          "cells": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Cells",
+            "type": "array"
+          },
+          "handle": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Handle"
+          }
+        },
+        "title": "RecordLine",
         "type": "object"
       },
       "RecordList": {
@@ -29777,6 +30100,103 @@
           "ask_line"
         ],
         "title": "RecordQuestion",
+        "type": "object"
+      },
+      "RecordSummary": {
+        "additionalProperties": false,
+        "description": "A business record as its governed view holds it, for this reader (``record_summary``):\nwhat it is, its number, its party (linked), its key facts (dates in words, money with its\ncurrency), its related records (linked) and every one of its lines.",
+        "properties": {
+          "facts": {
+            "items": {
+              "$ref": "#/components/schemas/RecordFact"
+            },
+            "title": "Facts",
+            "type": "array"
+          },
+          "handle": {
+            "title": "Handle",
+            "type": "string"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "line_columns": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Line Columns",
+            "type": "array"
+          },
+          "lines": {
+            "items": {
+              "$ref": "#/components/schemas/RecordLine"
+            },
+            "title": "Lines",
+            "type": "array"
+          },
+          "number": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Number"
+          },
+          "party": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Party"
+          },
+          "party_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Party Label"
+          },
+          "party_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Party Url"
+          },
+          "related": {
+            "items": {
+              "$ref": "#/components/schemas/RecordFact"
+            },
+            "title": "Related",
+            "type": "array"
+          },
+          "view": {
+            "title": "View",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "view",
+          "handle"
+        ],
+        "title": "RecordSummary",
         "type": "object"
       },
       "RecordView": {
@@ -30563,6 +30983,241 @@
           "name"
         ],
         "title": "RepoTemplateTab",
+        "type": "object"
+      },
+      "ReportColumn": {
+        "additionalProperties": false,
+        "description": "One column of a report table: its name and type (``report_model.TYPES``).",
+        "properties": {
+          "currency": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "symbol": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Symbol"
+          },
+          "total": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total"
+          },
+          "type": {
+            "enum": [
+              "text",
+              "id",
+              "integer",
+              "number",
+              "money",
+              "percent",
+              "date",
+              "link"
+            ],
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "type"
+        ],
+        "title": "ReportColumn",
+        "type": "object"
+      },
+      "ReportFigure": {
+        "additionalProperties": false,
+        "properties": {
+          "basis": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the file's own tables hold the figure; None: as the answer states it.",
+            "title": "Basis"
+          },
+          "currency": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "of": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where its writer said the file's tables hold it: {table, column, how}.",
+            "title": "Of"
+          },
+          "type": {
+            "default": "text",
+            "title": "Type",
+            "type": "string"
+          },
+          "value": {
+            "title": "Value"
+          }
+        },
+        "required": [
+          "label"
+        ],
+        "title": "ReportFigure",
+        "type": "object"
+      },
+      "ReportNote": {
+        "additionalProperties": false,
+        "properties": {
+          "heading": {
+            "default": false,
+            "title": "Heading",
+            "type": "boolean"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "title": "ReportNote",
+        "type": "object"
+      },
+      "ReportSection": {
+        "additionalProperties": false,
+        "description": "One table of a report: every row, typed by its columns (a number as its exact\ndecimal text, a date as ISO, a link as {text, url}); totals by column index.",
+        "properties": {
+          "columns": {
+            "items": {
+              "$ref": "#/components/schemas/ReportColumn"
+            },
+            "title": "Columns",
+            "type": "array"
+          },
+          "name": {
+            "default": "",
+            "title": "Name",
+            "type": "string"
+          },
+          "note": {
+            "default": "",
+            "title": "Note",
+            "type": "string"
+          },
+          "rows": {
+            "items": {
+              "items": {},
+              "type": "array"
+            },
+            "title": "Rows",
+            "type": "array"
+          },
+          "title": {
+            "default": "",
+            "title": "Title",
+            "type": "string"
+          },
+          "totals": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Totals",
+            "type": "object"
+          },
+          "totals_note": {
+            "default": "",
+            "title": "Totals Note",
+            "type": "string"
+          }
+        },
+        "title": "ReportSection",
+        "type": "object"
+      },
+      "ReportSource": {
+        "additionalProperties": false,
+        "properties": {
+          "as_of": {
+            "default": "",
+            "title": "As Of",
+            "type": "string"
+          },
+          "item": {
+            "default": "",
+            "title": "Item",
+            "type": "string"
+          },
+          "measure": {
+            "default": "",
+            "title": "Measure",
+            "type": "string"
+          },
+          "records": {
+            "default": "",
+            "title": "Records",
+            "type": "string"
+          },
+          "statement": {
+            "default": "",
+            "title": "Statement",
+            "type": "string"
+          }
+        },
+        "title": "ReportSource",
         "type": "object"
       },
       "RoutineHealthSummary": {
@@ -33378,6 +34033,29 @@
             ],
             "description": "A query result an answer cites (``sql://``): how it was worked out and the records behind it; ``text_offset`` pages its records."
           },
+          "summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RecordSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A business record as its governed view holds it (number, party, dates, status, amounts the reader may see, related records, lines); None when no governed view holds it."
+          },
+          "summary_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the record's summary is not shown when it could not be read.",
+            "title": "Summary Note"
+          },
           "system": {
             "enum": [
               "BC",
@@ -33457,6 +34135,52 @@
         "title": "SourcesEvent",
         "type": "object"
       },
+      "SpreadsheetDocumentBlock": {
+        "additionalProperties": false,
+        "description": "One block of a document sheet: a title, heading or text line, or a row of fields.",
+        "properties": {
+          "cells": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cells"
+          },
+          "text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Text"
+          },
+          "type": {
+            "enum": [
+              "title",
+              "heading",
+              "text",
+              "fields"
+            ],
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "title": "SpreadsheetDocumentBlock",
+        "type": "object"
+      },
       "SpreadsheetPreview": {
         "additionalProperties": false,
         "description": "Parsed multi-tab preview of an Excel or CSV file made for you.",
@@ -33483,12 +34207,38 @@
         "additionalProperties": false,
         "description": "One parsed worksheet of a spreadsheet made for you.",
         "properties": {
+          "blocks": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/SpreadsheetDocumentBlock"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Blocks"
+          },
           "headers": {
             "items": {
               "type": "string"
             },
             "title": "Headers",
             "type": "array"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "const": "document",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind"
           },
           "name": {
             "title": "Name",
@@ -38262,6 +39012,17 @@
           "href": {
             "title": "Href",
             "type": "string"
+          },
+          "interrupted_run": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AskInterruptedRun"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The last question of this conversation, when a restart of the Workbench cut its answer off: ask it again."
           },
           "turns": {
             "description": "An Ask session's turns, oldest first, as you saw them.",
@@ -48669,6 +49430,69 @@
         ]
       }
     },
+    "/api/instruct/files/{file_id}/report": {
+      "get": {
+        "description": "A document made for you as a report page: its key figures, tables, charts and\nsources, from the same model as the file (printable as PDF from the page).",
+        "operationId": "instruct_file_report_api_instruct_files__file_id__report_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file_id",
+            "required": true,
+            "schema": {
+              "title": "File Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstructReport"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Instruct File Report",
+        "tags": [
+          "actions"
+        ]
+      }
+    },
     "/api/instruct/uploads/{upload_id}": {
       "get": {
         "description": "A document's upload to SharePoint: before and after, re-checked as you now.",
@@ -50781,7 +51605,7 @@
     },
     "/api/po/lifecycle": {
       "get": {
-        "description": "Every PO carrying this number that you can see (its Portal, FileMaker, BC or Sage\nnumber): each step recorded, found in its mail (the exact words, opening the\noriginal) or missing, and the changes the mail supports. Optional ``handle``,\n``supplier``, and ``system`` key the lookup to one canonical PO (fail closed).",
+        "description": "Every PO carrying this number that you can see (its Portal, FileMaker, BC or Sage\nnumber): each step recorded, found in its mail (the exact words, opening the\noriginal) or missing, and the changes the mail supports. Optional ``handle``,\n``supplier``, and ``system`` key the lookup to one canonical PO (fail closed).\n``record``: a record id (a record page's own); the one PO whose business row that\nrecord was read into, never another order under the same number (none when the\nrecord is no PO's).",
         "operationId": "po_lifecycle_api_po_lifecycle_get",
         "parameters": [
           {
@@ -50847,6 +51671,24 @@
                 }
               ],
               "title": "System"
+            }
+          },
+          {
+            "in": "query",
+            "name": "record",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 700,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Record"
             }
           }
         ],

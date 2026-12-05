@@ -10,7 +10,8 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { preparePoUpdates, readPath } from "@/lib/api";
 import { plainError } from "@/lib/errors";
-import { formatDate } from "@/lib/format";
+import { statusWord } from "@/lib/status";
+import { formatDate, readable } from "@/lib/format";
 import {
   GROUP_LABEL,
   GROUPS,
@@ -42,25 +43,39 @@ const SYSTEM_WORD: Record<string, string> = { portal: "Portal", bc: "Business Ce
 
 function Cite({ c }: { c: LifecycleCitation }) {
   const [open, setOpen] = useState(false);
+  // a record named by its day ("Receipt of 2025-07-18") says that day once, in words
+  const label = readable(c.label);
+  const day = c.date ? formatDate(c.date, { short: true }) : "";
+  const dated = !!c.date && (c.label.includes(c.date.slice(0, 10)) || label.includes(day) || label.includes(formatDate(c.date)));
   return (
     <>
       <button
         type="button"
         onClick={() => setOpen(true)}
         className="max-w-[28ch] truncate text-left text-[12px] text-muted underline decoration-border-strong underline-offset-2 hover:text-fg cursor-pointer"
-        title={c.label}
+        title={label}
         data-testid="lifecycle-source"
       >
-        {c.label}
-        {c.date ? `, ${formatDate(c.date, { short: true })}` : ""}
+        {label}
+        {c.date && !dated ? `, ${day}` : ""}
       </button>
       <EvidenceDrawer source={sourceOf(c)} open={open} onOpenChange={setOpen} />
     </>
   );
 }
 
+/** "3 more files", "1 more message": what the folded citations are, by their own kind. */
+export function moreCitations(rest: LifecycleCitation[]): string {
+  const n = rest.length;
+  const noun = rest.every((c) => c.kind === "attachment") ? "file" : rest.every((c) => c.kind === "email") ? "message" : "source";
+  return `${n} more ${noun}${n === 1 ? "" : "s"}`;
+}
+
 function StepRow({ st }: { st: LifecycleStep }) {
+  const [all, setAll] = useState(false);
   const quote = st.state === "found" ? st.citations.find((c) => c.snippet)?.snippet : null;
+  // the first source, the rest folded behind one control (four truncated file links read as noise)
+  const shownCites = all ? st.citations : st.citations.slice(0, 1);
   return (
     <li className="grid grid-cols-[8.5rem_7.5rem_1fr] gap-x-3 border-t border-border/60 py-2 text-[13px] leading-5 max-sm:grid-cols-1" data-testid="lifecycle-step" data-state={st.state} data-step={st.step}>
       <span className="font-medium">{STEP_LABEL[st.step as StepKey] ?? st.step}</span>
@@ -74,9 +89,14 @@ function StepRow({ st }: { st: LifecycleStep }) {
         {quote ? <span className="block text-[12px] text-muted">“{quote}”</span> : null}
         {st.citations.length ? (
           <span className="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5">
-            {st.citations.map((c, i) => (
+            {shownCites.map((c, i) => (
               <Cite key={`${c.handle}-${i}`} c={c} />
             ))}
+            {st.citations.length > 1 && (
+              <button type="button" onClick={() => setAll((v) => !v)} aria-expanded={all} className="text-[12px] font-medium text-muted hover:text-fg cursor-pointer" data-testid="lifecycle-more">
+                {all ? "Show fewer" : moreCitations(st.citations.slice(1))}
+              </button>
+            )}
           </span>
         ) : null}
       </span>
@@ -157,11 +177,11 @@ export function LifecycleOfPo({ po, showUpdates = true }: { po: LifecyclePo; sho
     <div data-testid="po-lifecycle-item">
       <p className="mb-1 text-[12px] text-muted">
         {formatPoRef(po.po_number)}
-        {po.supplier_po_number && po.supplier_po_number !== po.po_number ? ` (${po.supplier_po_number})` : ""} · {po.supplier} · {po.status}
+        {po.supplier_po_number && po.supplier_po_number !== po.po_number ? ` (${po.supplier_po_number})` : ""} · {po.supplier} · {statusWord(po.status)}
       </p>
       <ol>
-        {po.steps.map((st) => (
-          <StepRow key={st.step} st={st} />
+        {po.steps.map((st, i) => (
+          <StepRow key={`${st.step}-${i}`} st={st} />
         ))}
       </ol>
       {showUpdates && po.updates.length > 0 && (

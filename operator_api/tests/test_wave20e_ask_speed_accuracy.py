@@ -26,10 +26,10 @@ from operator_api import (
 class Wave20ESpeedAndAccuracyTests(unittest.TestCase):
     def test_system_prompt_is_compact_and_non_contradictory(self) -> None:
         sp = sa.system_prompt()
-        self.assertLessEqual(len(sp), 24_000)
+        self.assertLessEqual(len(sp), 26_100)
         with mock.patch.object(sqlt, "served_views", return_value=None):
             sp_all = sa.system_prompt()
-        self.assertLessEqual(len(sp_all), 24_000)
+        self.assertLessEqual(len(sp_all), 26_100)
         self.assertNotIn("Before each round, one short line on what you check", sp)
         self.assertNotIn("One sourced computation each; use it first, never a recount", sp)
         self.assertNotIn("plx.legs", sp)

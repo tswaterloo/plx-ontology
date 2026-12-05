@@ -20,7 +20,7 @@ import { applyEvent } from "@/lib/thread";
 import type { Answer } from "@/lib/types";
 import { AnswerCard, type Turn } from "./answer-card";
 import { Proof } from "./answer-format";
-import { AnswerText, checkLine, partLine, sourceCount, splitTables } from "./simple-answer";
+import { AnswerText, calculationSteps, checkLine, partLine, sourceCount, splitTables } from "./simple-answer";
 
 const simple: Answer = {
   answer_id: "a1",
@@ -133,7 +133,14 @@ describe("simple Ask answer", () => {
     };
     render(<AnswerCard turn={{ id: "t", question: "q", phase: "done", streamed: "", answer: worked }} />);
     // the definition the figures rest on is beside the answer, not folded into Sources
-    expect(screen.getByTestId("simple-definitions")).toHaveTextContent("Payables open (agreed definition): Open supplier invoices, by currency. Owner Finance, definition v1a2b3c4d, set 23 Nov 2026.");
+    // one quiet line under the answer; the definition in plain words opens on a click; no version hash
+    const defs = screen.getByTestId("simple-definitions");
+    expect(defs).toHaveTextContent("Uses Finance's agreed definition of Payables open");
+    expect(defs).not.toHaveTextContent("v1a2b3c4d");
+    expect(screen.queryByTestId("measure-definitions")).toBeNull();
+    await userEvent.click(screen.getByTestId("measure-definitions-toggle"));
+    expect(screen.getByTestId("measure-definitions")).toHaveTextContent("Payables open · Finance · agreed 23 Nov 2026");
+    expect(screen.getByTestId("measure-definitions")).toHaveTextContent("Open supplier invoices, by currency.");
     await userEvent.click(screen.getByText("Sources (3 records)"));
     const queries = screen.getAllByTestId("simple-query");
     expect(queries).toHaveLength(1);   // the search hit list ran no statement
@@ -303,8 +310,8 @@ describe("the second check of an answer", () => {
 
 describe("what was read", () => {
   it("says per part: read with what it found, read with nothing found, or not read", () => {
-    expect(partLine({ reads: 2, found: 1200 })).toBe("read, 1,200 found");
-    expect(partLine({ reads: 1, found: 0 })).toBe("read, nothing found");
+    expect(partLine({ reads: 2, found: 1200 })).toBe("1,200 found");
+    expect(partLine({ reads: 1, found: 0 })).toBe("nothing found");
     expect(partLine({ reads: 0, found: 0 })).toBe("not read");
   });
 });
@@ -922,6 +929,12 @@ describe("Wave 31A calm provenance & verification cleanup", () => {
               { index: 1, text: "(pilot) IS NOT TRUE" },
               { index: 2, text: "sil.invoice_date >= date_trunc('month', (now() AT TIME ZONE 'America/New_York')) + interval '-12 months'::date" },
             ],
+            // the server's words for them (ask_queries.worded): two said, one only counted
+            said: [
+              "a further condition on sales invoice lines (the exact rule is in the statement)",
+              "Business Central records left out",
+              "invoice date in the last 12 months",
+            ],
           },
         },
       ],
@@ -952,7 +965,8 @@ describe("Wave 31A calm provenance & verification cleanup", () => {
     await user.click(screen.getByTestId("provenance-toggle"));
     const stepsEl = screen.getByTestId("how-calculated-steps");
     const covEl = screen.getByTestId("simple-coverage");
-    expect(stepsEl).toHaveTextContent("Read sales invoice lines · last 12 months (282 rows).");
+    expect(stepsEl).toHaveTextContent("Read sales invoice lines where Business Central records left out, invoice date in the last 12 months and one more condition (282 rows).");
+    expect(stepsEl).not.toHaveTextContent(/further condition|exact rule|sales_invoice_lines/);
     expect(stepsEl).not.toHaveTextContent(/to_jsonb|IS NOT TRUE|AT TIME ZONE/i);
     expect(covEl).not.toHaveTextContent(/no window recorded by the read/i);
     expect(covEl).toHaveTextContent("Outlook mail");
@@ -986,5 +1000,121 @@ describe("Wave 31A calm provenance & verification cleanup", () => {
     expect(el).toHaveTextContent("Sum of rows 1\u20132 (amount due): 120,500.00");
     expect(el).not.toHaveTextContent(/sql:\/\//i);
     expect(el).not.toHaveTextContent(/\|\s*2/);
+  });
+});
+
+describe("How this was calculated reads as a clerk would say it (12-05 round 2)", () => {
+  it("names a measure and its period, looks across kinds for one state, and says a read's own words", () => {
+    const base = { columns: [], rows: [], as_of: null } as const;
+    const steps = calculationSteps({
+      cited: [
+        { ...base, about: "sales orders", records: 1, query: "SELECT 1", work: { views: ["sales_orders"], filters: [], more_filters: 0, said: ["status is open", "of record is filled in", "a further condition on order type (the exact rule is in the statement)"] },
+          measure: { id: "open_orders", name: "Open sales orders", owner: "Customer Service", definition: "x", version: "v1" } },
+        { ...base, about: "sales invoice lines", records: 28, query: "SELECT 2", work: { views: ["sales_invoice_lines"], filters: [], more_filters: 0, said: ["Business Central records left out", "invoice date from 1 Oct 2026 to 31 Oct 2026"] },
+          measure: { id: "revenue", name: "Revenue invoiced", owner: "Finance", definition: "x", version: "v1" } },
+        { ...base, about: "x", records: 8, query: "SELECT 3", work: { views: ["sales_orders", "purchase_orders", "batches", "shipments"], filters: [], more_filters: 0, said: ["status is open"] } },
+        { ...base, about: "suppliers", records: 3, query: "SELECT 4", work: { views: ["suppliers"], filters: [], more_filters: 0, said: ["name contains “robertet” or “stork”"] } },
+      ],
+    } as unknown as Answer);
+    expect(steps).toEqual([
+      "Open sales orders, as Customer Service defines it (1 row).",
+      "Revenue invoiced, as Finance defines it, invoice date from 1 Oct 2026 to 31 Oct 2026 (28 rows).",
+      "Looked for open items across sales orders, purchase orders, batches and shipments (8 found).",
+      "Read suppliers where name contains “robertet” or “stork” (3 rows).",
+    ]);
+    expect(steps.join(" ")).not.toMatch(/of record|more condition|further condition/);
+  });
+});
+
+describe("Needs review panel (live chat 12-05: figures listed twice, green tick, two SQL views, page size as a count)", () => {
+  const answer: Answer = {
+    ...simple,
+    direct_answer: "R-0433 SLES stock is **−640.6 kg**. 91 batches couldn't be checked.",
+    evidence: [
+      { handle: "graph-mail://mbx-1/m1@v1", system: "Email", kind: "Email", title: "Lot on hold", who: "Luis", when: "2026-12-04T10:00:00Z",
+        excerpt: "QC is leaning towards rejecting it.", opened: true, open_url: "/source?handle=x", external_url: null, external_label: null },
+    ],
+    cited: [
+      { about: "lots", columns: ["qc_status", "on_hold", "n"], rows: [["Released", "False", "1648"]], records: 6, as_of: "2026-12-05",
+        query: "SELECT qc_status, on_hold, COUNT(*) AS n FROM lots GROUP BY 1,2",
+        work: { views: ["lots"], filters: [], more_filters: 0, said: [], grouped: ["qc status", "on hold"] } },
+      { about: "lots", columns: ["lot_number", "qc_status"], rows: [["26K0315", "Quarantine"]], records: 62, as_of: "2026-12-05",
+        query: "SELECT lot_number, qc_status FROM lots WHERE qc_status IN ('Quarantine','Rejected') OR on_hold",
+        work: { views: ["lots"], filters: [{ index: 0, text: "qc_status IN ('Quarantine','Rejected') OR on_hold" }], more_filters: 0,
+          said: ["qc status is Quarantine or Rejected, or on hold"] } },
+    ],
+    coverage: [
+      { part: "Read: lots", sources: ["lots"], period: "no window recorded by the read", reads: 2, found: 68 },
+      { part: "Read: graph_mail, teams, sharepoint", sources: ["graph_mail", "teams", "sharepoint"], period: "since 2026-11-01", reads: 2, found: 40, matched: 54, more: true },
+    ],
+    inspect: {
+      status: "partial",
+      plain: "Checked: 18 figures match the rows read; 1 figure worked out from figures read; 2 figures not found in any read.",
+      detail: [],
+      seconds: 0,
+      worked_out: ["91 = 150 \u2212 59"],
+      not_found: ["71.9", "T-7866"],
+    },
+    working: [],
+    untraced: ["-640.6", "71.9", "776.9", "91", "T-7866"],
+  };
+
+  it("names each untraced figure once under a warning, keeps one SQL view, says a search page as read, and words each read", async () => {
+    const user = userEvent.setup();
+    render(<AnswerCard turn={{ id: "t-1205", question: "q", phase: "done", streamed: "", answer }} />);
+    expect(screen.getByTestId("provenance-toggle")).toHaveTextContent("Needs review");
+    await user.click(screen.getByTestId("provenance-toggle"));
+    const panel = screen.getByTestId("simple-verification");
+    const text = panel.textContent ?? "";
+    // each figure once, the matched ones (a rounded -640.6, 776.9) not listed at all
+    expect(text.split("71.9").length - 1).toBe(1);
+    expect(text.split("T-7866").length - 1).toBe(1);
+    expect(text.split("91").length - 1).toBe(1);
+    expect(text).not.toMatch(/640\.6|776\.9/);
+    expect(screen.getByTestId("simple-inspect-not-found")).toHaveTextContent("Not found in any read: 71.9, T-7866. Check them in the data tables below.");
+    expect(screen.getByTestId("simple-inspect-worked-out")).toHaveTextContent("Worked out from other figures in the answer: 91 = 150 \u2212 59.");
+    expect(screen.getByTestId("simple-inspect-worked-out")).toHaveTextContent("91");
+    expect(screen.queryByTestId("simple-untraced")).toBeNull();
+    // a warning, never the green tick of a clean check
+    expect(screen.getByTestId("simple-inspect")).toHaveAttribute("data-status", "partial");
+    expect(screen.getByTestId("simple-inspect-warning")).toBeInTheDocument();
+    // one way to the SQL: the data tables (each with its query), no second "Inspect SQL"
+    expect(screen.getByTestId("simple-sources")).toHaveTextContent("Data tables & SQL");
+    expect(screen.queryByTestId("how-calculated-sql")).toBeNull();
+    // a search that read one page of more is said as read, never "40 found"
+    const cov = screen.getByTestId("simple-coverage");
+    expect(cov).toHaveTextContent("40 read; at least 54 match");
+    expect(cov).toHaveTextContent("68 found");
+    // each read in the words of its filters and what it groups by
+    const steps = screen.getByTestId("how-calculated-steps");
+    expect(steps).toHaveTextContent("Read lots grouped by qc status and on hold (6 groups).");
+    expect(steps).toHaveTextContent("Read lots where qc status is Quarantine or Rejected, or on hold (62 rows).");
+  });
+
+  it("a statement whose parts narrow different reads says each with its table", () => {
+    const steps = calculationSteps({ cited: [{ about: "x", columns: [], rows: [], as_of: null, records: 19, query: "WITH ...",
+      work: { views: ["lots", "batches", "products"], filters: [], more_filters: 0,
+        said: ["qc status is Quarantine or Rejected", "qc status is Released", "no realized date is recorded"],
+        parts: ["lots where qc status is Quarantine or Rejected", "lots where qc status is Released", "batches where no realized date is recorded"] } }] } as unknown as Answer);
+    expect(steps).toEqual(["Looked across lots, batches and products: lots where qc status is Quarantine or Rejected; lots where qc status is Released; batches where no realized date is recorded (19 found)."]);
+  });
+
+  it("a check that found nothing missing keeps its tick, a worked-out figure is said, and a search not counted says more match", () => {
+    expect(partLine({ reads: 1, found: 20, more: true })).toBe("20 read; more match");
+    expect(partLine({ reads: 1, found: 20, matched: 20, more: false })).toBe("20 found");
+    render(<AnswerCard turn={{ id: "t-ok", question: "q", phase: "done", streamed: "", answer: { ...answer, untraced: [],
+      inspect: { status: "agrees", plain: "Checked: 3 figures match the rows read.", detail: [], seconds: 0, worked_out: [], not_found: [] } } }} />);
+    expect(screen.getByTestId("provenance-toggle")).toHaveTextContent("Sources & verification");
+  });
+
+  it("only figures worked out from two values read: said once under a tick, never Needs review", async () => {
+    const user = userEvent.setup();
+    render(<AnswerCard turn={{ id: "t-w", question: "q", phase: "done", streamed: "", answer: { ...answer, untraced: ["91"],
+      inspect: { status: "partial", plain: "Checked: 19 figures match the rows read; 1 figure worked out from other figures of the answer.", detail: [], seconds: 0, worked_out: ["91 = 150 \u2212 59"], not_found: [] } } }} />);
+    expect(screen.getByTestId("provenance-toggle")).toHaveTextContent("Sources & verification");
+    await user.click(screen.getByTestId("provenance-toggle"));
+    expect(screen.queryByTestId("simple-inspect-warning")).toBeNull();
+    expect(screen.getByTestId("simple-inspect-worked-out")).toHaveTextContent("91");
+    expect(screen.queryByTestId("simple-untraced")).toBeNull();
   });
 });

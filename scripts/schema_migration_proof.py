@@ -1,7 +1,8 @@
 """Prove a schema migration on real captures in a scratch Postgres database.
 
 ``python3 -m scripts.schema_migration_proof --from-ref A --to-ref B --work DIR
-[--state-dir /data/plx-state] [--control 3] [--real]``
+[--state-dir /data/plx-state] [--control 3] [--real] [--fraction F [--whole REL]...]
+[--sample-only] [--views NAME... [--proof-sql FILE]]``
 
 1. :func:`ontology.schema_migrate.diff` of the schema at ``A`` and at ``B``.
 2. A capture sample: every Portal mirror row of the relations the affected units read,
@@ -18,6 +19,14 @@
    (read-only) for the affected units, and applied to a second scratch database holding
    the ``A`` sample: the real migration's time and rows.
 
+A rehearsal at a fraction of the size (``--fraction 0.1``): each relation's keys are
+sampled by a stable hash of the key (the same keys on every run), except the ``--whole``
+relations, kept whole (a proof query joining them needs every row). ``--sample-only``
+writes the sample and stops (made where the mirror is, then the work folder is copied
+where the rehearsal runs, ``--reuse``). ``--views``: after the migration, those business
+views are built on the migrated scratch database and each statement of ``--proof-sql``
+(``;``-separated, read-only) is run there; their rows are in the report.
+
 Prints one JSON report. Nothing outside ``--work`` and the scratch databases is written.
 """
 
@@ -33,18 +42,14 @@ import sys
 import time
 from typing import Any, Mapping
 
-MIGRATIONS = ("0006_ontology.sql", "0007_ontology_compact.sql", "0008_ontology_read.sql",
-              "0009_schema_migrations.sql")
-
-
 def _scratch_db() -> tuple[str, str]:
+    """A throwaway database holding the ontology's schema as the served one does (every
+    ontology migration, as the tests' stores are made: ``scratch_db.ontology_migrations``)."""
     import psycopg
     from operating.pg import scratch_db as pg_testdb
     name, dsn = pg_testdb.create_db()
-    folder = Path(__file__).resolve().parents[1] / "operating" / "pg" / "migrations"
     with psycopg.connect(dsn, autocommit=True) as pg:
-        for migration in MIGRATIONS:
-            pg.execute((folder / migration).read_text(encoding="utf-8"))
+        pg_testdb.apply_migrations(pg, scratch_db.ontology_migrations())
     return name, dsn
 
 
@@ -117,8 +122,15 @@ def compare(a: Mapping[str, Mapping[str, Any]], b: Mapping[str, Mapping[str, Any
     return out
 
 
+def sampled(key_json: str, fraction: float) -> bool:
+    """A key is in a ``fraction`` sample when its stable hash says so (every run, every
+    host: the same keys)."""
+    h = int.from_bytes(hashlib.blake2b(key_json.encode(), digest_size=8).digest(), "big")
+    return h < fraction * (1 << 64)
+
+
 def _sample(mirror: Path, out: Path, migration: dict[str, Any], schema: Any,
-            control: int) -> dict[str, Any]:
+            control: int, fraction: float = 1.0, whole: Any = ()) -> dict[str, Any]:
     from ontology.delta import mirror_subset
     bindings = {b["id"]: b for t in schema.object_types.values() for b in t["bindings"]}
     wanted = sorted({bindings[b]["relation"] for b in migration["deps"]
@@ -127,9 +139,15 @@ def _sample(mirror: Path, out: Path, migration: dict[str, Any], schema: Any,
                     - set(wanted))
     src = sqlite3.connect(f"file:{mirror}?mode=ro", uri=True)
     keys: list[tuple[str, str]] = []
+    whole = set(whole)
+    held: dict[str, int] = {}
     for relation in wanted:
-        keys += src.execute("SELECT DISTINCT relation, key_json FROM row_current WHERE "
-                            "relation = ?", (relation,)).fetchall()
+        got = src.execute("SELECT DISTINCT relation, key_json FROM row_current WHERE "
+                          "relation = ?", (relation,)).fetchall()
+        held[relation] = len(got)
+        if fraction < 1 and relation not in whole:
+            got = [k for k in got if sampled(k[1], fraction)]
+        keys += got
     chosen = []
     for relation in others:
         if len(chosen) >= control:
@@ -141,7 +159,43 @@ def _sample(mirror: Path, out: Path, migration: dict[str, Any], schema: Any,
             keys += rows
     src.close()
     mirror_subset(mirror, out, keys)
-    return {"relations": wanted, "control_relations": chosen, "records": len(keys)}
+    return {"relations": len(wanted), "control_relations": chosen, "records": len(keys),
+            "records_held": sum(held.values()), "fraction": fraction,
+            "whole": sorted(whole & set(wanted)),
+            "not_captured": sorted(r for r, n in held.items() if n == 0),
+            "bytes": out.stat().st_size}
+
+
+def _views(dsn: str, schema: Any, names: Any, proof: Path | None) -> dict[str, Any]:
+    """The business views ``names`` built on the migrated database, then each read-only
+    statement of ``proof`` run there."""
+    import datetime as dt
+    import psycopg
+    from operating.pg import business_views as bv
+    from operating.pg.migrate import MIGRATIONS_DIR
+    with psycopg.connect(dsn, autocommit=True) as c:
+        for mig in ("0038_own_issued_documents.sql", "0040_people_excluded_objects.sql",
+                    "0041_business_views.sql"):
+            c.execute((MIGRATIONS_DIR / mig).read_text(encoding="utf-8"))
+    t = time.monotonic()
+    built = bv.build(dsn, list(names), schema=schema, as_of=dt.date.today())
+    out: dict[str, Any] = {"built": built, "seconds": round(time.monotonic() - t, 2),
+                           "rows": {}, "proof": []}
+    with psycopg.connect(dsn) as c:
+        for name in names:
+            out["rows"][name] = c.execute(f"SELECT count(*) FROM biz.{name}").fetchone()[0]
+        statements = [q.strip() for q in (proof.read_text(encoding="utf-8").split(";")
+                                          if proof else []) if q.strip()]
+        for q in statements:
+            try:   # a statement that fails is reported with its error, the rest still run
+                c.execute("SET TRANSACTION READ ONLY")
+                cur = c.execute(q)
+                out["proof"].append({"sql": q, "columns": [d.name for d in cur.description],
+                                     "rows": [list(r) for r in cur.fetchall()]})
+            except psycopg.Error as exc:
+                out["proof"].append({"sql": q, "error": f"{type(exc).__name__}: {exc}"})
+            c.rollback()
+    return out
 
 
 def main(argv: Any = None) -> int:
@@ -160,7 +214,19 @@ def main(argv: Any = None) -> int:
     parser.add_argument("--real", action="store_true")
     parser.add_argument("--reuse", action="store_true",
                         help="keep the sample and cold builds an earlier run left in --work")
+    parser.add_argument("--fraction", type=float, default=1.0,
+                        help="sample this share of each relation's keys (stable hash)")
+    parser.add_argument("--whole", action="append", default=[], metavar="RELATION",
+                        help="a relation kept whole in a fractional sample")
+    parser.add_argument("--sample-only", action="store_true",
+                        help="write the sample into --work and stop")
+    parser.add_argument("--views", nargs="*", default=[],
+                        help="business views to build on the migrated database")
+    parser.add_argument("--proof-sql", type=Path, default=None,
+                        help="read-only statements run over the built views")
     args = parser.parse_args(argv)
+    if not 0 < args.fraction <= 1:
+        parser.error("--fraction must be in (0, 1]")
     work = Path(args.work)
     work.mkdir(parents=True, exist_ok=True)
     state = Path(args.state_dir)
@@ -180,10 +246,14 @@ def main(argv: Any = None) -> int:
     t = time.monotonic()
     sample = work / "mirror.sqlite"
     if not (args.reuse and sample.is_file()):
-        report["sample"] = _sample(mirror, sample, migration, new, args.control)
+        report["sample"] = _sample(mirror, sample, migration, new, args.control,
+                                   args.fraction, args.whole)
     else:
-        report["sample"] = {"reused": str(sample)}
+        report["sample"] = {"reused": str(sample), "bytes": sample.stat().st_size}
     report["sample"]["seconds"] = round(time.monotonic() - t, 2)
+    if args.sample_only:
+        print(json.dumps(report, indent=1, sort_keys=True, default=str))
+        return 0
     stores = {}
     for name, schema in (("from", old), ("to", new)):
         t = time.monotonic()
@@ -209,7 +279,11 @@ def main(argv: Any = None) -> int:
                                 delta_mark=delta_mark(dsn))
         applied = apply_migration(layer, dsn)
         report["migration_sample"] = {"build": built, "apply": applied,
-                                      "seconds": round(time.monotonic() - t, 2)}
+                                      "seconds": round(time.monotonic() - t, 2),
+                                      "layer_bytes": layer.stat().st_size}
+        with psycopg.connect(dsn) as pg:
+            report["database_bytes"] = pg.execute(
+                "SELECT pg_database_size(current_database())").fetchone()[0]
         before = logical_rows(str(stores["from"]))
         after_pg = logical_rows(dsn=dsn)
         cold_to = logical_rows(str(stores["to"]))
@@ -227,6 +301,8 @@ def main(argv: Any = None) -> int:
             report["served_schema"] = pg.execute(
                 "SELECT value FROM ontology.store_meta WHERE key = 'schema_digest'"
                 ).fetchone()[0] == migration["to"]
+        if args.views:
+            report["views"] = _views(dsn, new, args.views, args.proof_sql)
         if args.real:
             from operating.host import state_capture_paths
             name2, dsn2 = _scratch_db()

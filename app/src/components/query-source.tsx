@@ -18,6 +18,9 @@ import { ErrorNotice } from "./ui/notice";
 type Query = NonNullable<SourceView["query"]>;
 type QueryRecord = NonNullable<Query["records"]>[number];
 
+/** "staff" (what was read, in words) as a heading: "Staff". */
+const sentenceCase = (s: string) => (/^[a-z]/.test(s) ? s[0].toUpperCase() + s.slice(1) : s);
+
 const counted = (n: number, word: string) => `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
 
 const HIDDEN = new Set(["handle", "cite", "row_count", "unread_cells"]);
@@ -94,7 +97,7 @@ export function QuerySource({ view, headingLevel = 1, titleId }: { view: SourceV
       <header>
         <p className="text-[12px] text-muted">How this figure was worked out</p>
         <H id={titleId} className="mt-1 text-[20px] font-semibold tracking-[-0.015em] text-fg">
-          {q.about}
+          {sentenceCase(q.about)}
         </H>
         <p className="mt-1 text-[12px] text-muted">Read for your answer on {formatDateTime(q.answered_at)}</p>
       </header>
@@ -102,7 +105,7 @@ export function QuerySource({ view, headingLevel = 1, titleId }: { view: SourceV
       <section aria-label="How it was worked out" className="space-y-1.5 text-[13.5px] leading-6" data-testid="query-how">
         <p>
           <span className="text-muted">Read: </span>
-          {q.reads.join(", ")}
+          {sentenceCase(q.reads.join(", "))}
         </p>
         {q.conditions.length > 0 ? (
           <div>
@@ -149,7 +152,10 @@ export function QuerySource({ view, headingLevel = 1, titleId }: { view: SourceV
                 <tr key={i} className="border-t border-border/60">
                   {cols.map((c) => (
                     <td key={c.at} className="px-2 py-1.5 tabular-nums">
-                      {r[c.at] ?? ""}
+                      {/* a group the result totals with no value says so ("No department") */}
+                      {(r[c.at] ?? "") === "" && c === cols[0] && (q.grouped_by ?? []).length > 0
+                        ? <span className="text-muted">No {fieldLabel(c.name).toLowerCase()}</span>
+                        : r[c.at] ?? ""}
                     </td>
                   ))}
                 </tr>

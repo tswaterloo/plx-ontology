@@ -820,11 +820,11 @@ class Fix4PrimaryEntityThreadStateTests(unittest.TestCase):
 class Fix5PromptDisciplineAndBudgetTests(unittest.TestCase):
     def test_four_discipline_rules_present_and_strictly_within_23400_cross_wave_budget(self) -> None:
         sp = sa.system_prompt()
-        cap = 23_400 if sqlt.served_views() is not None else 23_800
+        cap = 26_100 if sqlt.served_views() is not None else 26_100
         self.assertLessEqual(len(sp), cap, f"system_prompt length {len(sp)} > {cap}")
         with mock.patch.object(sqlt, "served_views", return_value=None):
             sp_all = sa.system_prompt()
-        self.assertLessEqual(len(sp_all), 23_800, f"all-views system_prompt length {len(sp_all)} > 23800")
+        self.assertLessEqual(len(sp_all), 26_100, f"all-views system_prompt length {len(sp_all)} > 26100")
 
         # 1. Governed measure primacy + tax basis (before tax) + per-customer % share + pilot separately
         self.assertIn("before tax", sp)

@@ -323,7 +323,8 @@ export function rowOf(
   if (x.job) {
     const j = x.job;
     const rc = readyCount(j);
-    const recCount = j.pieces.reduce((n, p) => n + p.planned_records.length, 0);
+    // what a person decides on: how many pieces wait for them, only when it is not simply "the one"
+    // (the row's Ready mark says that); how many records were read is in the job, not on its row
     const sub =
       kind === "running"
         ? j.progress || "Starting"
@@ -331,7 +332,9 @@ export function rowOf(
           ? j.status === "failed"
             ? "Did not finish"
             : "Completed"
-          : `${rc} of ${j.pieces.length} ready for approval${recCount ? `, ${recCount} records read` : ""}`;
+          : rc === j.pieces.length
+            ? (rc > 1 ? `${rc} to approve` : "")
+            : `${rc} of ${j.pieces.length} to approve`;
     return {
       s: { kind: "job", id: j.job_id },
       title: humanizeIsoTimestamps(jobTitle(j.text, j)),
@@ -1353,7 +1356,7 @@ function TriRow({
             {isActionableItem && <input type="checkbox" className="check" checked={picked} onChange={onPick} aria-label={`Select ${r.title}`} />}
           </span>
         )}
-        <div className="mt-0.5 shrink-0">{lead}</div>
+        {r.who && <div className="mt-0.5 shrink-0">{lead}</div>}
         <div className="min-w-0 flex-1">
           <button type="button" onClick={onOpen} className="block w-full text-left cursor-pointer">
             <span title={r.title} className="block line-clamp-2 text-[14px] leading-[19px] font-semibold text-[var(--w-ink)]">
@@ -1367,12 +1370,11 @@ function TriRow({
           </button>
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[12px] text-[var(--w-ink-3)]">
             {whoLabel && <span className="max-w-[45%] truncate font-medium text-[var(--w-ink-2)]">{whoLabel}</span>}
-            {src}
             {r.linkedJob && (
               <span className="pill !h-5 !px-1.5 !text-[11px] k-job" data-testid="assist-row-job">{linkedJobLabel(r.linkedJob)}</span>
             )}
             {r.item && r.action && r.kind !== "history" ? (
-              <span className="pill !h-5 !px-1.5 !text-[11px] k-job" data-testid="assist-row-action">{r.action}</span>
+              <span className="font-medium text-[var(--w-ink-2)]" data-testid="assist-row-action">{r.action}</span>
             ) : (
               <span className={`pill !h-5 !px-1.5 !text-[11px] ${statusInfo.tone}`}>{statusInfo.label}</span>
             )}

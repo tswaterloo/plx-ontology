@@ -335,7 +335,11 @@ class Sandbox(unittest.TestCase):
         for p in ("/data/scratch/in", "/data/scratch/out"):
             (home / "plx-run" / "files" / p.lstrip("/")).mkdir(parents=True)
         binds = remote.mounts({"state": "copy", "ship": ["/data/scratch/in"],
-                               "out": ["/data/scratch/out"], "name": "t"}, home / "wt")
+                               "out": ["/data/scratch/out"], "name": "t"}, home / "wt",
+                              home / "plx-ai" / "standby-run")
+        # Postgres is the standby's socket folder and nothing else (no path to the box)
+        self.assertEqual([src for src, dst, _ in binds if dst.startswith("/run/")],
+                         [str(home / "plx-ai" / "standby-run")])
         # only the out folder, the run's own /tmp, the Claude homes and the state copy (the
         # Spark's replica) are writable; never the checkout or a shipped path
         self.assertEqual(sorted(dst for _, dst, ro in binds if not ro),
@@ -484,8 +488,8 @@ class LoginPreflight(unittest.TestCase):
 
 
 class StandbyChoice(unittest.TestCase):
-    """``--pg standby`` reads the Spark's hot standby only when its guard passes; else, or
-    when the guard fails, the box, as every run without it does."""
+    """A Spark run reads the standby its Spark is set to when the guard passes; otherwise it
+    fails (exit 94). It never reads the box's Postgres (AWS egress), whatever it asks."""
 
     def setUp(self):
         saved = remote.AI
@@ -497,6 +501,13 @@ class StandbyChoice(unittest.TestCase):
             self.addCleanup(setattr, standby_guard, name, old)
             setattr(standby_guard, name, val)
 
+    def refused(self, spec, pick):
+        err = io.StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit) as got:
+            remote.database(spec, pick)
+        self.assertEqual(got.exception.code, remote.NO_STANDBY_EXIT)
+        return err.getvalue()
+
     def test_each_spark_reads_its_own_standby_settings(self):
         import json
         import tempfile
@@ -505,56 +516,57 @@ class StandbyChoice(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             cfg = Path(d) / "standby.json"
             guard.CONFIG = cfg
-            cfg.write_text(json.dumps({"socket": "standby2-run", "slot": "plx_sb4ec_standby"}))
-            self.assertEqual(guard.host_standby(cfg), ("/home/x/plx-ai/standby2-run", "plx_sb4ec_standby"))
-            pg, _ = remote.database({"pg": "standby"}, lambda: (True, "ok"))
-            self.assertEqual(pg, Path("/home/x/plx-ai/standby2-run"))
-            # anything unreadable or unknown fails closed: the box, never a guessed standby
+            cfg.write_text(json.dumps({"socket": "peer-standby-run", "slot": "plx_s7d3d"}))
+            self.assertEqual(guard.host_standby(cfg), ("/home/x/plx-ai/peer-standby-run", "plx_s7d3d"))
+            pg, env = remote.database({"pg": "standby"}, lambda: (True, "ok"))
+            self.assertEqual((pg, env), (Path("/home/x/plx-ai/peer-standby-run"), {}))
+            # anything unreadable or unknown fails the run, said with the alarm's marker
             for bad in ("{not json", json.dumps({"socket": "x"}), json.dumps({"socket": "a", "slot": "b c"}),
                         json.dumps({"socket": "a", "slot": "b", "extra": 1}), "[]"):
                 cfg.write_text(bad)
                 with self.assertRaises((ValueError, OSError)):
                     guard.host_standby(cfg)
-                self.assertEqual(remote.database({"pg": "standby"}, lambda: (True, "ok")),
-                                 (Path("/home/x/plx-ai/run"), {}))
-            # the guard checks the slot named in the file, not a fixed one
+                said = self.refused({"pg": "standby"}, lambda: (True, "ok"))
+                self.assertIn("spark_run: postgres = none: " + guard.MARKER, said)
+            # the guard reads the standby named in the file, and only it
             seen = []
             def fake_ask(psql, host, user, sql):
-                seen.append((host, sql))
-                return ["t", "0/1", "1"] if "recovery" in sql else ["0/1", "reserved"]
-            cfg.write_text(json.dumps({"socket": "standby2-run", "slot": "plx_sb4ec_standby"}))
+                seen.append(host)
+                return ["t", "0/1", "1"]
+            cfg.write_text(json.dumps({"socket": "peer-standby-run", "slot": "plx_s7d3d"}))
             old_ask = guard.ask
             guard.ask = fake_ask
             try:
                 self.assertTrue(guard.pick()[0])
             finally:
                 guard.ask = old_ask
-            self.assertEqual(seen[0][0], "/home/x/plx-ai/standby2-run")
-            self.assertIn("slot_name = 'plx_sb4ec_standby'", seen[1][1])
+            self.assertEqual(seen, ["/home/x/plx-ai/peer-standby-run"])
 
-    def test_the_box_unless_asked_and_the_guard_passes(self):
-        box = Path("/home/x/plx-ai/run")
-        self.assertEqual(remote.database({"state": "copy"}), (box, {}))
-        self.assertEqual(remote.database({"pg": "box"}, lambda: (True, "")), (box, {}))
-        self.assertEqual(remote.database({"pg": "standby"}, lambda: (False, "lag")), (box, {}))
+    def test_never_the_box(self):
+        pg, env = remote.database({"state": "copy"}, lambda: (True, "caught up"))   # the default
+        self.assertEqual((pg, env), (Path("/home/x/plx-ai/standby-run"), {}))      # no key-set DSN to the box
+        self.assertIn("never the box", self.refused({"pg": "box"}, lambda: (True, "")))
+        self.assertIn("lag", self.refused({"pg": "standby"}, lambda: (False, "lag")))
 
         def broken():
             raise OSError("no psql")
-        self.assertEqual(remote.database({"pg": "standby"}, broken), (box, {}))
-        pg, env = remote.database({"pg": "standby"}, lambda: (True, "caught up"))
-        self.assertEqual(pg, Path("/home/x/plx-ai/standby-run"))
-        self.assertEqual(env, {"PLX_PG_KEYSET_DSN": "host=/run/plx-primary dbname=plx user=plx_eval"})
+        self.assertIn("standby guard failed", self.refused({"pg": "standby"}, broken))
+        for path in ("spark_run_remote.py", "standby_guard.py", "spark_run.sh", "spark_run_spec.py"):
+            text = (ROOT / "deploy/spark" / path).read_text()
+            for gone in ("plx-ai/run", 'AI / "run"', "plx-primary", "PRIMARY_IN_SANDBOX",
+                         "PLX_PG_KEYSET_DSN", "pgtun"):
+                self.assertNotIn(gone, text, (path, gone))
 
-    def test_the_guard_reads_the_box_on_lag_a_lost_slot_or_a_promoted_standby(self):
+    def test_the_guard_refuses_a_promoted_or_cut_off_standby(self):
         import standby_guard as guard
-        box = ["0/3000000", "reserved"]
-        self.assertTrue(guard.choose(["t", "0/3000000", "900"], box, 600)[0])   # caught up
-        self.assertTrue(guard.choose(["t", "0/2000000", "30"], box, 600)[0])
-        self.assertFalse(guard.choose(["t", "0/2000000", "900"], box, 600)[0])
-        self.assertFalse(guard.choose(["t", "0/3000000", "1"], ["0/3000000", "lost"], 600)[0])
-        self.assertFalse(guard.choose(["t", "0/3000000", "1"], ["0/3000000", ""], 600)[0])
-        self.assertFalse(guard.choose(["f", "0/3000000", "1"], box, 600)[0])
+        self.assertTrue(guard.choose(["t", "0/3000000", "30"], 600)[0])
+        self.assertFalse(guard.choose(["t", "0/3000000", "900"], 600)[0])   # no commit replayed in 15 min
+        self.assertFalse(guard.choose(["t", "0/3000000", ""], 600)[0])      # never replayed one
+        self.assertFalse(guard.choose(["f", "0/3000000", "1"], 600)[0])     # promoted
         self.assertEqual(guard.pick(psql="/nonexistent/psql")[0], False)
+        out = subprocess.run([sys.executable, str(ROOT / "deploy/spark/standby_guard.py"),
+                              "--psql", "/nonexistent/psql"], capture_output=True, text=True)
+        self.assertEqual((out.returncode, out.stdout), (3, ""))             # no PGHOST: nothing to read
 
 
 class StandbySettingsAlarm(unittest.TestCase):
@@ -590,7 +602,7 @@ class StandbySettingsAlarm(unittest.TestCase):
                 f = d / "calls"
                 return f.read_text().splitlines() if f.exists() else []
 
-            line = "spark_run: postgres = the box: " + guard.MARKER + " /h/standby.json: unknown setting(s) ['x']\n"
+            line = "spark_run: postgres = none: " + guard.MARKER + " /h/standby.json: unknown setting(s) ['x']\n"
             self.assertEqual(len(run(line, "--asked")), 1)
             self.assertIn("standby-settings:sb4ec", run(line, "--asked")[0])
             self.assertIn("/h/standby.json", run(line, "--asked")[0])

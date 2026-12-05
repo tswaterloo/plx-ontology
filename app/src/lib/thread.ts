@@ -7,7 +7,7 @@ import { stripPortedContextPrefix } from "./ask-port";
 import type { Attachment } from "./attachments";
 import { ApiError, noticeKind, plainError } from "./errors";
 import { onSessionReset } from "./session-cache";
-import type { Answer, AskActiveRun, AskEvent, AskRequest, HistoryTurn } from "./types";
+import type { Answer, AskActiveRun, AskEvent, AskInterruptedRun, AskRequest, HistoryTurn } from "./types";
 
 /** The progress steps a turn keeps (the latest). */
 export const MAX_STEPS = 8;
@@ -19,8 +19,7 @@ const ACTIVE_STORAGE_KEY = "plx.ask.active";
 const REATTACH_ATTEMPTS = 2;
 const REATTACH_DELAY_MS = 1200;
 
-export const RUN_INTERRUPTED_ERROR =
-  "This answer was interrupted (the app restarted while it was running) — please resend your question.";
+export const RUN_INTERRUPTED_ERROR = "This answer was interrupted when the Workbench restarted. Please ask again.";
 
 function isStream404Error(err: unknown): boolean {
   if (err instanceof ApiError) return err.status === 404;
@@ -743,7 +742,7 @@ class ThreadStore {
 
   seed(
     prior: { question: string; answer: Answer | null; withheld?: string | null; rechecked?: string | null }[],
-    opts?: { conversationId?: string; activeRun?: AskActiveRun | null },
+    opts?: { conversationId?: string; activeRun?: AskActiveRun | null; interruptedRun?: AskInterruptedRun | null },
   ): void {
     const restored: Turn[] = prior.map((t) => {
       const parsed = stripPortedContextPrefix(t.question);
@@ -764,6 +763,21 @@ class ThreadStore {
     }
 
     const active = opts?.activeRun ?? null;
+    // a question whose answer a restart of the Workbench cut off: said, with the question kept
+    // and a way to ask it again (never a conversation that silently lost its last question)
+    const cut = active ? null : (opts?.interruptedRun ?? null);
+    if (cut) {
+      const parsedCut = stripPortedContextPrefix(cut.question);
+      restored.push({
+        id: newId(),
+        question: parsedCut.cleanQuestion || cut.question,
+        phase: "error",
+        streamed: "",
+        error: RUN_INTERRUPTED_ERROR,
+        retryLabel: "Resend",
+        ...(parsedCut.portedBadge ? { spaceLabel: parsedCut.portedBadge } : {}),
+      });
+    }
     let activeTurnId: string | null = null;
     if (active) {
       activeTurnId = newId();
@@ -945,7 +959,7 @@ export function useThread(scope = "ask") {
   const seed = useCallback(
     (
       prior: { question: string; answer: Answer | null; withheld?: string | null; rechecked?: string | null }[],
-      opts?: { conversationId?: string; activeRun?: AskActiveRun | null },
+      opts?: { conversationId?: string; activeRun?: AskActiveRun | null; interruptedRun?: AskInterruptedRun | null },
     ) => store.seed(prior, opts),
     [store],
   );

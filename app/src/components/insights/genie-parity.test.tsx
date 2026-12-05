@@ -277,7 +277,7 @@ describe("Genie Parity: Interactive Table Sorting & Search + Genie Space Button 
 });
 
 describe("Genie One UX Unification: 3-Mode Flash | Chat | Agent Mode, Knowledge Store & 1-Click Tile Actions", () => {
-  it("one question box with one Deep switch (plain ask by default), a one-line explanation, sample questions, and builder tools under Definitions", async () => {
+  it("one question box with one Deep switch (plain ask by default), no filler line, sample questions, and builder tools under Definitions", async () => {
     const list: InsightList = {
       scope: "everyone",
       saving: true,
@@ -324,7 +324,7 @@ describe("Genie One UX Unification: 3-Mode Flash | Chat | Agent Mode, Knowledge 
     expect(deep).toHaveAttribute("aria-checked", "false");
     expect(deep.getAttribute("title")).toContain("several steps");
     expect(screen.getByTestId("genie-one-submit")).toHaveTextContent("Ask");
-    expect(screen.getByTestId("genie-mode-hint")).toHaveTextContent("Each answer shows a chart, the table behind it");
+    expect(screen.queryByTestId("genie-mode-hint")).toBeNull();   // 12-05 owner: no filler line under the plain box
     expect(screen.getByTestId("genie-one-chips")).toHaveTextContent("What were our sales last month?");
 
     // Deep on: persists, says what it does, and offers why questions (the Decision Bot's folded in)

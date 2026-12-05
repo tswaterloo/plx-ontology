@@ -766,14 +766,20 @@ def lifecycle_steps(*, po_cite: EvidenceCitation, order_date: Optional[date], st
                                    None, ()))
     found = by.get("shipped", [])
     if found:
-        bits = [f"{lbl} {v}" for lbl, v in (
-            ("carrier", next((e.carrier for e in reversed(found) if e.carrier), "")),
-            ("tracking", next((e.tracking for e in reversed(found) if e.tracking), "")),
-            ("BOL", next((e.bol for e in reversed(found) if e.bol), ""))) if v]
-        steps.append(LifecycleStep(
-            "shipped", "found", iso(min(e.day for e in found)),
-            "Shipped" + (f": {', '.join(bits)}" if bits else ""), _conf(found),
-            tuple(e.citation for e in found)))
+        # one step per shipment (two partial shipments are two steps, never one carrying the
+        # first's day and the last one's carrier), each with only its own mail's facts
+        from operating.po_shipments import shipments
+        for ship in shipments(found):
+            group = ship.mentions
+            bits = [f"{lbl} {v}" for lbl, v in (
+                ("carrier", next((e.carrier for e in reversed(group) if e.carrier), "")),
+                ("tracking", next((e.tracking for e in reversed(group) if e.tracking), "")),
+                ("BOL", next((e.bol for e in reversed(group) if e.bol), ""))) if v]
+            said = ("Shipped (shipment not identified)" if not ship.identified else
+                    "Shipped" + (f": {', '.join(bits)}" if bits else ""))
+            steps.append(LifecycleStep(
+                "shipped", "found", iso(min(e.day for e in group)), said, _conf(group),
+                tuple(e.citation for e in group)))
     else:
         steps.append(LifecycleStep("shipped", "missing", None, "No shipment was found", None, ()))
     found = by.get("delivered", [])

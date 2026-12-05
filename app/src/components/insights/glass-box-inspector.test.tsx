@@ -618,7 +618,9 @@ describe("the tier on a card's face (fails closed)", () => {
     expect(screen.getByTestId("trust-face-measure_rev_gb")).toHaveTextContent("Differs from the nightly check");
     r.unmount();
     face(pass);
-    expect(screen.getByTestId("trust-face-measure_rev_gb")).toHaveTextContent("Trusted · matched the database in the nightly check, 2 Dec");
+    // trusted is a quiet mark on the face: its words are its accessible name, never a line of text
+    expect(screen.getByTestId("trust-face-measure_rev_gb")).toHaveAccessibleName("Trusted · matched the database in the nightly check, 2 Dec");
+    expect(screen.getByTestId("trust-face-measure_rev_gb")).toHaveTextContent("");
     fireEvent.click(screen.getByTestId("trust-face-measure_rev_gb"));
     expect(onOpen).toHaveBeenCalledOnce();
     expect(excludedNotes([

@@ -219,20 +219,22 @@ flowchart TB
   an access list that cannot be read denies. Every tool and page trims to what the
   signed-in employee may open before results are ranked, so a hidden record never shapes
   an answer.
+- Database-level isolation (built, off: `operating/pg/rls.py`, `deploy/pg/README-roles.md`).
+  The guarded views that plx.sql and pages read already apply the reader's settings inside
+  Postgres. With row-level security switched on, the transactions that read tables
+  themselves (the mail and Teams search and open) run as a reader role whose policies admit
+  only the rows the reader's settings hold, on the business record tables and the search
+  store; the mail, Teams and text tables have policies too but stay off until they measure
+  no slower. Background work keeps full access through an explicit, revocable role.
 
 ### Ask
 
-Ask has two paths. A small set of exact lookups (an order's status, a lot's expiry, a
-supplier's open purchase orders) is answered by fixed reads in
-`operating/fast_answer.py`. Every other question goes to an agent session that uses the
-read tools. Both paths go through the same answer gate.
-
-The fixed-read path stays. On 15 November 2026, a held-out comparison of the same 58
-questions with the fixed reads on and off showed 42 of 58 correct with them off and 41 of
-58 with them on. Four question families still need the fixed reads: customer accounts,
-open sales orders, task status, and the small families taken together. The fixed reads
-for stock on hand, open receivables, shipped orders and purchase order status did no
-better than the agent session, so trimming them is follow-up accuracy work.
+Ask has one path: an agent session that uses the read tools (plx.sql over the curated
+views, plx.search, plx.open), its figures checked by the answer gate. The fixed-read
+path for exact lookups (`operating/fast_answer.py` and its helpers) was never reached
+after the question routers were removed on 17 November 2026 and was deleted on 23
+November; the two reads it shared with live code (the reader's reads in code and the
+one identifier rule) are in `operating/record_reads.py`.
 
 ```mermaid
 sequenceDiagram

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { getSpreadsheetPreview, type SpreadsheetPreviewData } from "@/lib/api";
+import { getSpreadsheetPreview, type SpreadsheetDocumentBlock, type SpreadsheetPreviewData } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
 import { plural, safeHref } from "@/lib/format";
@@ -9,7 +9,7 @@ import { ChevronLeft, ChevronRight, Download, FileSpreadsheet, FolderUp, Loader2
 
 const NUMERIC_CELL_RE = /^-?\$?[\d,]+(?:\.\d+)?%?$/;
 const TOTAL_ROW_RE = /^(?:total|subtotal|grand\s+total|net\s+total|net\s+balance)\b/i;
-const COVER_SHEET_RE = /^(?:summary|notes?|overview|cover|readme|index|about|contents)$/i;
+const COVER_SHEET_RE = /^(?:summary|notes?|overview|cover|read\s*me|index|about|contents|sources)$/i;
 
 /** Pick the first multi-row data sheet (skipping tiny Summary/Notes cover tabs) so previews open on real data. */
 export function defaultSheetIndex(sheets: readonly { name?: string; rows?: readonly unknown[] }[]): number {
@@ -29,14 +29,46 @@ function isNumericCell(value: string): boolean {
   return NUMERIC_CELL_RE.test(s);
 }
 
-function isTotalRow(row: readonly string[], numericCols: ReadonlySet<number>): boolean {
+/** Index of a total row's label (its first filled cell, whatever the column's type), or -1. */
+function totalLabelIndex(row: readonly string[]): number {
   for (let i = 0; i < row.length; i++) {
-    if (numericCols.has(i)) continue;
     const cell = (row[i] ?? "").trim();
     if (!cell) continue;
-    return TOTAL_ROW_RE.test(cell);
+    return TOTAL_ROW_RE.test(cell) ? i : -1;
   }
-  return false;
+  return -1;
+}
+
+/** A Read Me / notes sheet as document text: title, headings, wrapped paragraphs and
+ * label / value / note rows (key figures), never a table with a guessed header row. */
+function DocumentSheet({ blocks, filter }: { blocks: readonly SpreadsheetDocumentBlock[]; filter: string }) {
+  const q = filter.trim().toLowerCase();
+  const shown = q
+    ? blocks.filter((b) => (b.text ?? (b.cells ?? []).join(" ")).toLowerCase().includes(q))
+    : blocks;
+  if (shown.length === 0) {
+    return <p className="px-4 py-8 text-center text-[12.5px] text-muted-foreground">Nothing matches that filter.</p>;
+  }
+  return (
+    <div data-testid="spreadsheet-document" className="space-y-1.5 px-4 py-3 text-[12.5px] text-fg">
+      {shown.map((b, i) => {
+        if (b.type === "title") return <h3 key={i} className="text-[15px] font-semibold">{b.text}</h3>;
+        if (b.type === "heading")
+          return <h4 key={i} className="pt-3 text-[13px] font-semibold text-fg">{b.text}</h4>;
+        if (b.type === "text") return <p key={i} className="whitespace-normal break-words text-muted-foreground">{b.text}</p>;
+        const [label, value, ...note] = b.cells ?? [];
+        return (
+          <div key={i} className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 border-b border-border/50 py-1.5">
+            <span className="break-words">{label}</span>
+            <span className={cn("text-right tabular-nums", isNumericCell(value ?? "") && "font-medium")}>{value}</span>
+            {note.length > 0 && (
+              <span className="col-span-2 break-words text-[11.5px] text-muted-foreground">{note.join(" ")}</span>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 export function SpreadsheetPreview({
@@ -189,7 +221,7 @@ export function SpreadsheetPreview({
               <p className="truncate text-[13.5px] font-semibold text-fg" title={name}>
                 {name}
               </p>
-              <p className="text-[11.5px] text-muted tabular-nums">
+              <p className="text-[11.5px] text-muted-foreground tabular-nums">
                 {sheets.length > 0 ? plural(sheets.length, "sheet") : "Spreadsheet"}
                 {sizeLabel ? ` · ${sizeLabel}` : ""}
               </p>
@@ -225,7 +257,7 @@ export function SpreadsheetPreview({
       {loading && (
         <div
           data-testid="spreadsheet-preview-loading"
-          className="flex items-center justify-center gap-2 py-12 text-[12.5px] text-muted"
+          className="flex items-center justify-center gap-2 py-12 text-[12.5px] text-muted-foreground"
         >
           <Loader2 className="size-4 animate-spin" aria-hidden />
           <span>Loading spreadsheet preview...</span>
@@ -247,10 +279,10 @@ export function SpreadsheetPreview({
                 <p className="truncate text-[13px] font-semibold text-fg">{activeSheet.title}</p>
               )}
               {activeSheet.subtitle && (
-                <p className="line-clamp-2 text-[11.5px] italic text-muted">{activeSheet.subtitle}</p>
+                <p className="line-clamp-2 text-[11.5px] italic text-muted-foreground">{activeSheet.subtitle}</p>
               )}
               {!activeSheet.title && !activeSheet.subtitle && (
-                <span className="text-[11.5px] text-muted tabular-nums">
+                <span className="text-[11.5px] text-muted-foreground tabular-nums">
                   {plural(filteredRows.length, "row")}
                   {activeSheet.truncated ? ` of ${activeSheet.total_rows}` : ""}
                 </span>
@@ -291,16 +323,18 @@ export function SpreadsheetPreview({
               embedded ? "min-h-0 flex-1" : "max-h-[54vh]",
             )}
           >
-            {activeSheet.headers.length === 0 && filteredRows.length === 0 ? (
-              <p className="px-4 py-8 text-center text-[12.5px] text-muted">This sheet has no rows.</p>
+            {activeSheet.kind === "document" ? (
+              <DocumentSheet blocks={activeSheet.blocks ?? []} filter={filter} />
+            ) : activeSheet.headers.length === 0 && filteredRows.length === 0 ? (
+              <p className="px-4 py-8 text-center text-[12.5px] text-muted-foreground">This sheet has no rows.</p>
             ) : (
-              <table className="w-full border-collapse text-left text-[12.5px]">
+              <table className="w-max min-w-full border-collapse text-left text-[12.5px]">
                 {activeSheet.headers.length > 0 && (
                   <thead className="sticky top-0 z-10 bg-surface">
                     <tr className="border-b border-border-strong">
                       <th
                         scope="col"
-                        className="w-9 select-none border-r border-border/70 px-2 py-2 text-right text-[11px] font-medium text-faint tabular-nums"
+                        className="sticky left-0 z-20 w-9 select-none bg-surface border-r border-border/70 px-2 py-2 text-right text-[11px] font-medium text-faint tabular-nums"
                       >
                         #
                       </th>
@@ -309,8 +343,9 @@ export function SpreadsheetPreview({
                           key={colIdx}
                           scope="col"
                           className={cn(
-                            "whitespace-nowrap border-r border-border/60 px-2.5 py-2 text-[11.5px] font-semibold text-fg last:border-r-0",
+                            "whitespace-nowrap border-r border-border/60 px-2 py-2 text-[11.5px] font-semibold text-fg last:border-r-0",
                             numericCols.has(colIdx) && "text-right",
+                            colIdx === 0 && "sticky left-9 z-20 bg-surface",
                           )}
                         >
                           {h}
@@ -324,14 +359,19 @@ export function SpreadsheetPreview({
                     <tr>
                       <td
                         colSpan={Math.max(activeSheet.headers.length, 1) + 1}
-                        className="px-4 py-6 text-center text-[12px] text-muted"
+                        className="px-4 py-6 text-center text-[12px] text-muted-foreground"
                       >
                         No rows match that filter.
                       </td>
                     </tr>
                   ) : (
                     filteredRows.map((row, rowIdx) => {
-                      const totalRow = isTotalRow(row, numericCols);
+                      const labelAt = totalLabelIndex(row);
+                      const totalRow = labelAt >= 0;
+                      let labelEnd = row.length;
+                      for (let k = labelAt + 1; k < row.length && labelAt >= 0; k++) {
+                        if ((row[k] ?? "").trim()) { labelEnd = k; break; }
+                      }
                       return (
                         <tr
                           key={rowIdx}
@@ -344,18 +384,32 @@ export function SpreadsheetPreview({
                                 : "hover:bg-hover/40",
                           )}
                         >
-                          <td className="w-9 select-none border-r border-border/60 px-2 py-1.5 text-right text-[11px] text-faint tabular-nums">
+                          <td className="sticky left-0 z-[1] w-9 select-none bg-bg border-r border-border/60 px-2 py-1.5 text-right text-[11px] text-faint tabular-nums">
                             {rowIdx + 1}
                           </td>
                           {row.map((cell, colIdx) => {
                             const text = cell ?? "";
+                            if (totalRow && colIdx > labelAt && colIdx < labelEnd) return null;
+                            if (totalRow && colIdx === labelAt) {
+                              // the label reads left-aligned across the leading columns, not squeezed into the first
+                              return (
+                                <td
+                                  key={colIdx}
+                                  colSpan={labelEnd - labelAt}
+                                  className="whitespace-nowrap border-r border-border/40 px-2 py-1.5 text-left font-semibold text-fg"
+                                >
+                                  {text}
+                                </td>
+                              );
+                            }
                             const right = numericCols.has(colIdx) || isNumericCell(text);
                             return (
                               <td
                                 key={colIdx}
                                 title={text.length > 40 ? text : undefined}
                                 className={cn(
-                                  "max-w-[260px] truncate whitespace-nowrap border-r border-border/40 px-2.5 py-1.5 align-middle last:border-r-0",
+                                  "max-w-[260px] truncate whitespace-nowrap border-r border-border/40 px-2 py-1.5 align-middle last:border-r-0",
+                                  colIdx === 0 && !totalRow && "sticky left-9 z-[1] bg-bg",
                                   right ? "text-right tabular-nums" : "text-left",
                                   totalRow ? "font-semibold text-fg" : "text-fg",
                                 )}
@@ -374,7 +428,7 @@ export function SpreadsheetPreview({
           </div>
 
           {activeSheet.truncated && (
-            <div className="border-t border-border/70 bg-surface/40 px-3.5 py-1.5 text-[11.5px] text-muted">
+            <div className="border-t border-border/70 bg-surface/40 px-3.5 py-1.5 text-[11.5px] text-muted-foreground">
               Showing {activeSheet.rows.length} of {activeSheet.total_rows} rows; download the file to view all rows.
             </div>
           )}
@@ -387,7 +441,7 @@ export function SpreadsheetPreview({
                   type="button"
                   aria-label="Scroll sheets left"
                   onClick={() => tabsScrollRef.current?.scrollBy?.({ left: -140, behavior: "smooth" })}
-                  className="inline-flex size-6 items-center justify-center rounded border border-border/80 bg-bg text-muted shadow-2xs hover:text-fg cursor-pointer"
+                  className="inline-flex size-6 items-center justify-center rounded border border-border/80 bg-bg text-muted-foreground shadow-2xs hover:text-fg cursor-pointer"
                 >
                   <ChevronLeft className="size-3.5" aria-hidden />
                 </button>
@@ -429,7 +483,7 @@ export function SpreadsheetPreview({
                       "inline-flex h-8 shrink-0 whitespace-nowrap items-center gap-1.5 rounded-b-md border-t-2 px-3 text-[12px] transition-colors cursor-pointer",
                       selected
                         ? "border-accent bg-bg font-semibold text-fg shadow-xs"
-                        : "border-transparent text-muted hover:bg-hover/60 hover:text-fg",
+                        : "border-transparent text-muted-foreground hover:bg-hover/60 hover:text-fg",
                     )}
                   >
                     <span className="whitespace-nowrap">{sh.name}</span>
@@ -446,7 +500,7 @@ export function SpreadsheetPreview({
                   type="button"
                   aria-label="Scroll sheets right"
                   onClick={() => tabsScrollRef.current?.scrollBy?.({ left: 140, behavior: "smooth" })}
-                  className="inline-flex size-6 items-center justify-center rounded border border-border/80 bg-bg text-muted shadow-2xs hover:text-fg cursor-pointer"
+                  className="inline-flex size-6 items-center justify-center rounded border border-border/80 bg-bg text-muted-foreground shadow-2xs hover:text-fg cursor-pointer"
                 >
                   <ChevronRight className="size-3.5" aria-hidden />
                 </button>

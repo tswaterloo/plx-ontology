@@ -309,6 +309,66 @@ class FirstPass(unittest.TestCase):
         self.assertEqual(warmed.value, 1)
 
 
+class RecordPagesAhead(unittest.TestCase):
+    """#79: a record page kept by the code before a deploy is never served by the new one, so
+    the deploy's first pass reads the record pages opened lately again, each as its own
+    reader, before the API is ready: within ``PAGES_ACTIVE_SECONDS``, at most ``PAGES_CAP``,
+    waited for at most ``PAGES_PASS_SECONDS`` (the rest go on in the background)."""
+
+    def backend(self, known: dict, read: threading.Event) -> be.WorkspaceBackend:
+        backend = be.WorkspaceBackend(lambda session: session, data_label="t")
+        self.addCleanup(backend.stop)
+        backend.identity_for = lambda oid, exp: mock.Mock(
+            key=oid, principals=[oid], view_as=False, canary=False)
+        backend.known_readers = lambda: known
+        backend.revoked = lambda ref: ref == "revoked"
+        self.read_as: list = []
+
+        def object_page(_backend, view, kind, oid):
+            read.wait(10)
+            self.read_as.append((view.key, kind, oid))
+        patch = mock.patch.object(be, "object_page", object_page)
+        patch.start()
+        self.addCleanup(patch.stop)
+        threading.Thread(target=backend.reads.loop, daemon=True).start()
+        return backend
+
+    def known(self, ago: float, pages: int, ref: str = "ok") -> dict:
+        return {"seen": time.time() - ago, "exp": int(time.time()) + 3600, "ref": ref,
+                "pages": [["PurchaseOrder", f"PO:{i}"] for i in range(pages)]}
+
+    def test_recent_pages_are_read_as_their_readers_before_ready_and_bounded(self):
+        read = threading.Event()
+        read.set()
+        oid = lambda n: f"{n:08d}-0000-0000-0000-000000000000"   # noqa: E731
+        known = {oid(1): self.known(60, 3), oid(2): self.known(3 * 3600, 2),
+                 oid(3): self.known(10 * 3600, 2),            # outside the window
+                 oid(4): self.known(30, 2, ref="revoked")}    # revoked: nothing read
+        backend = self.backend(known, read)
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+        self.assertEqual(wp.pages_pass(backend, stop, budget=5.0), 5)
+        self.assertEqual(sorted(self.read_as), sorted(
+            [(oid(1), "PurchaseOrder", f"PO:{i}") for i in range(3)]
+            + [(oid(2), "PurchaseOrder", f"PO:{i}") for i in range(2)]))
+        # at most the cap, most recent reader first
+        self.read_as.clear()
+        self.assertEqual(wp.pages_pass(backend, stop, budget=5.0, cap=2), 2)
+        self.assertEqual({r for r, _k, _o in self.read_as}, {oid(1)})
+
+    def test_the_pass_is_bounded_by_its_budget_and_its_reads_go_on(self):
+        read = threading.Event()
+        backend = self.backend({"00000001-0000-0000-0000-000000000000": self.known(60, 2)},
+                               read)
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+        began = time.monotonic()
+        self.assertEqual(wp.pages_pass(backend, stop, budget=0.5), 0)
+        self.assertLess(time.monotonic() - began, 3.0)   # the deploy waits no longer
+        read.set()
+        self.assertTrue(until(lambda: len(self.read_as) == 2))   # read in the background
+
+
 class FirstPassActiveReaders(unittest.TestCase):
     """11-22 (two deploys ~7 min each, one failed): the first pass read every known reader's
     and up to 60 directory employees' Today and screens before the API was ready. Now it

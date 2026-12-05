@@ -42,6 +42,10 @@ const BY_CODE: Record<string, string> = {
   measure_id_exists: "A built-in definition with that id already exists. Choose another name.",
   invalid_measure: "That definition is missing a required field or references an unknown column.",
   excluded_content: "This statement names a person or value that cannot be saved as a shared definition.",
+  // sharing an Ask conversation (operator_api/ask_share_routes.py)
+  share_still_answering: "This conversation is still being answered. Share it once the answer has finished.",
+  share_colleague_unavailable: "That colleague can't be found among the people you can share with. Pick someone from the list again.",
+  share_paused: "Sharing is paused while access rules can't be checked. Try again in a few minutes.",
   // app-side codes
   canary_route_refused: "This section isn't available in a read-only session.",
   forbidden: "You don't have access to this. Ask the owner or your team lead if you need it.",

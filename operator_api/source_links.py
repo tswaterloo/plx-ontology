@@ -942,11 +942,32 @@ def _field_value(fields: Optional[Mapping[str, Any]], name: str) -> Optional[str
 def portal_page(handle: str, fields: Optional[Mapping[str, Any]] = None,
                 environ: Optional[Mapping[str, str]] = None,
                 config: Optional[Mapping[str, Any]] = None) -> tuple[Optional[str], str]:
-    """The Portal page of a cited Portal row: ``(url, "")``, else ``(None, why)``. The page is
-    the one ``ontology/source_links.json`` (``systems.portal.pages``) declares for the row's
-    table, filled with the id both Portal databases hold (the handle's key column or the
-    record field the entry names); the base is ``PLX_PORTAL_WEB_URL`` (https). A table with no
-    declared page, a row without its id or an unset base gets no link, never a guessed one."""
+    """``(url, "")`` of a cited Portal row's page (``portal_link``), else ``(None, why)``."""
+    url, _label, why = portal_link(handle, fields, environ, config)
+    return url, why
+
+
+PORTAL_LABEL = "Open in Portal"
+
+
+def parent_label(what: str) -> str:
+    """The link label of a page that is the record's parent's, not its own: it says so."""
+    return f"Open its {what} in Portal"
+
+
+def portal_link(handle: str, fields: Optional[Mapping[str, Any]] = None,
+                environ: Optional[Mapping[str, str]] = None,
+                config: Optional[Mapping[str, Any]] = None
+                ) -> tuple[Optional[str], str, str]:
+    """The Portal page of a cited Portal row: ``(url, label, "")``, else ``(None, "", why)``.
+    The page is the one ``ontology/source_links.json`` (``systems.portal.pages``) declares for
+    the row's table, filled with the id both Portal databases hold (the handle's key column,
+    past a declared ``key_prefix`` when the shared id is only the rest; the record field the
+    entry names; its FileMaker twin's id). A kind with no page of its own opens its parent's
+    (``parents``: ``portal_ids`` reads the parent's id) and the label says it is the parent's,
+    as it does for a page entry that is its record's parent (``opens_parent``). The base is
+    ``PLX_PORTAL_WEB_URL`` (https). A table with no declared page, a row without its id or an
+    unset base gets no link, never a guessed one."""
     env = os.environ if environ is None else environ
     if config is None:
         from operating import alert_playbooks as ap
@@ -954,29 +975,57 @@ def portal_page(handle: str, fields: Optional[Mapping[str, Any]] = None,
     spec = ((config.get("systems") or {}).get("portal") or {}) if isinstance(config, Mapping) else {}
     base = _safe_https(env.get(str(spec.get("base_env") or "PLX_PORTAL_WEB_URL")))
     if not base:
-        return None, "Portal links are not set up on this server; it opens here."
+        return None, "", "Portal links are not set up on this server; it opens here."
     table, key = _portal_row(handle)
-    page = (spec.get("pages") or {}).get(table or "")
-    if not isinstance(page, Mapping) or not isinstance(page.get("path"), str):
-        return None, "The Portal has no page of its own for this kind of record; it opens here."
+    pages = spec.get("pages") or {}
+    page = pages.get(table or "")
+    if not isinstance(page, Mapping):
+        return None, "", "The Portal has no page of its own for this kind of record; it opens here."
+    from .portal_ids import UNREAD, parent_key, parents, twin_key
+    unread = isinstance(fields, Mapping) and bool(fields.get(UNREAD))
+    if not isinstance(page.get("path"), str):
+        ups = parents(page)
+        for p in ups:
+            ppage = pages.get(str(p["table"]))
+            value = _field_value(fields, parent_key(str(p["table"])))
+            if value and isinstance(ppage, Mapping) and isinstance(ppage.get("path"), str):
+                path = ppage["path"].replace("{value}", quote(value, safe=""))
+                url = _safe_https(base.rstrip("/") + path)
+                if url:
+                    return url, parent_label(str(p.get("label") or "record")), ""
+        if not ups:
+            return None, "", "The Portal has no page of its own for this kind of record; it opens here."
+        if unread:
+            return None, "", ("The Portal id of this record's parent could not be read just now, "
+                              "so it opens here.")
+        what = str(ups[0].get("label") or "parent record")
+        return None, "", (f"The Portal has no page of its own for this kind of record, and its "
+                          f"{what} has no id the live Portal shares with the copy read here, so "
+                          f"it opens here.")
     if page.get("key"):
         raw = key.get(page["key"])
         value = str(raw).strip() if isinstance(raw, (str, int)) and not isinstance(raw, bool) else None
+        prefix = page.get("key_prefix")
+        if value and isinstance(prefix, str) and prefix:
+            # only an id issued by FileMaker is in both databases: the rest after its prefix
+            value = value[len(prefix):].strip() if value.startswith(prefix) else None
     elif isinstance(page.get("twin"), Mapping):
         # the FileMaker row that is the same record (``portal_ids``): its id, when one row is it
-        from .portal_ids import twin_key
         value = _field_value(fields, twin_key(str(page["twin"].get("binding") or "")))
     else:
         value = _field_value(fields, str(page.get("field") or ""))
     if not value:
-        from .portal_ids import UNREAD
-        if isinstance(fields, Mapping) and fields.get(UNREAD):
-            return None, ("The Portal id of this record could not be read just now, so it "
-                          "opens here.")
-        return None, ("This Portal record has no id the live Portal shares with the copy read "
-                      "here, so it opens here.")
+        if unread:
+            return None, "", ("The Portal id of this record could not be read just now, so it "
+                              "opens here.")
+        return None, "", ("This Portal record has no id the live Portal shares with the copy "
+                          "read here, so it opens here.")
     path = page["path"].replace("{value}", quote(value, safe=""))
-    return _safe_https(base.rstrip("/") + path), ""
+    url = _safe_https(base.rstrip("/") + path)
+    if not url:
+        return None, "", "No link into the Portal is known for this record; it opens here."
+    what = page.get("opens_parent")
+    return url, (parent_label(str(what)) if isinstance(what, str) and what else PORTAL_LABEL), ""
 
 
 def _portal_url(
@@ -984,20 +1033,22 @@ def _portal_url(
     *,
     fields: Optional[Mapping[str, Any]] = None,
     environ: Optional[Mapping[str, str]] = None,
-) -> Optional[str]:
-    """A ``portal://`` path under ``PLX_PORTAL_WEB_URL``, or a cited Portal row's page
-    (``portal_page``)."""
+) -> tuple[Optional[str], str]:
+    """``(url, label)`` of a ``portal://`` path under ``PLX_PORTAL_WEB_URL``, or of a cited
+    Portal row's page (``portal_link``: a parent's page says so in its label)."""
     if handle.startswith("portal://"):
         env = os.environ if environ is None else environ
         base = _safe_https(env.get("PLX_PORTAL_WEB_URL"))
         _, rel = _split_version(handle, "portal://")
         rel_clean = rel.strip("/")
-        return _safe_https(f"{base.rstrip('/')}/{rel_clean}") if base and rel_clean else None
+        url = _safe_https(f"{base.rstrip('/')}/{rel_clean}") if base and rel_clean else None
+        return url, PORTAL_LABEL
     try:
-        return portal_page(handle, fields, environ)[0]
+        url, label, _ = portal_link(handle, fields, environ)
+        return url, label or PORTAL_LABEL
     except Exception:  # noqa: BLE001 - logged; the record opens here and no_link_reason says why
         logging.getLogger(__name__).warning("portal link failed for %s", handle[:80], exc_info=True)
-        return None
+        return None, ""
 
 
 _MC_TASK_ID = re.compile(r"^TASK-[0-9]+$", re.IGNORECASE)
@@ -1364,9 +1415,9 @@ def resolve_external_links_batch(
                 bc_conn.close()
 
     for h, fields in portal_items:
-        url = _portal_url(h, fields=fields, environ=environ)
+        url, label = _portal_url(h, fields=fields, environ=environ)
         if url:
-            resolved[h] = (url, "Open in Portal")
+            resolved[h] = (url, label)
 
     if mc_handles:
         mc_conn = _open_capture_store(Path(state_dir), "mc-capture") if state_dir is not None else None

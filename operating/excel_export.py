@@ -193,47 +193,20 @@ def workbook_xlsx(*, title: str = "Export", summary: str = "",
     if not clean_summary and not clean_tables and not clean_charts:
         raise ValueError("nothing to export: provide a chart, a table or an answer")
 
-    # Single chart with no summary/tables/extra citations -> delegate directly to native chart workbook
-    if len(clean_charts) == 1 and not clean_summary and not clean_tables and not clean_cites:
-        return ox.xlsx(clean_charts[0])
-
-    sheets: list[tuple[str, dict[str, Any], dict[str, str]]] = []
-    used_names: set[str] = set()
-    next_chart_id = 1
-
-    if clean_summary:
-        ans_rows: list[list[str]] = [[clean_title], [""]]
-        for ln in clean_summary.splitlines():
-            stripped = ln.strip()
-            if stripped:
-                ans_rows.append([dr.plain(stripped)])
-        idx = len(sheets) + 1
-        xml = dr.xlsx_sheet(ans_rows)
-        sheets.append((sheet_name("Answer", "Answer", used_names),
-                       {f"xl/worksheets/sheet{idx}.xml": xml},
-                       {f"/xl/worksheets/sheet{idx}.xml": ox.SHEET_CT}))
-
+    # one house style for every workbook (``xlsx_house``): a Read Me with the answer, a tab
+    # per table and per chart, and the Sources tab
+    from operating import report_model as rm, xlsx_house
+    notes = [{"text": dr.plain(ln.strip())} for ln in clean_summary.splitlines() if ln.strip()]
+    sections = []
     for t_i, tbl in enumerate(clean_tables, 1):
-        idx = len(sheets) + 1
-        t_rows = _table_sheet_rows(tbl)
-        tab = sheet_name(tbl.get("title") or f"Table {t_i}", f"Table {t_i}", used_names)
-        xml = dr.xlsx_sheet(t_rows)
-        sheets.append((tab, {f"xl/worksheets/sheet{idx}.xml": xml},
-                       {f"/xl/worksheets/sheet{idx}.xml": ox.SHEET_CT}))
-
-    for c_i, chart in enumerate(clean_charts, 1):
-        idx = len(sheets) + 1
-        tab = sheet_name(chart.get("title") or f"Chart {c_i}", f"Chart {c_i}", used_names)
-        c_parts, c_types, made = ox.sheet_parts(chart, idx, next_chart_id, tab)
-        sheets.append((tab, c_parts, c_types))
-        next_chart_id += made
-
-    src_rows = _sources_rows(clean_tables, clean_charts, clean_cites)
-    if len(src_rows) > 1:
-        idx = len(sheets) + 1
-        xml = dr.xlsx_sheet(src_rows, literal=True)
-        sheets.append((sheet_name("Sources", "Sources", used_names),
-                       {f"xl/worksheets/sheet{idx}.xml": xml},
-                       {f"/xl/worksheets/sheet{idx}.xml": ox.SHEET_CT}))
-
-    return ox.workbook(sheets, styles=dr.XLSX_STYLES)
+        cols = [_clean_text(c).strip() for c in (tbl.get("columns") or ())]
+        rows = [[v if isinstance(v, (int, float)) and not isinstance(v, bool)
+                 else _clean_text(v).strip() for v in r] for r in (tbl.get("rows") or ())]
+        note = _table_preview_note(tbl)
+        sections.append(rm.section_from_text(
+            "", _clean_text(tbl.get("title") or "").strip() or f"Table {t_i}",
+            f"Note: {note}." if note else "", cols, rows, totals=False))
+    sources = [{"item": r[0], "records": r[1], "as_of": r[2], "statement": r[3]}
+               for r in _sources_rows(clean_tables, clean_charts, clean_cites)[1:]]
+    return xlsx_house.workbook(rm.build(title=clean_title, content_sections=sections,
+                                        notes=notes, charts=clean_charts, sources=sources))

@@ -79,6 +79,41 @@ class Ledger(unittest.TestCase):
         self.assertIsNone(al.repair_part(book))
         self.assertEqual(book.unread, [])
 
+    def test_a_search_is_one_row_for_its_sources_with_what_it_read(self):
+        """Live chat 12-05: two searches of 20 over five sources showed "40 found" for each
+        of Outlook, Teams, SharePoint, documents and records (a page size as a count)."""
+        def page(cites, matched, cursor=None):
+            out = {"documents": [{"citation": c, "kind": "email"} for c in cites],
+                   "searched": {"sources": list(al.SEARCH_SOURCES)},
+                   "coverage": {"matched": matched, "shown": len(cites),
+                                "sources": list(al.SEARCH_SOURCES)},
+                   "completeness": {"complete": cursor is None, "truncated": False,
+                                    "returned": len(cites), "next_cursor": cursor,
+                                    **({"reason": "page"} if cursor else {})}}
+            return {"type": "tool_call", "name": "plx.search",
+                    "arguments": {"query": "qc hold", "since": "2026-11-01"},
+                    "result": json.dumps(out)}
+        first = [f"graph-mail://m/{n}" for n in range(20)]
+        second = [f"graph-mail://m/{n}" for n in range(15, 35)]   # 5 read twice
+        rows = al.ledger([page(first, 54), page(second, 50), sql(["lots"], 62)]).payload()
+        searched = [r for r in rows if len(r["sources"]) > 1]
+        self.assertEqual(len(searched), 1)
+        self.assertEqual((searched[0]["sources"], searched[0]["reads"], searched[0]["found"],
+                          searched[0]["matched"], searched[0]["more"]),
+                         (list(al.SEARCH_SOURCES), 2, 35, 54, True))
+        self.assertFalse(any(r["part"] == "Read: sharepoint" for r in rows))
+        self.assertEqual([r["found"] for r in rows if r["part"] == "Read: lots"], [62])
+        # every match read: no "more"; a page not counted: more, no total
+        whole = al.ledger([page(first, 20)]).payload()[0]
+        self.assertEqual((whole["found"], whole["more"]), (20, False))
+        cut = al.ledger([page(first, None, cursor="c2")]).payload()[0]
+        self.assertEqual((cut["found"], cut["matched"], cut["more"]), (20, None, True))
+        # N = 1 / 10 / 60 reads: each item once, nothing lost
+        for n in (1, 10, 60):
+            many = [page([f"graph-mail://m/{k}-{i}" for i in range(3)], 3) for k in range(n)]
+            got = al.ledger(many).payload()
+            self.assertEqual([(r["reads"], r["found"]) for r in got], [(n, 3 * n)])
+
     def test_no_legs_declared_is_nothing_to_tick_and_the_last_declaration_counts(self):
         self.assertEqual(al.ledger([sql(["emails"], 1)]).legs, [])
         book = al.ledger([legs(("a", ["emails"])), legs(("b", ["teams"]))])

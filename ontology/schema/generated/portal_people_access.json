@@ -27,7 +27,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "public.app_access_policy_grant is listed by GET /v1/relations (domain people-access); it is not in the pinned manifest."
       },
       {
@@ -203,7 +203,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "public.app_access_policy_grant is listed by GET /v1/relations (domain people-access); it is not in the pinned manifest."
     }
    ]
@@ -228,7 +228,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "public.app_agent_access is listed by GET /v1/relations (domain people-access); it is not in the pinned manifest."
       },
       {
@@ -327,7 +327,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "public.app_agent_access is listed by GET /v1/relations (domain people-access); it is not in the pinned manifest."
     }
    ]
@@ -352,7 +352,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "public.app_department is listed by GET /v1/relations (domain people-access); it is not in the pinned manifest."
       },
       {
@@ -484,7 +484,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "public.app_department is listed by GET /v1/relations (domain people-access); it is not in the pinned manifest."
     }
    ]
@@ -509,7 +509,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "public.app_temporary_elevation_grant is listed by GET /v1/relations (domain people-access); it is not in the pinned manifest."
       },
       {
@@ -685,7 +685,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "public.app_temporary_elevation_grant is listed by GET /v1/relations (domain people-access); it is not in the pinned manifest."
     }
    ]
@@ -710,7 +710,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "public.app_temporary_elevation_request is listed by GET /v1/relations (domain people-access); it is not in the pinned manifest."
       },
       {
@@ -875,7 +875,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "public.app_temporary_elevation_request is listed by GET /v1/relations (domain people-access); it is not in the pinned manifest."
     }
    ]
@@ -900,7 +900,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "public.app_user is listed by GET /v1/relations (domain people-access); it is not in the pinned manifest."
       },
       {
@@ -1120,7 +1120,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "public.app_user is listed by GET /v1/relations (domain people-access); it is not in the pinned manifest."
     }
    ]
@@ -1145,7 +1145,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "public.app_user_access_scope is listed by GET /v1/relations (domain people-access); it is not in the pinned manifest."
       },
       {
@@ -1277,7 +1277,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "public.app_user_access_scope is listed by GET /v1/relations (domain people-access); it is not in the pinned manifest."
     }
    ]
@@ -1302,7 +1302,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "public.app_user_department_membership is listed by GET /v1/relations (domain people-access); it is not in the pinned manifest."
       },
       {
@@ -1434,7 +1434,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "public.app_user_department_membership is listed by GET /v1/relations (domain people-access); it is not in the pinned manifest."
     }
    ]

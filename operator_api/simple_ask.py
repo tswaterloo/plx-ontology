@@ -1211,102 +1211,7 @@ def cited_more(events: Sequence[Mapping[str, Any]]) -> int:
     return _cited(events)[1]
 
 
-_ISO_DATE_PREFIX = re.compile(r"^(\d{4}-\d{2}-\d{2})\b")
-
-
-def _sql_profile(result: Mapping[str, Any], rows_shown: int, records: int,
-                 views: Sequence[str]) -> dict[str, Any]:
-    """Extract structured result profile metadata (GG2) from a ``plx.sql`` or Insight result."""
-    prof = result.get("profile") if isinstance(result.get("profile"), Mapping) else {}
-    rows_read = int(prof["rows"]) if isinstance(prof.get("rows"), int) else records
-    exact = bool(prof.get("exact", not result.get("truncated")))
-    consulted = [str(v) for v in views if str(v).strip()]
-    if not consulted:
-        consulted = [str(s) for s in result.get("sources") or () if str(s).strip()]
-
-    # Earliest and latest dates across date columns in the host profile
-    dates: list[str] = []
-    raw_cols = prof.get("columns")
-    col_infos = (
-        raw_cols.values() if isinstance(raw_cols, Mapping)
-        else raw_cols if isinstance(raw_cols, (list, tuple))
-        else ()
-    )
-    for col_info in col_infos:
-        if not isinstance(col_info, Mapping):
-            continue
-        for bound in ("min", "max"):
-            val = col_info.get(bound)
-            if isinstance(val, str):
-                m = _ISO_DATE_PREFIX.match(val.strip())
-                if m:
-                    dates.append(m.group(1))
-    time_range: Optional[str] = None
-    if dates:
-        lo, hi = min(dates), max(dates)
-        time_range = lo if lo == hi else f"{lo} to {hi}"
-
-    notes: list[str] = []
-    if not exact:
-        raw_note = str(prof.get("note") or "").replace("\u2014", ":").strip()
-        notes.append(raw_note or "Only the first rows were profiled; full row count was not available.")
-    elif result.get("truncated") or rows_shown < rows_read:
-        notes.append(f"Showing {rows_shown:,} of {rows_read:,} rows.")
-
-    return {
-        "rows_read": max(rows_read, rows_shown),
-        "rows_shown": rows_shown,
-        "exact": exact,
-        "time_range": time_range,
-        "views": consulted,
-        "coverage_note": " ".join(notes) if notes else None,
-    }
-
-
-def _search_profile(result: Mapping[str, Any], rows_shown: int) -> dict[str, Any]:
-    """Extract structured result profile and coverage metadata (GG2) from a ``plx.search`` result."""
-    cov = result.get("coverage") if isinstance(result.get("coverage"), Mapping) else {}
-    done = result.get("completeness") if isinstance(result.get("completeness"), Mapping) else {}
-    searched = result.get("searched") if isinstance(result.get("searched"), Mapping) else {}
-
-    matched = cov.get("matched") if isinstance(cov.get("matched"), int) else None
-    rows_read = matched if matched is not None else rows_shown
-    exact = matched is not None and not done.get("truncated") and not done.get("next_cursor")
-
-    raw_sources = cov.get("sources") or searched.get("sources") or ()
-    consulted = [str(s) for s in raw_sources if str(s).strip()]
-
-    since = str(cov.get("since") or searched.get("since") or "").strip()
-    until = str(cov.get("until") or searched.get("until") or "").strip()
-    if since and until:
-        time_range: Optional[str] = f"{since} to {until}"
-    elif since:
-        time_range = f"since {since}"
-    elif until:
-        time_range = f"until {until}"
-    else:
-        time_range = None
-
-    notes: list[str] = []
-    if matched is None and (done.get("next_cursor") or done.get("truncated")):
-        notes.append("More items matched than this page lists.")
-    elif matched is not None and rows_shown < matched:
-        notes.append(f"Showing {rows_shown:,} of {matched:,} matching items.")
-    withheld = int(result.get("egress_withheld") or 0)
-    if withheld > 0:
-        notes.append(f"{withheld:,} {'item' if withheld == 1 else 'items'} withheld by access policy.")
-    unchecked = int(result.get("unchecked") or 0)
-    if unchecked > 0:
-        notes.append(f"{unchecked:,} {'item' if unchecked == 1 else 'items'} not checked.")
-
-    return {
-        "rows_read": max(rows_read, rows_shown),
-        "rows_shown": rows_shown,
-        "exact": exact,
-        "time_range": time_range,
-        "views": consulted,
-        "coverage_note": " ".join(notes) if notes else None,
-    }
+from .ask_profiles import _ISO_DATE_PREFIX, _search_profile, _sql_profile  # noqa: E402,F401
 
 
 def _cited(events: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], int]:
@@ -1589,16 +1494,17 @@ class Checking:
         finally:
             self._record_timing(ran, hook_started)
 
-    def inspected(self, working: Sequence[str], untraced: Sequence[str]
-                  ) -> Optional[dict[str, Any]]:
+    def inspected(self, working: Sequence[str], untraced: Sequence[str], back: Any = None,
+                  text: str = "") -> Optional[dict[str, Any]]:
         """The inspection as the answer shows it (``ask_inspect``), with the figure trace
         of the final text: how many printed figures were tied to the rows read
-        (``working``) and which were not (``untraced``)."""
+        (``working``) and which were not (``untraced``), sorted against the rows read
+        (``back``, ``ask_refs.backing``) and the answer as shown (``text``)."""
         from . import ask_inspect
         got = self.inspection
         if got is None:
             got = ask_inspect.Inspection("not_checked", why="the answer was not checked")
-        return ask_inspect.with_trace(got, len(working), list(untraced)).payload()
+        return ask_inspect.with_trace(got, len(working), list(untraced), back, text).payload()
 
     def settle(self, answer: str, sent_back: bool = False) -> Optional[Any]:
         """The verdict as shown with ``answer`` (the text after any repair): ``repaired``
@@ -1648,22 +1554,27 @@ def repair_for(asked: Sequence[str], files: Sequence[str] = (), legs: bool = Fal
     return redo
 
 
-_RECHECK_OPENER_RE = re.compile(  # guard-ok: strips leaked internal grounding-recheck meta-sentence on micro-turn output only
-    r"^\s*(?:"
-    r"I(?:'ve|\s+have)?\s+(?:re-?checked|double[- ]checked|re-?verified|re-?calculated|re-?computed)\b(?:plx\.sql|[^.!?\n])*"
-    r"|(?:I(?:'ve|\s+have)?\s+(?:verified|confirmed|corrected|checked)|(?:After|Having)\s+(?:re-?checking|double[- ]checking|verifying|confirming|re-?verifying|checking))\b(?:plx\.sql|[^.!?\n])*\b(?:figure|figures|number|numbers|count|counts|total|totals|sum|sums|both|calculation|calculations|metric|metrics|value|values|amount|amounts|sql|plx\.sql|accurate|match(?:es|ed)?|correct(?:ed)?)\b(?:plx\.sql|[^.!?\n])*"
-    r")[.!:](?:\s+|\n+)",
-    re.IGNORECASE,
-)
+# The corrective turn is a message to the model in the same session, so it answers that
+# message ("I rechecked both figures and both are correct. ...", pilot 12-04): its reply is
+# talk about the check, not the answer. The answer for the reader is asked for between these
+# markers and only what they hold replaces the shown answer; a reply without them leaves the
+# first answer in place (its figures stay marked untraced by the check), never the reply.
+FINAL_ANSWER_OPEN = "<final_answer>"
+FINAL_ANSWER_CLOSE = "</final_answer>"
 
 
-def _strip_recheck_opener(text: str) -> str:
-    """Strip a leaked internal grounding-recheck meta-sentence (no digits) while preserving the answer."""
-    m = _RECHECK_OPENER_RE.match(text) if text else None
-    if m is None or re.search(r"\d", m.group(0)):
-        return text
-    stripped = text[m.end():]
-    return stripped if stripped.strip() else text
+def marked_final_answer(text: str) -> Optional[str]:
+    """The text between the last ``<final_answer>`` and its ``</final_answer>``, stripped;
+    None when the reply holds no complete, non-empty pair."""
+    body = str(text or "")
+    close = body.rfind(FINAL_ANSWER_CLOSE)
+    if close < 0:
+        return None
+    opened = body.rfind(FINAL_ANSWER_OPEN, 0, close)
+    if opened < 0:
+        return None
+    inner = body[opened + len(FINAL_ANSWER_OPEN):close].strip()
+    return inner or None
 
 
 def numeric_grounding_for(
@@ -1703,9 +1614,10 @@ def numeric_grounding_for(
             return ran
         prompt = (
             ask_inspect.numeric_grounding_prompt(issues)
-            + " Return ONLY the complete, clean final answer for the user. "
-            "NEVER mention that you rechecked, verified, or corrected figures "
-            "(no 'I rechecked...', 'After verifying...', etc.)."
+            + f" Then write the complete final answer for the user between {FINAL_ANSWER_OPEN} "
+            f"and {FINAL_ANSWER_CLOSE}: it replaces your earlier answer word for word, so it "
+            "is the answer itself, never a note about this check; anything outside the "
+            "markers is discarded."
         )
         local = threading.Event()
         limit = ask_round.rewrite_repair_seconds()
@@ -1714,13 +1626,10 @@ def numeric_grounding_for(
         try:
             corrected = ask_round._timed_turn(session, prompt, cancel, limit, local)
             corr_usage = getattr(corrected, "usage", None) or {}
-            corr_text = _strip_recheck_opener(str(getattr(corrected, "final_text", None) or "").strip())
-            if (
-                not local.is_set()
-                and corr_usage.get("subtype") != "timeout"
-                and not corr_usage.get("is_error")
-                and corr_text
-            ):
+            corr_text = marked_final_answer(str(getattr(corrected, "final_text", None) or ""))
+            turn_ok = (not local.is_set() and corr_usage.get("subtype") != "timeout"
+                       and not corr_usage.get("is_error"))
+            if turn_ok and corr_text:
                 merged_usage = {
                     **usage,
                     **cost.joined(usage, corr_usage),
@@ -1740,6 +1649,14 @@ def numeric_grounding_for(
                     usage=merged_usage,
                     final_text=corr_text,
                 )
+            elif turn_ok:
+                # replied without the marked answer: the first answer stays, said in usage
+                if isinstance(getattr(ran, "usage", None), dict):
+                    ran.usage.update(cost.joined(usage, corr_usage))   # its tokens were spent
+                    ran.usage["numeric_grounding_unmarked"] = True
+                    ran.usage["numeric_grounding_retry"] = 1
+                    ran.usage["numeric_grounding_ms"] = gate_ms
+                    ran.usage["numeric_grounding_issues"] = list(issues)
             elif corr_usage.get("is_error"):
                 if isinstance(getattr(ran, "usage", None), dict):
                     ran.usage["numeric_grounding_error"] = True
@@ -2377,7 +2294,10 @@ def run(asker: Any, session: Any, question: str, history: Sequence[Any] = (),
                     charts=drawn, clarify=asked_back, gaps=gaps, work_items=work_items,
                     check=verdict.payload() if verdict is not None else None,
                     coverage=coverage, working=list(got.working),
-                    inspect=checking.inspected(got.working, unverified))
+                    inspect=checking.inspected(
+                        got.working, unverified,
+                        ask_refs.backing(ran.events, asked, file_text) if unverified else None,
+                        got.text))
     if can_cache and cache_key is not None and rkey is not None and dmark is not None:
         cache_store.put(cache_key, reader_key=rkey, door_mark=dmark, ran=out,
                         asker=asker, backend=backend, reader=reader,

@@ -2763,8 +2763,9 @@ def _qty(row: Mapping[str, Any], col: str, unit: Optional[str] = None) -> m.BizC
 
 
 def item(backend: Any, reader: Any, handle: str) -> m.BizPage:
-    """An item's page: what it is, its stock on hand from the stock view (its own unit and
-    the day the view was built), and its recent batches (each linked to its record)."""
+    """An item's page: what it is, its stock (its unit and day), recent batches, and what the
+    business knows of it (``page_item``: formula, 24 h QC, specs, orders, lots, cost)."""
+    from . import page_item
     started = time.perf_counter()
     if not handle:
         raise NotFound("product")
@@ -2773,6 +2774,7 @@ def item(backend: Any, reader: Any, handle: str) -> m.BizPage:
         {"name": "product", "params": key},
         {"name": "product_stock", "params": key},
         {"name": "product_batches", "params": {**key, "limit": 25}},
+        *page_item.reads(key),
         {"name": "views_as_of"}], ids=True)
     if not rows["product"]:
         raise NotFound("product")
@@ -2790,26 +2792,16 @@ def item(backend: Any, reader: Any, handle: str) -> m.BizPage:
         if h.get(col) is not None or _hidden(h, col):
             facts.append(m.BizFact(label=label, value=_m(h, col, max_decimals=4)))
     stock = rows["product_stock"]
-    if stock:
-        st = stock[0]
-        facts.insert(0, m.BizFact(label="On hand", value=_qty(st, "on_hand", st.get("on_hand_unit"))))
+    facts = page_item.with_units(facts, h, stock) + page_item.item_facts(h)
     batches = rows["product_batches"]
     built = _built(rows["views_as_of"])
-    sections = [m.BizTable(key="batches", title="Recent batches", columns=[
-        "Batch", "Lot", "Status", "QC", "Scheduled", "Planned", "Produced"], rows=[[
-            _t(b, "batch_code", _row_url(b, ids)),
-            _t(b, "lot_number", find_url(b.get("lot_number"))), _t(b, "status", enum_kind="status"),
-            _t(b, "quality_status", enum_kind="status"), _d(b, "scheduled_date"), _n(b, "planned_quantity"),
-            _n(b, "produced_quantity")] for b in batches],
-        # every batch that makes the item (``product_batches``: its code, or its schedule's
-        # bulk product), counted over all of them; the newest are listed
-        total=int(batches[0].get("batches") or len(batches)) if batches else 0,
-        note=None if batches else "No batch on record makes this item.")]
+    sections = [page_item.batches_section(batches, ids)]
+    sections = page_item.item_sections(h, rows) + sections   # the business row's own first
     note = None if stock else "No source states a quantity on hand for this item."
     return m.BizPage(
         kind="product", title=clean_text(h.get("name") or h.get("item_code")) or "Item",
         subtitle="Item", facts=facts, sections=sections,
-        sources=_sources([], built, ("products", "stock", "batches")) +
+        sources=_sources([], built, ("products", "stock", "batches", *page_item.VIEWS)) +
         (f". {note}" if note else ""), as_of=_iso(stock[0].get("as_of")) if stock else None,
         took_ms=int((time.perf_counter() - started) * 1000))
 

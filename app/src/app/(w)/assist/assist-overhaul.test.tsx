@@ -458,8 +458,9 @@ describe("Assist from use (walk 12-02): honest list states, one row per conversa
     mocks.getAutopilotDrafts.mockResolvedValue({ status: "ok", older: 3, items: [item({ item_id: "d".repeat(24), summary: "Shannel asks Ross for an update on wipe MC7093-bio.", thread: "d".repeat(24) })] });
     render(<WAssist />);
     const note = await screen.findByTestId("assist-older-note");
-    expect(note).toHaveTextContent("3 older items aren't listed");
-    fireEvent.click(within(note).getByRole("button", { name: /show them/i }));
+    // the count stays in sight as one short control (12-05: no explanatory sentence), never a hidden limit
+    expect(note).toHaveTextContent("Show 3 older");
+    fireEvent.click(within(note).getByRole("button", { name: /show 3 older/i }));
     await waitFor(() => expect(mocks.getAutopilotDrafts.mock.calls.some((c) => c[1] === true)).toBe(true));
   });
 

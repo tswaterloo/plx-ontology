@@ -160,6 +160,7 @@ ACT_WORDS = {  # guard-ok: the person's words for a typed next_act (display), de
     "new_message": "Write to them", "call": "Call", "delegate": "Delegate",
     "escalate": "Escalate", "nothing": "Nothing to do"}
 UNVERIFIED_WORDS = "could not be re-checked"  # guard-ok: the line shown for state unverified, decides nothing
+DRAFT_FAILED_NOTE = "Could not prepare a draft for this item. Ask for it again, or handle it directly."  # guard-ok: shown only when a failed item has no words of its own, decides nothing
 OPT_IN_UNREADABLE = "opt_in_unreadable"
 STALE_AGED_OUT_DAYS = 30        # auto-retire inactive conversation/wait/promise matters >30d old
 INGEST_RECENCY_DAYS = 30        # recency cutoff on initial ingestion of historical mail/tasks
@@ -2698,7 +2699,10 @@ def item_of(row: Mapping[str, Any], *, mark_unshown: bool = False, theirs: bool 
         note = "Drafting. It shows here when it is ready."     # asked for, not yet answered
         drafting = True
     elif row["plan_status"] == "failed":
-        note = "Could not prepare a draft for this item. Ask for it again, or handle it directly."
+        # the item still says what is asked; the failed draft is its typed state (plan_status
+        # "failed", shown beside the item with a way to ask again), never the item's words.
+        # Only an item with no words of its own says why nothing is prepared.
+        note = note or DRAFT_FAILED_NOTE
     elif row["plan_status"] == "deferred":
         note = "Draft on request."
     now = now or dt.datetime.now(dt.timezone.utc)

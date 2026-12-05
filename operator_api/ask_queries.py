@@ -283,13 +283,101 @@ def finish(answer: Any, kept: Mapping[str, Mapping[str, Any]], advanced: bool) -
                 update["excerpt"] = None
         else:
             update["system"] = got.get("system") or "Query"
-            if not advanced:
+            # every reader's card says it in words (owner 12-05: never a statement's text
+            # under an answer); an Advanced reader opens the statement on its page
+            if got.get("words"):
                 update["excerpt"] = got.get("words")
         if update:
             it = it.model_copy(update=update)
             changed = True
         out.append(it)
     return answer.model_copy(update={"evidence": out}) if changed else answer
+
+
+def _get(o: Any, k: str) -> Any:
+    return o.get(k) if isinstance(o, Mapping) else getattr(o, k, None)
+
+
+def _put(o: Any, k: str, v: Any) -> None:
+    if isinstance(o, dict):
+        o[k] = v
+    else:
+        setattr(o, k, v)
+
+
+def _kept_inspect(answer: Any, cited: Sequence[Any]) -> None:
+    """A turn kept before the answer's untraced figures were sorted (``ask_inspect.kept``):
+    sorted now against the rows the turn kept. Logged when it cannot be; left as it was."""
+    from . import ask_inspect, ask_refs
+    got = _get(answer, "inspect")
+    if not isinstance(got, Mapping) or "not_found" in got:
+        return
+    try:
+        events = [{"type": "tool_call", "name": ask_inspect.TOOL,
+                   "result": {"columns": list(_get(t, "columns") or []),
+                              "rows": list(_get(t, "rows") or [])}} for t in cited]
+        untraced = [str(u) for u in _get(answer, "untraced") or []]
+        _put(answer, "inspect", ask_inspect.kept(
+            dict(got), untraced, ask_refs.backing(events) if untraced else None,
+            str(_get(answer, "direct_answer") or "")))
+    except Exception as error:  # noqa: BLE001 - the kept line stays as it was, logged
+        LOG.warning("ask present: kept figure check not sorted (%s)", type(error).__name__)
+
+
+def present(answer: Any) -> Any:
+    """An answer (the payload, or a kept turn's dict) as people read its working: each
+    cited query's conditions in words (``work.said``), each agreed measure's plain wording
+    (``plain``, from the catalogue) and each query card's words (``describe``), never a
+    statement's text. In place; the answer's figures, text and sources are not changed.
+    Run on every answer as it is given and on every kept turn as it is reopened (turns kept
+    before this existed). A part that cannot be worded keeps what it had, said in the log."""
+    if answer is None:
+        return answer
+    from operating import measures as ms
+    cited = _get(answer, "cited") or []
+    by_result: dict[str, Any] = {}
+    for t in cited:
+        sql = _get(t, "query")
+        work = _get(t, "work")
+        if _get(t, "result"):
+            by_result[str(_get(t, "result"))] = t
+        if not isinstance(sql, str) or not sql.strip() or work is None:
+            continue
+        # always worded again: the words are a presentation of the statement, and a turn kept
+        # under older wording reads as people read it now
+        try:
+            _reads, said, grouped = worded(sql, list(_get(t, "columns") or []))
+            _put(work, "said", said)
+            _put(work, "grouped", grouped)
+            _put(work, "parts", worded_parts(sql))
+        except Exception as error:  # noqa: BLE001 - its conditions stay unsaid, logged
+            LOG.warning("ask present: conditions not worded (%s)", type(error).__name__)
+    _kept_inspect(answer, cited)
+    for d in _get(answer, "definitions") or []:
+        mid = _get(d, "id")
+        if mid and not _get(d, "plain"):
+            plain = ms.plain_of(str(mid))
+            if plain:
+                _put(d, "plain", plain)
+    for it in _get(answer, "evidence") or []:
+        h = str(_get(it, "handle") or "")
+        t = by_result.get(h) if h.startswith("sql://") else None
+        sql = _get(t, "query") if t is not None else None
+        if not isinstance(sql, str) or not sql.strip():
+            continue
+        system = _get(it, "system")
+        cols = list(_get(t, "columns") or [])
+        try:
+            bare = describe(sql, cols, None)
+            had = str(_get(it, "excerpt") or "")
+            if had.lower().endswith(bare.lower()):
+                continue        # already its words (``finish``), with the systems it holds
+            words = describe(sql, cols, [system] if system in SYSTEM_WORDS else None)
+        except Exception as error:  # noqa: BLE001 - the card keeps what it had, logged
+            LOG.warning("ask present: card not worded (%s)", type(error).__name__)
+            continue
+        _put(it, "excerpt", words)
+    return answer
 
 
 def mark_unkept(answer: Any, kept: Any) -> Any:
@@ -445,6 +533,8 @@ def condition_words(text: str) -> str:
     low = [t.text.lower() if t.kind == "word" else t.text for t in toks]
     said = _plain(toks, low)
     if said is None:
+        said = _either(toks)
+    if said is None:
         col = _ident(toks)
         if col:
             said, neg = (f"{col} is no", False) if neg else (f"{col} is yes", neg)
@@ -452,34 +542,151 @@ def condition_words(text: str) -> str:
         cols: list[str] = []
         for k, t in enumerate(toks):
             if t.kind in ("word", "qident") and t.text.lower() not in _SQL_WORDS and \
-                    not (k + 1 < len(toks) and toks[k + 1].text == "("):
+                    not (k + 1 < len(toks) and toks[k + 1].text in ("(", ".")):
                 w = words_of(t.text)
                 if w and w not in cols:
                     cols.append(w)
-        return ("a further condition" + (" on " + ", ".join(cols) if cols else "")
+        return (FURTHER + (" on " + ", ".join(cols) if cols else "")
                 + " (the exact rule is in the statement)")
     return f"not ({said})" if neg else said
 
 
+# a condition only the statement can say: named by the columns it looks at, counted in a sentence
+FURTHER = "a further condition"
+
+# a list of values longer than this is said as its count (never a wall of quoted values)
+LISTED_MOST = 3
+
+
+def _values_said(values: Sequence[Any], joiner: str = "or") -> str:
+    """Values as a person reads them: up to ``LISTED_MOST`` named ("1752, 1853 or 1855"),
+    more as their count ("one of 11 listed values")."""
+    vals = [str(v) for v in values]
+    if len(vals) > LISTED_MOST:
+        return f"one of {len(vals)} listed values"
+    if len(vals) == 1:
+        return vals[0]
+    return ", ".join(vals[:-1]) + f" {joiner} " + vals[-1]
+
+
+def _quoted(value: str) -> str:
+    return f"\u201c{value}\u201d"
+
+
+def _contained(pattern: str) -> Optional[str]:
+    """The text a ``'%text%'`` pattern looks for, when it is only that."""
+    inner = pattern[1:-1]
+    if len(pattern) > 2 and pattern[0] == pattern[-1] == "%" and not set("%_") & set(inner):
+        return inner
+    return None
+
+
+def _recent(rest: Sequence[Any]) -> Optional[str]:
+    """``current_date - 365``, ``now() - interval '12 months'``, ``current_date - interval
+    '30 days'``: 'the last 365 days'; None for anything else."""
+    low = [t.text.lower() for t in rest]
+    if not low or low[0] not in ("current_date", "now", "current_timestamp"):
+        return None
+    k = 3 if low[:3] == ["now", "(", ")"] else 1
+    if len(low) < k + 2 or low[k] != "-":
+        return None
+    tail = rest[k + 1:]
+    if len(tail) == 1 and tail[0].kind == "number":
+        n, unit = int(float(tail[0].text)), "day"
+    elif len(tail) == 2 and low[k + 1] == "interval" and tail[1].kind == "string":
+        got = re.match(r"^\s*(\d+)\s+(day|week|month|year)s?\s*$", str(_literal(tail[1])), re.I)
+        if not got:
+            return None
+        n, unit = int(got.group(1)), got.group(2).lower()
+    else:
+        return None
+    return f"the last {unit}" if n == 1 else f"the last {n} {unit}s"
+
+
+def _either(toks: Sequence[Any]) -> Optional[str]:
+    """``a OR b OR c`` (top level) when every part is a plain shape: 'a or b or c'."""
+    parts: list[list[Any]] = [[]]
+    depth = 0
+    for t in toks:
+        if t.kind == "punct" and t.text in "([":
+            depth += 1
+        elif t.kind == "punct" and t.text in ")]":
+            depth -= 1
+        if depth == 0 and t.kind == "word" and t.text.lower() == "or":
+            parts.append([])
+            continue
+        parts[-1].append(t)
+    if len(parts) < 2 or not all(parts):
+        return None
+    said = []
+    for part in parts:
+        low = [t.text.lower() if t.kind == "word" else t.text for t in part]
+        got = _plain(part, low) or _ident(part)   # a yes/no column alone: by its name
+        if got is None:
+            return None
+        said.append(got)
+    said = list(dict.fromkeys(said))
+    lead = _common_lead(said)
+    if lead:
+        return lead + " or ".join(x[len(lead):] for x in said)
+    # a part that is itself a choice ("is a or b") keeps its own "or" apart from the next
+    return (", or " if any(" or " in x for x in said) else " or ").join(said)
+
+
+def _common_lead(said: Sequence[str]) -> Optional[str]:
+    """The column and verb every part shares ("name contains "), so it is said once."""
+    for verb in (" contains ", " is ", " matches "):
+        heads = {x.split(verb, 1)[0] + verb if verb in x else None for x in said}
+        if len(heads) == 1 and None not in heads:
+            return heads.pop()
+    return None
+
+
+# a typed literal's type word (``DATE '2026-11-01'``): the literal says the value alone
+_TYPE_WORDS = frozenset({"date", "timestamp", "timestamptz"})  # guard-ok: SQL's typed-literal keywords (syntax of the statement), not the meaning of any business text
+# today as a statement names it
+_TODAY = (["current_date"], ["current_timestamp"], ["now", "(", ")"], ["current", "date"])
+
+
+def _untyped(toks: Sequence[Any]) -> list[Any]:
+    """``toks`` without the type word of a typed literal (``DATE '2026-11-01'``)."""
+    return [t for k, t in enumerate(toks)
+            if not (t.kind == "word" and t.text.lower() in _TYPE_WORDS
+                    and k + 1 < len(toks) and toks[k + 1].kind == "string")]
+
+
+def _value_words(value: str) -> str:
+    """A literal as people read it: a whole day as its day ("1 Nov 2026"), else as written."""
+    day = _day(value)
+    return _day_words(day) if day is not None else value
+
+
 def _plain(toks: Sequence[Any], low: Sequence[str]) -> Optional[str]:
+    toks = _untyped(toks)
+    low = [t.text.lower() if t.kind == "word" else t.text for t in toks]
     for i in range(1, len(toks)):
         got = _op_at(toks, i)
         if got is None:
             continue
         op, size = got
         col, rest = _ident(toks[:i]), toks[i + size:]
+        recent = _recent(rest) if col and op in (">=", ">") else None
+        if recent:
+            return f"{col} in {recent}"
+        if col and op in _DATE_OPS and [t.text.lower() for t in rest] in _TODAY:
+            return f"{col} {_DATE_OPS[op]} today"
         value = _literal(rest[0]) if len(rest) == 1 else None
         if not col or value is None:
             return None
         if op in _OPS:
             return f"{col} {_OPS[op]} {value}"
-        return f"{col} {(_DATE_OPS if _DATE_TEXT.match(value) else _NUM_OPS)[op]} {value}"
+        return f"{col} {(_DATE_OPS if _DATE_TEXT.match(value) else _NUM_OPS)[op]} {_value_words(value)}"
     if len(low) >= 3 and list(low[-2:]) == ["is", "null"] and low[-3] != "not":
         col = _ident(toks[:-2])
-        return f"{col} is empty" if col else None
+        return f"no {col} is recorded" if col else None
     if len(low) >= 4 and list(low[-3:]) == ["is", "not", "null"]:
         col = _ident(toks[:-3])
-        return f"{col} is filled in" if col else None
+        return f"{col} is recorded" if col else None
     for k, w in enumerate(low):
         if k == 0 or w not in ("between", "in", "like", "ilike"):
             continue
@@ -490,26 +697,42 @@ def _plain(toks: Sequence[Any], low: Sequence[str]) -> Optional[str]:
             return None
         if w == "between" and len(tail) == 3 and tail[1].text.lower() == "and":
             a, b = _literal(tail[0]), _literal(tail[2])
+            if a is not None and b is not None and not negated \
+                    and _day(a) is not None and _day(b) is not None:
+                return f"{col} from {_value_words(a)} to {_value_words(b)}"   # a window
             if a is not None and b is not None:
-                return f"{col} is {'not ' if negated else ''}from {a} to {b}"
+                return f"{col} is {'not ' if negated else ''}from {_value_words(a)} to {_value_words(b)}"
         if w == "in" and len(tail) >= 3 and tail[0].text == "(" and tail[-1].text == ")":
             values = [_literal(t) for t in tail[1:-1] if t.text != ","]
             if values and None not in values:
-                return f"{col} is {'not ' if negated else ''}one of " + ", ".join(
-                    str(v) for v in values)
+                said = _values_said(dict.fromkeys(values))
+                lead = "is not" if negated else "is"
+                return f"{col} {lead} {said}"
         if w in ("like", "ilike") and len(tail) == 1 and _literal(tail[0]) is not None:
             pattern = str(_literal(tail[0]))
-            inner = pattern[1:-1]
-            if len(pattern) > 2 and pattern[0] == pattern[-1] == "%" and not set("%_") & set(inner):
-                return f"{col} {'does not contain' if negated else 'contains'} {inner}"
+            inner = _contained(pattern)
+            if inner is not None:
+                return f"{col} {'does not contain' if negated else 'contains'} {_quoted(inner)}"
             return f"{col} {'does not match' if negated else 'matches'} {pattern}"
+        # col ILIKE ANY (ARRAY['%a%', '%b%']): contains any of them
+        tl = [t.text.lower() for t in tail]
+        if w in ("like", "ilike") and tl[:4] == ["any", "(", "array", "["] and tl[-2:] == ["]", ")"]:
+            values = [_literal(t) for t in tail[4:-2] if t.text != ","]
+            if values and None not in values:
+                inner = [_contained(str(v)) for v in values]
+                if None not in inner:
+                    said = _values_said(dict.fromkeys(_quoted(str(v)) for v in inner))
+                    return f"{col} {'does not contain' if negated else 'contains'} {said}"
+                return f"{col} {'does not match' if negated else 'matches'} " + _values_said(
+                    dict.fromkeys(str(v) for v in values))
         return None
     return None
 
 
 _SQL_WORDS = frozenset("""and or not in is null like ilike between any all array true false
 case when then else end as select from where exists distinct cast interval date timestamp
-current_date now coalesce lower upper trim""".split())
+current_date now coalesce lower upper trim at time zone date_trunc to_jsonb jsonb text
+current_timestamp""".split())
 
 
 def _balanced(toks: Sequence[Any]) -> bool:
@@ -859,6 +1082,21 @@ def _compare(text: str) -> Optional[tuple[str, str, str]]:
     return None
 
 
+def _link(text: str) -> bool:
+    """A condition that is one column equal to another (``s.item_code = h.item_code``): it
+    matches rows of two tables up (a join), it keeps no value of its own."""
+    from operating import sql_work
+    toks = list(sql_work.tokens(text) or [])
+    while len(toks) >= 2 and toks[0].text == "(" and toks[-1].text == ")" and _balanced(toks[1:-1]):
+        toks = toks[1:-1]
+    for i in range(1, len(toks)):
+        got = _op_at(toks, i)
+        if got is not None:
+            return got[0] == "=" and _ident(toks[:i]) is not None \
+                and _ident(toks[i + got[1]:]) is not None
+    return False
+
+
 def _flag(text: str) -> Optional[tuple[str, bool]]:
     """``(column, kept_value)`` for a yes/no column condition (``pilot``, ``NOT (pilot)``)."""
     from operating import sql_work
@@ -896,44 +1134,250 @@ def _col_doc(view: Optional[str], col: str) -> Optional[str]:
     if not doc:
         return None
     doc = re.sub(r"^true:\s*", "", doc.strip(), flags=re.I)
-    doc = re.split(r"\s\(|;", doc, maxsplit=1)[0].strip()
+    doc = re.split(r"\s\(|;|,", doc, maxsplit=1)[0].strip()
     doc = re.sub(r"^(a|an|the)\s+", "", doc, flags=re.I)
     return re.sub(r"\s+(record|row)s?$", "", doc, flags=re.I).strip() or None
+
+
+_ENUM_ITEM = re.compile(r"(?:^|,\s*|\s+or\s+)([a-z][a-z_-]*)\s+\(")
+
+
+def _values_of(views: Sequence[str], col: str) -> Optional[list[str]]:
+    """The values a column can hold, as its own documentation lists them ("open (...),
+    closed (...), draft (...) or unknown (...)"), from the first view read that has it; None
+    when no view documents a list."""
+    from operating.pg import business_views as bv
+    for view in views:
+        v = bv.VIEWS.get(view)
+        doc = next((c.doc for c in v.cols if c.name == col), None) if v else None
+        if not doc:
+            continue
+        depth, top = 0, []
+        for ch in doc:            # the list is the doc's top level (bracketed notes left out)
+            depth += (ch == "(") - (ch == ")")
+            top.append(ch if depth == 0 or ch == "(" and depth == 1 else "")
+        got = _ENUM_ITEM.findall("".join(top))
+        if len(got) >= 2:
+            return list(dict.fromkeys(got))
+    return None
+
+
+def _enum_condition(text: str) -> Optional[tuple[str, str, set[str]]]:
+    """``col = 'a'`` or ``col IN ('a', 'b')`` (not negated, ``t.col`` too): the column's
+    qualifier (its table or alias, "" when unqualified), the column and its values."""
+    from operating import sql_work
+    toks = list(sql_work.tokens(text) or [])
+    while len(toks) >= 2 and toks[0].text == "(" and toks[-1].text == ")" and _balanced(toks[1:-1]):
+        toks = toks[1:-1]
+    qual = ""
+    if len(toks) >= 3 and toks[1].kind == "punct" and toks[1].text == "." \
+            and toks[0].kind in ("word", "qident") and toks[2].kind in ("word", "qident"):
+        qual, toks = toks[0].text.strip('"').lower(), toks[2:]
+    if len(toks) < 3 or toks[0].kind not in ("word", "qident"):
+        return None
+    col = toks[0].text.strip('"').lower()
+    if toks[1].text == "=" and len(toks) == 3 and toks[2].kind == "string":
+        return qual, col, {str(_literal(toks[2]))}
+    if toks[1].kind == "word" and toks[1].text.lower() == "in" and len(toks) >= 4 \
+            and toks[2].text == "(" and toks[-1].text == ")":
+        vals = [t for t in toks[3:-1] if t.text != ","]
+        if vals and all(t.kind == "string" for t in vals):
+            return qual, col, {str(_literal(t)) for t in vals}
+    return None
 
 
 def worded(sql: str, columns: Sequence[str]) -> tuple[list[str], list[str], list[str]]:
     """``(reads, conditions, grouped_by)`` of a statement in plain words: the records it
     reads; each condition (a day range on one column as one range, a yes/no column by what
     its documentation says it means, any other plain shape by ``condition_words``); what it
-    totals by. Never the statement's own text."""
+    totals by. Never the statement's own text. A condition that only matches rows of two
+    tables up (a join, or a join column's "is filled in") is not said (``_matching``)."""
     from operating.pg import business_views as bv
     from operating import sql_work
-    from datetime import timedelta
     known = tuple(bv.VIEWS)
     work = sql_work.work(sql, known) or {"views": [], "filters": [], "more_filters": 0}
     trace = traced(sql, known)
     view = (trace or {}).get("view") or (work["views"][0] if len(work["views"]) == 1 else None)
     reads = [words_of(v) for v in work["views"]] or ["the business records"]
+    linked = _linked(sql)
+    said = _said([f["text"] for f in work["filters"] if not _matching(f["text"], linked)],
+                 work["views"], view)
+    if work.get("more_filters"):
+        said.append(f"{work['more_filters']} more conditions")
+    grouped = [words_of(_grouped(g, columns)) for g in (trace or {}).get("grouped_by", [])]
+    return reads, said, grouped
+
+
+def worded_parts(sql: str) -> list[str]:
+    """A statement whose conditions narrow different tables in different parts of it (a
+    CTE or sub-select each over its own table: held lots, released lots, unmade batches):
+    each part as "<table> where <its conditions>", so conditions on two reads are never said
+    as one ("qc status is Quarantine ..., qc status is Released"). [] when its conditions
+    narrow one table, or one part (then ``worded``'s conditions say it whole)."""
+    from operating.pg import business_views as bv
+    from operating import sql_work
+    known = tuple(bv.VIEWS)
+    work = sql_work.work(sql, known) or {"views": [], "filters": [], "more_filters": 0}
+    linked = _linked(sql)
+    spans = sql_work.filters(sql)[0]
+    groups: dict[tuple[int, Optional[str]], list[str]] = {}
+    for (a, b), f in zip(spans, work["filters"]):
+        if _matching(f["text"], linked):
+            continue
+        groups.setdefault(_scope(sql, a, known), []).append(f["text"])
+    if len(groups) < 2:
+        return []
+    out: list[str] = []
+    for (_at, table), texts in groups.items():
+        said = _said(texts, [table] if table else work["views"], table)
+        if not said:
+            continue
+        joined = said[0] if len(said) == 1 else ", ".join(said[:-1]) + " and " + said[-1]
+        out.append(f"{words_of(table)} where {joined}" if table else joined)
+    return out if len(out) > 1 else []
+
+
+def _scope(sql: str, at: int, known: Sequence[str]) -> tuple[int, Optional[str]]:
+    """The part of ``sql`` a filter starting at offset ``at`` narrows: ``(where its SELECT's
+    FROM is, the business view its column reads)`` (the view: the alias or table its column
+    is written with, else the part's only table, else None)."""
+    from operating import sql_work
+    toks = list(sql_work.tokens(sql) or [])
+    depth_at, depth = [], 0
+    for t in toks:
+        if t.kind == "punct" and t.text == ")":
+            depth -= 1
+        depth_at.append(depth)
+        if t.kind == "punct" and t.text == "(":
+            depth += 1
+    k = next((i for i, t in enumerate(toks) if t.start >= at), len(toks))
+    if k >= len(toks):
+        return (-1, None)
+    d = depth_at[k]
+    # the FROM of the SELECT whose WHERE holds it: back from it at its depth
+    start = -1
+    for i in range(k - 1, -1, -1):
+        if depth_at[i] < d:
+            break
+        if depth_at[i] == d and toks[i].kind == "word" and toks[i].text.lower() == "from":
+            start = i
+            break
+    if start < 0:
+        return (-1, None)
+    names: dict[str, str] = {}
+    tables: list[str] = []
+    knowns = {v.lower(): v for v in known}
+    for i in range(start, k):
+        w = toks[i].text.lower() if toks[i].kind == "word" else ""
+        if depth_at[i] != d or w not in ("from", "join") or i + 1 >= k:
+            continue
+        name = toks[i + 1].text.strip('"').lower()
+        table = knowns.get(name)
+        tables.append(table or "")
+        names[name] = table or ""
+        j = i + 2
+        if j < k and toks[j].kind == "word" and toks[j].text.lower() == "as":
+            j += 1
+        if j < k and toks[j].kind in ("word", "qident") and \
+                toks[j].text.lower() not in _SQL_WORDS | _CLAUSE_END | {"join", "on", "left",
+                                                                         "right", "inner", "full",
+                                                                         "cross", "using"}:
+            names[toks[j].text.strip('"').lower()] = table or ""
+    qual = None
+    if k + 2 < len(toks) and toks[k + 1].text == "." and toks[k].kind in ("word", "qident"):
+        qual = toks[k].text.strip('"').lower()
+    elif toks[k].text == "(" and k + 3 < len(toks) and toks[k + 2].text == ".":
+        qual = toks[k + 1].text.strip('"').lower()
+    table = names.get(qual) if qual else (tables[0] if len(tables) == 1 else None)
+    return (start, table or None)
+
+
+def _linked(sql: str) -> set[str]:
+    """The columns ``sql`` matches rows of two tables up on (``a.x = b.y`` anywhere: a JOIN's
+    ON or a WHERE), by name."""
+    from operating import sql_work
+    toks = list(sql_work.tokens(sql) or [])
+    out: set[str] = set()
+    for i in range(1, len(toks) - 1):
+        got = _op_at(toks, i)
+        if got is None or got[0] != "=":
+            continue
+        left = toks[max(0, i - 3):i]
+        right = toks[i + got[1]:i + got[1] + 3]
+        lcol = _tail_ident(left, end=True)
+        rcol = _tail_ident(right, end=False)
+        if lcol and rcol:
+            out.update({lcol, rcol})
+    return out
+
+
+def _tail_ident(toks: Sequence[Any], end: bool) -> Optional[str]:
+    """A column written ``t.col`` (or ``col`` alone) at the end (``end``) or start of ``toks``."""
+    if end:
+        if len(toks) >= 3 and toks[-2].text == "." and toks[-1].kind in ("word", "qident") \
+                and toks[-3].kind in ("word", "qident"):
+            return toks[-1].text.strip('"').lower()
+        return None
+    if len(toks) >= 3 and toks[1].text == "." and toks[0].kind in ("word", "qident") \
+            and toks[2].kind in ("word", "qident"):
+        return toks[2].text.strip('"').lower()
+    return None
+
+
+def _matching(text: str, linked: set[str]) -> bool:
+    """A condition that only matches rows up: a join (``_link``), or a column the statement
+    joins on required to be filled in (no row without it could be matched)."""
+    if _link(text):
+        return True
+    from operating import sql_work
+    toks = list(sql_work.tokens(text) or [])
+    while len(toks) >= 2 and toks[0].text == "(" and toks[-1].text == ")" and _balanced(toks[1:-1]):
+        toks = toks[1:-1]
+    low = [t.text.lower() if t.kind == "word" else t.text for t in toks]
+    if len(low) >= 4 and low[-3:] == ["is", "not", "null"]:
+        parts = [t for t in toks[:-3] if not (t.kind == "punct" and t.text == ".")]
+        if parts and len(parts) <= 2 and all(t.kind in ("word", "qident") for t in parts):
+            return parts[-1].text.strip('"').lower() in linked
+    return False
+
+
+def _said(texts: Sequence[str], views: Sequence[str], view: Optional[str]) -> list[str]:
+    """Conditions (each one AND-part's text) in words, merged as ``worded`` says them."""
+    from datetime import timedelta
     said: list[str] = []
     lows: dict[str, Any] = {}
     highs: dict[str, Any] = {}
     rest: list[str] = []
-    for f in work["filters"]:
-        cmp_ = _compare(f["text"])
+    sets: dict[tuple[str, str], set[str]] = {}
+    raws: dict[tuple[str, str], list[str]] = {}
+    for text in texts:
+        cmp_ = _compare(text)
         day = _day(cmp_[2]) if cmp_ else None
-        if cmp_ and day is not None and cmp_[1] in (">=", ">") and cmp_[0] not in lows:
-            lows[cmp_[0]] = day + timedelta(days=1) if cmp_[1] == ">" else day
+        # each bound on a column: the conditions all hold, so the latest start and the
+        # earliest end (a bound the statement repeats is said once)
+        if cmp_ and day is not None and cmp_[1] in (">=", ">"):
+            low = day + timedelta(days=1) if cmp_[1] == ">" else day
+            lows[cmp_[0]] = max(low, lows.get(cmp_[0], low))
             continue
-        if cmp_ and day is not None and cmp_[1] in ("<", "<=") and cmp_[0] not in highs:
-            highs[cmp_[0]] = day - timedelta(days=1) if cmp_[1] == "<" else day
+        if cmp_ and day is not None and cmp_[1] in ("<", "<="):
+            high = day - timedelta(days=1) if cmp_[1] == "<" else day
+            highs[cmp_[0]] = min(high, highs.get(cmp_[0], high))
             continue
-        flag = _flag(f["text"])
+        flag = _flag(text)
         doc = _col_doc(view, flag[0]) if flag else None
         if flag and doc:
-            rest.append((f"{doc} records left out" if not flag[1] else f"only {doc} records")
-                        + f" ({words_of(flag[0])})")
+            rest.append(f"{doc} records left out" if not flag[1] else f"only {doc} records")
             continue
-        rest.append(condition_words(f["text"]))
+        enum = _enum_condition(text)
+        values = _values_of(views, enum[1]) if enum else None
+        if enum and values and enum[2] <= set(values):
+            # the same column (of the same table or alias) narrowed twice is the values both
+            # allow, said once
+            key = (enum[0], enum[1])
+            sets[key] = sets[key] & enum[2] if key in sets else set(enum[2])
+            raws.setdefault(key, []).append(text)
+            continue
+        rest.append(condition_words(text))
     for col in dict.fromkeys([*lows, *highs]):
         a, b = lows.get(col), highs.get(col)
         if a and b:
@@ -942,11 +1386,52 @@ def worded(sql: str, columns: Sequence[str]) -> tuple[list[str], list[str], list
             said.append(f"{words_of(col)} on or after {_day_words(a)}")
         else:
             said.append(f"{words_of(col)} up to {_day_words(b)}")
-    said += rest
-    if work.get("more_filters"):
-        said.append(f"{work['more_filters']} more conditions")
-    grouped = [words_of(_grouped(g, columns)) for g in (trace or {}).get("grouped_by", [])]
-    return reads, said, grouped
+    for (_qual, col), kept in sets.items():
+        allowed = _values_of(views, col) or []
+        order = [v for v in allowed if v in kept]
+        left = [v for v in allowed if v not in kept]
+        if not order:
+            # conditions that no value meets together (status = open AND status = closed): said
+            # as written, each, never merged into nothing
+            rest.extend(condition_words(t) for t in raws.get((_qual, col), ()))
+            continue
+        if not left:
+            continue                      # every value the column has: no condition at all
+        if len(left) < len(order):
+            rest.append(f"{words_of(col)} not {_values_said(left, 'or')}")
+        else:
+            rest.append(f"{words_of(col)} is {_values_said(order, 'or')}")
+    return _one_window(list(dict.fromkeys(said + rest)))   # a repeated condition, said once
+
+
+# the windows ``worded`` says a date column is in: the same window on several columns is said once
+_WINDOW = re.compile(r"^(?P<col>.+?) (?P<w>in the last .+|from \d{1,2} \w{3} \d{4} to \d{1,2} \w{3} \d{4}"
+                     r"|on or after \d{1,2} \w{3} \d{4}|up to \d{1,2} \w{3} \d{4})$")
+
+
+def _one_window(said: list[str]) -> list[str]:
+    """"order date in the last 365 days", "ship date in the last 365 days" -> "order date
+    or ship date in the last 365 days" (a read over several kinds of records, each by its own
+    date, all in one window), in the place of the first."""
+    by: dict[str, list[str]] = {}
+    for c in said:
+        got = _WINDOW.match(c)
+        if got:
+            by.setdefault(got.group("w"), []).append(got.group("col"))
+    out: list[str] = []
+    done: set[str] = set()
+    for c in said:
+        got = _WINDOW.match(c)
+        if not got or len(by[got.group("w")]) < 2:
+            out.append(c)
+            continue
+        w = got.group("w")
+        if w in done:
+            continue
+        done.add(w)
+        cols = list(dict.fromkeys(by[w]))
+        out.append((", ".join(cols[:-1]) + " or " + cols[-1] if len(cols) > 1 else cols[0]) + " " + w)
+    return out
 
 
 def systems_words(systems: Optional[Sequence[str]]) -> str:
@@ -960,8 +1445,14 @@ def describe(sql: str, columns: Sequence[str], systems: Optional[Sequence[str]])
     reads, said, grouped = worded(sql, columns)
     held = systems_words(systems)
     line = (held + " " if held else "") + ", ".join(reads)
-    if said:
-        line += ", " + ", ".join(said)
+    # a condition the words cannot carry is counted in the one sentence (each is listed on the
+    # figure's own page, and the statement is there for an Advanced reader)
+    plain = [c for c in said if not c.startswith(FURTHER)]
+    more = len(said) - len(plain)
+    if more:
+        plain.append("one more condition" if more == 1 else f"{more} more conditions")
+    if plain:
+        line += ", " + ", ".join(plain)
     if grouped:
         line += ", totalled by " + ", ".join(grouped)
     return line[:1].upper() + line[1:] + "."

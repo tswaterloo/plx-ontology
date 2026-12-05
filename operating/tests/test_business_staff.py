@@ -100,6 +100,21 @@ class StaffRows(unittest.TestCase):
         self.assertTrue(all(r.audience == {staff_scope.ORG_CHART_KEY} for r in rows))
         self.assertTrue(all(len(r.objects) == 1 for r in rows))
 
+    def test_active_is_the_directory_accounts_enabled_flag_never_guessed(self):
+        """12-05: "staff by department" counted 166 directory accounts as staff; 71 were
+        disabled (people who left, mailboxes nobody signs in to). A row says whether its
+        account is enabled; a row whose flag the capture did not say is not active."""
+        org = {oid(n): org_row(n, None, "none") for n in (1, 2, 3)}
+        org[oid(1)]["account_enabled"] = True
+        org[oid(2)]["account_enabled"] = False
+        persons = {o: (f"Person:{o}", f"h://{o}", "[]") for o in org}
+        by = {r.values["name"]: r for r in bs.staff_rows(org, persons)}
+        self.assertEqual({k: r.values["active"] for k, r in by.items()},
+                         {"P 001": True, "P 002": False, "P 003": False})
+        self.assertIn("active", by["P 001"].cites)
+        cols = {c.name: c.kind for c in bv.VIEWS["staff"].cols}
+        self.assertEqual(cols.get("active"), "boolean")
+
     def test_org_chart_key_only_with_a_usable_exclusion(self):
         own = oid(1)
         got = staff_scope.staff_grants([], {}, own=own, excluded=lambda ids: False)
@@ -126,8 +141,9 @@ class StaffMarkings(unittest.TestCase):
         11-18 live: a staff reader held no marking, so every business view row carrying a
         receipt's QC link (4,341 of 11,662 purchase orders, PO100045 for Cos) was hidden.
         A staff reader now holds quality_controlled, and with it the marking sets of such a
-        row; finance, pii, purchasing_prices and l5 stay with the host's grants; a guest
-        (no employee) is decided as before."""
+        row, and the supply-cost marking purchasing_prices;
+        finance, pii and l5 stay with the host's grants; a guest (no employee) is decided
+        as before."""
         from types import SimpleNamespace
         from operating import ontology_host as oh
         from operating.employee_permissions import EmployeeEntitlement, EmployeePrincipal
@@ -147,11 +163,14 @@ class StaffMarkings(unittest.TestCase):
                                   None, None, grants, {})
         held = policy.held_markings(actor)
         self.assertIn("quality_controlled", held)
-        self.assertFalse(held & {"finance", "pii", "purchasing_prices", "l5"}, held)
+        self.assertIn("purchasing_prices", held)
+        self.assertFalse(held & {"finance", "pii", "l5"}, held)
         keys, _held, sets, _g = otp.reader_grants(object(), policy, actor,
                                                   ("api:public.receipt",))
         self.assertIn('["quality_controlled"]', sets)
-        self.assertNotIn('["finance"]', sets)
+        self.assertIn('["purchasing_prices"]', sets)
+        self.assertFalse([s for s in sets if {"finance", "pii", "l5"} & set(json.loads(s))],
+                         sets)
         self.assertIn("api:public.receipt", keys)
         # the host's own grant holders keep theirs
         self.assertEqual(policy.markings["quality_controlled"],

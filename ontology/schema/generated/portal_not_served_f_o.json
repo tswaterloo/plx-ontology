@@ -513,64 +513,6 @@
    ]
   },
   {
-   "id": "RelPublicAppFormulation",
-   "description": "Generated not_served type: the Portal table public.app_formulation (Prisma model Formulation). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_formulation (Prisma model Formulation) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_formulation is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "Formulation",
-     "lines": "2204-2265",
-     "note": "model Formulation @@map(\"app_formulation\")"
-    }
-   ]
-  },
-  {
-   "id": "RelPublicAppFormulationIngredient",
-   "description": "Generated not_served type: the Portal table public.app_formulation_ingredient (Prisma model FormulationIngredient). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_formulation_ingredient (Prisma model FormulationIngredient) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_formulation_ingredient is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "FormulationIngredient",
-     "lines": "2267-2295",
-     "note": "model FormulationIngredient @@map(\"app_formulation_ingredient\")"
-    }
-   ]
-  },
-  {
    "id": "RelPublicAppFormulationStep",
    "description": "Generated not_served type: the Portal table public.app_formulation_step (Prisma model FormulationStep). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
    "availability": {
@@ -1693,47 +1635,6 @@
      "path": "portal/src/app/api/mrp/batching/[id]/planning/route.ts",
      "commit": "52c9116f77ab",
      "note": "Route /api/mrp/batching/[id]/planning reads public.inventory_item (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    }
-   ]
-  },
-  {
-   "id": "RelPublicInventoryLabTest",
-   "description": "Generated not_served type: the Portal table public.inventory_lab_test. No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.inventory_lab_test is read by 4 Portal API routes (source registry route scan) but is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.inventory_lab_test is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/mrp/batching/[id]/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/mrp/batching/[id] reads public.inventory_lab_test (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/mrp/batching/[id]/assign-lots/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/mrp/batching/[id]/assign-lots reads public.inventory_lab_test (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/mrp/batching/[id]/items/[itemId]/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/mrp/batching/[id]/items/[itemId] reads public.inventory_lab_test (source registry route scan: the route file or a first-party module it imports names it in SQL)."
     }
    ]
   },

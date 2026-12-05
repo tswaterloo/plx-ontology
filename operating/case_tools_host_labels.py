@@ -288,15 +288,38 @@ class _LabelsMixin:
         return None
 
     def _trimmed_object(self, result: Mapping[str, Any]) -> dict[str, Any] | None:
+        """A ``plx.object`` answer over the bound once labelled, cut to fit, never refused
+        whole: first its missing-in-record leads (mentions of the record's number or name
+        in documents, never its own values: Portal PO4344's page read "Object" on 12-05
+        because its 11 KB of leads pushed the labelled card over the bound), as many as fit,
+        the rest counted in a ``leads_truncated`` gap (each linked document's own
+        ``plx.object`` lists them); then its longest untrusted texts. None: nothing fits."""
         out = json.loads(json.dumps(result))   # never edit the caller's answer
+        output = self.tools.contracts["tools"]["plx.object"]["output"]
+        cap = _output_properties(self.tools.contracts, output).get(
+            "gaps", {}).get("maxItems", 20)
+        leads = out.get("leads")
+        if isinstance(leads, list) and leads:
+            kept = [g for g in out.get("gaps") or [] if g.get("reason") != "leads_truncated"]
+
+            def with_leads(shown: int) -> dict[str, Any]:
+                note = _gap("unknown", "leads_truncated", "plx.object", (
+                    f"{len(leads)} missing-in-record leads, the first {shown} shown (the "
+                    "record was over the response bound); plx.object on each linked "
+                    "document lists its own"))
+                return dict(out, leads=leads[:shown], gaps=[note, *kept][:cap])
+            if self._fits(with_leads(0)):
+                low, high = 0, len(leads)   # with_leads(low) fits
+                while low < high:
+                    mid = (low + high + 1) // 2
+                    low, high = (mid, high) if self._fits(with_leads(mid)) else (low, mid - 1)
+                return with_leads(low)
+            out = with_leads(0)
         texts = [value["value"] for value in out.get("values") or ()
                  if isinstance(value, dict) and isinstance(value.get("value"), dict)
                  and isinstance(value["value"].get("untrusted_text"), str)]
         if not texts:
             return None
-        output = self.tools.contracts["tools"]["plx.object"]["output"]
-        cap = _output_properties(self.tools.contracts, output).get(
-            "gaps", {}).get("maxItems", 20)
         gaps = [g for g in out.get("gaps") or [] if g.get("reason") != "result_trimmed"]
         for limit in self.TRIM_OBJECT_TEXT_CHARS:
             cut = 0

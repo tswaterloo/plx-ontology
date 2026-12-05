@@ -474,8 +474,10 @@ class DocumentAndExcelCreationRoundTripTests(unittest.TestCase):
             cells = {c.get("r"): c for c in root.iter(f"{ns}c")}
             b3_style = int(cells["B3"].get("s"))
             b5_style = int(cells["B5"].get("s"))
-            self.assertEqual(xfs[b3_style].get("numFmtId"), "165")
-            self.assertEqual(xfs[b5_style].get("numFmtId"), "165")
+            codes = {nf.get("numFmtId"): nf.get("formatCode")
+                     for nf in styles_root.iter(f"{ns}numFmt")}
+            self.assertEqual(codes[xfs[b3_style].get("numFmtId")], "yyyy-mm-dd")
+            self.assertEqual(xfs[b5_style].get("numFmtId"), xfs[b3_style].get("numFmtId"))
             # Multiline row 3 has custom height > 25
             row_map = {int(r.get("r")): r for r in root.iter(f"{ns}row")}
             self.assertGreater(float(row_map[3].get("ht")), 30.0)
@@ -484,7 +486,7 @@ class DocumentAndExcelCreationRoundTripTests(unittest.TestCase):
             self.assertGreaterEqual(int(cols[1].get("width")), 12)
 
         info = xops.inspect_workbook(wb)
-        self.assertEqual(len(info["sheets"]), 2)
+        self.assertEqual(len(info["sheets"]), 3)   # the Read Me, the seed table, the new tab
         summary_meta = [s for s in info["sheets"] if "Forecast Summary" in s["name"]][0]
         self.assertEqual(summary_meta["formula_count"], 3)
 
@@ -496,20 +498,23 @@ class DocumentAndExcelCreationRoundTripTests(unittest.TestCase):
 
         # append_rows_to_sheet onto a plain sheet with unstyled columns auto-styles ISO dates & currency
         plain = ifiles.make("xlsx", "Order|Due|Total|Margin\nPO-1|TextFirst|PlainVal|TextM")
-        first_sheet = xops.inspect_workbook(plain)["sheet_names"][0]
+        first_sheet = xops.inspect_workbook(plain)["sheet_names"][1]   # after the Read Me
         appended = xops.append_rows_to_sheet(
             plain, first_sheet, [["PO-2", "2026-12-20", "$450.25", "18.5%"]],
         )
         with zipfile.ZipFile(io.BytesIO(appended), "r") as z:
             self.assertIsNone(z.testzip())
-            sxml = z.read("xl/worksheets/sheet1.xml").decode("utf-8")
+            sxml = z.read("xl/worksheets/sheet2.xml").decode("utf-8")
             self.assertIn("<v>46376</v>", sxml)  # 2026-12-20 serial
             sroot = ET.fromstring(sxml)
             ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
-            st = ET.fromstring(z.read("xl/styles.xml")).find(f"{ns}cellXfs")
+            styles_root = ET.fromstring(z.read("xl/styles.xml"))
+            st = styles_root.find(f"{ns}cellXfs")
+            codes = {nf.get("numFmtId"): nf.get("formatCode")
+                     for nf in styles_root.iter(f"{ns}numFmt")}
             b3 = next(c for c in sroot.iter(f"{ns}c") if c.get("r") == "B3")
             self.assertIsNotNone(b3.get("s"))
-            self.assertEqual(st[int(b3.get("s"))].get("numFmtId"), "165")
+            self.assertEqual(codes[st[int(b3.get("s"))].get("numFmtId")], "yyyy-mm-dd")
 
     def test_docx_pptx_xlsx_export_and_edit_roundtrips(self):
         # Round-trip DOCX via python-docx

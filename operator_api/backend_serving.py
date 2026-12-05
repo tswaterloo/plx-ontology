@@ -22,6 +22,18 @@ from .suggest import (
 from .page_parts import shown_objects
 
 from .backend_common import UNSERVABLE_STATUSES, is_unservable_page
+
+# the screens whose last good page is never served across a code version (a deploy): a
+# record's page is the code's own rendering of its record (title, conflict wording, labels),
+# so one read by other code is read again; Home and the lists keep serving theirs marked stale
+# while they are read again (``page_store.KEPT_FORMAT``)
+RENDERED_BY_CODE = frozenset({"page"})
+
+
+def _screen_of(key: tuple) -> Optional[str]:
+    """A ``_serving`` key's screen name (``(reader key, mode, (screen, ...))``)."""
+    name = key[2] if len(key) > 2 else None
+    return name[0] if isinstance(name, tuple) and name and isinstance(name[0], str) else None
 from .backend_pages import (
     _kept_good_model, _portable_model, _ReadByOtherCode, exclusion_set_moved
 )
@@ -853,7 +865,11 @@ class ServingMixin:
         held as ``_ReadByOtherCode``, naming every record it shows (``shown_objects``): it
         is served only once each of them, as well as each source it cites, is decided
         open for the reader by the code serving it (``_access_later``). One whose records
-        cannot all be named is a miss."""
+        cannot all be named is a miss. A record's page (``RENDERED_BY_CODE``) read by other
+        code is a miss too: what it shows (titles, conflict wording, labels) is the code's
+        own rendering, so a deploy that changes it is read again, never served as the old
+        page marked stale (12-05: PO4344 still showed the pre-deploy conflict wording and
+        "Last updated 12:57 AM" an hour after a 2:20 AM release)."""
         with self._lock:
             held = self._good.get(key)
         if held is not None:
@@ -873,6 +889,8 @@ class ServingMixin:
                 and not is_unservable_page(value[1])):
             return None   # not a kept page of this shape: never served
         held = value[:3]
+        if value[3] != store.code and _screen_of(key) in RENDERED_BY_CODE:
+            return None   # rendered by other code: read again by this code
         if value[3] != store.code:
             objects = shown_objects(value[1])
             if objects is None:

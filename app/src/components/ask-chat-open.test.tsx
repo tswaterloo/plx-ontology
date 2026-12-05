@@ -379,4 +379,26 @@ describe("Ask sidebar chat-open deterministic switching (Wave 17A)", () => {
 
     replaceSpy.mockRestore();
   });
+  it("an open chat offers New chat with the rail folded, by button and by Ctrl+Shift+O (12-05 walk)", async () => {
+    getWorkThreadMock.mockImplementation(async (thread: string) => makeWorkThreadResponse(thread.replace(/^ask:/, "")));
+    setUrl("/ask?c=chat-1");
+    const user = userEvent.setup();
+    render(<AskPage />);
+    expect(await screen.findByText("Unique answer body for chat-1.")).toBeInTheDocument();
+    // the rail is folded: the header still says New chat, in words
+    expect(screen.queryByTestId("ask-chats-rail")).toBeNull();
+    const btn = screen.getByTestId("ask-header-new-chat");
+    expect(btn).toHaveTextContent("New chat");
+    expect(btn.className).not.toMatch(/(?:^|\s)md:hidden(?:\s|$)/);   // shown on a desktop too
+    await user.click(btn);
+    await waitFor(() => expect(window.location.search).toBe(""));
+    expect(screen.queryByText("Unique answer body for chat-1.")).toBeNull();
+    // and the keys do the same from an open chat
+    setUrl("/ask?c=chat-2");
+    expect(await screen.findByText("Unique answer body for chat-2.")).toBeInTheDocument();
+    await user.keyboard("{Control>}{Shift>}O{/Shift}{/Control}");
+    await waitFor(() => expect(window.location.search).toBe(""));
+    expect(screen.queryByText("Unique answer body for chat-2.")).toBeNull();
+  });
 });
+

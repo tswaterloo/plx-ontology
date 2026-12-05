@@ -1,0 +1,180 @@
+{
+  "why": "Every byte the box (AWS EC2, enp39s0) sends out costs $0.09/GB. 12-04/05 a relay that let Spark runs read the box's Postgres, two WAL streams and a warm-up reading the Spark standby cost ~$50-270/day. Every unit that moves data from the box to a Spark (the Petra tailnet: ts-petra/ssh_config, SOCKS 127.0.0.1:1055, spark_run.sh, spark_test.sh, the off-box copy) is listed here with its budget; tests/test_egress_budget.py fails a unit that is not, and deploy/ops/egress/egress_meter.py measures each against its budget hourly. kill=true only for a path whose bytes are not owed (a read path that ran away before): the kill switch may stop it when it is over its own budget and the box is over the kill line. Every scheduled job is kill=false: its bytes are needed anyway, a kill only delays them (alarm only). A plx- service that sends to the Sparks without an entry is alarmed, not killed (the ratchet test keeps the list whole); only ad-hoc senders (a session's ssh/rsync) are ended. Spark runs NEVER read the box's Postgres: they read their Spark's standby.",
+  "price_usd_per_gb": 0.09,
+  "alarm_usd_per_day": 5.0,
+  "alarm_minutes": 15,
+  "kill_usd_per_day": 15.0,
+  "kill_minutes": 10,
+  "paths": {
+    "plx-spark-standby-tunnel@.service": {
+      "budget_gb_day": 45,
+      "kill": false,
+      "what": "WAL to the s7d3d hot standby, the one stream off the box (sb4ec's archive cascades from s7d3d over the LAN)"
+    },
+    "plx-offbox-copy.service": {
+      "budget_gb_day": 70,
+      "kill": false,
+      "what": "daily off-box copy of the backups to sb4ec (content-addressed: unchanged pieces are not sent; measured 12-04: 65.9 GB)"
+    },
+    "plx-offbox-restic.service": {
+      "budget_gb_day": 10,
+      "kill": false,
+      "what": "off-box copy, deduplicated (restic, deploy/backup/offbox_restic.py): only changed chunks; the first run seeds the repository (~83 GB once)"
+    },
+    "plx-restore-test.service": {
+      "budget_gb_day": 10,
+      "kill": false,
+      "what": "nightly restore test of the Postgres dump: streams the ~8.6 GB dump to sb4ec's throwaway Postgres (spark_restore.py; avoidable once it restores from the off-box copy on the Spark side)"
+    },
+    "plx-backup.service": {
+      "budget_gb_day": 0.1,
+      "kill": false,
+      "what": "nightly backup on the box; its module's Spark restore path is used by plx-restore-test only"
+    },
+    "plx-offbox-restore-test.service": {
+      "budget_gb_day": 0.1,
+      "kill": false,
+      "what": "restore test of the off-box copy (runs on the Spark; commands only)"
+    },
+    "plx-physical-backup.service": {
+      "budget_gb_day": 0.1,
+      "kill": false,
+      "what": "base backup of the s7d3d standby onto sb4ec (driven from the box; data moves Spark to Spark)"
+    },
+    "plx-physical-guard.service": {
+      "budget_gb_day": 0.05,
+      "kill": false,
+      "what": "checks of the physical backup on the Sparks"
+    },
+    "plx-spark-state-sync.service": {
+      "budget_gb_day": 10,
+      "kill": false,
+      "what": "the Sparks' copy of the capture stores (changed pages only), twice a day; Spark runs need it fresh, so a kill would only delay the same bytes: alarm only"
+    },
+    "plx-spark-cred-sync.service": {
+      "budget_gb_day": 0.01,
+      "kill": false,
+      "what": "the Workbench AI access token to the Sparks"
+    },
+    "plx-spark-health.service": {
+      "budget_gb_day": 0.05,
+      "kill": false,
+      "what": "Spark health probe"
+    },
+    "plx-oldmail-tunnel.service": {
+      "budget_gb_day": 0.5,
+      "kill": false,
+      "what": "box reads of the sb4ec old-mail store (queries out, results in); people's older-mail search: alarm only"
+    },
+    "plx-portal-replica-tunnel.service": {
+      "budget_gb_day": 0.5,
+      "kill": false,
+      "what": "box reads of the Portal read replica (queries out, results in); feeds capture: alarm only"
+    },
+    "plx-egress-meter.service": {
+      "budget_gb_day": 0,
+      "kill": false,
+      "what": "this meter: reads socket counters, sends nothing"
+    },
+    "plx-ts-petra-socks-proxy.service": {
+      "budget_gb_day": 0,
+      "kill": false,
+      "what": "the tailnet SOCKS proxy itself; its bytes are counted at each client unit"
+    },
+    "plx-batch-land.service": {
+      "budget_gb_day": 2,
+      "kill": false,
+      "what": "the lander's test shards on the Sparks (spark_test.sh: a git push of the merged commit)"
+    },
+    "plx-suite.service": {
+      "budget_gb_day": 2,
+      "kill": false,
+      "what": "the nightly suite on the Sparks (spark_test.sh)"
+    },
+    "plx-answer-bank.service": {
+      "budget_gb_day": 0.5,
+      "kill": false,
+      "what": "spark_run job: ships its inputs, reads the Spark's standby"
+    },
+    "plx-assist-nightly.service": {
+      "budget_gb_day": 0.5,
+      "kill": false,
+      "what": "spark_run job"
+    },
+    "plx-comm-text.service": {
+      "budget_gb_day": 0.5,
+      "kill": false,
+      "what": "spark_run job"
+    },
+    "plx-doc-style.service": {
+      "budget_gb_day": 0.5,
+      "kill": false,
+      "what": "spark_run job"
+    },
+    "plx-history-resident@.service": {
+      "budget_gb_day": 0.5,
+      "kill": false,
+      "what": "spark_run job"
+    },
+    "plx-own-issued.service": {
+      "budget_gb_day": 0.5,
+      "kill": false,
+      "what": "spark_run job"
+    },
+    "plx-plan-resident@.service": {
+      "budget_gb_day": 0.5,
+      "kill": false,
+      "what": "spark_run job"
+    },
+    "plx-precedence-measure.service": {
+      "budget_gb_day": 0.5,
+      "kill": false,
+      "what": "spark_run job"
+    },
+    "plx-proactive-inc.service": {
+      "budget_gb_day": 0.5,
+      "kill": false,
+      "what": "spark_run job"
+    },
+    "plx-proactive-whole.service": {
+      "budget_gb_day": 0.5,
+      "kill": false,
+      "what": "spark_run job"
+    },
+    "plx-qbank-refresh.service": {
+      "budget_gb_day": 0.5,
+      "kill": false,
+      "what": "spark_run job"
+    },
+    "plx-search-follow.service": {
+      "budget_gb_day": 1,
+      "kill": false,
+      "what": "spark_run job: ships the new search layers' inputs; reads the Spark's standby"
+    },
+    "plx-system-activity.service": {
+      "budget_gb_day": 0.5,
+      "kill": false,
+      "what": "spark_run job"
+    },
+    "plx-work-graph.service": {
+      "budget_gb_day": 0.5,
+      "kill": false,
+      "what": "spark_run job"
+    },
+    "plx-standby-read-tunnel.service": {
+      "budget_gb_day": 0.5,
+      "kill": true,
+      "what": "host-only: box reads of the s7d3d standby (12-04: its warm-up sent 6.3 TB of query parameters; the API no longer reads it)"
+    },
+    "plx-standby2-read-tunnel.service": {
+      "budget_gb_day": 0.5,
+      "kill": true,
+      "what": "host-only: second box read path to the s7d3d standby"
+    },
+    "plx-spark-otel-tunnel@.service": {
+      "budget_gb_day": 0.05,
+      "kill": false,
+      "what": "host-only: the Sparks' usage metering to the box (reverse; data comes in)"
+    }
+  }
+}

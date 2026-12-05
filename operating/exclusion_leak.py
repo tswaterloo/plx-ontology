@@ -39,6 +39,8 @@ SCHEMA = "plx-exclusion-leak/v1"
 HOME, STATUS = "exclusion-leak", "status.json"
 # each statement's bound, on both connections (the counts and the purge's dry run)
 STATEMENT_TIMEOUT_MS = 600_000
+# work_mem of the one lineage pass (business_unmarked); hash_mem_multiplier 2 gives its hash 512 MB
+LINEAGE_PASS_WORK_MEM = "256MB"
 
 
 def _prefix_range(prefix: str) -> tuple[str, str]:
@@ -77,26 +79,35 @@ def _schemas(cur: Any) -> list[str]:
 
 
 def business_unmarked(cur: Any) -> int:
-    """Rows of the DOOR v2 schemas built from the set whose class is not the owner's."""
+    """Rows of the DOOR v2 schemas built from the set whose class is not the owner's.
+
+    One pass over each schema's lineage finds every (view, handle) built from an object of
+    the set (a hash join of the unnested object and read ids against
+    ontology.people_excluded_objects: one sequential read, ~4 min for 36M lineage rows on the
+    box, 12-05); then each view counts, among its own rows of those handles, the ones whose
+    class is not the owner's. 12-05: the per-view form (each view's rows joined to the lineage,
+    every row probing the set's index) passed 10 min on biz.records alone once it grew to 10M
+    rows, and the whole scan failed (QueryCanceled). Never an array overlap against the set as one
+    text[] (an O(rows * 1.28M) filter)."""
     from operating.pg.access_classes import OWNER_KEY
     total = 0
+    # the set's hash (1.28M ids: ~330 MB) must stay in memory: under the unit's 32 MB the
+    # join spilled the unnested lineage to disk past the role's 4 GB temp_file_limit
+    cur.execute(f"SET work_mem = '{LINEAGE_PASS_WORK_MEM}'")
     for schema in _schemas(cur):
-        for view in _tables(cur, schema):
-            # Never materialize ontology.people_excluded_objects (~1.28M rows) into a
-            # text[] for ``&&``: Postgres joins t JOIN l first and evaluates ``&&`` as
-            # an O(rows * 1.28M) linear filter (>10 min timeout). Probe the hash index
-            # ``people_excluded_objects_by_object`` per unnested lineage object id.
+        tables = set(_tables(cur, schema))
+        cur.execute(
+            f"SELECT DISTINCT l.view, l.handle FROM {schema}.lineage l CROSS JOIN LATERAL "
+            "unnest(coalesce(l.object_ids, '{}'::text[]) || coalesce(l.read_ids, '{}'::text[])) "
+            "AS o(id) WHERE o.id IN (SELECT p.object_id FROM ontology.people_excluded_objects p)")
+        hits: dict[str, list[str]] = {}
+        for view, handle in cur.fetchall():
+            hits.setdefault(view, []).append(handle)
+        for view in sorted(tables & set(hits)):
             cur.execute(
-                f"SELECT count(*) FROM {schema}.{view} t JOIN {schema}.lineage l "
-                "ON l.view = %s AND l.handle = t.handle JOIN "
-                f"{schema}.access_classes a ON a.id = t.access_class "
-                "WHERE NOT (%s = ANY(a.audience_keys)) "
-                "AND EXISTS ("
-                "SELECT 1 FROM unnest("
-                "coalesce(l.object_ids, '{}'::text[]) || coalesce(l.read_ids, '{}'::text[])"
-                ") AS o(id) JOIN ontology.people_excluded_objects p ON p.object_id = o.id"
-                ")",
-                (view, OWNER_KEY))
+                f"SELECT count(*) FROM {schema}.{view} t JOIN {schema}.access_classes a "
+                "ON a.id = t.access_class WHERE t.handle = ANY(%s::text[]) "
+                "AND NOT (%s = ANY(a.audience_keys))", (hits[view], OWNER_KEY))
             total += int(cur.fetchone()[0])
     return total
 

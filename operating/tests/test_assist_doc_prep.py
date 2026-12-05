@@ -350,8 +350,10 @@ class ProactiveDocumentGenerationTests(unittest.TestCase):
         self.assertIn(doc_prep.TBD_PLACEHOLDER, xml)
         self.assertNotIn("\u2014", xml)
         self.assertNotIn("\u2014", json.dumps(art, ensure_ascii=False))
-        # No fabricated dollar amounts or percentages anywhere in the workbook.
-        self.assertIsNone(re.search(r"\$\d", xml))
+        # No fabricated dollar amounts anywhere in what the workbook shows (its cells'
+        # words; the "$3:$3" of a print-title range is a cell reference, not an amount).
+        shown = " ".join(re.findall(r"<t[^>]*>([^<]*)</t>", xml))
+        self.assertIsNone(re.search(r"\$\d", shown))
 
     def test_margin_presentation_pptx_generates_valid_deck_without_fabricated_figures(self):
         act = {

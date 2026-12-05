@@ -206,6 +206,8 @@ export function formatDateTime(iso: string | null | undefined, now: Date = new D
   // a date with no time is that calendar day, never midnight UTC shown in Toronto (the
   // day before, "8:00 PM")
   if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) return formatDate(iso);
+  // a source's date-only column read as a zoneless midnight timestamp is that day too
+  if (/^\d{4}-\d{2}-\d{2}[T ]00:00(?::00(?:\.0+)?)?$/.test(iso)) return formatDate(iso.slice(0, 10));
   if (isUnsetDate(iso)) return "";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;

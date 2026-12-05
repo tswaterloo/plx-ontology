@@ -1110,6 +1110,20 @@ def _dates_in_evidence(text: str) -> set[tuple[int, int, Optional[int]]]:
     return out
 
 
+# The minus sign (U+2212) and the hyphens a writer or a font puts in a figure or a code
+# (U+2010, U+2011) read as the ASCII hyphen-minus: "\u2212640.6" is the figure -640.6 and
+# "T\u20117866" the code T-7866. Dashes (U+2013, U+2014) stay: they join ranges ("29\u201333%").
+_SIGNS = str.maketrans({"\u2212": "-", "\u2010": "-", "\u2011": "-"})
+# A code a system writes with spaces round its hyphen ("T - 7866", "Ceteareth - 20"): also
+# held as written without them, the way an answer quotes it.
+_SPACED_JOINT = re.compile(r"(?<=[A-Za-z0-9])[ \t]+-[ \t]+(?=[A-Za-z0-9])")
+
+
+def signs(text: str) -> str:
+    """``text`` with its minus signs and hyphens as ASCII ``-`` (``_SIGNS``)."""
+    return text.translate(_SIGNS)
+
+
 def _numbers_in(text: str) -> set[Decimal]:
     out: set[Decimal] = set()
     for m in _NUMBER.finditer(text):
@@ -1138,12 +1152,16 @@ class Backing:
     codes: set[str] = field(default_factory=set)
 
     def read(self, text: str) -> None:
+        text = signs(text)
         self.numbers |= _numbers_in(text)
         for (mo, d, y) in _dates_in(text) | _dates_in_evidence(text):
             self.dates.add((mo, d, y))
             if y is not None:
                 self.numbers.add(Decimal(y))
         self.codes |= {c.lower() for c in _CODE.findall(text)}
+        joined = _SPACED_JOINT.sub("-", text)
+        if joined != text:
+            self.codes |= {c.lower() for c in _CODE.findall(joined)}
         # a code's own digits ("PO100109" quoted as "100109") and a number's unit
         for code in _CODE.findall(text):
             u = _UNIT_NUMBER.match(code)
@@ -1316,7 +1334,7 @@ def backing(events: Sequence[Mapping[str, Any]], asked: Sequence[str] = (),
 def typed(text: str, back: Backing) -> list[str]:
     """The figures, dates and codes typed in ``text`` (references already printed or cut
     out) that ``back`` does not hold, each once, in order."""
-    plain = _SKIP_BLOCKS.sub(" ", text)
+    plain = signs(_SKIP_BLOCKS.sub(" ", text))
     plain = _LIST_MARK.sub(r"\1", plain)
     plain = re.sub(r"(?m)^\s*#{1,6}\s", "", plain)
     out: list[str] = []

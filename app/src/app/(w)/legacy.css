@@ -364,7 +364,7 @@
 [data-dir="w"] [data-testid="simple-answer-footer"] [data-testid="feedback"] > button > span { display: none; }
 
 /* the thread is wide enough for a table; its sentences stay at a reading length */
-[data-dir="w"] .ask-frame [data-testid="simple-answer"] :is(p, ul, ol):not(table *, .proof *, details *) { max-width: 76ch; }
+[data-dir="w"] .ask-frame [data-testid="simple-answer"] :is(p, ul, ol):not(table *, .proof *, details *, [data-testid^="display-panel-"]:not([data-testid="display-panel-brief"]) *) { max-width: 76ch; }
 /* a table wider than the thread scrolls, and its edge shows there is more */
 [data-dir="w"] .table-scroll {
   background:

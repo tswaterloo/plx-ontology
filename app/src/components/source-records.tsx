@@ -61,7 +61,11 @@ export function citedLine(got: SourceRecords): string | null {
   // a row of the same document in another of the system's own tables names nothing new
   const rows = (got.records ?? []).filter((r) => !r.system_link);
   if (!got.served || rows.length === 0) return null;
-  const named = (r: Row) => recordLabel(r.record.type, r.record.label);
+  const named = (r: Row) => {
+    const raw = recordLabel(r.record.type, r.record.label);
+    // never a system table's code as a name: the row's business kind instead
+    return raw.trim().toLowerCase() === typeLabel(r.record.type).trim().toLowerCase() ? rowKindLabel(r, raw) : raw;
+  };
   const from = rows.filter((r) => r.how === "from");
   const linked = rows.filter((r) => r.how !== "from");
   const atLeast = got.truncated ? "at least " : "";
@@ -74,8 +78,11 @@ export function citedLine(got: SourceRecords): string | null {
 
 function RecordRow({ row }: { row: Row }) {
   const href = safeHref(row.record.open_url);
-  const name = recordLabel(row.record.type, row.record.label);
-  const kind = rowKindLabel(row, name);
+  const kind0 = rowKindLabel(row, recordLabel(row.record.type, row.record.label));
+  // a record whose only label is its system table's code ("Rel sage ap vendor") is named by its kind
+  const raw = recordLabel(row.record.type, row.record.label);
+  const name = raw.trim().toLowerCase() === typeLabel(row.record.type).trim().toLowerCase() ? kind0 : raw;
+  const kind = kind0;
   const linkText = cleanRowLink(kind, row.link);
   const inner = (
     <div className="flex w-full items-start justify-between gap-2">
@@ -132,6 +139,8 @@ export function SourceRecordsPanel({ got }: { got: SourceRecords | null | "faile
     );
   if (!got.served) return null;
   const everything = got.records ?? [];
+  // nothing cites it: no section (an empty heading reads as a fault)
+  if (everything.length === 0) return null;
   // the system's own tables holding a row of this same document: one fold, never the list
   const systemLinks = everything.filter((r) => r.system_link);
   const systemCount = systemLinks.reduce((n, r) => n + (r.repeats ?? 1), 0);

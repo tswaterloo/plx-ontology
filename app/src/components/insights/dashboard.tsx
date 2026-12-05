@@ -1848,19 +1848,16 @@ export const InsightTile = memo(function InsightTile({
               </button>
             )}
             <div className="min-w-0 flex-1">
-              {domainCaption && (
-                <p className="tile-kicker">{[domainCaption, (data?.drawn?.labels ?? []).some((l) => /^\d{4}-\d{2}/.test(String(l))) ? "by month" : null].filter(Boolean).join(" · ")}</p>
-              )}
-              <div className="flex items-baseline gap-2">
+              <div className="flex items-center gap-1.5">
                 <h3
                   id={`insight-${item.id}-title`}
-                  className="min-w-0 truncate text-[13px] font-semibold leading-5 tracking-[-0.01em] text-fg"
-                  title={item.title}
+                  className="min-w-0 truncate text-[15px] font-semibold leading-[22px] tracking-[-0.01em] text-fg"
+                  title={domainCaption ? `${domainCaption}: ${item.title}` : item.title}
                 >
                   {item.title}
                 </h3>
+                <TrustFaceLine item={item} onOpen={() => preserveScroll(() => setGlassBoxOpen(true))} />
               </div>
-              <TrustFaceLine item={item} onOpen={() => preserveScroll(() => setGlassBoxOpen(true))} />
             </div>
           </div>
 
@@ -2911,9 +2908,8 @@ export function tabHelp(tab: InsightsTab, mine: boolean): string {
   if (tab === "benchmarks") return "Questions with known answers, run against the data to catch a wrong number before anyone relies on it.";
   if (tab === "ontology") return "How each number is worked out, the SQL behind it and which records it reads.";
   if (tab === "monitors") return "Alerts tell you when a number crosses a line you set, and what they found. Add one with New trigger.";
-  return mine
-    ? "The charts you keep, read fresh from your systems. Add one from All charts with Add a chart, or ask a question and pin its chart."
-    : "Every chart the Workbench can draw, by area. Add any of them to My charts.";
+  // My charts says nothing about itself (12-05 owner: filler); All charts says what it is for
+  return mine ? "" : "Every chart the Workbench can draw, by area. Add any of them to My charts.";
 }
 
 interface ActivePointerDrag {
@@ -3763,11 +3759,13 @@ export function InsightsDashboard({
         </div>
       )}
 
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="max-w-[90ch] text-[13px] leading-5 text-muted" data-testid="insights-tab-help">
-          {tabHelp(activeTab, effectiveCategory === "Canvas")}
-        </p>
-      </div>
+      {tabHelp(activeTab, effectiveCategory === "Canvas") && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="max-w-[90ch] text-[13px] leading-5 text-muted" data-testid="insights-tab-help">
+            {tabHelp(activeTab, effectiveCategory === "Canvas")}
+          </p>
+        </div>
+      )}
 
       {activeTab === "dashboard" && (
         <GenieOneBar

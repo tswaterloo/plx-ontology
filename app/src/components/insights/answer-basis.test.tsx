@@ -106,11 +106,12 @@ describe("AnswerBasis on an Insights answer", () => {
 });
 
 describe("The question box: one box, one Deep switch, sample questions by team", () => {
-  it("opens on the reader's team, says what an answer holds, and sends a sample as the plain ask or as Deep", () => {
+  it("opens on the reader's team with no filler line, and sends a sample as the plain ask or as Deep", () => {
     const onSubmit = vi.fn();
     const onMode = vi.fn();
     const { unmount } = render(<GenieOneBar mode="chat" onModeChange={onMode} onSubmitPrompt={onSubmit} roles={["quality"]} />);
-    expect(screen.getByTestId("genie-mode-hint")).toHaveTextContent("Each answer shows a chart, the table behind it and how it was worked out.");
+    // 12-05 owner: no explanatory line under the plain box (the Deep switch says what Deep does)
+    expect(screen.queryByTestId("genie-mode-hint")).toBeNull();
     expect(screen.getByTestId("samples-quality")).toHaveAttribute("aria-selected", "true");
     const first = SAMPLE_GROUPS.find((g) => g.id === "quality")!.questions[0];
     fireEvent.click(screen.getByText(first));

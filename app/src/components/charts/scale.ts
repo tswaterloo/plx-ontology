@@ -158,7 +158,9 @@ export function human(name: string): string {
     .replace(/\bpct\b/gi, "%")
     .replace(/\s+%/g, " %")
     .trim();
-  return s ? s[0].toUpperCase() + s.slice(1) : s;
+  // sentence case for a lower-case name; a name with its own case ("pH", "eBay") keeps it
+  const first = s.split(/\s/)[0] ?? "";
+  return s && first === first.toLowerCase() ? s[0].toUpperCase() + s.slice(1) : s;
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];

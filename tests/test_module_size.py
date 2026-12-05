@@ -28,7 +28,6 @@ OVER_LIMIT = {
     "operator_api/insights.py": 2400,
     "operator_api/home_needs.py": 3650,
     "operator_api/briefs.py": 2300,
-    "operator_api/ask_evidence.py": 2050,
     "operator_api/assist_routes.py": 2050,
     "operating/schedule_productivity.py": 2800,
     "operating/purchasing_loop.py": 2100,

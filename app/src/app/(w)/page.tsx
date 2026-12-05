@@ -50,13 +50,13 @@ import { isEmptyPreparedShell, itemTitle, jobTitle, readyCount, stripPreparedLea
 import { nextStep, useItem, useNeedActions } from "../_core/run";
 import { startJob } from "../_core/search";
 import { useUrlState } from "../_core/url";
-import { FILLING_MAX_RETRIES, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiDeltas, latePoBadgeState, monthFigure, orderInsightListRows, pickInsightListColumns, pickKpiFallbackId, viewAsHomeMods, MODULES, NEEDS_ORDER, PRESET_LABEL, PRESETS, presetFor, SECTION_LABEL, SECTIONS, SIZE_LABEL, SPAN, useHomeLayout, type Mod, type ModType, type Preset, type KpiDelta, type Section, type Size } from "./home-modules";
+import { FILLING_MAX_RETRIES, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiCompareText, kpiCompareTone, kpiDeltas, latePoBadgeState, MONEY_COL, totalsPerCurrency, monthFigure, orderInsightListRows, pickInsightListColumns, pickKpiFallbackId, viewAsHomeMods, MODULES, NEEDS_ORDER, PRESET_LABEL, PRESETS, presetFor, SECTION_LABEL, SECTIONS, SIZE_LABEL, SPAN, useHomeLayout, type Mod, type ModType, type Preset, type KpiDelta, type Section, type Size } from "./home-modules";
 import { cleanLeadingHandle, decodeEscapes, fieldLabel, fieldValue, formatPersonName, isInternalField, isUnsetDate, safeHref, typeLabel } from "@/lib/format";
 import { externalOpenLabel, Inline, messageHeading, Rich, smooth } from "./parts-text";
 import { Avatar, publishHomeDecisions, useW, Who } from "./shell";
 import { GlassSelect, LiquidGlidePill, PageBar, SlideSeg, useGlass } from "./glass";
 import { CalendarBlank as PhCalendar, ChartBar as PhChart, ChartLineUp as PhTrend, FlowArrow as PhFlow, ShoppingCart as PhCart, Tray as PhTray } from "@/lib/nav-icons";
-import { leftOutLines, type LeftOut } from "@/lib/left-out";
+import { leftOutLines, leftOutShort, type LeftOut } from "@/lib/left-out";
 
 type HomeData = ReturnType<typeof useHome>;
 type LayoutApi = ReturnType<typeof useHomeLayout>;
@@ -471,6 +471,17 @@ function Desk() {
         </SafeBoundary>
       )}
 
+      {!editing && (hiddenKpiKeys.length > 0 || Object.keys(kpiFallbacks).length > 0) && (() => {
+        // a card with nothing to show is replaced or hidden, and said so here, never silently
+        const titleOf = (k: string) => { const id = lay.l.mods.find((x) => x.key === k)?.insight; const it = catalog.find((c) => c.id === id); return it ? short(it.title) : id ?? k; };
+        const hidden = hiddenKpiKeys.length, swapped = Object.keys(kpiFallbacks).filter((k) => !hiddenKpiKeys.includes(k)).length;
+        const words = [
+          hidden ? `${hidden} ${hidden === 1 ? "card" : "cards"} hidden` : null,
+          swapped ? `${swapped} ${swapped === 1 ? "card" : "cards"} replaced` : null,
+        ].filter(Boolean).join(", ");
+        const names = [...hiddenKpiKeys, ...Object.keys(kpiFallbacks).filter((k) => !hiddenKpiKeys.includes(k))].map(titleOf).join(", ");
+        return <p className="mt-5 text-[12.5px] text-[var(--w-ink-3)]" data-testid="home-kpi-hidden-note" title={`No data to show for: ${names}`}>{`${words}: no data to show`}</p>;
+      })()}
       <div ref={grid} className="desk mt-7" data-editing={editing ? "" : undefined}>
         {visibleMods.map((m, i) => (
           <Frame key={m.key} m={m} i={i} n={visibleMods.length} lay={lay} editing={editing} drag={drag} setDrag={setDrag}>
@@ -828,9 +839,10 @@ function Module({ m, h, lay, editing, catalog, measures, onSetAlert, va, sibling
   }
 }
 const Card = ({ children }: { children: React.ReactNode }) => <section className="card group/card px-4 pt-3.5 pb-3.5">{children}</section>;
-/** A module's title, led by the glyph of the part of the company it belongs to, in that part's hue. */
-function Head({ title, tone, icon: I, children }: { title: string; tone?: string; icon?: React.ComponentType<{ className?: string; weight?: "duotone" }>; children?: React.ReactNode }) {
-  return <div className="mb-2.5 flex items-center justify-between gap-2"><h2 className="t-sec flex min-w-0 items-center gap-2">{I && <I className={`mod-ico t-${tone ?? "home"}`} weight="duotone" aria-hidden />}<span className="truncate">{title}</span></h2>{children && <div className="flex shrink-0 items-center gap-1.5">{children}</div>}</div>;
+/** A module's title in words only (12-05 owner: no icon on every card title). ``icon`` is kept in
+ *  the signature for the callers; the title is not led by it. */
+function Head({ title, tone, children }: { title: string; tone?: string; icon?: React.ComponentType<{ className?: string; weight?: "duotone" }>; children?: React.ReactNode }) {
+  return <div className="mb-2.5 flex items-center justify-between gap-2"><h2 className="t-sec flex min-w-0 items-center gap-2" data-tone={tone ?? "home"}><span className="truncate">{title}</span></h2>{children && <div className="flex shrink-0 items-center gap-1.5">{children}</div>}</div>;
 }
 
 type HomeChartKind = "table" | "bar" | "horizontal_bar" | "line" | "area" | "pie" | "kpi";
@@ -1032,6 +1044,16 @@ function Inbox({ h, m, lay, editing, compact, va }: { h: HomeData; m: Mod; lay: 
   const [all, setAll] = useState<Record<string, boolean>>({});
   const [done, setDone] = useState<Set<string>>(new Set());
   const [partialDismissed, setPartialDismissed] = useState(false);
+  // the keyboard shortcuts are one "?" away (12-05: a permanent strip of keys was clutter)
+  const [keysOpen, setKeysOpen] = useState(false);
+  const [redraft, setRedraft] = useState<Record<string, "asking" | "asked" | string>>({});
+  const draftAgain = (i: HomeNeedItem) => {
+    if (readOnly || !i.matter_id || redraft[i.id] === "asking") return;
+    setRedraft((r) => ({ ...r, [i.id]: "asking" }));
+    requestDraft(i.matter_id)
+      .then(() => { setRedraft((r) => ({ ...r, [i.id]: "asked" })); invalidateAssistCaches(); h.needs.retry(); })
+      .catch((e) => setRedraft((r) => ({ ...r, [i.id]: plainError(e) })));
+  };
   useEffect(() => {
     try {
       if (sessionStorage.getItem("workbench.home.partial_dismissed") === "1") setPartialDismissed(true);
@@ -1081,6 +1103,7 @@ function Inbox({ h, m, lay, editing, compact, va }: { h: HomeData; m: Mod; lay: 
   const keys = (e: React.KeyboardEvent) => {
     const li = (e.target as HTMLElement).closest<HTMLElement>("li[data-need]");
     if (!li || e.metaKey || e.ctrlKey || e.altKey || (e.target as HTMLElement).closest("input,textarea")) return;
+    if (e.key === "?") { e.preventDefault(); setKeysOpen((o) => !o); return; }
     const it = byId.get(li.dataset.need ?? ""); if (!it) return;
     const rows = [...(li.closest("section")?.querySelectorAll<HTMLElement>("li[data-need]") ?? [])];
     const at = rows.indexOf(li);
@@ -1098,8 +1121,13 @@ function Inbox({ h, m, lay, editing, compact, va }: { h: HomeData; m: Mod; lay: 
   return (
     <section data-home-needs="true" aria-label={m.title?.trim() || (order.length === 1 ? SECTION_LABEL[order[0]] : needsHeading)} className="card pb-2 overflow-hidden" onKeyDown={keys}>
       <div className="sticky top-0 z-10 flex items-center justify-between bg-[var(--w-canvas)] px-5 pt-4 pb-1.5">
-        <h2 className="t-page flex items-center gap-2.5"><PhTray className={`mod-ico mod-ico-lg ${order.length === 1 && order[0] === "holds" ? "t-quality" : "t-home"}`} weight="duotone" aria-hidden />{m.title?.trim() || (order.length === 1 ? SECTION_LABEL[order[0]] : needsHeading)}</h2>
-        <span className="t-meta num">{h.needs.loading ? "" : `${total} open`}</span>
+        <h2 className="t-sec">{m.title?.trim() || (order.length === 1 ? SECTION_LABEL[order[0]] : needsHeading)}</h2>
+        <span className="flex items-center gap-2">
+          <span className="t-meta num">{h.needs.loading ? "" : `${total} open`}</span>
+          {total > 0 && !readOnly && (
+            <button type="button" className="keys-toggle" aria-expanded={keysOpen} aria-controls="needs-keys" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" data-testid="needs-keys-toggle" onClick={() => setKeysOpen((o) => !o)}>?</button>
+          )}
+        </span>
       </div>
       {editing && (
         <div className="flex flex-wrap items-center gap-2 px-6 pt-2 pb-1">
@@ -1191,6 +1219,14 @@ function Inbox({ h, m, lay, editing, compact, va }: { h: HomeData; m: Mod; lay: 
                       </span>
                       {!compact && <span title={p.sub.length > 130 ? p.sub : undefined} className="row-sub">{i.person && i.kind !== "alert" ? <span className="needs-person font-medium text-[var(--w-ink)]">{formatPersonName(i.person)}{p.sub ? ": " : ""}</span> : null}{p.sub}</span>}
                     </button>
+                    {i.plan_status === "failed" && i.matter_id && (
+                      <span className="need-failed t-meta shrink-0" data-testid="need-draft-failed" role="status">
+                        {redraft[i.id] === "asked" ? "Drafting again" : redraft[i.id] && redraft[i.id] !== "asking" ? redraft[i.id] : "No draft yet"}
+                        {!readOnly && redraft[i.id] !== "asked" && (
+                          <button type="button" className="ml-1.5 font-semibold text-[var(--w-accent)] hover:underline disabled:opacity-60" disabled={redraft[i.id] === "asking"} onClick={() => draftAgain(i)} data-testid="need-draft-again">{redraft[i.id] === "asking" ? "Asking..." : "Try again"}</button>
+                        )}
+                      </span>
+                    )}
                     <span className="age needs-age t-meta num shrink-0 transition-opacity duration-150 group-hover:hidden group-focus-within:hidden">{ago(i.basis_at)}</span>
                     <span className="need-actions !static !z-auto !hidden shrink-0 items-center gap-1 rounded-[10px] !bg-none !p-0 !opacity-100 !pointer-events-auto group-hover:!inline-flex group-focus-within:!inline-flex">
                       <Link href="/ask?port=1" onClick={() => openNeedInAsk(i)} className="btn btn-quiet btn-sm !px-2" title="Open in Ask" aria-label={`Open in Ask: ${p.title}`}>Ask<ArrowUpRight className="size-3.5" /></Link>
@@ -1211,7 +1247,7 @@ function Inbox({ h, m, lay, editing, compact, va }: { h: HomeData; m: Mod; lay: 
         <FoldedNeeds data={h.needs.data} hide={done} readOnly={readOnly} readOnlyTip={readOnlyTip} act={act} onOpen={setOpen} onDone={finish} />
       )}
       </div>
-      {total > 0 && !readOnly && <p className="keys-hint px-5 pt-2 pb-3"><kbd>J</kbd><kbd>K</kbd> move <kbd>E</kbd> done <kbd>H</kbd> tomorrow <kbd>A</kbd> hand to Assist <kbd>Return</kbd> open</p>}
+      {total > 0 && !readOnly && keysOpen && <p id="needs-keys" className="keys-hint px-5 pt-2 pb-3" data-testid="needs-keys"><kbd>J</kbd><kbd>K</kbd> move <kbd>E</kbd> done <kbd>H</kbd> tomorrow <kbd>A</kbd> hand to Assist <kbd>Return</kbd> open</p>}
       <NeedSheet item={open} onClose={() => setOpen(null)} act={act} openRecord={openRecord} h={h} readOnly={readOnly} />
     </section>
   );
@@ -1543,11 +1579,30 @@ function measureIsPercent(item: InsightInfo, currency: string | null, measures?:
   }
   return isPercentageMetric(item, null, currency);
 }
+/** A catalogue measure that counts records (unit "count", or a count(...) value): the only kind an
+ *  empty read makes 0. A tile with no catalogue measure behind it is never one. */
+function isCountMeasure(item: InsightInfo, measures?: readonly MeasureInfo[]): boolean {
+  const bareId = item.measure?.id ?? (item.id.startsWith("measure_") ? item.id.slice("measure_".length) : null);
+  const info = bareId ? (measures ?? []).find((m) => m.id === bareId) as { unit?: string | null; value?: string | null } | undefined : undefined;
+  if (!info) return false;
+  return String(info.unit ?? "").toLowerCase() === "count" || /^\s*count\(/i.test(String(info.value ?? ""));
+}
 /** One figure from an Insights result, honestly: a running month is never set against a finished
  *  one as a percentage, and a measure kept in two currencies shows both, never a sum of them. */
 function figure(item: InsightInfo, r: InsightResult, measures?: readonly MeasureInfo[]): Fig | null {
   const cols = r.columns ?? [];
   const vi = cols.indexOf("value"), mi = cols.indexOf("month"), ci = cols.findIndex((c) => /(^|_)currency$/.test(c));
+  // a by-month count read in full with no row has none in any month of it (rows are sums by month):
+  // 0 for the last finished month and 0 so far in this one (12-05: "Batches rejected by QC" read
+  // "–" beside Pulse's 0% reject rate). Only a count: an average (lead time) or sum with no row has
+  // no value at all, and money and rates stay unread too; those cards are replaced or hidden, said.
+  if (vi >= 0 && mi >= 0 && ci < 0 && (r.rows ?? []).length === 0 && isCountMeasure(item, measures) && !(r as { withheld?: unknown }).withheld) {
+    const running = `${curMonth()}-01`;
+    const d = new Date(`${running}T00:00:00Z`);
+    const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 1, 1)).toISOString().slice(0, 10);
+    return { value: 0, currency: null, isPercent: false, period: monthName(last).name, running: false, prev: null, delta: null, series: [], others: [], month: last,
+      sofar: { period: monthName(running).name, month: running, parts: [{ currency: null, value: 0 }] } };
+  }
   if (vi >= 0 && (mi >= 0 || ci >= 0)) {
     const by = new Map<string, { month: string; value: number }[]>();
     for (const row of r.rows ?? []) { const v = NUM(row[vi]); if (v == null) continue; const cur = ci >= 0 ? String(row[ci] ?? "") : ""; if (ci >= 0 && !cur) continue; by.set(cur, [...(by.get(cur) ?? []), { month: mi >= 0 ? String(row[mi]) : "", value: v }]); }
@@ -1797,26 +1852,17 @@ function HomePieChart({ chart }: { chart: { labels: string[]; series: { values: 
   );
 }
 
-const TONE_KICKER: Record<string, string> = {
-  finance: "Finance",
-  purchasing: "Purchasing",
-  quality: "Quality",
-  sales: "Sales",
-  production: "Operations",
-  team: "Team",
-  insights: "Metrics",
-};
-
 function MeasureKpi({ m, lay, editing, catalog, measures, onSetAlert, siblingKpiIds, onKpiFallback, onDropRedactedKpi }: { m: Mod; lay: LayoutApi; editing: boolean; catalog: InsightInfo[]; measures: MeasureInfo[]; onSetAlert: (name: string) => void; siblingKpiIds?: readonly string[]; onKpiFallback?: (key: string, id: string | undefined) => void; onDropRedactedKpi?: (key: string, drop: boolean) => void }) {
   const nonScalar = isNonScalarMeasure(m.insight, measures);
   const primary = useFigure(nonScalar ? undefined : m.insight, catalog, measures);
-  const redacted = nonScalar || (!primary.r.loading && (isAllRedacted(primary.r.data) || (catalog.length > 0 && !primary.item)));
+  const saysNothing = (x: ReturnType<typeof useFigure>) => !x.r.loading && !x.r.error && x.r.data != null && !x.f && !x.waiting && !x.updating;
+  const redacted = nonScalar || (!primary.r.loading && (isAllRedacted(primary.r.data) || (catalog.length > 0 && !primary.item) || saysNothing(primary)));
   const fallbackId = useMemo(() => {
     if (!redacted) return undefined;
     return pickKpiFallbackId(m.key, m.insight, siblingKpiIds ?? [], catalog, measures);
   }, [redacted, m.key, m.insight, siblingKpiIds, catalog, measures]);
   const fallback = useFigure(fallbackId, catalog, measures);
-  const fallbackRedacted = Boolean(fallbackId && !fallback.r.loading && isAllRedacted(fallback.r.data));
+  const fallbackRedacted = Boolean(fallbackId && !fallback.r.loading && (isAllRedacted(fallback.r.data) || saysNothing(fallback)));
   const secondFallbackId = useMemo(() => {
     if (!fallbackRedacted || !fallbackId) return undefined;
     return pickKpiFallbackId(m.key, m.insight, [...(siblingKpiIds ?? []), fallbackId], catalog, measures);
@@ -1830,7 +1876,7 @@ function MeasureKpi({ m, lay, editing, catalog, measures, onSetAlert, siblingKpi
     !editing &&
     catalog.length > 0 &&
     redacted &&
-    (!effectiveFallbackId || (secondFallbackId && !secondFallback.r.loading && isAllRedacted(secondFallback.r.data))),
+    (!effectiveFallbackId || (secondFallbackId && !secondFallback.r.loading && (isAllRedacted(secondFallback.r.data) || saysNothing(secondFallback)))),
   );
   useEffect(() => {
     onDropRedactedKpi?.(m.key, dropUnreadable);
@@ -1840,7 +1886,6 @@ function MeasureKpi({ m, lay, editing, catalog, measures, onSetAlert, siblingKpi
   const missing = catalog.length > 0 && !item;
   const displayTitle = (!effectiveFallbackId && m.title?.trim()) || (item ? short(item.title) : missing ? "Not in your metrics" : "Reading...");
   const tone = toneOf((item as (InsightInfo & { group?: string }) | null)?.group);
-  const kicker = TONE_KICKER[tone] ?? "Metrics";
   const chartKind = readHomeChartKind(m) ?? "kpi";
   const drawn = useMemo(() => (item && r.data ? rowsToDrawnChart(item, r.data) : null), [item, r.data]);
   const chartOptions = useMemo(() => {
@@ -1864,7 +1909,7 @@ function MeasureKpi({ m, lay, editing, catalog, measures, onSetAlert, siblingKpi
           <More href={`/insights?i=${encodeURIComponent(item.id)}`}>Open</More>
         </Head>
         <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-          <HomeChartPicker modKey={m.key} value={chartKind} options={chartOptions} compact={m.size === "s"} onChange={setKind} />
+          {editing ? <HomeChartPicker modKey={m.key} value={chartKind} options={chartOptions} compact={m.size === "s"} onChange={setKind} /> : <span />}
           {f && <span className="num text-[13px] font-semibold text-[var(--w-ink-2)]">{fmt(f.value, f.currency, f.others.length > 0 || !!f.combined, !!f.isPercent)}</span>}
         </div>
         <div key={chartKind} className="chart-view-swap">
@@ -1902,49 +1947,65 @@ function MeasureKpi({ m, lay, editing, catalog, measures, onSetAlert, siblingKpi
   }
 
   const hasDualCur = (f?.others.length ?? 0) > 0 || !!f?.combined;
-  const parts = f?.combined ? combinedParts(f.combined, sayMoney, rateSourceCaption) : null;
   const leftOutTotal = f?.combined?.leftOut ?? [];
-  const period = f ? (f.period ? (f.running ? `So far in ${f.period}` : f.period) : "Right now") : missing ? "Pick another metric" : stuck ? "Not available now: still being prepared" : updating ? "Updating, it fills in shortly" : r.error ? "Not available now" : "";
-  const prevParts = f?.prev && f.running
-    ? [
-        `${f.prev.period} ${fmt(f.prev.value, f.currency, hasDualCur, !!f.isPercent)}`,
-        ...f.others
-          .filter((o) => o.prev != null)
-          .map((o) => fmt(o.prev!.value, o.currency, true)),
-      ]
-    : [];
-  const sofar = f?.sofar ? `${f.sofar.period} so far: ${f.sofar.parts.map((x) => fmt(x.value, x.currency, hasDualCur, !!f.isPercent)).join(" · ")}` : null;
-  const prev = prevParts.length > 0 ? prevParts.join(" · ") : sofar;
+  const period = f ? (f.period ? (f.running ? `So far in ${f.period}` : f.period) : asOfWords(r.data?.as_of)) : missing ? "Pick another metric" : stuck ? "Not available now: still being prepared" : updating ? "Updating, it fills in shortly" : r.error ? "Not available now" : "";
+  const deltas = f ? kpiDeltas(f) : [];
+  // the small second line: what the total is made of (each currency), the month before while this
+  // one runs, the month under way while a finished one is shown; the full sum with each currency's
+  // change and the rate it was converted at is the line's hover text
+  const split = f?.combined ? f.combined.parts.map((x) => sayMoney(x.value, x.currency)).join(" + ") : f && f.others.length ? `Also ${f.others.map((o) => fmt(o.value, o.currency, true)).join(" · ")}` : null;
+  const before = f?.prev && f.running ? `${f.prev.period} ${[fmt(f.prev.value, f.currency, hasDualCur, !!f.isPercent), ...f.others.filter((o) => o.prev != null).map((o) => fmt(o.prev!.value, o.currency, true))].join(" · ")}` : null;
+  const sofar = f?.sofar && !before ? `${f.sofar.period} so far ${f.sofar.parts.map((x) => fmt(x.value, x.currency, hasDualCur, !!f.isPercent)).join(" · ")}` : null;
   // what the measure leaves out of this figure, in its own words and counts (as the Schedule says it)
-  const leftOut = leftOutLines((r.data as { excluded?: LeftOut[] } | null)?.excluded);
+  const excluded = (r.data as { excluded?: LeftOut[] } | null)?.excluded;
+  const leftOut = leftOutLines(excluded);
+  // what the figure leaves out: one quiet line ("15 not counted"), its words on hover (12-05 walk:
+  // a three-line footnote under "Batches on quality hold"); a total that could not be made stays said
   const scope = [...leftOut, ...leftOutTotal, ...(f?.combinedNote ? [f.combinedNote] : [])].join(" · ") || null;
+  const scopeShort = [leftOutShort(excluded), ...leftOutTotal, ...(f?.combinedNote ? [f.combinedNote] : [])].filter(Boolean).join(" · ") || null;
+  const detailTitle = [f?.combined ? combinedParts(f.combined, sayMoney, rateSourceCaption) : null, before, sofar, scope].filter(Boolean).join("\n") || undefined;
   return (
-    <KpiFrame tone={tone} kicker={kicker} href={item ? `/insights?i=${encodeURIComponent(item.id)}` : "/insights"}
+    <KpiFrame tone={tone} href={item ? `/insights?i=${encodeURIComponent(item.id)}` : "/insights"}
       pick={editing ? <MetricPick value={effectiveFallbackId ?? m.insight} catalog={catalog} onPick={(id) => lay.update(m.key, { insight: id })} /> : null}
       controls={
         <div className="flex items-center gap-1">
-          {chartOptions.length > 1 && <HomeChartPicker modKey={m.key} value={chartKind} options={chartOptions} compact onChange={setKind} />}
+          {editing && chartOptions.length > 1 && <HomeChartPicker modKey={m.key} value={chartKind} options={chartOptions} compact onChange={setKind} />}
           {item && <ModuleQuickActions title={displayTitle} onSetAlert={onSetAlert} />}
         </div>
       }
       title={displayTitle} loading={((r.loading || updating) && !f && !stuck) || waiting}
-      figure={f ? fmt(f.value, f.currency, hasDualCur, !!f.isPercent) : "–"} others={f?.combined ? ["total"] : f?.others.map((o) => fmt(o.value, o.currency, true)) ?? []}
-      deltas={f ? kpiDeltas(f) : []} series={f?.series ?? []} period={period} prev={prev} parts={parts} note={scope} />
+      figure={f ? fmt(f.value, f.currency, hasDualCur, !!f.isPercent) : "–"}
+      deltas={deltas} series={f?.series ?? []} period={period}
+      detail={[split, before ?? sofar].filter(Boolean).join(" · ") || null} detailTitle={detailTitle} note={scopeShort} noteTitle={scope ?? undefined} />
   );
+}
+/** "As of 12:24 a.m." (today) or "As of Dec 4, 11:02 p.m.": when a figure that stands now was
+ *  read, so two surfaces read at different moments can be told apart (12-05: Pulse 397 at 12:24
+ *  a.m. beside an answer's 403 read at 12:07 a.m., before the orders view was rebuilt). */
+function asOfWords(iso?: string | null): string {
+  if (!iso) return "Right now";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "Right now";
+  const today = new Date().toDateString() === d.toDateString();
+  const when = today ? clock(iso) : at(iso);
+  return when ? `As of ${when}` : "Right now";
 }
 function LateKpi({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: LayoutApi; editing: boolean; catalog: InsightInfo[]; onSetAlert: (name: string) => void }) {
   const late = useLate();
   const displayTitle = m.title?.trim() || "Late purchase orders";
   return (
-    <KpiFrame tone="purchasing" kicker="Purchasing" href="/?show=late" pick={editing ? <MetricPick value={m.insight} catalog={catalog} onPick={(id) => lay.update(m.key, { insight: id })} /> : null}
+    <KpiFrame tone="purchasing" href="/?show=late" pick={editing ? <MetricPick value={m.insight} catalog={catalog} onPick={(id) => lay.update(m.key, { insight: id })} /> : null}
       controls={<ModuleQuickActions title={displayTitle} onSetAlert={onSetAlert} />}
-      title={displayTitle} loading={late.loading || late.reading} figure={String(late.total)} others={[]} deltas={[]} series={[]}
-      period="Right now, from the live late list" prev={late.dating ? late.dating.words : null} note={late.rows[0] ? `Latest: ${late.rows[0].label}${late.rows[0].days_late != null ? `, ${late.rows[0].days_late} days` : ""}` : null} />
+      title={displayTitle} loading={late.loading || late.reading} figure={String(late.total)} deltas={[]} series={[]}
+      period="Right now" detail={late.dating ? late.dating.words : null} note={late.rows[0] ? `Latest: ${late.rows[0].label}${late.rows[0].days_late != null ? `, ${late.rows[0].days_late} days` : ""}` : null} />
   );
 }
-function KpiFrame({ tone, kicker, href, pick, controls, title, loading, figure, others, deltas, series, period, prev, parts = null, note }: { tone: string; kicker: string; href: string; pick: React.ReactNode; controls?: React.ReactNode; title: string; loading: boolean; figure: string; others: string[]; deltas: KpiDelta[]; series: number[]; period: string; prev: string | null; parts?: string | null; note: string | null }) {
-  const shown = deltas.filter((d) => Number.isFinite(d.pct));
-  const vs = shown[0]?.vs ?? "";
+/** One figure, read at a glance: the title, the number, one plain comparison ("Down 4% on
+ *  October"), the trend, and one small line with what the figure is made of (its full working on
+ *  hover). No kicker, no chip beside the number. */
+function KpiFrame({ tone, href, pick, controls, title, loading, figure, deltas, series, period, detail, detailTitle, note, noteTitle }: { tone: string; href: string; pick: React.ReactNode; controls?: React.ReactNode; title: string; loading: boolean; figure: string; deltas: KpiDelta[]; series: number[]; period: string; detail: string | null; detailTitle?: string; note: string | null; noteTitle?: string }) {
+  const compare = kpiCompareText(deltas);
+  const dir = kpiCompareTone(deltas);
   return (
     <div className={`card kpi group/kpi relative t-${tone}`}>
       {pick}
@@ -1955,24 +2016,18 @@ function KpiFrame({ tone, kicker, href, pick, controls, title, loading, figure, 
           </div>
         )}
         <Link href={href} className="kpi-body chart-kpi-enter">
-          <p className="kpi-kicker"><span className="kpi-dot" aria-hidden /><span className="truncate">{kicker}</span></p>
           <p className="kpi-title" title={title}>{title}</p>
           <div className="kpi-fig">
-            {loading ? <span className="inline-block h-7 w-24 rounded-[8px] bg-[var(--w-well)] align-middle" /> : <span className="num kpi-num">{figure}</span>}
-            {!loading && others.map((o) => <span key={o} className="num kpi-other">{o}</span>)}
-            {shown.map((d, i) => {
-              const rounded = Math.round(d.pct);
-              const text = `${d.cur ? `${d.cur} ` : ""}${rounded > 0 ? "+" : rounded < 0 ? "−" : ""}${Math.abs(rounded)}%`;
-              const tip = `${d.cur ? `${d.cur}: ` : ""}${rounded > 0 ? "up" : rounded < 0 ? "down" : "no change"} ${Math.abs(rounded)}% ${d.vs}`;
-              const tone = rounded === 0 ? "bg-[var(--w-well)] text-[var(--w-ink-3)]" : rounded > 0 ? "up" : "down";
-              return <span key={`${d.cur}-${i}`} title={tip} data-testid="kpi-delta" className={`num delta ${i === 0 ? "ml-auto" : ""} ${tone}`}>{text}</span>;
-            })}
+            {loading ? <span className="inline-block h-7 w-24 rounded-[6px] bg-[var(--w-well)] align-middle" /> : <span className="num kpi-num">{figure}</span>}
           </div>
+          <p className="kpi-sub" data-testid="kpi-compare">
+            <span>{period}</span>
+            {compare && <span className={`kpi-change ${dir}`} data-testid="kpi-delta"> · {compare}</span>}
+          </p>
           {(loading || series.length > 1 || note) && (
-            <div className={`kpi-trend${!loading && series.length <= 1 && note ? " kpi-trend-note" : ""}`}>{loading ? <span className="inline-block h-[40px] w-full rounded-[8px] bg-[var(--w-well)] opacity-60" aria-hidden /> : series.length > 1 ? <Spark vals={series} h={40} w={240} fill /> : <span className="kpi-note">{note}</span>}</div>
+            <div className={`kpi-trend${!loading && series.length <= 1 && note ? " kpi-trend-note" : ""}`}>{loading ? <span className="inline-block h-[36px] w-full rounded-[6px] bg-[var(--w-well)] opacity-60" aria-hidden /> : series.length > 1 ? <Spark vals={series} h={36} w={240} fill /> : <span className="kpi-note" title={noteTitle} data-testid="kpi-note">{note}</span>}</div>
           )}
-          <p className="kpi-sub" title={[period, vs, prev].filter(Boolean).join(" · ")}><span>{period}</span>{vs && <span className="kpi-prev" data-testid="kpi-vs"> · {vs}</span>}{prev && <span className="kpi-prev"> · {prev}</span>}</p>
-          {parts && !loading && <p className="kpi-parts" data-testid="kpi-parts">{parts}</p>}
+          {detail && !loading && <p className="kpi-parts num" data-testid="kpi-parts" title={detailTitle}>{detail}</p>}
         </Link>
       </div>
     </div>
@@ -2188,13 +2243,13 @@ function MetricRow({ item, catalog, measures, tile, allowHideRedacted = false }:
         ...f.others.filter((o) => o.prev != null).map((o) => fmt(o.prev!.value, o.currency, true)),
       ].join(" · ")
     : f?.sofar ? `${f.sofar.period} so far: ${f.sofar.parts.map((x) => fmt(x.value, x.currency, hasDualCur, !!f.isPercent)).join(" · ")}` : null;
-  const sub = f ? [f.period ? (f.running ? `So far in ${f.period}` : f.period) : null, prevSummary].filter(Boolean).join(" · ") || "Right now" : stuck ? "Not available now: still being prepared" : updating ? "Updating, it fills in shortly" : r.loading ? "Reading..." : r.error ? "Not available now" : "Open metric";
+  const sub = f ? [f.period ? (f.running ? `So far in ${f.period}` : f.period) : null, prevSummary].filter(Boolean).join(" · ") || asOfWords(r.data?.as_of) : stuck ? "Not available now: still being prepared" : updating ? "Updating, it fills in shortly" : r.loading ? "Reading..." : r.error ? "Not available now" : "Open metric";
   return (
     <li>
       <Link href={`/insights?i=${encodeURIComponent(item.id)}`} className={`row -mx-2 grid items-center gap-x-3 px-2 py-2.5 ${tile ? "grid-cols-[minmax(0,1fr)_auto]" : "grid-cols-[minmax(0,1fr)_auto]"}`}>
         <span className="min-w-0"><span className="line-clamp-2 text-[15px] leading-5 font-semibold">{short(item.title)}</span><span className="mt-0.5 block text-[13px] leading-[18px] text-[var(--w-ink-3)]">{sub}</span></span>
         <span className="flex flex-col items-end gap-0.5">
-          <span className="num text-[16px] font-bold">{f ? fmt(f.value, f.currency, hasDualCur, !!f.isPercent) : "–"}{f?.combined && <span className="ml-1 text-[12px] font-medium text-[var(--w-ink-3)]">total</span>}</span>
+          <span className="num text-[16px] font-bold">{f ? fmt(f.value, f.currency, hasDualCur, !!f.isPercent) : "–"}</span>
           {f && f.others.map((o) => (
             <span key={o.currency} className="num text-[13px] font-semibold text-[var(--w-ink-2)]">{fmt(o.value, o.currency, true)}</span>
           ))}
@@ -2281,18 +2336,22 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
     [cols, rows, item?.chart?.y, m.size],
   );
   const curCol = cols.findIndex((c) => /(^|_)currency$/.test(c));
+  const listCap = m.size === "s" ? 5 : 7;
+  // rows in more than one currency: a total per currency for each money column, over every row of
+  // the list (not only those shown), in whole cents so no float drift reaches the figure
+  const currencyTotals = useMemo(() => totalsPerCurrency(rows, pick.slice(1).map(({ c, j }) => ({ c, j })), curCol), [rows, pick, curCol]);
   return (
     <div>
       {editing && <div className="-mx-5 -mt-1 mb-2"><MetricPick value={m.insight} catalog={catalog} onPick={(id) => lay.update(m.key, { insight: id })} /></div>}
       <Head title={displayTitle} tone={toneOf((item as (InsightInfo & { group?: string }) | null)?.group)} icon={PhChart}>
         <ModuleQuickActions title={displayTitle} onSetAlert={onSetAlert} />
-        {item && <More href={`/insights?i=${encodeURIComponent(item.id)}`}>Open</More>}
+        {item && <More href={`/insights?i=${encodeURIComponent(item.id)}`}>{rows.length > listCap ? `All ${rows.length}` : "Open"}</More>}
       </Head>
       {item && /:/.test(item.title) && !m.title && (() => {
         const sub = item.title.replace(/^[^:]*:\s*/, "");
         return <p className="-mt-2 mb-2 text-[14px] text-[var(--w-ink-3)]">{sub ? sub.charAt(0).toUpperCase() + sub.slice(1) : ""}</p>;
       })()}
-      {!r.loading && !r.error && rows.length > 0 && chartOptions.length > 1 && (
+      {editing && !r.loading && !r.error && rows.length > 0 && chartOptions.length > 1 && (
         <div className="mb-2.5 flex items-center justify-between gap-2">
           <HomeChartPicker modKey={m.key} value={chartKind} options={chartOptions} compact={m.size === "s"} onChange={setKind} />
         </div>
@@ -2340,7 +2399,7 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
               <thead><tr className="border-b border-[var(--w-line)] text-left">{pick.map(({ c }, x) => <th key={c} className={`pb-2 text-[13px] font-medium text-[var(--w-ink-3)] ${x ? "pl-4 text-right" : ""}`}>{colLabel(c)}</th>)}</tr></thead>
               <tbody>
                 {(() => {
-                  const shownRows = rows.slice(0, m.size === "s" ? 5 : 7);
+                  const shownRows = rows.slice(0, listCap);
                   const hasMixedCurrencies =
                     curCol >= 0 &&
                     new Set(shownRows.map((r) => String(r[curCol] ?? "").trim().toUpperCase()).filter(Boolean)).size > 1;
@@ -2358,17 +2417,26 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
                       >
                         {pick.map(({ c, j }, x) => { const raw = row[j]; const n = NUM(raw); const cur = curCol >= 0 ? String(row[curCol] ?? "") : ""; const isDaysCol = /(?:^|_)days?$/i.test(c); return <td key={c} className={`py-2 ${x ? "num pl-4 text-right whitespace-nowrap" : "w-[56%] max-w-0 truncate font-medium"}`} title={x ? undefined : String(raw ?? "")}>{raw == null ? "–" : !x && rowHref ? (
                           <Link href={rowHref} className="block truncate hover:underline" data-testid={`home-list-row-${m.key}-${i}`}>{cellText(String(raw))}</Link>
-                        ) : x && n != null ? (/^(overdue|owed|amount|total|value|revenue|balance)/.test(c) && cur ? fmt(n, cur, hasMixedCurrencies) : isDaysCol ? `${Math.round(n)}d` : new Intl.NumberFormat("en-CA", { maximumFractionDigits: 1 }).format(n)) : cellText(String(raw))}</td>; })}
+                        ) : x && n != null ? (MONEY_COL.test(c) && cur ? fmt(n, cur, hasMixedCurrencies) : isDaysCol ? `${Math.round(n)}d` : new Intl.NumberFormat("en-CA", { maximumFractionDigits: 1 }).format(n)) : cellText(String(raw))}</td>; })}
                       </tr>
                     );
                   });
                 })()}
               </tbody>
+              {currencyTotals.length > 0 && (
+                <tfoot data-testid={`home-list-totals-${m.key}`}>
+                  {currencyTotals.map((t, ti) => (
+                    <tr key={t.currency} className={ti === 0 ? "border-t border-[var(--w-line-2)]" : ""}>
+                      <td className="pt-2 text-[13px] font-semibold text-[var(--w-ink-2)]" title={`The ${t.rows} ${t.rows === 1 ? "row" : "rows"} in ${t.currency} of this list added up; what is not on the list (a customer in credit, say) is not in it`}>{`Total ${t.currency}, ${t.rows} ${(colLabel(pick[0]?.c ?? "") || "row").toLowerCase()}${t.rows === 1 ? "" : "s"}`}</td>
+                      {pick.slice(1).map(({ c }) => <td key={c} className="num pt-2 pl-4 text-right text-[13px] font-semibold whitespace-nowrap">{t.sums[c] == null ? "" : fmt(t.sums[c]!, t.currency, true)}</td>)}
+                    </tr>
+                  ))}
+                </tfoot>
+              )}
             </table>
           ) : null}
         </div>
       )}
-      {rows.length > 0 && <p className="mt-2 text-[13px] text-[var(--w-ink-3)]">{rows.length > (m.size === "s" ? 5 : 7) ? `${rows.length} in all` : `${rows.length} in this list`}{r.data?.as_of ? `, as of ${at(r.data.as_of)}` : ""}</p>}
     </div>
   );
 }
@@ -2443,15 +2511,10 @@ function Late({ wide, title, onSetAlert }: { wide: boolean; title?: string; onSe
           );
         })}
       </ul>
-      {late.dating && (
-        <details className="mt-2 text-[12.5px] text-[var(--w-ink-3)]" data-testid="late-po-dating">
-          <summary className="cursor-pointer list-none font-medium text-[var(--w-ink-3)] hover:text-[var(--w-ink-2)] [&::-webkit-details-marker]:hidden">
-            {late.dating.open > 0
-              ? `${Math.max(0, late.dating.open - late.dating.undated)} of ${late.dating.open} open POs have an expected date · Details ▸`
-              : "How late POs are counted ▸"}
-          </summary>
-          <p className="mt-1 leading-[18px]">{late.dating.words}</p>
-        </details>
+      {late.dating && late.dating.open > 0 && late.dating.undated > 0 && (
+        <p className="mt-2 text-[13px] leading-[18px] text-[var(--w-ink-3)]" data-testid="late-po-dating" title={late.dating.words}>
+          {`Only POs with an expected date can be late: ${Math.max(0, late.dating.open - late.dating.undated)} of ${late.dating.open} open POs have one.`}
+        </p>
       )}
     </div>
   );
@@ -2467,12 +2530,18 @@ function AssistMod({ h, title, va }: { h: HomeData; title?: string; va: ViewingA
   const vaPossessive = vaFirst ? (/s$/i.test(vaFirst) ? `${vaFirst}'` : `${vaFirst}'s`) : "your";
   return (
     <div aria-label={displayTitle}>
-      <Head title={displayTitle} tone="assist" icon={PhTray}><More href="/assist">Open</More></Head>
+      <Head title={displayTitle} tone="assist" icon={PhTray}><More href="/assist">{h.ready.length > 3 ? `All ${h.ready.length}` : "Open"}</More></Head>
       {!h.jobs.loading && h.ready.length === 0 && working.length === 0 && <p className="text-[15px] text-[var(--w-ink-2)]">Nothing waiting for {vaPossessive} approval.</p>}
-      <ul className="space-y-1">
+      <ul className="divide-y divide-[var(--w-line)]">
         {h.ready.slice(0, 3).map((j) => (
-          <li key={j.job_id} className="row -mx-2 px-2 py-2">
-            <button type="button" onClick={() => setPeek(j.job_id)} className="block w-full text-left"><span className="row-title !whitespace-normal">{jobTitle(j.text)}</span><span className="mt-1 flex items-center justify-between text-[14px] text-[var(--w-ink-2)]"><span><span className="num font-semibold text-[var(--w-green)]">{readyCount(j)}</span> of {j.pieces.length} ready to approve</span><span className="more-link">Review and approve</span></span></button>
+          <li key={j.job_id}>
+            {/* a short title (the one piece's own title, else the job's on one line, whole on hover)
+                and one action; how many wait only when more than one does (12-05 owner walk) */}
+            <button type="button" onClick={() => setPeek(j.job_id)} className="row -mx-2 flex w-[calc(100%+16px)] items-center gap-3 px-2 py-2 text-left" title={jobTitle(j.text)} data-testid="assist-mod-row">
+              <span className="row-title min-w-0 flex-1 truncate">{j.pieces.length === 1 && j.pieces[0].title?.trim() ? j.pieces[0].title : jobTitle(j.text)}</span>
+              {readyCount(j) > 1 && <span className="num shrink-0 text-[13px] text-[var(--w-ink-3)]">{readyCount(j)} to approve</span>}
+              <span className="more-link shrink-0">Review</span>
+            </button>
           </li>
         ))}
       </ul>
@@ -3996,44 +4065,40 @@ type HomeScheduleQuick = {
     production?: { open_batches?: number | null; active_holds?: number | null };
   };
   open_backlog?: {
-    past_required_date_count?: number | null;
+    /** the governed late_orders measure, read through the reader's door (null: not read) */
+    late_active_count?: number | null;
     open_orders_count?: number | null;
   };
   blocker_summary?: { total_blockers?: number | null };
 };
 
 function HomeScheduleBanner({ vaKey }: { vaKey: string }) {
-  const sched = useLoad(async (signal) => {
-    try {
-      return await readPath<HomeScheduleQuick>("/api/schedule/overview?limit=1", signal);
-    } catch {
-      return null;
-    }
-  }, [vaKey]);
+  const sched = useLoad((signal) => readPath<HomeScheduleQuick>("/api/schedule/overview?limit=1", signal), [vaKey]);
   const prod = sched.data?.throughput?.production;
   const backlog = sched.data?.open_backlog;
   const blockers = sched.data?.blocker_summary?.total_blockers;
   return (
     <div
-      className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-[14px] border border-[var(--w-line)] bg-surface px-4 py-3 text-[13px]"
+      className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-[var(--w-line)] bg-surface px-4 py-3 text-[13px]"
       data-testid="home-schedule-banner"
     >
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-        <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--w-ink)]">
-          <PhCalendar className="size-4 text-[var(--w-accent)]" aria-hidden />
-          Schedule &amp; Production
-        </span>
+        <span className="font-semibold text-[var(--w-ink)]">Schedule &amp; Production</span>
         {sched.data ? (
           <span className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[12.5px] text-[var(--w-ink-2)] tabular-nums">
             {prod?.open_batches != null && <span><strong className="font-semibold text-[var(--w-ink)]">{prod.open_batches.toLocaleString("en-US")}</strong> open batches</span>}
             {prod?.active_holds != null && <span><strong className="font-semibold text-[var(--w-ink)]">{prod.active_holds.toLocaleString("en-US")}</strong> on hold</span>}
-            {backlog?.past_required_date_count != null && (
-              <span><strong className="font-semibold text-late">{backlog.past_required_date_count.toLocaleString("en-US")}</strong> orders past due</span>
+            {/* the one late figure (measure late_orders), the same as Pulse and Insights: 12-05 the
+                strip counted its own "past due" (73, with stale orders and copies) beside Pulse's 48 */}
+            {backlog?.late_active_count != null && (
+              <span><strong className="font-semibold text-late">{backlog.late_active_count.toLocaleString("en-US")}</strong> late sales orders</span>
             )}
             {blockers != null && <span><strong className="font-semibold text-[var(--w-ink)]">{blockers.toLocaleString("en-US")}</strong> active blockers</span>}
           </span>
+        ) : sched.error ? (
+          <span className="text-[12.5px] text-[var(--w-ink-2)]" role="status">Not available now. <button type="button" className="font-semibold text-[var(--w-accent)] hover:underline" onClick={sched.retry}>Try again</button></span>
         ) : (
-          <span className="text-[12.5px] text-[var(--w-ink-3)]">Live batches, holds, overdue orders, and blockers</span>
+          <span className="text-[12.5px] text-[var(--w-ink-3)]">Reading...</span>
         )}
       </div>
       <Link

@@ -134,10 +134,23 @@ DOCUMENT_SPEC = {
         "paragraph per line: '# '/'## ' headings, '- ' bullets, **bold**, *italic*, tables as "
         "'| a | b |' rows with a '|---|---|' row under the header, '---' a divider, and for "
         "a marked-up version {++added++} / {--removed--} (Word tracked changes). kind docx "
-        "(Word) or pdf (the same Markdown), xlsx (Excel: each '## Section' and table becomes "
-        "its own named tab with styled headers, auto-sized columns, and live =SUM totals; or "
-        "pass structured sheets: [{name, title, subtitle, headers, rows, totals}]; write dates "
-        "as 2026-12-14 and amounts as numbers), pptx "
+        "(Word) or pdf (the same Markdown), xlsx (Excel, laid out in the house style for "
+        "you: a Read Me tab first with the key figures and contents, each table on its own "
+        "tab, charts beside their rows, a Sources tab; never style cells yourself). For an "
+        "xlsx give typed tables: sheets [{name, title, subtitle, columns: [{name, type, "
+        "currency, currency_column, total}], rows}], type one of text, id (codes, invoice, "
+        "PO and batch numbers: never summed), integer, number, money, percent (12.5 is "
+        "12.5%), date (2026-12-14), link (a cell {text, url} to an original); currency an "
+        "ISO code for the whole column, or currency_column the column holding each row's; "
+        "money columns in one currency are totalled, any other column only with total: "
+        "true. figures: the key figures for the Read Me, each {label, value, type, "
+        "currency, note, of: {table, column, how: sum|count|smallest|largest}}: with of, the "
+        "file computes it from that table and marks it checked; without, it shows as stated "
+        "in the answer. summary: up to 3 short sentences, the first the document's "
+        "message ('Petra paid USD 55.5k to Robertet; 5 of 8 invoices were Sidia's "
+        "material'); next_steps: what the reader should do, if the question asks it; title "
+        "each chart with its finding as a sentence. Write numbers as numbers, never with "
+        "units in the cell), pptx "
         "(PowerPoint: a slide per '# ' heading, its lines and one table below it; a "
         "'[chart N]' line under a heading with up to 3 lines puts the chart on that slide), "
         "csv (rows only, cells split by | as xlsx; no charts). A file for a customer or "
@@ -186,12 +199,41 @@ DOCUMENT_SPEC = {
                                    "name": {"type": "string"},
                                    "title": {"type": "string"},
                                    "subtitle": {"type": "string"},
+                                   "columns": {"type": "array", "items": {
+                                       "type": "object", "required": ["name", "type"],
+                                       "properties": {
+                                           "name": {"type": "string"},
+                                           "type": {"type": "string", "enum": [
+                                               "text", "id", "integer", "number", "money",
+                                               "percent", "date", "link"]},
+                                           "currency": {"type": "string"},
+                                           "currency_column": {"type": "string"},
+                                           "total": {"type": "boolean"}}}},
                                    "headers": {"type": "array", "items": {"type": "string"}},
                                    "rows": {"type": "array", "items": {"type": "array"}},
                                    "totals": {"type": "boolean"},
                                },
                            },
                        },
+                       "summary": {"type": "array", "maxItems": 3, "items": {"type": "string"}},
+                       "next_steps": {"type": "array", "items": {"type": "string"}},
+                       "figures": {
+                           "type": "array",
+                           "items": {
+                               "type": "object", "required": ["label", "value"],
+                               "properties": {
+                                   "label": {"type": "string"},
+                                   "value": {},
+                                   "type": {"type": "string", "enum": [
+                                       "text", "id", "integer", "number", "money", "percent",
+                                       "date"]},
+                                   "currency": {"type": "string"},
+                                   "note": {"type": "string"},
+                                   "of": {"type": "object", "properties": {
+                                       "table": {"type": "string"},
+                                       "column": {"type": "string"},
+                                       "how": {"type": "string", "enum": [
+                                           "sum", "count", "smallest", "largest"]}}}}}},
                        "citations": {
                            "type": "array",
                            "items": {
@@ -1372,11 +1414,19 @@ class AssistantToolsMixin:
             charts = self._document_charts(reader, args.get("charts"))
             tables, held = self._document_tables(reader, args.get("tables"), kind)
             raw_cites = args.get("citations") if isinstance(args.get("citations"), list) else []
-            raw_sheets = args.get("sheets") if kind == "xlsx" and isinstance(args.get("sheets"), list) else []
+            raw_sheets = args.get("sheets") if kind in ("xlsx", "pptx") \
+                and isinstance(args.get("sheets"), list) else []
+            raw_figures = [f for f in args.get("figures") or () if isinstance(f, Mapping)] \
+                if isinstance(args.get("figures"), list) else []
             doc = self._prepare_document(  # type: ignore[attr-defined]
                 reader, {"kind": kind, "content": str(args.get("content") or ""),
                          "name": _words(args.get("name")) or "Document"}, [], guard,
-                charts=charts, tables=tables, citations=raw_cites, sheets=raw_sheets)
+                charts=charts, tables=tables, citations=raw_cites, sheets=raw_sheets,
+                figures=raw_figures,
+                summary=[x for x in args.get("summary") or () if isinstance(x, str)]
+                if isinstance(args.get("summary"), list) else [],
+                next_steps=[x for x in args.get("next_steps") or () if isinstance(x, str)]
+                if isinstance(args.get("next_steps"), list) else [])
         except UserFacing as refused:
             return {"refused": refused.message}
         file_id = doc.download_url.rsplit("/", 1)[-1]
@@ -1417,7 +1467,10 @@ class AssistantToolsMixin:
             except Refused as why:
                 raise UserFacing("table", f"Table {n} can't be read: {why.message}", 422) from None
             t = files.table(item.get("title"), got["columns"], got["rows"],
-                            sql=sql, as_of=got.get("as_of"))
+                            sql=sql, as_of=got.get("as_of"),
+                            profile=got.get("profile") if isinstance(got.get("profile"),
+                                                                     Mapping) else None,
+                            partial=bool(got.get("partial")))
             tables.append(t)
             held.append({"table": n, "rows": len(got["rows"]), "columns": got["columns"],
                          "ordered": got["ordered"]} | ({"partial": "some cells are values "

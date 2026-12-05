@@ -378,6 +378,8 @@ def record_conflicts(kept: Any, cites_ok: Optional[set]) -> dict:
                     "tier": mine[0]["tier"], "values": [p["v"] for p in mine],
                     "resolution": {"as_of": [p["as_of"] for p in mine]}})
 
+    from .backend_ask import value_source
+
     def source(handle: str, **kw: Any) -> Any:
         return AskMixin._source(None, handle, openable=True, **kw)
 
@@ -385,7 +387,8 @@ def record_conflicts(kept: Any, cites_ok: Optional[set]) -> dict:
     for found in tool_conflicts(raw, visible=set, subject=subject):
         cards.append(m.Conflict(field=found["field"], subject=subject, values=[
             m.ConflictValue(value=v["value"], trusted=v["trusted"], why=v["why"],
-                            source=source(v["source"], fields={found["field"]: v["value"]}))
+                            source=value_source(source(v["source"],
+                                                       fields={found["field"]: v["value"]}), v))
             for v in found["values"]]))
     if early:
         cards.append(received_conflict(source, subject, {**first, "early": early}))

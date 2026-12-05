@@ -417,6 +417,11 @@ def main(argv: Sequence[str] | None = None, *, fixtures: Any = None,
     parser.add_argument("--entra-directory", action="store_true", default=False,
                         help="attach EntraDirectoryProvider when Graph credentials are present "
                              "in the environment (matches host.json entra_directory: true)")
+    parser.add_argument("--directory-optional", action="store_true", default=False,
+                        help="batch runners with no sign-in (plan runners on a Spark, which "
+                             "hold no Graph credentials): start without the Entra directory "
+                             "when its credentials are absent; department-gated principals "
+                             "stay withheld (fail closed), full readers are unaffected")
     parser.add_argument("--session-ticket-env", default=None,
                         help="live --open: environment variable holding the signed session "
                              "ticket (author 'human') of the employee who opens the cases")
@@ -787,7 +792,9 @@ def _identity_from_args(parser: argparse.ArgumentParser, args: argparse.Namespac
     try:
         resolver = employee_resolver(args.employee_policy, args.portal_access, args.state_dir,
                                      max_age_hours=args.portal_access_max_age_hours,
-                                     entra_directory=bool(getattr(args, "entra_directory", False)))
+                                     entra_directory=bool(getattr(args, "entra_directory", False)),
+                                     require_directory=not getattr(args, "directory_optional",
+                                                                   False))
     except ValueError as error:
         parser.error(str(error))
     if args.tenant is not None and args.tenant != resolver.policy.tenant:

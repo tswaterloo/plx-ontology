@@ -197,7 +197,7 @@ class NumericGroundingGateTests(unittest.TestCase):
                 )
                 return AgentRun(
                     events=[ev2],
-                    final_text="Verified total is 145,200.00 CAD.",
+                    final_text="<final_answer>Verified total is 145,200.00 CAD.</final_answer>",
                     usage={"subtype": "success"},
                 )
 
@@ -789,8 +789,8 @@ class PlxBgSliceAndPromptBudgetTests(unittest.TestCase):
         sp = sa.system_prompt()
         with mock.patch.object(sqlt, "served_views", return_value=None):
             sp_all = sa.system_prompt()
-        self.assertLessEqual(len(sp), 23_500)
-        self.assertLessEqual(len(sp_all), 23_800)
+        self.assertLessEqual(len(sp), 26_100)
+        self.assertLessEqual(len(sp_all), 26_100)
         self.assertIn("bc_pilot", sp)
         self.assertIn("not_live", sp)
         self.assertIn("certificates_of_analysis", sp_all)

@@ -32,9 +32,12 @@ describe("Insights combined total", () => {
     render(<CombinedTotal item={item("revenue")} data={result(rows)} />);
     await waitFor(() => expect(screen.getByTestId("combined-total")).toBeTruthy());
     expect(screen.getByTestId("combined-total")).toHaveTextContent("CA$1,435,367");
-    expect(screen.getByTestId("combined-total")).toHaveTextContent("total in November");
-    expect(screen.getByTestId("combined-total-delta")).toHaveTextContent("−4% vs October");
-    expect(screen.getByTestId("combined-total-parts")).toHaveTextContent("CA$821,661 (+29%) + US$490,965 (−29%) (at 1.25, the Sage invoice rate)");
+    expect(screen.getByTestId("combined-total")).toHaveTextContent("November");
+    // one plain comparison, said with what it compares to
+    expect(screen.getByTestId("combined-total-delta")).toHaveTextContent("Down 4% on October");
+    // what the total is made of in one short line; each currency's change and the rate on hover
+    expect(screen.getByTestId("combined-total-parts")).toHaveTextContent(/^CA\$821,661 \+ US\$490,965$/);
+    expect(screen.getByTestId("combined-total-parts")).toHaveAttribute("title", "CA$821,661 (+29%) + US$490,965 (−29%) (at 1.25, the Sage invoice rate)");
   });
 
   it("says so, with each currency still on the page, when the audit cannot be read", async () => {

@@ -13,6 +13,7 @@ import { QueryToggle, ShowWork } from "@/components/query-work";
 import { proposeMeasureCandidate, readStatement, saveInsight } from "@/lib/api";
 import { plainError } from "@/lib/errors";
 import { formatDate } from "@/lib/format";
+import { useAuth } from "@/components/auth";
 import { pinChartSpec, type AskChart, type ChartSpec } from "@/components/ask-answer-helpers";
 
 export { pinChartSpec, type AskChart };
@@ -153,7 +154,10 @@ const item = "px-3 py-1 text-left text-[12px] text-fg hover:bg-hover cursor-poin
 function ProposeChartDefinition({ chart, question }: { chart: AskChart; question: string }) {
   const [state, setState] = useState<"idle" | "saving" | "sent" | "failed">("idle");
   const [problem, setProblem] = useState("");
-  if (!chart.sql || chart.measure) return null;
+  const { state: auth } = useAuth();
+  // only the owner, who approves company figures, is offered to suggest one
+  const owner = auth.status === "signed-in" && Boolean(auth.me.owner);
+  if (!chart.sql || chart.measure || !owner) return null;
   const propose = async () => {
     setState("saving");
     setProblem("");
@@ -173,10 +177,10 @@ function ProposeChartDefinition({ chart, question }: { chart: AskChart; question
   return (
     <span className="text-[12px]">
       {state === "sent" ? (
-        <span data-testid="chart-proposed">Proposed for review</span>
+        <span data-testid="chart-proposed">Suggested; it waits for your review</span>
       ) : (
         <button type="button" onClick={propose} disabled={state === "saving"} className="h-7 rounded-md px-2 font-medium hover:bg-hover cursor-pointer disabled:opacity-50" data-testid="chart-propose">
-          {state === "saving" ? "Proposing" : "Propose as shared definition"}
+          {state === "saving" ? "Suggesting" : "Suggest as a company figure"}
         </button>
       )}
       {state === "failed" && problem && <span className="ml-2 text-muted" role="alert">{problem}</span>}
@@ -412,6 +416,7 @@ export function AnswerCharts({
   hideFooter = false,
   onOpenPanel,
   panelActive = false,
+  everyBar = false,
 }: {
   charts: AskChart[];
   question?: string;
@@ -419,6 +424,8 @@ export function AnswerCharts({
   hideFooter?: boolean;
   onOpenPanel?: () => void;
   panelActive?: boolean;
+  /** Draw every bar in the chart's own order (a report page), never the top ones first. */
+  everyBar?: boolean;
 }) {
   if (charts.length === 0) return null;
   return (
@@ -433,6 +440,7 @@ export function AnswerCharts({
           hideFooter={hideFooter}
           onOpenPanel={i === 0 ? onOpenPanel : undefined}
           panelActive={panelActive}
+          everyBar={everyBar}
         />
       ))}
     </div>
@@ -467,6 +475,7 @@ function OneChart({
   hideFooter = false,
   onOpenPanel,
   panelActive = false,
+  everyBar = false,
 }: {
   chart: AskChart;
   question?: string;
@@ -474,9 +483,10 @@ function OneChart({
   hideFooter?: boolean;
   onOpenPanel?: () => void;
   panelActive?: boolean;
+  everyBar?: boolean;
 }) {
   const figure = useRef<HTMLElement>(null);
-  const [all, setAll] = useState(false);
+  const [all, setAll] = useState(everyBar);
   const [view, setView] = useState<"chart" | "table">("chart");
   const [selected, setSelected] = useState<ChartPointSelection | null>(null);
   const cut = firstBars(chart);
@@ -515,7 +525,8 @@ function OneChart({
     <figure ref={figure} className="ask-result min-w-0" data-view={view}>
       {(caption || toggle || panelBtn) && (
         <div className="ask-result-head">
-          {caption ? <figcaption className="min-w-0 truncate text-[14px] font-semibold">{chart.title}</figcaption> : <span />}
+          {/* the title is the finding: it wraps, never cut with "…" */}
+          {caption ? <figcaption className="min-w-0 text-[14px] font-semibold leading-5">{chart.title}</figcaption> : <span />}
           <div className="flex shrink-0 items-center gap-1.5">
             {toggle}
             {panelBtn}

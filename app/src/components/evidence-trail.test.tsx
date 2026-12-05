@@ -43,6 +43,17 @@ const trail: EvidenceTrail = { kind: "purchase_order", title: "Evidence for PO 3
 afterEach(() => vi.unstubAllGlobals());
 
 describe("EvidenceTrailCard", () => {
+  it("says a run of steps' shared kind and check once, as its label (PO4344's evidence repeated both on every row, 12-05)", () => {
+    vi.stubGlobal("fetch", vi.fn(() => new Promise(() => undefined)));
+    const mention = (i: number, title: string) => ({ kind: "follow_up" as const, at: `2099-01-1${i}T09:00:00`, title, source: src(`graph-mail://b/m${i}`, "Email message", "Email"), check: "lead" });
+    const mentions: PoTrail = { ...po, steps: [mention(1, "Teams message naming this PO"), mention(2, "Invoice 1752"), mention(3, "Payment reminder")] };
+    render(<EvidenceTrailCard trail={{ ...trail, trails: [mentions] }} />);
+    const card = screen.getByTestId("evidence-trail");
+    expect(within(card).getAllByText("Mentions this record; not a confirmation")).toHaveLength(1);
+    expect(within(card).getByTestId("trail-shared")).toHaveTextContent("Follow-up");
+    expect(within(card).getAllByTestId("trail-step")).toHaveLength(3);
+  });
+
   it("puts the verdict first (rule behind a button), then the steps newest first, four then 'Show all', each opening the evidence drawer", async () => {
     vi.stubGlobal("fetch", vi.fn(() => new Promise(() => undefined)));
     render(<EvidenceTrailCard trail={trail} />);

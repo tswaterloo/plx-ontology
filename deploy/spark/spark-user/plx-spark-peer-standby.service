@@ -1,0 +1,20 @@
+[Unit]
+Description=PLX Spark runs: s7d3d's hot standby socket on this Spark over the LAN (sb4ec has no standby of its own; never the box)
+After=network-online.target
+
+[Service]
+# Spark runs never read the box's Postgres (AWS egress). sb4ec's runs read s7d3d's standby
+# through this LAN forward (~/plx-ai/standby.json: {"socket": "peer-standby-run", "slot": "plx_s7d3d"}).
+# The key ~/.ssh/id_peer_standby is in s7d3d's authorized_keys as
+#   from="192.168.100.11,192.168.2.21",restrict,port-forwarding,command="/bin/false" ssh-ed25519 ...
+# so it can forward and nothing else. Install: copy to ~/.config/systemd/user/, then
+# systemctl --user daemon-reload && systemctl --user enable --now plx-spark-peer-standby.
+# Undo: systemctl --user disable --now plx-spark-peer-standby; restore standby.json.
+Environment=PEER=192.168.100.10
+ExecStartPre=/usr/bin/install -d -m 700 %h/plx-ai/peer-standby-run
+ExecStart=/usr/bin/ssh -N -i %h/.ssh/id_peer_standby -o IdentitiesOnly=yes -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StreamLocalBindUnlink=yes -o StreamLocalBindMask=0177 -L %h/plx-ai/peer-standby-run/.s.PGSQL.5432:%h/plx-ai/standby-run/.s.PGSQL.5432 %u@${PEER}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

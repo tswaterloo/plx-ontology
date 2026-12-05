@@ -68,7 +68,7 @@ describe("one page per record", () => {
     expect(await screen.findByText("Total (sum of lines)")).toBeInTheDocument();
     expect(screen.getByTestId("detail-stats")).toHaveTextContent("875.84");
     expect(screen.getByTestId("detail-stats")).not.toHaveTextContent("0.00");
-    expect(screen.getByTestId("summary")).toHaveTextContent("open");
+    expect(screen.getByTestId("summary")).toHaveTextContent("Open"); // the one status word (statusWord)
     expect(screen.getByTestId("summary")).not.toHaveTextContent("Pending");
     expect(f.mock.calls.map((c) => c[0])).toContain(`/api/biz/page?kind=purchase_order&record=${encodeURIComponent(PO_ID).replace(/%20/g, "+")}`);
   });

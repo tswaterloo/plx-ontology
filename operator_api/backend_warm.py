@@ -878,6 +878,44 @@ class WarmMixin:
             return warmed
         return warmed + self._warm_directory({oid for oid, _e, _r in people}, today=today)
 
+    def warm_pages_ahead(self, *, active_within: float, cap: int) -> list:
+        """The record pages the known readers seen within ``active_within`` seconds opened
+        last (their ``pages``, most recent reader first, ``WARM_RECENT_PAGES`` each, at most
+        ``cap`` in all), each read again as that reader by the code serving now, on the read
+        workers: a deploy's record pages are its own rendering (``backend_serving.
+        RENDERED_BY_CODE``: a page kept by the code before is never served), so the first
+        pass reads them before readers are routed here and their first open finds the page
+        kept (``warm_process.first_pass``). The futures, one per page; a reader refused now
+        (revoked, expired, excluded) reads nothing."""
+        from .backend import object_page
+        from .serving import WARM_RECENT_PAGES
+        if self.identity_for is None or cap <= 0:
+            return []
+        cut = time.time() - active_within
+        known = sorted(((oid, v) for oid, v in self.known_readers().items()
+                        if float(v.get("seen") or 0) >= cut and v.get("pages")),
+                       key=lambda kv: -float(kv[1].get("seen") or 0))
+        futures: list = []
+        for oid, held in known:
+            if len(futures) >= cap:
+                break
+            try:
+                if held.get("ref") is not None and self.revoked(held["ref"]):
+                    continue
+                session = self.identity_for(oid, int(held["exp"]))
+            except Exception:  # noqa: BLE001 - refused now: nothing read for them
+                continue
+            reader = Reader(session, self.reader_mode, "", None)
+            pages = [tuple(p) for p in held.get("pages") or ()
+                     if isinstance(p, list) and len(p) == 2][:WARM_RECENT_PAGES]
+            for kind, page_oid in pages[:cap - len(futures)]:
+                future = self.reads.submit(
+                    reader, lambda view, k=kind, o=page_oid: object_page(self, view, k, o),
+                    priority=WARM_PRIORITY)
+                future.plx_warm = "record page"
+                futures.append(future)
+        return futures
+
     def _warm_directory(self, known: set, *, today: bool = True) -> int:
         """Read ahead for every active employee of the directory (``directory_for``: the
         Portal's active users with an Entra object id) who has no recent session, so a

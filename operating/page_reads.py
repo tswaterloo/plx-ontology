@@ -434,8 +434,11 @@ def _find_sql() -> str:
         ("purchase_order", "p.handle", po_title, "p.vendor_number", "p.supplier", "p.status",
          "NULL::bigint", _rank(px, pp), bc_pilot_po_sql("p"),
          f"purchase_orders p, {_HEADS} WHERE ({_PO_NUM_QUERY} OR {_narrow(*_cols('p', 'purchase_orders'))})"),
+        # an item its system blocks (BC's duplicate placeholders "[DUP-AUTOSEQ ...]" are
+        # all blocked) is found by its exact code only, never among the name matches
         ("product", "i.handle", "i.name", "i.item_code", "i.category", "i.active", "NULL::bigint",
-         _rank(ix, ip, "i.name"), no, f"products i WHERE {_may(ip, 'i.name')}"),
+         _rank(ix, ip, "i.name"), no, f"products i WHERE {_may(ip, 'i.name')} AND "
+         f"(lower(COALESCE(i.blocked, '')) NOT IN ('true', 'yes', '1') OR {ix})"),
         ("batch", "b.handle", "b.batch_code", "b.lot_number", "b.product", "b.status", "NULL::bigint",
          f"CASE WHEN {is_batch_kw} THEN 3 ELSE LEAST({_rank(bx, bp)}, {_rank(lx, lp)}) END", no,
          f"((SELECT b.* FROM batches b, {_HEADS} "
@@ -866,8 +869,38 @@ QUERIES: dict[str, Query] = {
     # ---- the item's page (``handle``): its row, its stock from the stock view, its batches
     "product": Query(
         "SELECT name, item_code, item_type, category, uom, active, blocked, unit_cost, "
-        "unit_cost_currency, unit_price, unit_price_currency, handle, withheld FROM products "
-        "WHERE handle = %(handle)s", ("handle",)),
+        "unit_cost_currency, unit_price, unit_price_currency, hint, current_formula_code, "
+        "latest_formula_code, formula_versions, batches_made, last_made_date, last_batch_code, "
+        "last_quality_status, ph_24h_min, ph_24h_max, viscosity_24h_min, viscosity_24h_max, "
+        "spec_suppliers, received_lots, lots_on_hold, customers, orders, open_orders, "
+        "last_order_date, supply_cost_per_kg, supply_cost_per_kg_currency, handle, withheld "
+        "FROM products WHERE handle = %(handle)s", ("handle",)),
+    # the item's formula: the lines of its approved version (else its latest), each with
+    # the previous version's percentage (``formulation_ingredients``)
+    "product_formula": Query(
+        "SELECT i.formula_code, i.material, i.material_code, i.material_handle, i.percentage, "
+        "i.phase, i.order_of_addition, i.previous_percentage, i.change, f.previous_formula_code, "
+        "(SELECT sum(p.percentage) FROM formulation_ingredients p WHERE p.formulation_handle = "
+        "f.previous_handle) AS previous_total, i.handle, i.withheld "
+        "FROM formulation_ingredients i JOIN formulations f ON f.handle = i.formulation_handle "
+        "WHERE f.product_handle = %(handle)s AND f.formula_code = (SELECT coalesce("
+        "p.current_formula_code, p.latest_formula_code) FROM products p WHERE p.handle = "
+        "%(handle)s) "
+        "ORDER BY i.phase NULLS LAST, i.order_of_addition NULLS LAST, i.percentage DESC NULLS "
+        "LAST, i.handle LIMIT %(limit)s", ("handle", "limit"), MAX_ROWS),
+    # its made batches' 24 h QC readings, newest first (the batches view's product rule)
+    "product_qc": Query(
+        "SELECT batch_code, realized_date, quality_status, qc_ph_24h, qc_viscosity_24h, "
+        "qc_specific_gravity_24h, qc_appearance_24h, handle, withheld FROM batches "
+        "WHERE product_handle = %(handle)s AND realized_date IS NOT NULL "
+        "ORDER BY realized_date DESC, batch_code, handle LIMIT %(limit)s",
+        ("handle", "limit"), MAX_ROWS),
+    # a raw material's specifications, per supplier (``raw_material_specs``)
+    "product_specs": Query(
+        "SELECT supplier, supplier_handle, appearance_spec, ph_spec, specific_gravity_spec, "
+        "viscosity_spec, solids_spec, status, handle, withheld FROM raw_material_specs "
+        "WHERE material_handle = %(handle)s ORDER BY supplier NULLS LAST, handle "
+        "LIMIT %(limit)s", ("handle", "limit"), MAX_ROWS),
     "product_stock": Query(
         "SELECT s.on_hand, s.on_hand_unit, s.as_of, s.handle, s.withheld FROM stock s "
         "WHERE s.item_code = (SELECT p.item_code FROM products p WHERE p.handle = %(handle)s) "

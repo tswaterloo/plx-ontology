@@ -172,7 +172,11 @@ class DocumentsTest(unittest.TestCase):
     def test_a_workbook_keeps_the_text_sheet_and_a_sheet_per_chart(self):
         parts = package(files.make("xlsx", "a|1\nb|2", [drawn(SPECS[0]), drawn(SPECS[13])]))
         book = parts["xl/workbook.xml"].decode()
-        self.assertEqual(re.findall(r'name="([^"]+)"', book), ["Sheet1", "Chart 1", "Chart 2"])
+        names = re.findall(r'<sheet name="([^"]+)"', book)
+        # the Read Me, the text's table, a tab per chart (named for it), Sources
+        self.assertEqual(names[:2], ["Read Me", "Table 1"])
+        self.assertEqual(len([n for n in names if n.startswith("Chart - ")]), 2)
+        self.assertEqual(names[-1], "Sources")
 
     def test_a_chart_only_document_and_text_without_charts_still_make(self):
         self.assertTrue(files.make("docx", "", [drawn(SPECS[0])]))
@@ -258,10 +262,11 @@ class ShapeTest(unittest.TestCase):
         huge = dict(chart, labels=["l"] * 5000, series=[{"name": "x", "values": [1.0] * 5000}])
         self.assertTrue(ch.as_file(huge, "xlsx"))
 
-    def test_slides_are_capped(self):
+    def test_every_slide_is_kept(self):
+        # owner 11-23: no cap on what a made file holds (a long table's appendix runs on)
         deck = chart_docs.pptx([{"title": str(i), "lines": ["x"]} for i in range(200)])
         self.assertEqual(sum(1 for n in package(deck) if re.fullmatch(
-            r"ppt/slides/slide\d+\.xml", n)), chart_docs.MAX_SLIDES)
+            r"ppt/slides/slide\d+\.xml", n)), 200)
 
 
 if __name__ == "__main__":

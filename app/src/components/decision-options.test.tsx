@@ -52,8 +52,10 @@ describe("EvidenceList: why and the reason a link is missing", () => {
     render(<EvidenceList items={items} />);
     const rows = screen.getAllByTestId("evidence-item");
     expect(within(rows[0]).getByTestId("evidence-why")).toHaveTextContent("The message this card is about");
-    expect(within(rows[0]).getByTestId("evidence-copy-badge")).toHaveAttribute("title", expect.stringContaining("another person's mailbox"));
-    expect(screen.getByTestId("evidence-copy-legend")).toBeInTheDocument();
+    // a captured copy says whose mailbox it is on its own Open copy action (no badge, no legend line: 12-05 owner)
+    expect(within(rows[0]).getByTestId("evidence-open-copy")).toHaveAttribute("title", expect.stringContaining("another person's mailbox"));
+    expect(within(rows[0]).queryByTestId("evidence-copy-badge")).toBeNull();
+    expect(screen.queryByTestId("evidence-copy-legend")).toBeNull();
     expect(within(rows[0]).queryByTestId("evidence-open-external")).toBeNull();
     expect(within(rows[1]).getByTestId("evidence-open-external")).toHaveAttribute("href", "https://contoso.sharepoint.com/BOL.pdf");
     expect(within(rows[1]).queryByTestId("evidence-no-link")).toBeNull();

@@ -127,10 +127,12 @@ describe("activity titles", () => {
     expect(activityTitle("Required: sales order SO-FM-23", 1)).toBe("Customer order SO-FM-23 due");
     expect(activityTitle("Required: sales order SO-FM-23", 6)).toBe("6 customer orders due");
     expect(activityTitle("Posted: receipt 107057", 3)).toBe("3 receipts posted");
-    expect(activityTitle("Email RE: Eucarol AGE C50 MB Inquiry received", 1)).toBe("RE: Eucarol AGE C50 MB Inquiry received");
+    expect(activityTitle("Email RE: Eucarol AGE C50 MB Inquiry received", 1)).toBe("RE: Eucarol AGE C50 MB Inquiry");
+    // a thread's repeats keep their subject (PO4344's Activity read "RE ×3", 12-05)
+    expect(activityTitle("Email RE: PO4344 received", 3)).toBe("RE: PO4344 ×3");
     expect(activityTitle("Email address changed", 1)).toBe("Email address changed");
     // an unknown verb stays as written, never guessed
-    expect(activityTitle("Frobbed: thing 1", 2)).toBe("Frobbed ×2");
+    expect(activityTitle("Frobbed: thing 1", 2)).toBe("Frobbed: thing 1 ×2");
     expect(activityTitle("Order placed", 1)).toBe("Order placed");
   });
 });
@@ -301,6 +303,13 @@ describe("links by link kind", () => {
     // two curated records of one name (two lots) stay two rows, each opening its own page
     const lots = linkSections({ type: "Item", links: [group("Lot.of_item", "Lot", "related", "Lots", [ref("Lot", "a", "L-1"), ref("Lot", "b", "L-1")])] });
     expect(lots.linked[0].records.map((r) => r.object_id)).toEqual(["Lot:x:a", "Lot:x:b"]);
+    // one message in three mailboxes, one PDF attached to two mails: one row each, ×n, by
+    // their content key; two different files of one name stay two rows
+    const copies = (type: string, id: string, label: string, content?: string) => ({ ...ref(type, id, label), ...(content ? { content } : {}) });
+    const mail = linkSections({ type: "PurchaseOrder", links: [group("Email.mentions", "Email", "related", "Mail", [copies("Email", "m1", "RE: PO4344", "internet_message_id:a@x"), copies("Email", "m2", "RE: PO4344", "internet_message_id:a@x"), copies("Email", "m3", "RE: PO4344", "internet_message_id:a@x"), copies("Email", "m4", "RE: PO4344", "internet_message_id:b@x")])] });
+    expect(mail.linked[0].records.map((r) => [r.object_id, r.times ?? 1])).toEqual([["Email:x:m1", 3], ["Email:x:m4", 1]]);
+    const files = linkSections({ type: "PurchaseOrder", links: [group("Attachment.mentions", "Attachment", "related", "Files", [copies("Attachment", "f1", "POD.pdf", "content_sha256:1"), copies("Attachment", "f2", "POD.pdf", "content_sha256:1"), copies("Attachment", "f3", "POD.pdf", "content_sha256:2")])] });
+    expect(files.linked[0].records.map((r) => [r.object_id, r.times ?? 1])).toEqual([["Attachment:x:f1", 2], ["Attachment:x:f3", 1]]);
   });
 
   it("heads a raw table's group with its business name, never the table code", () => {

@@ -292,7 +292,7 @@ function poHead(obj: ObjectPage, f: Map<string, RecordFact>): RecordHead {
     { label: "Currency", value: currency ?? "" },
     { label: "Buyer", value: get(f, "purchaser", "buyer", "owner") ?? "" },
     { label: "Your reference", value: get(f, "your_reference", "vendor_invoice_number") ?? "" },
-    { label: "Portal number", value: get(f, "fm_po_number", "portal_po_number", "portal_number") ?? "" },
+    ...otherNumbers(f, obj.label),
   ];
   const number = recordLabel(obj.type, obj.label);
   return {
@@ -306,6 +306,27 @@ function poHead(obj: ObjectPage, f: Map<string, RecordFact>): RecordHead {
     keyFacts,
     askLabel: number,
   };
+}
+
+/** A PO's other numbers, each named by the system that holds it (a Portal PO migrated from
+ * FileMaker holds the Portal's series number PO100380 beside FileMaker's PO5447, its title):
+ * a number is never shown under another system's name, and the title's own is not repeated. */
+function otherNumbers(f: Map<string, RecordFact>, title: string): { label: string; value: string }[] {
+  const key = (v: string) => v.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const shown = new Set([key(title)]);
+  const own = f.get("po_number");
+  const out: { label: string; value: string }[] = [];
+  for (const [label, value] of [
+    ["FileMaker number", get(f, "fm_po_number")],
+    ["Sage number", get(f, "sage_po_number")],
+    [own?.source?.system ? `${systemOf(own.source).replace(/^The /, "")} number` : "PO number", own?.value],
+    ["Portal number", get(f, "portal_number")],
+  ] as const) {
+    if (!value || shown.has(key(value))) continue;
+    shown.add(key(value));
+    out.push({ label, value });
+  }
+  return out;
 }
 
 function systemOf(s: Source): string {
@@ -1192,11 +1213,14 @@ const EVENT_VERB: Record<string, string> = { required: "due", posted: "posted", 
 export function activityTitle(title: string, count: number): string {
   // "Bc invoiced: …" (a system's code in sentence case) says the system as it is written
   title = title.replace(/^bc\b/i, "BC");
-  // "Email RE: Eucarol inquiry received" beside its Mail chip: "RE: Eucarol inquiry received"
-  title = title.replace(/^(?:Email|Teams message)\s+(?=\S.*\s(?:received|sent)$)/, "");
-  const m = /^([A-Za-z ]+):\s*(.+)$/.exec(title.trim());
+  // "Email RE: Eucarol inquiry received" beside its Mail chip: its subject ("RE: Eucarol inquiry");
+  // a message the reader got is the row's own kind, never a word on its subject
+  const message = /^(?:Email|Teams message)\s+\S.*\s(?:received|sent)$/.test(title);
+  if (message) title = title.replace(/^(?:Email|Teams message)\s+/, "").replace(/\s+received$/, "");
+  const m = message ? null : /^([A-Za-z ]+):\s*(.+)$/.exec(title.trim());
   const verb = m ? EVENT_VERB[m[1].trim().toLowerCase()] : undefined;
-  if (!m || !verb) return count > 1 ? `${m?.[1] ?? readable(title)} ×${count}` : readable(title);
+  // repeats of one row say the whole title once with their count ("RE: PO4344 ×3", never "RE ×3")
+  if (!m || !verb) return count > 1 ? `${readable(title)} ×${count}` : readable(title);
   const record = plainWords(readable(m[2]));
   if (count === 1) return `${record[0].toUpperCase()}${record.slice(1)} ${verb}`;
   // the record's kind: its words before the first one holding a digit ("sales order SO-1" -> "sales order")
@@ -1276,7 +1300,9 @@ export function linkSections(obj: Pick<ObjectPage, "type" | "links">, shownInHea
     // only a raw table's rows (named by type_label): two curated records sharing a name stay apart
     const once = new Map<string, LinkRef & { times?: number }>();
     for (const r of records) {
-      const k = g.type_label ? `${r.label.trim().toLowerCase()}|${r.possible ? 1 : 0}|${r.tier ?? ""}` : r.object_id;
+      // the same file or message held in two places (two mailboxes, two mails attaching one
+      // PDF) is one row, ×n: its content key, never its name
+      const k = g.type_label ? `${r.label.trim().toLowerCase()}|${r.possible ? 1 : 0}|${r.tier ?? ""}` : r.content ? `c:${r.content}|${r.possible ? 1 : 0}` : r.object_id;
       const seen = once.get(k);
       if (seen) seen.times = (seen.times ?? 1) + 1;
       else once.set(k, { ...r });

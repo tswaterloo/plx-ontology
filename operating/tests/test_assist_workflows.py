@@ -666,7 +666,7 @@ class WorkflowPgCase(unittest.TestCase):
         w_vince_qc = aw.create(self.pg, vince, name="QC hold", instruction="check affected orders",
                                trigger_kind="event", trigger={"event": "qc_hold"})
         w_vince_po = aw.create(self.pg, vince, name="Late PO", instruction="chase supplier",
-                               trigger_kind="event", trigger={"event": "po_late"})
+                               trigger_kind="event", trigger={"event": "po_late", "supplier": "Croda"})
         w_vince_so = aw.create(self.pg, vince, name="New SO", instruction="review order",
                                trigger_kind="event", trigger={"event": "sales_order_created"})
         w_jesse_po = aw.create(self.pg, jesse, name="Finance PO", instruction="chase supplier",
@@ -703,13 +703,15 @@ class WorkflowPgCase(unittest.TestCase):
 
         # 1. With PLX_FULL_READERS unset and excluded_oid excluded:
         #    - Ordinary staff (vince) fires on unmarked qc_hold, po_late, sales_order_created
-        #    - Ordinary staff (jesse) sees ZERO FinOnly alerts (finance/price/col_needs/needs/pii/blocked/owner/null)
+        #    - Ordinary staff (jesse) sees the supply-cost (purchasing_prices) FinOnly alert
+        #      and ZERO others (finance/col_needs/needs/pii/blocked/owner/null): owner
+        #      decision 2026-12-04, the same staff markings as every other route
         #    - Outsider, inactive staff, and excluded person are all held_by_access & logged
         env_staff = {"PLX_FULL_READERS": "", "PLX_EXCLUDED_PEOPLE_OIDS": excluded_oid}
         with mock.patch.dict("os.environ", env_staff, clear=False), \
                 self.assertLogs("operating.assist_workflows", "WARNING") as logs:
             c1 = aw.tick(self.pg, now=now + dt.timedelta(seconds=5))
-        self.assertEqual(c1["fired"], 3)
+        self.assertEqual(c1["fired"], 4)
         self.assertEqual(c1["held_by_access"], 3)
         log_text = "\n".join(logs.output)
         self.assertIn("not_staff", log_text)
@@ -720,15 +722,21 @@ class WorkflowPgCase(unittest.TestCase):
             wf = aw.fold(aw.rows_of(self.pg, wid))
             self.assertEqual(len(wf["runs"]), 1)
             self.assertIn(want, aj.fold(aj.rows_of(self.pg, wf["runs"][0]["job_id"]))["text"])
-        # Finish vince's sales_order job and tick again: so://fin must NEVER fire for ordinary staff
-        for wid in (w_vince_po, w_vince_so):
+        jesse_runs = aw.fold(aw.rows_of(self.pg, w_jesse_po))["runs"]
+        self.assertEqual(len(jesse_runs), 1)
+        jesse_first = aj.fold(aj.rows_of(self.pg, jesse_runs[0]["job_id"]))["text"]
+        self.assertIn("po://price", jesse_first)
+        # Finish the jobs and tick again: so://fin and every finance FinOnly alert must NEVER
+        # fire for ordinary staff
+        for wid, who in ((w_vince_po, vince), (w_vince_so, vince), (w_jesse_po, jesse)):
             jid = aw.fold(aw.rows_of(self.pg, wid))["runs"][0]["job_id"]
-            aj.append(self.pg, jid, vince, "started", {})
-            aj.append(self.pg, jid, vince, "finished", {"summary": "done"})
+            aj.append(self.pg, jid, who, "started", {})
+            aj.append(self.pg, jid, who, "finished", {"summary": "done"})
         with mock.patch.dict("os.environ", env_staff, clear=False):
             c_again = aw.tick(self.pg, now=now + dt.timedelta(seconds=10))
         self.assertEqual(c_again["fired"], 0)
-        for wid in (w_jesse_po, w_outsider, w_inactive, w_excl):
+        self.assertEqual(len(aw.fold(aw.rows_of(self.pg, w_jesse_po))["runs"]), 1)
+        for wid in (w_outsider, w_inactive, w_excl):
             self.assertEqual(aw.fold(aw.rows_of(self.pg, wid))["runs"], [])
 
         # 2. When jesse is explicitly granted full-read (PLX_FULL_READERS):
@@ -739,7 +747,7 @@ class WorkflowPgCase(unittest.TestCase):
             "PLX_FULL_READERS": f"{jesse},{excluded_oid}",
             "PLX_EXCLUDED_PEOPLE_OIDS": excluded_oid,
         }
-        fired_handles: list[str] = []
+        fired_handles: list[str] = [jesse_first]
         with mock.patch.dict("os.environ", env_full, clear=False):
             for step in range(6):
                 c_f = aw.tick(self.pg, now=now + dt.timedelta(seconds=20 + step))

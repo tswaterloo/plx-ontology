@@ -11,6 +11,7 @@ import json
 import re
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -121,7 +122,7 @@ class QuerySourceOpens(Fixture):
         # in words, held where its records are (read as the reader): never a view's guess
         self.assertEqual(kept[RID]["systems"], ["Sage"])
         self.assertEqual(kept[RID]["words"], "Sage 300 sales invoices, invoice date from 1 Sep "
-                         "2026 to 30 Sep 2026, Business Central records left out (pilot), "
+                         "2026 to 30 Sep 2026, Business Central records left out, "
                          "totalled by currency.")
         self.view.asked.clear()
         got = aq.open_source(self.backend, self.vince, RID, 0, advanced=True)
@@ -129,7 +130,7 @@ class QuerySourceOpens(Fixture):
         self.assertEqual(got.system, "Sage")
         self.assertEqual(q.reads, ["Sage 300 sales invoices"])
         self.assertEqual(q.conditions, ["invoice date from 1 Sep 2026 to 30 Sep 2026",
-                                        "Business Central records left out (pilot)"])
+                                        "Business Central records left out"])
         self.assertEqual(q.grouped_by, ["currency"])
         # the rows as the answer read them (same reader, same door): not read again
         self.assertEqual((q.rows_from, q.rows), ("answer", ROWS))
@@ -218,7 +219,8 @@ class QuerySourceOpens(Fixture):
                          ("Sage", "Sage 300 sales invoices.", item.open_url))
         both = aq.finish(answer, {RID: {"systems": ["Sage", "BC"], "system": "Query", "words": "x"}}, True)
         self.assertEqual(both.evidence[0].system, "Query")
-        self.assertEqual(both.evidence[0].excerpt, item.excerpt)   # Advanced: as read
+        # 12-05 owner: an Advanced reader's card is words too; the statement is on the page
+        self.assertEqual(both.evidence[0].excerpt, "x")
         got = aq.finish(answer, {}, advanced=False).evidence[0]
         self.assertIsNone(got.open_url)
         self.assertIn("not kept with the answer", got.no_link)
@@ -229,6 +231,70 @@ class QuerySourceOpens(Fixture):
         self.assertIsNone(aq.open_source(self.backend, self.vince, RID, 0).query.statement)
         self.assertEqual(aq.open_source(self.backend, self.vince, RID, 0, advanced=True)
                          .query.statement, STATEMENT)
+
+
+class PresentedForPeople(unittest.TestCase):
+    """12-05 owner ("disgusting"): what sits around an answer reads as people read it: the
+    working's conditions in words, an agreed measure in plain words, a query card in words;
+    never a statement's text, a quoted list of values or a column name of a measure."""
+
+    STORED = {
+        "cited": [
+            {"about": "supplier invoices", "columns": ["supplier", "amount"], "rows": [],
+             "records": 11, "result": "sql://a1",
+             "query": "SELECT supplier, amount FROM supplier_invoices WHERE supplier_code = "
+                      "'BLAN01' AND document_number IN ('1752','1766','1808','1847','1849',"
+                      "'1853') AND document_date >= '2025-01-01' AND document_date >= "
+                      "'2025-01-01' AND (supplier ILIKE '%stork%' OR carrier ILIKE '%stork%')",
+             "work": {"views": ["supplier_invoices"], "filters": [], "more_filters": 0}},
+            {"about": "orders", "columns": ["n"], "rows": [], "records": 22,
+             "result": "sql://a2",
+             "query": "SELECT count(*) AS n FROM sales_orders WHERE order_date >= "
+                      "current_date - 365 AND order_date >= current_date - 365",
+             "work": {"views": ["sales_orders"], "filters": [], "more_filters": 0}}],
+        "definitions": [{"id": "open_orders", "name": "Open sales orders",
+                         "definition": "x (open_state='live')", "owner": "Customer Service",
+                         "version": "v1"}],
+        "evidence": [{"handle": "sql://a1", "system": "Sage", "kind": "Calculation",
+                      "title": "Computed from supplier invoices",
+                      "excerpt": "reads supplier_invoices; where supplier_code = 'BLAN01'"}],
+    }
+
+    def test_a_kept_turn_reads_in_words_and_twice_is_the_same(self) -> None:
+        import copy
+        got = aq.present(copy.deepcopy(self.STORED))
+        said = got["cited"][0]["work"]["said"]
+        self.assertEqual(said, ["document date on or after 1 Jan 2025",
+                                "supplier code is BLAN01",
+                                "document number is one of 6 listed values",
+                                "supplier contains \u201cstork\u201d or carrier contains "
+                                "\u201cstork\u201d"])
+        self.assertEqual(got["cited"][1]["work"]["said"], ["order date in the last 365 days"])
+        plain = got["definitions"][0]["plain"]
+        self.assertNotIn("open_state", plain)
+        self.assertNotIn("=", plain)
+        card = got["evidence"][0]["excerpt"]
+        self.assertTrue(card.startswith("Sage 300 supplier invoices, "), card)
+        for raw in ("supplier_code", "'", "IN (", "ILIKE", "1752"):
+            self.assertNotIn(raw, card + " ".join(said))
+        # a turn kept under older words is worded again as people read it now
+        stale = copy.deepcopy(self.STORED)
+        stale["cited"][1]["work"]["said"] = ["order date in the last 365 days", "order date in the last 365 days"]
+        self.assertEqual(aq.present(stale)["cited"][1]["work"]["said"], ["order date in the last 365 days"])
+        again = aq.present(copy.deepcopy(got))
+        self.assertEqual(again, got)
+        # the answer's own figures and text are never touched
+        self.assertEqual([t["query"] for t in got["cited"]],
+                         [t["query"] for t in self.STORED["cited"]])
+
+    def test_an_unworkable_statement_keeps_its_card_and_says_so_in_the_log(self) -> None:
+        import copy
+        bad = copy.deepcopy(self.STORED)
+        with mock.patch.object(aq, "describe", side_effect=ValueError("x")), \
+                self.assertLogs("operator_api.ask_queries", "WARNING") as logged:
+            got = aq.present(bad)
+        self.assertEqual(got["evidence"][0]["excerpt"], self.STORED["evidence"][0]["excerpt"])
+        self.assertIn("card not worded", " ".join(logged.output))
 
 
 class CalculationReason(unittest.TestCase):
@@ -279,7 +345,7 @@ class MeasureResults(Fixture):
         self.view.answer = reads
         q = aq.open_source(self.backend, self.vince, RID, 0).query
         self.assertTrue(q.measure.startswith("Revenue invoiced: "))
-        self.assertIn("Business Central records left out (pilot)", q.conditions)
+        self.assertIn("Business Central records left out", q.conditions)
         self.assertEqual([(r.handle, r.label) for r in q.records], [(invoice, "IN7")])
         # a document, not a line: its header columns the lines agree on, its sum, its line count
         self.assertEqual(q.records_columns, ["invoice_number", "invoice_date", "customer",
@@ -422,3 +488,117 @@ class LineRowsOpenTheirRecord(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkingForAClerk(unittest.TestCase):
+    """12-05 owner round 2: the same window said once; the same column said once in an OR;
+    a spreadsheet row quoted under its sheet's own header, or only a few of its values."""
+
+    def test_one_window_over_several_dates_and_one_column_in_an_or(self) -> None:
+        said = aq.worded("SELECT 1 FROM sales_orders WHERE order_date >= current_date - 365 "
+                         "AND invoice_date >= current_date - 365 AND ship_date >= current_date - 365 "
+                         "AND status = 'open'", [])[1]
+        self.assertEqual(said, ["order date, invoice date or ship date in the last 365 days",
+                                "status is open"])
+        self.assertEqual(aq.condition_words("name ILIKE '%robertet%' OR name ILIKE '%stork%'"),
+                         "name contains “robertet” or “stork”")
+
+    def test_a_listed_column_is_narrowed_once_and_all_of_its_values_is_no_condition(self) -> None:
+        """12-05 r3: "status is open or closed, status is open" read twice and contradictory."""
+        said = aq.worded("SELECT 1 FROM purchase_orders WHERE status IN ('open','closed') "
+                         "AND status = 'open' AND verdict = 'unknown'", [])[1]
+        self.assertEqual(said, ["status is open", "verdict is unknown"])
+        self.assertEqual(aq.worded("SELECT 1 FROM purchase_orders p WHERE p.status IN "
+                                   "('open','closed','draft','unknown')", [])[1], [])
+        self.assertEqual(aq.worded("SELECT 1 FROM purchase_orders WHERE status IN "
+                                   "('open','closed','unknown')", [])[1], ["status not draft"])
+        # a value the column's documentation does not list is said as written
+        self.assertEqual(aq.worded("SELECT 1 FROM purchase_orders WHERE status = 'odd'", [])[1],
+                         ["status is odd"])
+
+    def test_conditions_no_value_meets_are_said_as_written_and_never_fail(self) -> None:
+        """Review r3: status = open AND status = closed raised IndexError on reopen."""
+        sql = "SELECT 1 FROM purchase_orders WHERE status = 'open' AND status = 'closed'"
+        self.assertEqual(aq.worded(sql, [])[1], ["status is open", "status is closed"])
+        self.assertTrue(aq.describe(sql, [], None).endswith("status is open, status is closed."))
+
+    def test_the_same_column_of_two_tables_is_never_merged(self) -> None:
+        """Review r3: o.status and l.status of a join are two conditions, not one."""
+        sql = ("SELECT 1 FROM purchase_orders o JOIN purchase_orders l ON l.po_number = o.po_number "
+               "WHERE o.status IN ('open','closed') AND l.status = 'draft' AND o.status = 'open'")
+        # o's two conditions are one (open); l's stays its own (draft), never intersected to nothing
+        self.assertEqual(aq.worded(sql, [])[1], ["status is open", "status is draft"])
+        self.assertEqual([aq._enum_condition(t)[0] for t in ("o.status = 'open'", "l.status = 'open'",
+                                                            "status = 'open'")], ["o", "l", ""])
+
+    def test_the_live_lot_hold_reads_are_said_in_their_filters_words(self) -> None:
+        """Live chat 12-05: "Read lots with one condition", "a further condition on b,
+        scheduled date", "realized date is empty" and a join said as a condition."""
+        self.assertEqual(aq.condition_words("qc_status IN ('Quarantine','Rejected') OR on_hold"),
+                         "qc status is Quarantine or Rejected, or on hold")
+        self.assertEqual(aq.condition_words(
+            "b.scheduled_date BETWEEN DATE '2026-11-01' AND DATE '2026-12-31'"),
+            "scheduled date from 1 Nov 2026 to 31 Dec 2026")
+        self.assertEqual(aq.condition_words("(expiry_date IS NULL OR expiry_date >= CURRENT_DATE)"),
+                         "no expiry date is recorded, or expiry date is on or after today")
+        self.assertEqual(aq.condition_words("b.realized_date IS NULL"), "no realized date is recorded")
+        self.assertEqual(aq.condition_words("item_code IS NOT NULL"), "item code is recorded")
+        # a rule only the statement can say names its columns, never a table's alias
+        self.assertEqual(aq.condition_words("coalesce(b.qty, 0) * 2 > s.on_hand"),
+                         "a further condition on qty, on hand (the exact rule is in the statement)")
+        sql = ("SELECT b.batch_code, (SELECT sum(on_hand) FROM stock s WHERE s.item_code = b.item_code) "
+               "FROM batches b WHERE b.realized_date IS NULL AND b.scheduled_date BETWEEN "
+               "DATE '2026-11-23' AND DATE '2026-12-31'")
+        self.assertEqual(aq.worded(sql, [])[1], ["no realized date is recorded",
+                                                 "scheduled date from 23 Nov 2026 to 31 Dec 2026"])
+        # what a read totals by reaches the answer's working on every reopen
+        turn = {"cited": [{"about": "lots", "columns": ["qc_status", "on_hold", "n"], "rows": [],
+                           "query": "SELECT qc_status, on_hold, COUNT(*) AS n FROM lots GROUP BY 1,2",
+                           "work": {"views": ["lots"], "filters": [], "more_filters": 0}}]}
+        self.assertEqual(aq.present(turn)["cited"][0]["work"]["grouped"], ["qc status", "on hold"])
+
+    def test_conditions_of_different_reads_in_one_statement_are_said_per_table(self) -> None:
+        """Review 12-05: "qc status is Quarantine or Rejected, or on hold, item code is
+        recorded, qc status is Released" read as one contradictory condition list."""
+        sql = ("WITH held AS (SELECT item_code FROM lots WHERE (qc_status IN ('Quarantine','Rejected') "
+               "OR on_hold) AND item_code IS NOT NULL), rel AS (SELECT item_code FROM lots WHERE "
+               "qc_status='Released' AND (expiry_date IS NULL OR expiry_date >= CURRENT_DATE)), up AS "
+               "(SELECT b.item_code FROM batches b JOIN products p ON p.handle = b.product_handle "
+               "WHERE b.realized_date IS NULL) SELECT 1 FROM held h JOIN up ON up.item_code = h.item_code "
+               "LEFT JOIN rel r ON r.item_code = h.item_code")
+        self.assertEqual(aq.worded_parts(sql), [
+            "lots where qc status is Quarantine or Rejected, or on hold",
+            "lots where qc status is Released and no expiry date is recorded, or expiry date is on "
+            "or after today",
+            "batches where no realized date is recorded"])
+        said = aq.worded(sql, [])[1]
+        self.assertNotIn("item code is recorded", said)   # a join column filled in: not said
+        # one table narrowed: no parts, the conditions say it whole
+        self.assertEqual(aq.worded_parts("SELECT 1 FROM lots WHERE qc_status = 'Released' "
+                                         "AND expiry_date IS NULL"), [])
+
+    def test_a_kept_turn_says_each_untraced_figure_once(self) -> None:
+        turn = {"untraced": ["640.6", "4,321"], "cited": [
+            {"columns": ["on_hand"], "rows": [["-640.613"], ["3"]]}],
+            "inspect": {"status": "partial", "seconds": 0.0, "plain":
+                        "Checked: 2 figures not tied to any read (640.6, 4,321).",
+                        "detail": ["not in any result read: 640.6, 4,321"]}}
+        got = aq.present(turn)["inspect"]
+        self.assertEqual(got["plain"], "Checked: 1 figure matches the rows read; 1 figure not "
+                                       "found in any read.")
+        self.assertEqual((got["detail"], got["not_found"]), ([], ["4,321"]))
+
+    def test_a_row_reads_under_its_header_and_without_one_says_few_values(self) -> None:
+        from operator_api.sheet_rows import sheet_row_words as words
+        sheet = ("[sheet AP: 3 rows]\nr1 | Invoice | Date | Due | Amount | Paid | Ref | Note\n"
+                 "r2 | 5099056 | 2025-07-16 | 2025-08-15 | 2775.50 | 2775.5 | PY1 | Braless\n\n"
+                 "[sheet Raw: 2 rows]\nr1 | 1 | 2 | 3 | 4 | 5\nr2 | 9 | 2025-01-01 | 7 | 8 | 10")
+        self.assertEqual(words(sheet, "r2 | 5099056 | 2025-07-16 | 2025-08-15 | 2775.50 | 2775.5 | PY1 | Braless"),
+                         "Invoice 5099056 · Date 16 Jul 2025 · Due 15 Aug 2025 · "
+                         "Amount 2,775.50 · Paid 2,775.5 · Ref PY1 …")
+        # a cut passage still finds its row; a sheet whose first row is numbers has no header
+        self.assertTrue(words(sheet, "…5099056 | 2025-07-16…").startswith("Invoice 5099056"))
+        self.assertEqual(words(sheet, "r2 | 9 | 2025-01-01 | 7 | 8 | 10"), "9 · 1 Jan 2025 · 7 · 8 …")
+        # a CSV reads the same; text that is not a row stays as quoted
+        self.assertEqual(words("[rows: 2]\nr1 | PO | Qty\nr2 | PO4344 | 50", "r2 | PO4344 | 50"), "PO PO4344 \u00b7 Qty 50")
+        self.assertIsNone(words(sheet, "Paid in full on 9 Oct."))

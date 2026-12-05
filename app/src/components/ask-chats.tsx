@@ -15,6 +15,7 @@ import { useShortcut } from "@/lib/platform";
 import { hoverPrefetchProps } from "@/lib/prefetch";
 import { onSessionReset } from "@/lib/session-cache";
 import { useAskRunning } from "@/lib/thread";
+import { openHref } from "@/lib/api-links";
 import type { Answer, AskChat, AskChats } from "@/lib/types";
 
 const AskShareDialog = dynamic(() =>
@@ -529,7 +530,7 @@ export function AskChatList({
         }
         const href = safeHref(entry.file.downloadUrl);
         if (href && typeof window !== "undefined") {
-          window.open(href, "_blank", "noopener,noreferrer");
+          openHref(href);
         }
         return;
       }
@@ -560,7 +561,7 @@ export function AskChatList({
               onOpenFile(toDocumentArtifact(found));
             } else {
               const href = safeHref(found.downloadUrl);
-              if (href && typeof window !== "undefined") window.open(href, "_blank", "noopener,noreferrer");
+              if (href && typeof window !== "undefined") openHref(href);
             }
             return;
           }
@@ -932,6 +933,11 @@ function ChatRow({
           <Pin className="size-3 shrink-0 text-faint" strokeWidth={2} aria-label="Pinned" />
         )}
         <span className="min-w-0 flex-1 truncate">{displayTitle}</span>
+        {chat.interrupted && !chat.running && (
+          <span className="shrink-0 text-[11px] font-normal text-faint" data-testid="chat-interrupted" title="Its last answer was cut off by a restart. Open it to ask again.">
+            interrupted
+          </span>
+        )}
         {age && (
           <span
             className="shrink-0 text-[11px] font-normal text-faint tabular-nums group-hover:hidden group-focus-within:hidden group-has-[[data-state=open]]:hidden"

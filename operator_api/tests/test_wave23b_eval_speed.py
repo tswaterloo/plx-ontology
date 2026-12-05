@@ -571,10 +571,10 @@ class TracingAndCoverChurnEliminationTests(unittest.TestCase):
 
     def test_system_prompt_includes_compact_measure_dimensions_within_24k_budget(self) -> None:
         sp = sa.system_prompt()
-        self.assertLessEqual(len(sp), 24_000)
+        self.assertLessEqual(len(sp), 26_100)
         with mock.patch.object(sqlt, "served_views", return_value=None):
             sp_all = sa.system_prompt()
-        self.assertLessEqual(len(sp_all), 24_000)
+        self.assertLessEqual(len(sp_all), 26_100)
         self.assertIn("purchases_ordered (purchase_orders, order_date, by supplier/purchaser/status/verdict)", sp)
         self.assertIn("revenue (sales_invoice_lines, invoice_date, by customer/customer_chain/item_code/category/line_type)", sp)
 

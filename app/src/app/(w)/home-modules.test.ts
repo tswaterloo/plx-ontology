@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { clean, FILLING_MAX_RETRIES, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiDeltas, latePoBadgeState, monthFigure, NEEDS_ORDER, orderInsightListRows, pickInsightListColumns, pickKpiFallbackId, presetFor, presetLayout, viewAsHomeMods } from "./home-modules";
+import { clean, FILLING_MAX_RETRIES, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiCompareText, kpiCompareTone, kpiDeltas, latePoBadgeState, totalsPerCurrency, monthFigure, NEEDS_ORDER, orderInsightListRows, pickInsightListColumns, pickKpiFallbackId, presetFor, presetLayout, viewAsHomeMods } from "./home-modules";
 import { isPercentageMetric } from "@/components/insights/bento-layout";
 import { leftOutLines } from "@/lib/left-out";
 import { isDecision, isPricingAlert } from "../_core/data";
@@ -437,12 +437,12 @@ describe("Home KPI layout safety and percent formatting (P1-1, P2-3)", () => {
   it("renders calm neutral review pills for stale or >180d anomaly POs like PO 4837 and pairs exec bottom lists 6+6", () => {
     // PO 4837: 257 days late, not marked stale by backend -> calm neutral Review badge, never red
     const po4837 = latePoBadgeState({ days_late: 257, stale: false, reason: "Expected 2026-03-22" });
-    expect(po4837).toMatchObject({ tone: "stale", label: "Review · 257d" });
+    expect(po4837).toMatchObject({ tone: "stale", label: "257 days · check dates" });
     expect(po4837?.title).toMatch(/180 days/i);
 
     // Backend-stale PO -> calm neutral Stale badge
     const stalePo = latePoBadgeState({ days_late: 310, stale: true, reason: "No activity" });
-    expect(stalePo).toMatchObject({ tone: "stale", label: "Stale · 310d" });
+    expect(stalePo).toMatchObject({ tone: "stale", label: "310 days · may be closed" });
     expect(stalePo?.title).toMatch(/flagged for review/i);
 
     // Active late POs retain urgent / warn tones
@@ -471,5 +471,51 @@ describe("Home KPI layout safety and percent formatting (P1-1, P2-3)", () => {
       ["receivables_to_chase", "m"],
       ["customers_waiting", "m"],
     ]);
+  });
+});
+
+describe("a KPI card's comparison, in plain words (12-05 owner walk: \"-4%\" with no \"vs what\")", () => {
+  it("says the direction, the size and what it is compared with", () => {
+    expect(kpiCompareText([{ pct: -4.2, cur: null, vs: "vs October" }])).toBe("Down 4% on October");
+    expect(kpiCompareText([{ pct: 12.6, cur: null, vs: "vs October" }])).toBe("Up 13% on October");
+    expect(kpiCompareText([{ pct: 0.3, cur: null, vs: "vs October" }])).toBe("No change on October");
+    expect(kpiCompareText([])).toBeNull();
+    expect(kpiCompareText([{ pct: Number.NaN, cur: null, vs: "vs October" }])).toBeNull();
+  });
+  it("gives each currency its own change, never one currency's standing for the card, and is drawn neutral when they disagree", () => {
+    const two = [{ pct: 29, cur: "CAD", vs: "vs October" }, { pct: -29, cur: "USD", vs: "vs October" }];
+    expect(kpiCompareText(two)).toBe("CAD up 29%, USD down 29% on October");
+    expect(kpiCompareTone(two)).toBe("flat");
+    expect(kpiCompareTone([{ pct: -4, cur: null, vs: "vs October" }])).toBe("down");
+    expect(kpiCompareTone([{ pct: 3, cur: "CAD", vs: "vs October" }, { pct: 8, cur: "USD", vs: "vs October" }])).toBe("up");
+    expect(kpiCompareText([{ pct: 5, cur: "CAD", vs: "vs October" }, { pct: -2, cur: "USD", vs: "vs September" }])).toBe("CAD up 5% on October, USD down 2% on September");
+  });
+});
+
+describe("a Home list in more than one currency shows a total per currency (12-05 walk: CA$ and US$ rows, no total)", () => {
+  const money = [{ c: "overdue", j: 1 }, { c: "overdue_over_60", j: 2 }];
+  it("sums each money column per currency over every row, in whole cents, CAD first", () => {
+    const rows = [["Three Ships", "281812.10", "0", "CAD"], ["A1 American", "396553.05", "159242.00", "USD"], ["Sahajan", "51870.20", "0", "CAD"], ["Diversified", "150119.90", null, "USD"]];
+    expect(totalsPerCurrency(rows, money, 3)).toEqual([
+      { currency: "CAD", rows: 2, sums: { overdue: 333682.3, overdue_over_60: 0 } },
+      { currency: "USD", rows: 2, sums: { overdue: 546672.95, overdue_over_60: 159242 } },
+    ]);
+  });
+  it("has none for a list in one currency, with no currency column, or with no money column", () => {
+    expect(totalsPerCurrency([["a", "1", "2", "CAD"], ["b", "3", "4", "CAD"]], money, 3)).toEqual([]);
+    expect(totalsPerCurrency([["a", "1", "2"]], money, -1)).toEqual([]);
+    expect(totalsPerCurrency([["a", "1", "CAD"], ["b", "2", "USD"]], [{ c: "threads_waiting", j: 1 }], 2)).toEqual([]);
+  });
+  it("loses no row at 1, 10 and 60 rows, and 0.10 + 0.20 is 0.30 exactly", () => {
+    for (const n of [1, 10, 60]) {
+      const rows = Array.from({ length: n }, (_, i) => [`c${i}`, "0.10", "0.20", i % 2 ? "USD" : "CAD"]);
+      const got = totalsPerCurrency(rows, money, 3);
+      if (n === 1) { expect(got).toEqual([]); continue; }
+      const cad = Math.ceil(n / 2), usd = Math.floor(n / 2);
+      expect(got).toEqual([
+        { currency: "CAD", rows: cad, sums: { overdue: Number((cad * 0.1).toFixed(2)), overdue_over_60: Number((cad * 0.2).toFixed(2)) } },
+        { currency: "USD", rows: usd, sums: { overdue: Number((usd * 0.1).toFixed(2)), overdue_over_60: Number((usd * 0.2).toFixed(2)) } },
+      ]);
+    }
   });
 });

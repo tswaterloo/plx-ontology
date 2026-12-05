@@ -10,8 +10,11 @@ import {
   formatChartTitle,
   pickDefaultChartKind,
   pickLabelColumnIndex,
+  readingsChart,
 } from "./ask-display-switcher";
 import { formatCellValue, isExplicitMetricColumn, isIdColumn, isNonMetricColumn } from "./answer-format";
+import { sameDecimals } from "./charts/chart-view";
+import { human } from "./charts/scale";
 
 const SAMPLE_ANSWER = {
   answer_id: "ans-1",
@@ -79,9 +82,8 @@ describe("AskDisplaySwitcher", () => {
     const rows = screen.getAllByRole("row").slice(1);
     expect(rows[0]).toHaveTextContent("PO-1099");
 
-    // Chart view auto-derived from numeric table column
-    await userEvent.click(screen.getByTestId("display-tab-chart"));
-    expect(screen.getByTestId("display-panel-chart")).toHaveTextContent("Late open purchase orders");
+    // one row per purchase order is a list, not a chart (12-05 owner): no Chart tab made from it
+    expect(screen.queryByTestId("display-tab-chart")).toBeNull();
 
     // Cards view
     await userEvent.click(screen.getByTestId("display-tab-cards"));
@@ -118,14 +120,14 @@ describe("AskDisplaySwitcher", () => {
       ...SAMPLE_ANSWER,
       cited: [
         {
-          about: "Late orders",
+          about: "Late orders by supplier",
           as_of: "2026-11-28T10:00:00Z",
-          query: "SELECT po_number, supplier, status, order_date, expected_date, days_late, total_usd FROM bc.po",
+          query: "SELECT supplier, status, first_ordered, last_expected, days_late, total_usd FROM bc.po GROUP BY 1, 2",
           records: 2,
-          columns: ["po_number", "supplier", "status", "order_date", "expected_date", "days_late", "total_usd"],
+          columns: ["supplier", "status", "first_ordered", "last_expected", "days_late", "total_usd"],
           rows: [
-            ["PO-1042", "Maple Labs", "Open", "2026-10-01", "2026-11-18", "12", "42000"],
-            ["PO-1010", "Cedar Packaging", "Open", "2026-10-02", "2026-11-12", "18", "18500"],
+            ["Maple Labs", "Open", "2026-10-01", "2026-11-18", "12", "42000"],
+            ["Cedar Packaging", "Open", "2026-10-02", "2026-11-12", "18", "18500"],
           ],
         },
       ],
@@ -134,8 +136,8 @@ describe("AskDisplaySwitcher", () => {
     render(<AskDisplaySwitcher answer={wideAnswer} defaultView="chart" />);
     expect(screen.getByTestId("chart-metric-selector")).toBeInTheDocument();
     await userEvent.click(screen.getByTestId("chart-metric-trigger"));
-    expect(screen.getByTestId("chart-metric-5")).toHaveAttribute("aria-checked", "true");
-    await userEvent.click(screen.getByTestId("chart-metric-6"));
+    expect(screen.getByTestId("chart-metric-4")).toHaveAttribute("aria-checked", "true");
+    await userEvent.click(screen.getByTestId("chart-metric-5"));
     expect(screen.getByTestId("chart-metric-trigger")).toHaveTextContent("Total USD");
 
     await userEvent.click(screen.getByTestId("display-tab-cards"));
@@ -776,7 +778,7 @@ describe("Chart and Table tabs show what the answer is about (walk 12-01)", () =
     expect(derived?.series[0].name).toBe("USD");
     expect(derived?.series[0].values).toEqual([2775, 2902.65]);
     expect(derived?.title.length).toBeLessThanOrEqual(72);
-    expect(derived?.title).toBe("supplier invoices");
+    expect(derived?.title).toBe("Supplier invoices");
     expect(formatChartTitle(longPrompt, "USD", "Date")).toBe("USD by Date");
 
     // Verbose title without series/label caps cleanly at word boundary with ellipsis
@@ -784,13 +786,20 @@ describe("Chart and Table tabs show what the answer is about (walk 12-01)", () =
     expect(capped.length).toBeLessThanOrEqual(72);
     expect(capped.endsWith("\u2026")).toBe(true);
 
-    // Duplicate table picker labels disambiguate via distinct column or · #1 / · #2
+    // Duplicate table picker labels disambiguate via a distinct column, else a condition only
+    // that read has, else keep the business name (never "· #1" / "· #2": 12-05 owner)
     expect(
       disambiguateTableLabels([
         { title: "supplier invoices", columns: ["Vendor invoice", "USD"], rows: [] },
         { title: "supplier invoices", columns: ["Vendor invoice", "USD"], rows: [] },
       ]),
-    ).toEqual(["supplier invoices · #1", "supplier invoices · #2"]);
+    ).toEqual(["supplier invoices", "supplier invoices"]);
+    expect(
+      disambiguateTableLabels([
+        { title: "Supplier invoices", columns: ["Vendor invoice", "USD"], rows: [], said: ["supplier contains \u201crobertet\u201d"] },
+        { title: "Supplier invoices", columns: ["Vendor invoice", "USD"], rows: [], said: ["document date on or after 1 Jan 2025", "supplier contains \u201cstork\u201d"] },
+      ]),
+    ).toEqual(["Supplier invoices \u00b7 supplier contains \u201crobertet\u201d", "Supplier invoices \u00b7 document date on or after 1\u2026"]);
     expect(
       disambiguateTableLabels([
         { title: "supplier invoices", columns: ["Vendor invoice", "USD"], rows: [] },
@@ -810,11 +819,9 @@ describe("Chart and Table tabs show what the answer is about (walk 12-01)", () =
     expect(tablePanel).not.toHaveTextContent("40,100");
     expect(tablePanel).toHaveTextContent("2,775.00");
 
-    // Duplicate pills are distinguishable
-    expect(screen.getByTestId("table-table-pick-0")).not.toHaveTextContent(/^supplier invoices2$/);
-    const pick0 = screen.getByTestId("table-table-pick-0").textContent;
-    const pick1 = screen.getByTestId("table-table-pick-1").textContent;
-    expect(pick0).not.toBe(pick1);
+    // Duplicate pills keep the business name, never an internal "#1"
+    expect(screen.getByTestId("table-table-pick-0")).toHaveTextContent(/^Supplier invoices2$/);
+    expect(screen.getByTestId("table-table-pick-1")).not.toHaveTextContent("#");
 
     // Cards view also preserves raw IDs without commas
     await user.click(screen.getByTestId("display-tab-cards"));
@@ -824,12 +831,8 @@ describe("Chart and Table tabs show what the answer is about (walk 12-01)", () =
     expect(cardsPanel).not.toHaveTextContent("5,099,056");
     expect(cardsPanel).not.toHaveTextContent("15,399,215");
 
-    // Chart view does not repeat the verbose 40-word prompt verbatim and does not offer IDs as metrics
-    await user.click(screen.getByTestId("display-tab-chart"));
-    const chartHeading = screen.getByTestId("chart-heading");
-    expect(chartHeading.textContent!.length).toBeLessThanOrEqual(72);
-    expect(chartHeading.textContent).not.toBe(longPrompt);
-    expect(screen.queryByTestId("chart-metric-selector")).toBeNull();
+    // one row per invoice is a list: no Chart tab is made from it (12-05 owner)
+    expect(screen.queryByTestId("display-tab-chart")).toBeNull();
   });
 
   it("uses the same label column in pickDefaultChartKind() and deriveChart() when col 0 is an ID/code or repeating column", () => {
@@ -1092,3 +1095,108 @@ describe("Chart and Table tabs show what the answer is about (walk 12-01)", () =
     expect(screen.getByTestId("display-tab-timeline")).toHaveTextContent(/Timeline\s*4/);
   });
 });
+
+describe("answer chrome reads as product UI (12-05 owner walk)", () => {
+  const pk = (code: string, doc: string) =>
+    `api://sage.ap_open_document/${encodeURIComponent(JSON.stringify({ _sage_pk: `${code}      |${doc}   ` }))}@v1`;
+  const robertet = {
+    ...SAMPLE_ANSWER,
+    facts: [],
+    subjects: [],
+    cited: [
+      {
+        about: "suppliers",
+        as_of: "2026-12-05T04:00:00Z",
+        query: "SELECT name, supplier_code FROM suppliers WHERE name ILIKE '%stork%'",
+        records: 2,
+        columns: ["name", "supplier_code"],
+        rows: [["Stork Logistical Solutions", "BLAN01"], ["Robertet, Inc.(ACH)", "ROBE11"]],
+        work: { views: ["suppliers"], filters: [], more_filters: 0, said: ["name contains “stork”"] },
+      },
+      {
+        about: "department totals",
+        as_of: "2026-12-05T04:00:00Z",
+        query: "SELECT department, count(*) AS people FROM staff GROUP BY 1",
+        records: 3,
+        columns: ["department", "people"],
+        rows: [["Customer Service", "21"], ["Production", "20"], ["Sales", "12"]],
+      },
+    ],
+    evidence: [
+      { handle: pk("BLAN01", "1752"), system: "Sage", kind: "Supplier invoice", title: "Supplier invoice 1752", who: null, when: "2025-07-18", excerpt: null, opened: true, open_url: null, external_url: null, external_label: null },
+      { handle: pk("ROBE11", "5099056"), system: "Sage", kind: "Supplier invoice", title: "Supplier invoice 5099056 · Robertet, Inc.(ACH)", who: "Robertet, Inc.(ACH)", when: "2025-07-16", excerpt: null, opened: true, open_url: null, external_url: null, external_label: null },
+    ],
+  } as unknown as Answer;
+
+  it("names the party on every timeline event, once, spaced as people write it", async () => {
+    render(<AskDisplaySwitcher answer={robertet} defaultView="timeline" />);
+    const tl = screen.getByTestId("display-panel-timeline");
+    // the supplier the answer's own rows name for code BLAN01
+    expect(tl).toHaveTextContent("Supplier invoice 1752 · Stork Logistical Solutions");
+    expect(tl).toHaveTextContent("Supplier invoice 5099056 · Robertet, Inc. (ACH)");
+    expect(within(tl).getAllByText(/Robertet, Inc\./)).toHaveLength(1);   // not again under the title
+    expect(tl).not.toHaveTextContent("Inc.(ACH)");
+  });
+
+  it("charts groups, states the finding and why its bar is marked; a table's conditions are words", async () => {
+    render(<AskDisplaySwitcher answer={robertet} defaultView="table" />);
+    // the suppliers read: its business name and its condition in words, never "#1" or SQL
+    expect(screen.getByTestId("table-table-pick-0")).toHaveTextContent(/^Suppliers2$/);
+    expect(screen.getByTestId("table-conditions")).toHaveTextContent("Where name contains “stork”.");
+    expect(screen.getByTestId("display-panel-table")).not.toHaveTextContent("ILIKE");
+    await userEvent.click(screen.getByTestId("table-table-pick-1"));
+    await userEvent.click(screen.getByTestId("display-tab-chart"));
+    expect(screen.getByTestId("chart-heading")).toHaveTextContent("Highest: Customer Service, 21");
+  });
+  it("says each search once, a blank group by name, and the working as a clerk reads it (round 2)", async () => {
+    const lookup = { about: "certificates of analysis, customers, suppliers", columns: ["kind", "n"], rows: [["supplier", "1"]], records: 5, as_of: "2026-12-05T01:00:00Z" };
+    const answer = {
+      ...robertet,
+      evidence: [{ handle: "sql://x", system: "Query", kind: "Calculation", title: "Computed from staff", who: null, when: null, excerpt: null, opened: true, open_url: null, external_url: null, external_label: null }],
+      cited: [
+        { ...lookup },
+        { ...lookup, rows: [["customer", "1"]], records: 12 },
+        { about: "staff", as_of: "2026-12-05T01:00:00Z", query: "SELECT department, count(*) AS people FROM staff GROUP BY 1", records: 2,
+          columns: ["department", "people"], rows: [[null, "51"], ["Finance", "4"]], work: { views: ["staff"], filters: [], more_filters: 0, said: [] } },
+      ],
+    } as unknown as Answer;
+    render(<AskDisplaySwitcher answer={answer} defaultView="evidence" />);
+    const titles = screen.getAllByTestId(/^data-read-title-/).map((t) => t.textContent);
+    expect(titles).toEqual(["Searched across certificates of analysis, customers, suppliers", "Staff"]);
+    expect(screen.getByTestId("display-panel-evidence")).toHaveTextContent("2 searches, 17 matches");
+    await userEvent.click(screen.getByTestId("display-tab-table"));
+    expect(screen.getByTestId("display-panel-table")).toHaveTextContent("No department");
+  });
+  it("charts readings of the headline's metric as dots by date, with the stated limit's range marked (items 60-61)", async () => {
+    const qc = {
+      ...SAMPLE_ANSWER,
+      facts: [], subjects: [], cited: [], evidence: [],
+      direct_answer: "**All 10 batches passed release, but 3 of them had 24-hour viscosity below the lowest limit on record (2,500 cps).**\n\n" +
+        "| Batch | Made | pH (24 h) | Viscosity (24 h), cps | Vs. 2,500\u20138,000 |\n|---|---|---|---|---|\n" +
+        "| BC-1 | 28 Oct 2026 | 4.12 | 3,830 | In |\n| BC-2 | 17 Sep 2026 | 4.39 | 2,190 | Low |\n" +
+        "| BC-3 | 31 Jul 2026 | 4.00 | 2,270 | Low |\n| BC-4 | 8 May 2026 | 4.27 | 3,680 | In |\n| BC-5 | 13 Mar 2026 | 4.34 | 2,240 | Low |\n",
+    } as unknown as Answer;
+    const table = extractTable(qc, undefined, undefined, undefined);
+    const got = readingsChart(table, qc);
+    expect(got?.chart.kind).toBe("line");
+    expect(got?.chart.series[0].name).toBe("Viscosity (24 h), cps");          // the headline's metric, not pH
+    expect(got?.chart.labels[0]).toMatch(/Mar 2026/);                          // oldest first
+    expect(got?.reference).toMatchObject({ value: 2500, low: 2500, high: 8000 });
+    expect(got?.finding).toBe("3 of 5 outside 2,500\u20138,000 cps");
+    render(<AskDisplaySwitcher answer={qc} defaultView="chart" />);
+    expect(screen.getByTestId("chart-heading")).toHaveTextContent("3 of 5 outside 2,500\u20138,000 cps");
+    const panel = screen.getByTestId("display-panel-chart");
+    expect(panel.querySelector("[data-reference-band]")).not.toBeNull();
+    expect(panel.querySelectorAll('circle[data-outside="true"]')).toHaveLength(3);
+    expect(panel.querySelector(".chart-bar, .chart-bar-h")).toBeNull();        // readings are never bars from zero
+    expect(panel.textContent).not.toContain("PH (24 h)");
+    // the metric picker names what is drawn; no bar/area type menu for readings
+    expect(screen.getByTestId("chart-metric-trigger")).toHaveTextContent("Viscosity (24 h), cps");
+    expect(screen.queryByTestId("chart-type-trigger")).toBeNull();
+    // a reading column keeps its own case; a series keeps its decimals
+    expect(human("pH (24 h)")).toBe("pH (24 h)");
+    expect(sameDecimals(4, [4.12, 4, 4.39])).toBe("4.00");
+  });
+});
+
+

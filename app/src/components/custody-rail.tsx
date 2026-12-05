@@ -14,8 +14,8 @@ import { EvidenceDrawer } from "./source-chip";
  * vertical spine.
  */
 
-const TRACK_LABEL: Record<Track, string> = { BC: "Business Central", Portal: "Portal", Email: "Email", Teams: "Teams", Other: "Other" };
-const TRACK_TAG: Record<Track, string> = { BC: "BC", Portal: "Portal", Email: "Email", Teams: "Teams", Other: "Other" };
+const TRACK_LABEL: Record<Track, string> = { BC: "Business Central", Portal: "Portal", FileMaker: "FileMaker", Sage: "Sage", Email: "Email", Teams: "Teams", Other: "Other" };
+const TRACK_TAG: Record<Track, string> = { BC: "BC", Portal: "Portal", FileMaker: "FileMaker", Sage: "Sage", Email: "Email", Teams: "Teams", Other: "Other" };
 const MARK_WORD: Record<MarkKind, string> = {
   issued: "Order placed",
   promise: "Promise",

@@ -16,6 +16,26 @@ from scripts import source_registry as sr
 
 CATALOG_PATH = sr.PORTAL_CATALOG_PATH
 SECRET_OR_PAY = re.compile(r"wage|salary|pay_?rate|hourly|password|secret|token|hash|(?:^|_)ssn(?:_|$)", re.I)
+# Columns the pattern names that are no secret and no pay (2026-12-04 read): content and
+# change digests and a token count. Prisma notes say so for quick_xor_hash (Graph's
+# quickXorHash of the stored bytes) and app_theoretical_fg's structural/price/freshness
+# hashes (the costing engine's change detectors); the rest by name and table (an artwork
+# basis, artifact and risk-source digest, Sage's metric and view checksums, a text chunk's
+# token count). The capture keeps them; the sensitive-column rule
+# (integrations/source_mirror_rules.py) still drops any credential column.
+NOT_SECRET = frozenset({
+    ("public.app_artwork_version_basis", "il_hash"),
+    ("public.app_attachment", "quick_xor_hash"),
+    ("public.app_document", "quick_xor_hash"),
+    ("public.app_document_chunk", "token_count"),
+    ("public.app_theoretical_fg", "structural_hash"),
+    ("public.app_theoretical_fg", "price_hash"),
+    ("public.app_theoretical_fg", "freshness_live_hash"),
+    ("public.artifacts", "content_hash"),
+    ("public.project_risks", "source_hash"),
+    ("sage.tx_stateh", "hashmetric"),
+    ("sage.vi_views", "hash"),
+})
 
 
 def _row(name, columns, key, domain="purchasing"):
@@ -111,25 +131,38 @@ class CommittedFilesTests(unittest.TestCase):
 
     def test_every_live_added_relation_is_in_the_registry_the_host_config_and_the_catalog(self):
         registry = {e["name"] for e in sr.load_registry()["entries"] if e["kind"] == "relation"}
-        host = json.loads((sr.ROOT / "examples/host.all-sources.live-check.json").read_text("utf-8"))
+        # the capture reads every served relation the mirror audience grants (no hand list,
+        # scripts/ingest_continuous_config.py): a bound relation must be one it captures
+        from integrations.source_mirror import AudienceMap
+        audience = AudienceMap.from_file(
+            sr.ROOT / "examples/host.all-sources.mirror-audience.live-check.json")
         names = {r["name"] for r in self.catalog["relations"]}
         self.assertLessEqual(self.added, names)
         self.assertLessEqual(self.added, registry)
-        self.assertLessEqual(self.added, set(host["portal"]["relations"]))
+        self.assertEqual(sorted(n for n in self.added if not audience.principals_for(n)), [])
         self.assertEqual(sr.with_live_relations(sr.load_registry())["entries_digest"],
                          sr.load_registry()["entries_digest"])
 
     def test_the_pinned_catalog_is_exactly_what_the_live_api_served_on_the_recorded_date(self):
-        # 248 relations served by GET /v1/relations on 2026-10-26 (all available): the
-        # catalog's names, columns and keys reproduce the recorded digest of that read, so a
-        # relation dropped, added or changed by hand fails here.
+        # 1,043 relations GET /v1/relations served on 2026-12-04 that the mirror audience
+        # captures (its denials applied), less the ``skipped`` ones: the four whose curated
+        # types names.json reserves, the seventeen whose types hold a property the mention and
+        # sender steps read store-wide (bound with their step migration) and, in this first
+        # migration, every new relation but the six production/QC ones (the rest are bound
+        # by the next migration, rehearsed and sized on its own): the
+        # catalog's names, columns and keys reproduce the recorded digest of that read, so
+        # a relation dropped, added or changed by hand fails here.
         block = self.catalog["live_added"]
-        self.assertEqual(block["as_of"], "2026-10-26")
-        self.assertEqual(block["live_served"], 248)
-        self.assertEqual(len(self.catalog["relations"]), block["live_served"])
-        self.assertEqual(gen.served_structure_digest(self.catalog["relations"]),
-                         block["live_digest"])
-        self.assertEqual(len(self.added), 144)
+        skipped = set(block["skipped"])
+        read = [r for r in self.catalog["relations"] if r["name"] not in skipped]
+        self.assertEqual(block["as_of"], "2026-12-04")
+        self.assertEqual(block["live_served"], 253)
+        self.assertEqual(len(read), block["live_served"])
+        self.assertEqual(gen.served_structure_digest(read), block["live_digest"])
+        self.assertEqual(len(self.added), 150)
+        reserved = json.loads((sr.ROOT / "ontology/schema/overrides/names.json")
+                              .read_text("utf-8"))["sources"]["portal_api"]
+        self.assertEqual(set(reserved) & {r["name"] for r in self.catalog["relations"]}, set())
 
     def test_every_served_relation_has_a_mirror_lineage_and_bc_snapshots_are_not_fm_bronze(self):
         from integrations import source_mirror as sm
@@ -145,7 +178,8 @@ class CommittedFilesTests(unittest.TestCase):
         for row in self.catalog["relations"]:
             if row["name"] in self.added:
                 with self.subTest(relation=row["name"]):
-                    self.assertEqual([c for c in row["columns"] if SECRET_OR_PAY.search(c)], [])
+                    self.assertEqual([c for c in row["columns"] if SECRET_OR_PAY.search(c)
+                                      and (row["name"], c) not in NOT_SECRET], [])
         marks = json.loads((sr.ROOT / "ontology/schema/overrides/markings.json").read_text("utf-8"))
         self.assertEqual([(d["domain"], d["markings"]) for d in marks["domain_markings"]],
                          [("people-access", ["pii"])])

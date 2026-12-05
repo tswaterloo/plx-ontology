@@ -594,6 +594,7 @@ function WAssistInner() {
                 key={k}
                 role="tab"
                 className="shrink-0 whitespace-nowrap"
+                title={TAB_HELP[k as PrimaryTab]}
                 aria-selected={tab === k}
                 {...hoverPrefetchProps(tab === k ? null : `assist-tab:${k}`, () => warmAssistToolTab(k))}
                 onClick={() => {
@@ -607,11 +608,7 @@ function WAssistInner() {
             ))}
           </div>
         )}
-        {!tool && (
-          <p className="mt-1 text-[12.5px] text-[var(--w-ink-3)]" data-testid="assist-tab-help">
-            {TAB_HELP[tab as PrimaryTab]}
-          </p>
-        )}
+        {/* what each tab holds is its tab's hover text (12-05 owner: no explanatory line under the tabs) */}
       </header>
 
       {!tool && composing && (
@@ -857,10 +854,9 @@ function WAssistInner() {
                       )}
                       <ListStatusNote list={a.items.data} />
                       {(tab === "ready" || tab === "waiting") && !a.allAges && (a.items.data?.older ?? 0) > 0 && (
-                        <p className="mb-2 text-[12.5px] text-[var(--w-ink-3)]" data-testid="assist-older-note">
-                          {a.items.data?.older} older {a.items.data?.older === 1 ? "item isn't" : "items aren't"} listed (opened more than 14 days ago and still open).{" "}
-                          <button type="button" className="underline" onClick={() => a.setAllAges(true)}>
-                            Show them
+                        <p className="mb-2 text-[13px]" data-testid="assist-older-note">
+                          <button type="button" className="font-medium text-[var(--w-accent)] hover:underline" title="Still open, opened more than 14 days ago" onClick={() => a.setAllAges(true)}>
+                            {`Show ${a.items.data?.older} older`}
                           </button>
                         </p>
                       )}
@@ -1641,12 +1637,6 @@ function DetailContent({
     () => (job ? jobTrail(job, steps) : item ? itemTrail(item, steps) : suggestion ? suggestionTrail(suggestion) : []),
     [job, item, suggestion, steps],
   );
-  const recordCount = job
-    ? job.pieces.reduce((n, p) => n + p.planned_records.length, 0)
-    : item
-      ? (item.links?.length ?? 0)
-      : (suggestion?.reasoning?.filter((r) => Boolean(r.source)).length ?? 0);
-
   const actionablePieces = useMemo(
     () => (job ? job.pieces.filter((p) => p.status === "prepared" || p.status === "outdated") : []),
     [job],
@@ -1671,13 +1661,6 @@ function DetailContent({
 
   if (!job && !item && !suggestion) return null;
 
-  const whySourceCount = job
-    ? jobPieceTraces.reduce((sum, x) => sum + x.trace.totalSources, 0)
-    : itemGlassBox
-      ? itemGlassBox.totalSources
-      : sugGlassBox
-        ? sugGlassBox.sources.length
-        : 0;
   const whyGapCount = job
     ? jobPieceTraces.reduce((sum, x) => sum + x.trace.gaps.length, 0)
     : itemGlassBox
@@ -1789,14 +1772,14 @@ function DetailContent({
   const detailTabs: DetailTabSpec[] = [
     {
       id: "act",
-      label: "Draft & Act",
+      label: "Draft",
       badge: job && actionablePieces.length > 1 ? String(actionablePieces.length) : undefined,
     },
     {
       id: "why",
-      label: "Why & Sources",
-      badge: whySourceCount > 0 ? String(whySourceCount) : undefined,
-      extraAmberBadge: whyGapCount > 0 ? `${whyGapCount} ${whyGapCount === 1 ? "gap" : "gaps"}` : undefined,
+      label: "Sources",
+      // what is missing is said on the tab; how many sources were read is inside it
+      extraAmberBadge: whyGapCount > 0 ? `${whyGapCount} missing` : undefined,
     },
     ...(checklistTotal > 0
       ? [
@@ -1811,8 +1794,7 @@ function DetailContent({
       : []),
     {
       id: "custody",
-      label: "Chain of Custody",
-      badge: trail.length > 0 ? String(trail.length) : undefined,
+      label: "History",
     },
   ];
 
@@ -1837,7 +1819,7 @@ function DetailContent({
       <div className="shrink-0 px-5 pt-3.5" data-testid="assist-detail-meta-strip">
         <div className="flex items-start justify-between gap-3">
           <h2
-            className="line-clamp-2 min-w-0 flex-1 text-[17px] leading-[23px] font-semibold tracking-[-0.015em] text-[var(--w-ink)]"
+            className="min-w-0 flex-1 text-[17px] leading-[23px] font-semibold tracking-[-0.015em] text-[var(--w-ink)]"
             data-testid="assist-detail-title"
           >
             {heading}
@@ -1903,22 +1885,10 @@ function DetailContent({
                   }`}
                 >
                   <span>{jobStatusLabel(job)}</span>
-                  {job.pieces.length > 0 && (
-                    <span className="num font-medium opacity-90">
-                      ({jobReadyCount > 0 ? `${jobReadyCount} of ${job.pieces.length}` : `${job.pieces.length} decided`})
-                    </span>
+                  {job.pieces.length > 1 && jobReadyCount > 0 && jobReadyCount < job.pieces.length && (
+                    <span className="num font-medium opacity-90">({jobReadyCount} of {job.pieces.length})</span>
                   )}
                 </span>
-                <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
-                <span className="num">
-                  {recordCount} {recordCount === 1 ? "record" : "records"} read
-                </span>
-                {idx >= 0 && count > 1 && (
-                  <>
-                    <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
-                    <span className="num text-[var(--w-ink-3)]">{idx + 1} of {count}</span>
-                  </>
-                )}
               </>
             )}
             {item && (
@@ -1946,18 +1916,7 @@ function DetailContent({
                 })()}
                 <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
                 <span className="font-medium text-[var(--w-ink)]" data-testid="assist-detail-next">Next: {actionVerb(item)}</span>
-                {whySourceCount > 0 && (
-                  <>
-                    <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
-                    <span className="num">{whySourceCount} {whySourceCount === 1 ? "source" : "sources"}</span>
-                  </>
-                )}
-                {idx >= 0 && count > 1 && (
-                  <>
-                    <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
-                    <span className="num text-[var(--w-ink-3)]">{idx + 1} of {count}</span>
-                  </>
-                )}
+
               </>
             )}
             {suggestion && (
@@ -1970,18 +1929,6 @@ function DetailContent({
                   <>
                     <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
                     <span className="capitalize">{suggestion.confidence.level} confidence</span>
-                  </>
-                )}
-                {whySourceCount > 0 && (
-                  <>
-                    <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
-                    <span className="num">{whySourceCount} {whySourceCount === 1 ? "source" : "sources"}</span>
-                  </>
-                )}
-                {idx >= 0 && count > 1 && (
-                  <>
-                    <span aria-hidden className="text-[var(--w-ink-3)]">·</span>
-                    <span className="num text-[var(--w-ink-3)]">{idx + 1} of {count}</span>
                   </>
                 )}
               </>

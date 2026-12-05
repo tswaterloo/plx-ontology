@@ -1,10 +1,14 @@
 """The curated business views (schema ``biz``): one row per real-world thing, built in
 Python over the served ontology and read by ``plx.business``.
 
-Each view is a plain table ``biz.<view>`` rebuilt whole: the rows are computed here (the
-ontology's own Python rules decide statuses, values and lateness), copied into
-``biz.<view>_next`` and swapped in with one transaction (live renamed away, _next renamed
-live, the old one dropped), so a reader sees the old table or the new one, never a part.
+Each view is a plain table ``biz.<view>``: the rows are computed here whole (the ontology's
+own Python rules decide statuses, values and lateness) and copied into an UNLOGGED
+``biz.<view>_next`` (no WAL); then, in one transaction, only the rows that differ are
+applied to the served table (``business_views_access.apply_changed``: unchanged rows write
+nothing, so nothing is streamed to the standbys for them; 12-05 whole rebuilds were ~60% of
+the box's WAL). A first build or a column change swaps the staged table in whole instead
+(made logged, live renamed away, _next renamed live). Either way a reader sees the old rows
+or the new ones, never a part.
 
 What every build holds to:
 - Only records their source still holds: each type's records are listed with the store's
@@ -817,6 +821,31 @@ def fill(row: Row, thing: Thing, column: str, prop: str,
     return value
 
 
+def numbers_copy(line: Rec, twins: Sequence[tuple[Rec, str]],
+                 prop: str = "ordered_quantity") -> tuple[Rec, str] | None:
+    """The record a line's numbers (quantities, unit, price, total) are read from when they
+    are not its own: ``line`` is a migrated copy (its ``prop`` cell copied by a migration,
+    ``source_precedence.ORIGIN``) stating ``prop`` empty or 0, and exactly one of ``twins``
+    (the same line in the order's other copies: (record, link markings)) is the origin
+    system's own line stating a real ``prop``. The migration's empty or 0 never overrides the
+    system of record's value (Portal PO4344's migrated line read 0 ordered / 0.00 where
+    FileMaker's line holds 2 at 1,387.50). The numbers are read as one group from one copy
+    (a quantity beside another copy's unit or price would mix two systems' units); None: the
+    line's own numbers stand (not a migrated copy, a real value, or no single origin line)."""
+    from operating.source_precedence import ORIGIN
+    cell = line.cell(prop)
+    lineages = {cell.lineage} if cell is not None and cell.lineage else line.lineages
+    origins = {ORIGIN.get(x) for x in lineages}
+    if len(origins) != 1 or None in origins:
+        return None   # not (only) a migration's copy: its own value stands
+    if cell is not None and to_decimal(cell.num if cell.num is not None else cell.value):
+        return None   # a real value of its own
+    origin = origins.pop()
+    found = [(rec, marks) for rec, marks in twins if origin in rec.lineages and (
+        (c := rec.cell(prop)) is not None and to_decimal(c.num if c.num is not None else c.value))]
+    return found[0] if len(found) == 1 else None
+
+
 CATEGORY_DOC = ("the item's category, read from Sage's item master first (its codes are "
                 "product lines such as PLABEL, LIQUID, VCARE; no Sage category table is "
                 "captured, so the code stands), "
@@ -840,6 +869,12 @@ def fill_category(row: Row, thing: Thing, column: str = "category") -> str | Non
 _XML_ESCAPE = re.compile(r"_x([0-9A-Fa-f]{4})_")
 
 
+# A float's not-a-number written out as text: what the Portal's ETL stores for a FileMaker
+# number field nobody filled (app_formulation ph_value/viscosity/appearance hold it on 2,454
+# of 6,440 rows and no other value). It is no value, in every view and column.
+MISSING_TEXT = frozenset({"NaN"})
+
+
 def _text(raw: Any) -> str | None:
     if raw is None:
         return None
@@ -847,7 +882,38 @@ def _text(raw: Any) -> str | None:
     if "_x" in text:
         text = _XML_ESCAPE.sub(lambda m: chr(int(m[1], 16)), text)
     text = text.strip()
-    return text or None
+    return text if text and text not in MISSING_TEXT else None
+
+
+# FileMaker writes a raw material's hint (its trade or common name) after the item's name:
+# "Cetyl Alcohol Hint: Cetyl Alcohol" (live 12-05: 1 in 4 raw-material names). The name is
+# what is before it; the hint is its own field.
+_HINT = re.compile(r"\s+Hint:\s*(.*?)\s*$")
+
+
+def name_and_hint(text: str | None) -> tuple[str | None, str | None]:
+    """An item name without FileMaker's trailing "Hint: ...", and that hint (None: none)."""
+    if not text:
+        return text, None
+    found = _HINT.search(text)
+    if found is None or found.start() == 0:
+        return text, None
+    return text[:found.start()], (found.group(1) or None)
+
+
+def fill_item_name(row: "Row", thing: "Thing", column: str = "name",
+                   hint_column: str | None = None) -> str | None:
+    """``column`` from the item's name without its hint (``name_and_hint``); the hint into
+    ``hint_column`` when given. Both cite the name's cell."""
+    full = fill(row, thing, column, "name")
+    name, hint = name_and_hint(full)
+    row.values[column] = name
+    if hint_column is not None:
+        row.values[hint_column] = hint
+        if hint is not None and column in row.cites:
+            row.cites[hint_column] = row.cites[column]
+            row.derive(hint_column, row, column)
+    return name
 
 
 def to_decimal(raw: Any) -> Decimal | None:
@@ -2849,7 +2915,7 @@ def _register_submodules() -> None:
     """Import every business-view submodule once its prerequisites have finished loading so
     importing any submodule or running ``python3 -m operating.pg.business_views`` in any
     order never fails with a circular-import error."""
-    global _registering, _supply, _ar, _shipments, _chain, _chain_extra, _work, _staff, _comms, _parties
+    global _registering, _supply, _ar, _shipments, _chain, _chain_extra, _production, _work, _staff, _comms, _parties
     if _registering:
         return
     _registering = True
@@ -2874,6 +2940,11 @@ def _register_submodules() -> None:
         # typed chain views Part 3: receipt_lines, quotes, freight_bills (PLAN-A18 Part 3)
         from operating.pg import business_views_chain_extra as _chain_extra  # noqa: E402,F401
         if not hasattr(_chain_extra, "_freight_bills"):
+            return
+        # production and QC: batch material usage, formulation versions and ingredients,
+        # raw-material specs, R&D samples (the Portal relations served since 2026-12-04)
+        from operating.pg import business_views_production as _production  # noqa: E402,F401
+        if "rd_samples" not in VIEWS:
             return
         # first-class SharePoint list items & Mission Control / Planner work items (Wave 26B)
         from operating.pg import business_views_work as _work  # noqa: E402,F401
@@ -2908,11 +2979,15 @@ def columns(v: View) -> list[tuple[str, str]]:
     return [(c.name, SQL_TYPES[c.kind]) for c in v.cols] + list(COMMON)
 
 
-def _ddl(v: View, table: str) -> str:
+def _ddl(v: View, table: str, *, unlogged: bool = False) -> str:
+    """``unlogged``: a build's staging table (``_next``), which writes no WAL: only the rows
+    that differ reach the served table (``business_views_access.apply_changed``)."""
     cols = ", ".join(f'"{n}" {t}' for n, t in columns(v))
-    return f"CREATE TABLE {SCHEMA}.{table} ({cols})"
+    return f"CREATE {'UNLOGGED ' if unlogged else ''}TABLE {SCHEMA}.{table} ({cols})"
 
 
+from operating.pg.business_views_measures import (  # noqa: E402,F401  (split out for size)
+    _measure_values, _stale_measure_views)
 from operating.pg.business_views_access import (  # noqa: E402,F401  (split out for size)
     _indexes, access_ids, access_pattern, build_many, build_view, col_class_ids,
     excluded_objects, feed_head, stale_views, sweep_leftovers)
@@ -3227,79 +3302,11 @@ def _refresh_locked(dsn: str, meta: Any, schema: Any, when: dt.date, force: bool
     return out or {"fresh": now}
 
 
-def _stale_measure_views(meta: Any) -> set[str]:
-    """Views whose servable catalogue measures are missing from ``biz.measure_values`` or
-    have a stored ``as_of`` older than the view's ``biz.state.built_at``."""
-    try:
-        if meta.execute(f"SELECT to_regclass('{SCHEMA}.measure_values')").fetchone()[0] is None:
-            return set()
-        if meta.execute(f"SELECT to_regclass('{SCHEMA}.state')").fetchone()[0] is None:
-            return set()
-        from operating import measures
-        from operating.pg import measure_values as mv
-        built: dict[str, dt.datetime] = {}
-        for view_name, built_at in meta.execute(
-            f"SELECT view, built_at FROM {SCHEMA}.state WHERE built_at IS NOT NULL"
-        ).fetchall():
-            try:
-                parsed = dt.datetime.fromisoformat(str(built_at).replace("Z", "+00:00"))
-                built[str(view_name)] = parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
-            except ValueError:
-                continue
-        if not built:
-            return set()
-        stored: dict[tuple[str, str], dt.datetime] = {}
-        for mname, ver, as_of in meta.execute(
-            f"SELECT measure, version, max(as_of) FROM {SCHEMA}.measure_values GROUP BY 1, 2"
-        ).fetchall():
-            if isinstance(as_of, dt.datetime):
-                stored[(str(mname), str(ver))] = as_of if as_of.tzinfo else as_of.replace(tzinfo=dt.timezone.utc)
-        stale: set[str] = set()
-        for mname, entry in measures.measures().items():
-            view_name = str(entry.get("view") or "")
-            if not view_name or view_name not in built or entry.get("source"):
-                continue
-            if mv.servable(entry, "class") is not None:
-                continue
-            as_of = stored.get((mname, measures.version(entry)))
-            if as_of is None or (built[view_name] - as_of).total_seconds() > 60.0:
-                stale.add(view_name)
-        return stale
-    except Exception:  # noqa: BLE001 - best-effort catch-up; never blocks refresh
-        return set()
-
-
 def _parties_unbuilt(meta: Any) -> bool:
     """Whether the party tables exist (migration 0066) and hold nothing yet."""
     if meta.execute("SELECT to_regclass('biz.party_members')").fetchone()[0] is None:
         return False
     return meta.execute("SELECT NOT EXISTS (SELECT 1 FROM biz.party_members)").fetchone()[0]
-
-
-def _measure_values(dsn: str, meta: Any, views: Sequence[str], out: dict[str, Any]) -> None:
-    """``measure_values.build`` of the measures whose view was made again this run, once
-    migration 0061 made the table; its failure is said in the run's output and the journal
-    and never stops the refresh (the old rows keep their as_of)."""
-    if meta.execute(f"SELECT to_regclass('{SCHEMA}.measure_values')").fetchone()[0] is None:
-        return
-    from operating import measures
-    names = [n for n, m in measures.measures().items() if m["view"] in set(views)]
-    if not names:
-        return
-    from operating.pg import measure_values
-    try:
-        got = measure_values.build(dsn, dsn, names)
-    except Exception as exc:  # noqa: BLE001 - said; the views are built
-        out["measure_values_failed"] = f"{type(exc).__name__}: {exc}"
-        print(json.dumps({"measure_values_failed": out["measure_values_failed"]}),
-              file=sys.stderr, flush=True)
-        return
-    out["measure_values"] = {n: g.get("rows", g.get("served", g.get("error")))
-                             for n, g in got.items()}
-    bad = sorted(n for n, g in got.items() if "check" in g and not g["check"]["equal"])
-    if bad:   # stored and statement differ in one snapshot: said, an alarm reads it
-        out["measure_values_unequal"] = bad
-        print(json.dumps({"measure_values_unequal": bad}), file=sys.stderr, flush=True)
 
 
 def _follow(meta: Any, vs: Any, tracked: bool, failures: dict[str, str], name: str,

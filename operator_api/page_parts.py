@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import functools
+import logging
 from contextlib import contextmanager
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
@@ -20,6 +21,8 @@ import sqlite3
 import threading
 import time
 from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
+
+log = logging.getLogger(__name__)
 
 from . import models as m
 from .errors import RecordNotFound
@@ -1641,6 +1644,42 @@ def link_words(name: str) -> str:
     return (text[:1].upper() + text[1:]) if text else "Linked"
 
 
+def _display_names(view: Any, objects: Iterable[Mapping[str, Any]]) -> dict[str, str]:
+    """object id -> its ``name`` for the records whose type's display reads a code first and
+    falls back to the name (``Product``: ``code`` then ``name``), read as this reader
+    (``plx.object`` with ``properties: ["name"]``: the name alone), one after another in the
+    request's own thread so its deadline, cancel flag and pinned grant hold (the group shows at
+    most ``LINK_RECORDS``), so a linked item reads "R-0676 · Glycerin", never the bare code. A
+    record whose name this reader may not read keeps its code; a read that fails is logged and
+    keeps it."""
+    displays = _schema_displays()
+    out: dict[str, str] = {}
+    for o in list(objects)[:LINK_RECORDS]:
+        oid = o.get("object_id")
+        if not isinstance(oid, str) or "name" not in (
+                displays.get(str(o.get("object_type") or "")) or ())[1:]:
+            continue
+        try:
+            got = view._call("plx.object", {"object_id": oid, "properties": ["name"]})
+        except Exception as exc:  # noqa: BLE001 - said; the link keeps its code
+            log.info("link name of %s not read: %s", oid, type(exc).__name__)
+            continue
+        for value in (got or {}).get("values") or () if isinstance(got, Mapping) else ():
+            if isinstance(value, Mapping) and value.get("property") == "name":
+                from operating.pg.business_views import name_and_hint
+                text = name_and_hint(clean_text(plain(value.get("value"))))[0]
+                if text:
+                    out[oid] = text
+                break
+    return out
+
+
+@functools.lru_cache(maxsize=1)
+def _schema_displays() -> dict[str, tuple[str, ...]]:
+    from ontology.schema import load_schema
+    return {t: tuple(spec.get("display") or ()) for t, spec in load_schema().object_types.items()}
+
+
 def link_groups(backend: "WorkspaceBackend", view: Any, oid: str, around: Mapping[str, Any],
                 *, own: Iterable[str] = ()) -> list[m.LinkGroup]:
     """The records one hop from ``oid``, one group per link kind the workspace walked (one
@@ -1719,6 +1758,7 @@ def link_groups(backend: "WorkspaceBackend", view: Any, oid: str, around: Mappin
         other_type = str(shown[0][0].get("object_type") or "") or (
             (declared[2] if direction == "forward" else declared[0]) if declared else "Object")
         records = []
+        named = _display_names(view, [o for o, _lead, _h in shown])
         for o, is_lead, handles in shown:
             kind_of = str(o.get("object_type") or other_type or "Object")
             evidence = []
@@ -1729,13 +1769,18 @@ def link_groups(backend: "WorkspaceBackend", view: Any, oid: str, around: Mappin
                 if len(evidence) >= LINK_EVIDENCE:
                     break
             tier = tiers_of.get(o["object_id"])
+            label = clean_text(presentation.record_label(plain(o.get("display")), kind_of,
+                                                         o["object_id"]))
+            known_as = named.get(o["object_id"])
+            if known_as and known_as.lower() != (label or "").lower():
+                label = f"{label} · {known_as}" if label else known_as
             records.append(m.LinkRef(
                 object_id=o["object_id"], type=kind_of,
-                label=clean_text(presentation.record_label(plain(o.get("display")), kind_of,
-                                                           o["object_id"])),
+                label=label,
                 open_url=object_url(kind_of, o["object_id"]),
                 tier=tier if isinstance(tier, str) else ("lead" if is_lead else None),
-                possible=is_lead, evidence=evidence))
+                possible=is_lead, evidence=evidence,
+                content=o["content"] if isinstance(o.get("content"), str) else None))
         solid_shown = sum(1 for r in records if not r.possible)
         listed = hop.get("listed_count")
         total = (read.get("completeness") or {}).get("total") \

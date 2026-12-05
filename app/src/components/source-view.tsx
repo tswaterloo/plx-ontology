@@ -8,6 +8,7 @@ import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } fr
 const SentDocuments = dynamic(() => import("@/components/sent-documents").then((m) => m.SentDocuments));
 import { isIdColumn, RecordCell } from "./answer-format";
 import { getSource, peekFresh, sourceReadPath } from "@/lib/api";
+import { RecordSummaryBlock } from "./record-summary";
 import { cn } from "@/lib/cn";
 import { ApiError, plainError } from "@/lib/errors";
 import { currencyCode, fieldLabel, formatDateTime, isUnsetDate, mailField, plural, recordKind, safeHref, SYSTEM_LABEL } from "@/lib/format";
@@ -1167,8 +1168,9 @@ export function SourceDocument({
   const curated = curatedFields(view.fields, cited);
   const lead = mergeTotals(curated.lead);
   const more = mergeTotals(curated.more);
-  const title = sourceTitle(view);
-  const kind = sourceKind(view);
+  // a record its governed view holds is named as that view names it (the API's summary)
+  const title = view.summary && view.title ? view.title : sourceTitle(view);
+  const kind = view.summary?.kind ?? sourceKind(view);
   const system = email ? "Email" : teams ? "Teams" : view.system === "Sage" ? "Sage 300" : (SYSTEM_LABEL[view.system] ?? view.system);
   const H = headingLevel === 1 ? "h1" : "h2";
   const citedCount = !erpSplit && cited.length > 0 ? lead.filter((_, i) => i < cited.length).length : 0;
@@ -1294,7 +1296,7 @@ export function SourceDocument({
         </div>
       </header>
 
-      {view.copy_note && (
+      {view.copy_note && !view.summary && (
         <p className="rounded-md border border-border bg-surface px-3 py-2 text-[12.5px] leading-5 text-muted" data-testid="source-copy-of-mailbox">
           {view.copy_note}
         </p>
@@ -1324,6 +1326,7 @@ export function SourceDocument({
         </div>
       )}
 
+      <RecordSummaryBlock summary={view.summary} note={view.summary_note} />
       {quote && (
         <figure className="relative rounded-lg bg-[color-mix(in_srgb,var(--accent)_6%,transparent)] py-2.5 pr-3.5 pl-4" data-testid="cited-passage">
           <span className="absolute inset-y-2.5 left-0 w-[3px] rounded-r-[3px] bg-accent" aria-hidden />
@@ -1382,7 +1385,8 @@ export function SourceDocument({
         </div>
       ) : !email && (shownFields.length > 0 || erpRawFields.length > 0) ? (
         <>
-          {shownFields.length > 0 && <FieldGrid pairs={shownFields} testId="source-fields" highlight={citedCount} />}
+          {/* the governed summary leads; the fields the source carries stay one click away */}
+          {shownFields.length > 0 && !view.summary && <FieldGrid pairs={shownFields} testId="source-fields" highlight={citedCount} />}
           {erpRawFields.length > 0 && (
             <details className="group" data-testid="record-raw-fields" open={rawOpen}>
               <summary
@@ -1393,7 +1397,7 @@ export function SourceDocument({
                 className="inline-flex h-7 cursor-pointer list-none items-center gap-1 rounded-md px-2 -ml-2 text-[12px] text-muted hover:bg-hover hover:text-fg [&::-webkit-details-marker]:hidden"
               >
                 <ChevronRight className={cn("size-3.5 transition-transform", rawOpen && "rotate-90")} aria-hidden />
-                All raw ERP fields ({erpRawFields.length})
+                {view.summary ? `All fields from ${system}` : "All raw ERP fields"} ({erpRawFields.length})
               </summary>
               {rawOpen && (
                 <div className="pt-2">
@@ -1402,7 +1406,7 @@ export function SourceDocument({
               )}
             </details>
           )}
-          {!wide && rest.length > 0 && (
+          {!wide && rest.length > 0 && !view.summary && (
             <details className="group" data-testid="source-more-fields">
               <summary className="inline-flex h-7 cursor-pointer list-none items-center gap-1 rounded-md px-2 -ml-2 text-[12px] text-muted hover:bg-hover hover:text-fg [&::-webkit-details-marker]:hidden">
                 <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" aria-hidden />
@@ -1416,6 +1420,17 @@ export function SourceDocument({
         </>
       ) : (
         <p className="text-[13px] text-muted">No readable text.</p>
+      )}
+      {view.summary && erpRawFields.length === 0 && shownFields.length + rest.length > 0 && (
+        <details className="group" data-testid="record-all-fields">
+          <summary className="inline-flex h-7 cursor-pointer list-none items-center gap-1 rounded-md px-2 -ml-2 text-[12px] text-muted hover:bg-hover hover:text-fg [&::-webkit-details-marker]:hidden">
+            <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" aria-hidden />
+            All fields from {system} <span className="num text-faint">{shownFields.length + rest.length}</span>
+          </summary>
+          <div className="pt-2">
+            <FieldGrid pairs={[...shownFields, ...rest]} compact />
+          </div>
+        </details>
       )}
       {!message && view.kind === "record" && (view.handle.startsWith("api://") || view.handle.startsWith("bc://")) && (
         <SentDocuments handle={view.handle} onPremSystem={extUrl ? null : identity.onPremSystem} />
@@ -1463,7 +1478,8 @@ export function SourceDocument({
             </dl>
           </section>
           {aside}
-          {!message && rest.length > 0 && (
+          {/* with a summary the lead block holds the record; every field stays in the fold below it */}
+          {!message && rest.length > 0 && !view.summary && (
             <section data-testid="source-more-fields">
               <button
                 type="button"

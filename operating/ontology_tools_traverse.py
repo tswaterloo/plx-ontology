@@ -185,6 +185,7 @@ from operating.ontology_tools_policy import (_AUDIENCE_SOURCE, _ITEM_ACL_AUDIENC
                                              _OBJECT_ID, _Scope as _L8Scope, _envelope_bytes,
                                              _format_time, _parse_time, _to_ms, NEVER_AUTHORITY,
                                              load_contracts)
+from operating.ontology_tools_content import content_keys
 from operating.ontology_tools_results import (_completeness, _filters_verdict, _filter_gaps,
                                               _withheld_filter_gap, _fingerprint, _inline_defs)
 from .ontology_tools_traverse_window import _day_past, _outside, _read_cursor, _window_conflicts, _write_cursor
@@ -1407,8 +1408,11 @@ class TraverseTools:
         visible = self._visible_ids(scope, ids)
         versions = {k: v for k, v in self._versions_at(scope, ids).items() if k in visible}
         displays = self._displays(scope, ids)
+        content = content_keys(self.store.conn, scope, [oid for oid in ids if oid in versions],
+                               self._gate_checks.get(scope.gate))
         return [{"object_id": oid, "object_type": oid.split(":", 1)[0],
-                 "display": displays.get(oid), "lineage": versions[oid]["lineage"]}
+                 "display": displays.get(oid), "lineage": versions[oid]["lineage"],
+                 **({"content": content[oid]} if oid in content else {})}
                 for oid in ids if oid in versions]
 
     # ------------------------------------------------------------------ plx.around

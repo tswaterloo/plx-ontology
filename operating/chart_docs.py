@@ -19,7 +19,6 @@ PML = "application/vnd.openxmlformats-officedocument.presentationml."
 SLIDE_W, SLIDE_H = 12192000, 6858000      # 16:9
 MARGIN = 457200
 INK, MUTED = "1F2937", "6B7280"
-MAX_SLIDES = 60
 
 THEME = (f'{ox.XML}<a:theme xmlns:a="{NS_A}" name="Workbench"><a:themeElements>'
          '<a:clrScheme name="Workbench"><a:dk1><a:srgbClr val="1F2937"/></a:dk1><a:lt1>'
@@ -60,6 +59,16 @@ def _text_box(sid: int, name: str, x: int, y: int, w: int, h: int,
             '</p:spPr><p:txBody><a:bodyPr wrap="square" lIns="0" tIns="0" rIns="0" bIns="0">'
             '<a:normAutofit/></a:bodyPr><a:lstStyle/>'
             + "".join(paragraphs) + "</p:txBody></p:sp>")
+
+
+def _rule(sid: int, x: int, y: int, w: int) -> str:
+    """A thin navy rule (the house accent) above a title block or a figure."""
+    from operating.doc_render import HOUSE_NAVY
+    return (f'<p:sp><p:nvSpPr><p:cNvPr id="{sid}" name="Rule"/><p:cNvSpPr/><p:nvPr/>'
+            f'</p:nvSpPr><p:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{w}" cy="25400"/>'
+            '</a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill>'
+            f'<a:srgbClr val="{HOUSE_NAVY}"/></a:solidFill><a:ln><a:noFill/></a:ln></p:spPr>'
+            "</p:sp>")
 
 
 def _para(text: str, size: int, bold: bool = False, color: str = INK,
@@ -104,26 +113,28 @@ def _pptx_table(sid: int, chart: Mapping[str, Any], x: int, y: int, w: int, h: i
 def table_frame(sid: int, header: Sequence[str], rows: Sequence[Sequence[str]],
                 fills: Sequence[Sequence[Optional[str]]], x: int, y: int, w: int, h: int,
                 *, big: bool = False, right: Sequence[bool] = (),
-                widths: Sequence[int] = ()) -> str:
+                widths: Sequence[int] = (), font: int = 1100) -> str:
     """A native PowerPoint table: a shaded header row and ``rows`` (up to 40), ``right``:
     the columns aligned right (numbers), ``widths``: relative column widths."""
     rows = list(rows)[:40]
     ncol = max(len(header), 1)
     weights = list(widths) if len(widths) == ncol else [1] * ncol
     col_ws = [w * k // max(sum(weights), 1) for k in weights]
-    row_h = min(370840, h // max(len(rows) + 1, 1))
+    row_h = min(370840 if font <= 1100 else 500000, h // max(len(rows) + 1, 1))
 
-    def cell(text: str, fill: Optional[str], bold: bool = False, size: int = 1100,
+    def cell(text: str, fill: Optional[str], bold: bool = False, size: int = font,
              c: int = 0) -> str:
         fill_xml = f'<a:solidFill><a:srgbClr val="{fill}"/></a:solidFill>' if fill else ""
         align = '<a:pPr algn="r"/>' if c < len(right) and right[c] else ""
         return (f'<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p>{align}'
                 f"{_run(text, size, bold, ox.ink(fill))}</a:p></a:txBody><a:tcPr>{fill_xml}"
                 "</a:tcPr></a:tc>")
-    trs = [f'<a:tr h="{row_h}">' + "".join(cell(t, "F3F4F6", True, c=c)
+    from operating.doc_render import HOUSE_NAVY, display
+    trs = [f'<a:tr h="{row_h}">' + "".join(cell(t, HOUSE_NAVY, True, c=c)
                                            for c, t in enumerate(header)) + "</a:tr>"]
+    rows = [[display(str(t)) for t in row] for row in rows]
     for r, row in enumerate(rows):
-        size = 2800 if big and r == 0 else 1000 if big else 1100
+        size = 2800 if big and r == 0 else 1000 if big else font
         row = list(row) + [""] * (ncol - len(row))
         trs.append(f'<a:tr h="{row_h * (2 if big and r == 0 else 1)}">' + "".join(
             cell(t, fills[r][c] if r < len(fills) and c < len(fills[r]) else None,
@@ -152,7 +163,7 @@ def pptx(slides: Sequence[Mapping[str, Any]]) -> bytes:
     """A deck: each slide ``{"title", "lines": [...], "chart": <drawn chart> | None}``; a
     line starting "- " is a bullet. A chart slide shows its chart (small multiples side by
     side) and a footnote of where its numbers come from."""
-    slides = list(slides)[:MAX_SLIDES] or [{"title": "", "lines": []}]
+    slides = list(slides) or [{"title": "", "lines": []}]   # every slide: no cap (owner 11-23)
     parts: dict[str, Any] = {}
     overrides = {"/ppt/presentation.xml": PML + "presentation.main+xml",
                  "/ppt/slideMasters/slideMaster1.xml": PML + "slideMaster+xml",
@@ -170,7 +181,36 @@ def pptx(slides: Sequence[Mapping[str, Any]]) -> bytes:
         body_top = 1050000
         table = slide.get("table")
         slide_notes = [str(t) for t in slide.get("notes") or () if str(t).strip()]
-        if table and not chart:   # a slide's own table under its few lines
+        layout = slide.get("layout")
+        if layout == "title":   # the deck's first slide: its message, what it covers, as of
+            tree = [_text_box(2, "Title", MARGIN * 2, 2000000, SLIDE_W - 4 * MARGIN, 1500000,
+                              [_para(str(slide.get("title") or ""), 3600, True)]),
+                    _rule(6, MARGIN * 2, 3650000, 1800000),
+                    _text_box(3, "Subtitle", MARGIN * 2, 3850000, SLIDE_W - 4 * MARGIN,
+                              1400000, [_para(t, 1800, color=MUTED) for t in lines[:3]])]
+            lines = []
+        elif layout == "figures":   # the key figures, large, two or three across
+            figs = list(slide.get("figures") or ())[:6]
+            across = 3 if len(figs) > 4 or len(figs) == 3 else 2
+            cw = (SLIDE_W - 2 * MARGIN) // across
+            ch = 1900000 if len(figs) > across else 2600000
+            for i, f in enumerate(figs):
+                x, y = MARGIN + cw * (i % across), body_top + 150000 + ch * (i // across)
+                paras = [_para(str(f.get("label") or ""), 1500, color=MUTED),
+                         _para(str(f.get("shown") or ""), 4000, True)]
+                if f.get("note"):
+                    paras.append(_para(str(f["note"]), 1300, color=MUTED))
+                tree.append(_rule(20 + 2 * i, x, y, cw - 300000))
+                tree.append(_text_box(21 + 2 * i, "Figure", x, y + 120000, cw - 300000,
+                                      ch - 250000, paras))
+            if lines:
+                tree.append(_text_box(3, "Body", MARGIN, SLIDE_H - 900000,
+                                      SLIDE_W - 2 * MARGIN, 600000,
+                                      [_para(t, 1400, color=MUTED) for t in lines[:2]]))
+            lines = []
+        if layout in ("title", "figures"):
+            pass
+        elif table and not chart:   # a slide's own table under its few lines
             top, width = body_top, SLIDE_W - 2 * MARGIN
             if lines:
                 lead = 360000 * min(len(lines), 4)
@@ -181,7 +221,7 @@ def pptx(slides: Sequence[Mapping[str, Any]]) -> bytes:
             foot_h = 720000 if slide_notes else MARGIN
             tree.append(table_frame(4, table["header"], table["rows"], [], MARGIN, top,
                                     width, SLIDE_H - top - foot_h, right=table["right"],
-                                    widths=table["widths"]))
+                                    widths=table["widths"], font=table.get("font", 1100)))
             if slide_notes:
                 face = " ".join(t for t in slide_notes if not t.startswith("Statement: "))
                 if face:
@@ -189,10 +229,13 @@ def pptx(slides: Sequence[Mapping[str, Any]]) -> bytes:
                                           520000, [_para(face, 900, color=MUTED)]))
                 notes[n] = slide_notes
         elif lines and not chart:
-            tree.append(_text_box(3, "Body", MARGIN, body_top, SLIDE_W - 2 * MARGIN,
-                                  SLIDE_H - body_top - MARGIN,
-                                  [_para(t[2:] if t.startswith("- ") else t, 1800,
-                                         bullet=t.startswith("- ")) for t in lines[:14]]))
+            big = slide.get("big")   # a statement slide: one large figure, a few lines
+            paras = ([_para(str(big), 4400, True), _para("", 1200)] if big else []) + [
+                _para(t[2:] if t.startswith("- ") else t, 2000 if big else 1800,
+                      color=MUTED if big else INK, bullet=t.startswith("- "))
+                for t in lines[:14]]
+            tree.append(_text_box(3, "Body", MARGIN, body_top + (300000 if big else 0),
+                                  SLIDE_W - 2 * MARGIN, SLIDE_H - body_top - MARGIN, paras))
             if slide_notes:
                 notes[n] = slide_notes
         if chart:
@@ -360,9 +403,15 @@ def docx_chart(chart: Mapping[str, Any], first: int) -> tuple[str, dict[str, Any
     """Word body XML for ``chart`` (its title, the chart or a coloured table, its source
     note) with the parts, document relationships and content types it needs; charts are
     numbered from ``first`` (relationship ids ``rIdC<n>``)."""
-    title = f"<w:p>{_w_run(str(chart.get('title') or ''), bold=True, size=24)}</w:p>"
+    # the title stays on the page of its chart
+    title = (f"<w:p><w:pPr><w:keepNext/></w:pPr>"
+             f"{_w_run(str(chart.get('title') or ''), bold=True, size=24)}</w:p>")
+    # what the chart reads under it; its whole statement is in the document's Sources
+    lines = ox.provenance(chart)
+    said = [ln for ln in lines if ln.startswith("Statement: ")]
     note = "".join(f"<w:p>{_w_run(line, size=16, color=MUTED)}</w:p>"
-                   for line in ox.provenance(chart))
+                   for line in [*(ln for ln in lines if not ln.startswith("Statement: ")),
+                                *(["Its statement is under Sources at the end."] if said else [])])
     if chart["kind"] in ox.TABLES:
         return title + _w_table(chart) + note, {}, [], {}
     parts: dict[str, Any] = {}

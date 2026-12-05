@@ -146,7 +146,8 @@ BLOB_PACKS = {"mail": ("mail-blob-pack", "mail-capture/blobs/pack.sqlite")}
 SENTINELS = ("mail-capture/capture.db",)
 SKIPPED_BY_DESIGN = {"case-runtime/source-mirror.sqlite":
                      "disposable projection of the Portal reporting API, re-fetched"}
-ZSTD = ["zstd", "-q", "-3", "-T0", "--no-progress"]
+# --rsyncable: a changed piece keeps its unchanged chunks for the deduplicated off-box copy
+ZSTD = ["zstd", "-q", "-3", "-T0", "--no-progress", "--rsyncable"]
 # The root disk's floor: a copy of operating.ops_health.DISK_FLOOR_GB["/"] (a test keeps them
 # equal; this file runs alone from /usr/local/lib/plx and imports nothing of the repo).
 ROOT_FLOOR_GB = 10.0

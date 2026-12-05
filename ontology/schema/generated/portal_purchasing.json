@@ -2660,7 +2660,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "public.bc_purchase_invoice_snapshot is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -2911,7 +2911,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "public.bc_purchase_invoice_snapshot is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -6106,7 +6106,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_aged is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -6878,7 +6878,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_aged is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -6908,7 +6908,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_bta is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -7354,7 +7354,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_bta is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -7382,7 +7382,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_clx is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -7659,7 +7659,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_clx is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -7684,7 +7684,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_dpo is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -7817,7 +7817,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_dpo is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -7842,7 +7842,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_dsd is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -8057,7 +8057,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_dsd is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -8082,7 +8082,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_dsh is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -8279,7 +8279,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_dsh is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -8304,7 +8304,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_glref is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -8497,7 +8497,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_glref is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -8522,7 +8522,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_ibc is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -8789,7 +8789,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_ibc is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -8817,7 +8817,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_ibd is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -10900,7 +10900,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_ibd is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -10930,7 +10930,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_ibdo is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -11156,7 +11156,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_ibdo is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -11186,7 +11186,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_ibh is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -13554,7 +13554,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_ibh is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -13584,7 +13584,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_ibho is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -13800,7 +13800,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_ibho is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -13830,7 +13830,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_ibs is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -14047,7 +14047,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_ibs is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -14076,7 +14076,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_ibt is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -14240,7 +14240,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_ibt is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -14270,7 +14270,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_intck is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -14507,7 +14507,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_intck is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -14532,7 +14532,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_msg is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -14828,7 +14828,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_msg is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -14853,7 +14853,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_oblj is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -15824,7 +15824,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_oblj is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -15854,7 +15854,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_obljo is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -16069,7 +16069,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_obljo is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -16099,7 +16099,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_oblo is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -16304,7 +16304,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_oblo is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -16334,7 +16334,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_obp is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -16768,7 +16768,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_obp is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -16798,7 +16798,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_obs is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -17228,7 +17228,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_obs is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -17258,7 +17258,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_ofd is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -17674,7 +17674,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_ofd is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -17699,7 +17699,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_ofh is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -17815,7 +17815,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_ofh is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -19694,7 +19694,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_p01 is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -20012,7 +20012,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_p01 is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -20037,7 +20037,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_p02 is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -20285,7 +20285,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_p02 is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -20310,7 +20310,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_p03 is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -21112,7 +21112,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_p03 is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -21137,7 +21137,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_p04 is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -21495,7 +21495,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_p04 is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -21520,7 +21520,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_p05 is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -21688,7 +21688,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_p05 is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -21713,7 +21713,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_pjd is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -22448,7 +22448,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_pjd is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -22478,7 +22478,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_pjdo is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -22716,7 +22716,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_pjdo is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -22746,7 +22746,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_pjh is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -23570,7 +23570,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_pjh is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -23600,7 +23600,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_pjho is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -23826,7 +23826,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_pjho is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -23856,7 +23856,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_pjs is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -24060,7 +24060,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_pjs is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -24085,7 +24085,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_pter is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -24348,7 +24348,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_pter is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -24373,7 +24373,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_ptp is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -24537,7 +24537,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_ptp is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -24565,7 +24565,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_ras is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -24850,7 +24850,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_ras is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -24875,7 +24875,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_rdc is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -25065,7 +25065,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_rdc is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -25090,7 +25090,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_rpd is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -25883,7 +25883,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_rpd is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -25913,7 +25913,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_rph is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -27137,7 +27137,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_rph is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -27166,7 +27166,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_rpho is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -27381,7 +27381,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_rpho is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -27411,7 +27411,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_rstrt is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -27527,7 +27527,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_rstrt is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -27552,7 +27552,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_slh is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -28151,7 +28151,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_slh is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -28176,7 +28176,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_slven is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -28413,7 +28413,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_slven is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -28438,7 +28438,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_tcn is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -29973,7 +29973,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_tcn is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -30002,7 +30002,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_tcp is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -30751,7 +30751,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_tcp is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -30781,7 +30781,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_tcr is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -32737,7 +32737,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_tcr is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -32767,7 +32767,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_tcu is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -33422,7 +33422,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_tcu is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -34055,7 +34055,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_vcm is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -34402,7 +34402,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_vcm is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -36089,7 +36089,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_veno is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -36293,7 +36293,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_veno is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -36322,7 +36322,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_vgr is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -36775,7 +36775,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_vgr is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -36804,7 +36804,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_vgs is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -37175,7 +37175,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_vgs is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -37203,7 +37203,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.ap_vsm is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -37728,7 +37728,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.ap_vsm is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -37756,7 +37756,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.gl_01 is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -38290,7 +38290,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.gl_01 is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -38315,7 +38315,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.gl_abk is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -38567,7 +38567,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.gl_abk is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -38592,7 +38592,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.gl_abrx is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -39361,7 +39361,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.gl_abrx is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -39912,7 +39912,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.gl_acgrp is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -40050,7 +40050,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.gl_acgrp is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -40078,7 +40078,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.gl_achd is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -40205,7 +40205,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.gl_achd is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -40230,7 +40230,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.gl_adsd is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -40376,7 +40376,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.gl_adsd is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -40401,7 +40401,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.gl_afs is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -40796,7 +40796,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.gl_afs is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -40824,7 +40824,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.gl_asv is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -40977,7 +40977,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.gl_asv is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -41005,7 +41005,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.gl_avc is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -41169,7 +41169,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.gl_avc is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -41536,7 +41536,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.gl_cas is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -41678,7 +41678,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.gl_cas is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -41706,7 +41706,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.gl_chagp is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -41822,7 +41822,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.gl_chagp is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -44058,7 +44058,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.gl_jec is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -44211,7 +44211,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.gl_jec is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -44241,7 +44241,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.gl_perr is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -44460,7 +44460,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.gl_perr is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -44485,7 +44485,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.gl_pjc is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -44664,7 +44664,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.gl_pjc is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -44694,7 +44694,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.gl_pjd is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -45249,7 +45249,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.gl_pjd is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],
@@ -45279,7 +45279,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.gl_rval is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -45487,7 +45487,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.gl_rval is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -45512,7 +45512,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.gl_rvl is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -45819,7 +45819,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.gl_rvl is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -45844,7 +45844,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.gl_sjn is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -47071,7 +47071,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.gl_sjn is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ]
@@ -47096,7 +47096,7 @@
      "evidence": [
       {
        "kind": "live_trace",
-       "ref": "live GET /v1/relations@2026-10-26",
+       "ref": "live GET /v1/relations@2026-12-04",
        "note": "sage.gl_srce is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
       },
       {
@@ -47238,7 +47238,7 @@
    "evidence": [
     {
      "kind": "live_trace",
-     "ref": "live GET /v1/relations@2026-10-26",
+     "ref": "live GET /v1/relations@2026-12-04",
      "note": "sage.gl_srce is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
     }
    ],

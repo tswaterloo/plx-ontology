@@ -9,6 +9,8 @@
       "tests.test_egress_retired",
       "tests.test_no_hardcoded_cases",
       "tests.test_guardrails",
+      "tests.test_egress_budget",
+      "tests.test_offbox_restic",
       "tests.test_ui_copy_tics",
       "tests.test_no_write_http_paths",
       "tests.test_objective_family_retired",

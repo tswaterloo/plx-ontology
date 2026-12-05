@@ -15,3 +15,12 @@ export function leftOutLine(x: LeftOut): string {
 export function leftOutLines(items: readonly LeftOut[] | null | undefined): string[] {
   return (items ?? []).filter((x) => x.n == null || x.n > 0).map(leftOutLine);
 }
+
+/** The quiet one-line form of what a figure leaves out ("15 not counted"; "Some not counted" when a
+ * count could not be read), the full lines being its hover text. null when nothing is left out. */
+export function leftOutShort(items: readonly LeftOut[] | null | undefined): string | null {
+  const shown = (items ?? []).filter((x) => x.n == null || x.n > 0);
+  if (shown.length === 0) return null;
+  if (shown.some((x) => x.n == null)) return "Some not counted";
+  return `${shown.reduce((t, x) => t + (x.n ?? 0), 0).toLocaleString("en-US")} not counted`;
+}

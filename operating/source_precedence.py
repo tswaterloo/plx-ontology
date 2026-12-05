@@ -74,6 +74,10 @@ SOURCES = {"fm_bronze": ("filemaker", "FileMaker"),
            "sage_bronze": ("sage", "Sage"),
            "gold_etl_from_sage": ("portal_from_sage", "the Portal's copy from Sage")}
 SOURCE_WORDS = {key: words for key, words in SOURCES.values()} | {"bc": "BC"}
+# a migrated copy's lineage -> the lineage of the system its values were copied from (the
+# Portal's migration of FileMaker's and Sage's records): for a value the migration left empty
+# or 0, that system's own record is the system of record (``business_views.numbers_copy``)
+ORIGIN = {"gold_etl_from_fm": "fm_bronze", "gold_etl_from_sage": "sage_bronze"}
 _RULE_KEYS = {"subject", "type", "field", "rollup", "evidence_label", "path",
               "evidence_field", "aggregate", "tolerance_days"}
 

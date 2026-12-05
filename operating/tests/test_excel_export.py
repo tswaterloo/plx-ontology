@@ -42,9 +42,10 @@ class ExcelExportUnit(unittest.TestCase):
                      "sql": sql, "as_of": "2026-11-24T12:00:00Z"}],
         )
         p = _parts(data)
-        self.assertEqual(re.findall(r'name="([^"]+)"', p["xl/workbook.xml"]), ["Open POs", "Sources"])
-        self.assertIn("<v>12500.50</v>", p["xl/worksheets/sheet1.xml"])
-        self.assertIn(sql, p["xl/worksheets/sheet2.xml"])
+        self.assertEqual(re.findall(r'<sheet name="([^"]+)"', p["xl/workbook.xml"]),
+                         ["Read Me", "Open POs", "Sources"])
+        self.assertIn("<v>12500.50</v>", p["xl/worksheets/sheet2.xml"])
+        self.assertIn(sql, p["xl/worksheets/sheet3.xml"])
 
     def test_answer_export_combines_summary_tables_charts_and_sources(self):
         chart = _sample_chart()
@@ -56,8 +57,11 @@ class ExcelExportUnit(unittest.TestCase):
             charts=[chart],
         )
         p = _parts(data)
-        names = re.findall(r'name="([^"]+)"', p["xl/workbook.xml"])
-        self.assertEqual(names, ["Answer", "Top suppliers", "Spend by supplier", "Sources"])
+        names = re.findall(r'<sheet name="([^"]+)"', p["xl/workbook.xml"])
+        self.assertEqual(names, ["Read Me", "Top suppliers", "Chart - Spend by supplier",
+                                 "Sources"])
+        # the answer is on the Read Me, without the chat's doubt mark
+        self.assertIn("Acme leads open PO spend", p["xl/worksheets/sheet1.xml"])
         self.assertNotIn("unverified", p["xl/worksheets/sheet1.xml"])
         self.assertIn("xl/charts/chart1.xml", p)
         self.assertIn("SELECT supplier, sum(total) FROM purchase_orders GROUP BY 1",
@@ -67,7 +71,10 @@ class ExcelExportUnit(unittest.TestCase):
         data = ex.workbook_xlsx(title="Spend", charts=[_sample_chart()])
         p = _parts(data)
         self.assertIn("xl/charts/chart1.xml", p)
-        self.assertIn("Source: 2 records, as of 2026-11-24.", p["xl/worksheets/sheet1.xml"])
+        # where its numbers come from, said on the chart's tab; the statement on Sources
+        self.assertIn("2 rows, as of 24 Nov 2026.", p["xl/worksheets/sheet2.xml"])
+        self.assertIn("SELECT supplier, sum(total) AS spend FROM purchase_orders",
+                      p["xl/worksheets/sheet3.xml"])
 
     def test_empty_export_refused(self):
         with self.assertRaises(ValueError):
@@ -81,7 +88,7 @@ class ExcelExportUnit(unittest.TestCase):
             tables=[{"title": "Wide table", "columns": cols, "rows": [row]}],
         )
         p = _parts(data)
-        sheet = p["xl/worksheets/sheet1.xml"]
+        sheet = p["xl/worksheets/sheet2.xml"]
         self.assertIn("col_41", sheet)
         self.assertIn("col_45", sheet)
         self.assertIn("v45", sheet)
@@ -114,8 +121,8 @@ class ExcelExportUnit(unittest.TestCase):
             ],
         )
         p = _parts(data)
-        self.assertIn("Note: 2 of 500 rows shown (preview).", p["xl/worksheets/sheet1.xml"])
-        sources = p["xl/worksheets/sheet4.xml"]
+        self.assertIn("Note: 2 of 500 rows shown (preview).", p["xl/worksheets/sheet2.xml"])
+        sources = p["xl/worksheets/sheet5.xml"]
         self.assertIn("2 of 500 rows shown (preview)", sources)
         self.assertIn("1 of 42 rows shown (preview)", sources)
         self.assertIn("1 rows shown (preview; more not shown)", sources)
@@ -132,7 +139,7 @@ class ExcelExportUnit(unittest.TestCase):
             }],
         )
         p = _parts(data)
-        sources = p["xl/worksheets/sheet2.xml"]
+        sources = p["xl/worksheets/sheet3.xml"]
         self.assertIn("SELECT count(*) AS n, sum(qty * unit_price) AS gross, ~~a~~, {--keep--} FROM lines", sources)
 
     def test_chart_panels_series_and_measure_fields_are_masked(self):

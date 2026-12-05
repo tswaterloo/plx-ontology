@@ -117,6 +117,33 @@ def number(kind: str, row: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
+# The record properties each key column of a kind is read from, in order (the business view
+# reads them so: ``business_views_supply._po_row``): what one record's own cells name it by,
+# for a page over that one record (``record_number``). A Portal PO migrated from FileMaker
+# holds the Portal's own series number (PO100380, which BC's series reuses for another
+# supplier's order) beside FileMaker's (PO5447, the number its supplier quotes).
+RECORD_KEYS: dict[str, dict[str, tuple[str, ...]]] = {
+    "purchase_order": {"supplier_po_number": ("fm_po_number", "sage_po_number"),
+                       "po_number": ("po_number", "sage_po_number", "fm_po_number")},
+}
+
+
+def record_number(object_type: str, props: Mapping[str, Any]) -> Optional[str]:
+    """The number staff quote for one record, by its own properties (``props``: property ->
+    value): the kind's key columns in their order (``KINDS``), each read from the record
+    properties ``RECORD_KEYS`` names. None: not a kind with record keys, or no number held."""
+    kind = kind_of(f"{object_type}:")
+    keys = RECORD_KEYS.get(kind or "")
+    if keys is None:
+        return None
+    for col in KINDS[kind].keys:
+        for prop in keys.get(col, ()):
+            value = props.get(prop)
+            if value not in (None, "") and str(value).strip():
+                return str(value).strip()
+    return None
+
+
 def _norm_code(value: str, noun: str = "") -> str:
     """Case-insensitive canonical token for comparing a record's primary code against aliases."""
     s = " ".join(value.strip().upper().split())

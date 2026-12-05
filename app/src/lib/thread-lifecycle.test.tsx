@@ -457,6 +457,28 @@ describe("useThread persistent lifecycle", () => {
     expect(result.current.turns[0].retryLabel).toBe("Resend");
   });
 
+  it("a reload after a restart cut the answer off shows the question, says so and offers Resend", async () => {
+    // pilot 12-04: the run lived only in the old process; the reload showed nothing
+    const { result } = renderHook(() => useThread());
+    await act(async () => {
+      result.current.seed(
+        [{ question: "Earlier question", answer: { direct_answer: "Earlier answer." } as never }],
+        {
+          conversationId: "restart_cut_c3",
+          interruptedRun: { question: "Find all Sage expenses for Robertet in 2025", started_at: "2026-12-04T16:42:00Z" },
+        },
+      );
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(attachedIds).toEqual([]);   // nothing to reattach to
+    expect(result.current.turns).toHaveLength(2);
+    const cut = result.current.turns[1];
+    expect(cut.question).toBe("Find all Sage expenses for Robertet in 2025");
+    expect(cut.phase).toBe("error");
+    expect(cut.error).toBe(RUN_INTERRUPTED_ERROR);
+    expect(cut.retryLabel).toBe("Resend");
+  });
+
   it("does not overwrite a stopped turn if getWorkThread resolves after Stop during SSE 404 recovery", async () => {
     attachOverride = () =>
       (async function* () {

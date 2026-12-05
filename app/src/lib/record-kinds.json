@@ -151,6 +151,9 @@
   "BatchSchedule": {
    "role": "document"
   },
+  "BatchSheet": {
+   "role": "record"
+  },
   "BcCompany": {
    "role": "finance"
   },

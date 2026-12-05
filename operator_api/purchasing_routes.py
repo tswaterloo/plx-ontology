@@ -867,6 +867,7 @@ def _update_view(u: Any) -> LifecycleUpdateView:
 
 
 def _lifecycle_po(item: PurchasingLoopItem, mine: bool) -> LifecyclePo:
+    from .presentation import counted_words
     return LifecyclePo(
         po_number=item.po_number, supplier_po_number=item.supplier_po_number,
         po_handle=item.po_handle, open_url=f"/po/{quote(item.po_number, safe='')}",
@@ -874,7 +875,10 @@ def _lifecycle_po(item: PurchasingLoopItem, mine: bool) -> LifecyclePo:
         order_date=item.order_date.isoformat() if item.order_date else None,
         eta_date=item.eta_date.isoformat() if item.eta_date else None, stage=item.stage,
         mine=mine,
-        steps=[LifecycleStepView(step=s.step, state=s.state, date=s.date, detail=s.detail,
+        # the source's "n thing(s)" said with the plural its count calls for, as every shown
+        # sentence is (``presentation.counted_words``)
+        steps=[LifecycleStepView(step=s.step, state=s.state, date=s.date,
+                                 detail=counted_words(s.detail),
                                  confidence=s.confidence,
                                  citations=[_serialize_citation(c, item.po_number)
                                             for c in s.citations]) for s in item.lifecycle],
@@ -941,6 +945,20 @@ def _guarded_read(backend: Any, who: Any, work: Callable[[Any, str], Any]) -> An
                          "read right now; try again in a moment.", status) from None
 
 
+def _record_row(backend: Any, who: Any, record: str) -> Optional[str]:
+    """The handle of the purchase order row ``record`` was read into (``page_sql.resolve``:
+    the business view's own lineage; the row's read through the reader's door decides
+    whether they see it); None when it is no PO's row."""
+    from . import page_sql
+    try:
+        return page_sql.resolve(backend, who, "purchase_order", record)
+    except page_sql.NotFound:
+        return None
+    except page_sql.PageDoorUnavailable:
+        raise UserFacing("lifecycle_unavailable", "The purchase order lifecycle could not be "
+                         "read right now; try again in a moment.", 503) from None
+
+
 def lifecycle_report(backend: Any, who: Any, po_number: Optional[str] = None,
                      *, handle: Optional[str] = None, supplier: Optional[str] = None,
                      system: Optional[str] = None) -> PurchasingLoopReport:
@@ -996,17 +1014,28 @@ def register_lifecycle(app: FastAPI, backend: Any, reader: Callable[..., Any]) -
                      handle: Optional[str] = Query(None, min_length=1, max_length=512),
                      supplier: Optional[str] = Query(None, min_length=1, max_length=200),
                      system: Optional[str] = Query(None, min_length=1, max_length=60),
+                     record: Optional[str] = Query(None, min_length=1, max_length=700),
                      who: Any = Depends(reader)) -> Response:
         """Every PO carrying this number that you can see (its Portal, FileMaker, BC or Sage
         number): each step recorded, found in its mail (the exact words, opening the
         original) or missing, and the changes the mail supports. Optional ``handle``,
-        ``supplier``, and ``system`` key the lookup to one canonical PO (fail closed)."""
-        report = lifecycle_report(backend, who, po, handle=handle, supplier=supplier, system=system)
-        ids = _reader_ids(who)
-        body = PoLifecycleResponse(
-            as_of=report.as_of.isoformat(), events_status=report.events_status,
-            items=[_lifecycle_po(i, bool(ids & {m.lower() for m in i.mailboxes}))
-                   for i in report.items])
+        ``supplier``, and ``system`` key the lookup to one canonical PO (fail closed).
+        ``record``: a record id (a record page's own); the one PO whose business row that
+        record was read into, never another order under the same number (none when the
+        record is no PO's)."""
+        if record is not None and handle is None:
+            handle = _record_row(backend, who, record)
+        if record is not None and handle is None:
+            body = PoLifecycleResponse(as_of=business_today().isoformat(), events_status="ok",
+                                       items=[])   # the record is no PO's: none, never by number
+        else:
+            report = lifecycle_report(backend, who, po, handle=handle, supplier=supplier,
+                                      system=system)
+            ids = _reader_ids(who)
+            body = PoLifecycleResponse(
+                as_of=report.as_of.isoformat(), events_status=report.events_status,
+                items=[_lifecycle_po(i, bool(ids & {m.lower() for m in i.mailboxes}))
+                       for i in report.items])
         return Response(json.dumps(mask_served_in(body.model_dump(mode="json")),
                                    ensure_ascii=False, separators=(",", ":")), media_type="application/json",
                         headers={"Cache-Control": "no-store"})

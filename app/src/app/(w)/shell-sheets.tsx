@@ -34,6 +34,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { Dialog } from "radix-ui";
+import { RecordSummaryBlock } from "@/components/record-summary";
 import { bizPage, bizPagePath, getObjectCore, getSource, peekFresh, peekPane, prefetchBizPage, prefetchRecordHref, prefetchRouteData, prefetchSource, searchFiles, sourceReadPath, suggest } from "@/lib/api";
 import { cleanAlsoNumbered, fieldLabel, fieldValue, isInternalField, isUnsetDate, safeHref, typeLabel } from "@/lib/format";
 import { suggestionMatchesQuery } from "@/lib/record-match";
@@ -1553,7 +1554,14 @@ export function RecordSheet({ handle, page, onClose }: { handle: string | null; 
             )}
             {loadedView && !peek && (
               <>
-                {summaryFields.length > 0 && (
+                <div className="px-3 pb-3">
+                  <RecordSummaryBlock
+                    summary={loadedView.summary}
+                    note={loadedView.summary_note}
+                    onOpen={(h) => setNavStack((prev) => [...prev, { handle: h, page: null }])}
+                  />
+                </div>
+                {summaryFields.length > 0 && !loadedView.summary && (
                   <PeekFieldRows fields={summaryFields} onOpenRef={handleOpenRef} testId="record-summary-fields" />
                 )}
                 {rawFields.length > 0 && (

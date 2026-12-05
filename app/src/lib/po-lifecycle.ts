@@ -4,6 +4,7 @@
 
 import type { Source } from "./types";
 import { dayOf, type CustodyEvent, type MarkKind, type Promise_ } from "./custody";
+import { countedWords, formatDate } from "./format";
 
 export type StepKey = "ordered" | "sent" | "acknowledged" | "eta" | "shipped" | "delivered" | "received" | "invoiced";
 export type StepState = "recorded" | "found" | "missing";
@@ -127,22 +128,37 @@ export function custodyExtra(items: LifecyclePo[]): { events: CustodyEvent[]; pr
   const events: CustodyEvent[] = [];
   const promises: Promise_[] = [];
   for (const po of items) {
-    for (const st of po.steps) {
+    for (const [si, st] of po.steps.entries()) {
       if (st.state !== "found") continue;
       const mark = MARK[st.step];
       if (!mark) continue;
-      for (const [i, c] of st.citations.entries()) {
-        const day = dayOf(c.date);
+      const label = STEP_LABEL[st.step as StepKey] ?? st.step;
+      // one step is one event (the shipment, the acknowledgement): its first dated mention, the
+      // mail repeating it (replies, forwards, copies) never draws it again; a supplier date is
+      // the one step said anew in each message, so each says its own
+      const said = new Set<string>();
+      const dated = [...st.citations.entries()].sort(([, a], [, b]) => (a.date ?? "").localeCompare(b.date ?? ""));
+      for (const [i, c] of dated) {
+        const saidOn = dayOf(c.date);
+        // a step is placed on its own date (the one the lifecycle shows: shipped on 9 Jul 2025),
+        // the mail that told of it said apart ("mentioned 9 Apr 2026"); a supplier date is
+        // placed on the day its message said it
+        const own = st.step === "eta" ? null : dayOf(st.date);
+        const day = own ?? saidOn;
         if (day === null) continue;
-        const label = STEP_LABEL[st.step as StepKey] ?? st.step;
+        const key = st.step === "eta" ? `${day}|${(c.snippet ?? "").trim().toLowerCase()}` : "";
+        if (said.has(key)) continue;
+        said.add(key);
         events.push({
-          id: `lc-${po.po_handle}-${st.step}-${i}`,
+          // a step is one fact (one shipment: two partial shipments are two steps), its id its place
+          id: `lc-${po.po_handle}-${si}-${st.step}-${i}`,
           day,
-          at: c.date!,
+          at: own !== null ? st.date! : c.date!,
           track: "Email",
           mark,
-          title: `${label}: ${st.detail}`,
-          detail: c.snippet ? `“${c.snippet}”` : null,
+          // the step's words once ("Shipped: carrier ...", never "Shipped: Shipped: carrier ...")
+          title: st.detail.toLowerCase().startsWith(label.toLowerCase()) ? st.detail : `${label}: ${st.detail}`,
+          detail: [c.snippet ? `“${c.snippet}”` : null, own !== null && saidOn !== null && saidOn !== own ? `mentioned ${formatDate(c.date!)}` : null].filter(Boolean).join(" · ") || null,
           source: sourceOf(c),
         });
       }
@@ -184,6 +200,7 @@ const LIFECYCLE_SYSTEM_LABEL: Readonly<Record<string, string>> = {
 /** Humanize raw system lists in lifecycle step details ("Open in filemaker,portal" -> "Open in FileMaker, Portal"). */
 export function formatLifecycleDetail(detail: string): string {
   if (!detail) return detail;
+  detail = countedWords(detail);
   return detail.replace(
     /\b(Open|Closed|Received|Recorded|Entered|Posted|Issued)\s+in\s+([a-z][a-z0-9_]*(?:\s*,\s*[a-z][a-z0-9_]*)*)\b/gi,
     (_m, verb: string, rawSystems: string) => {

@@ -201,15 +201,28 @@ class QueryRowsTest(unittest.TestCase):
         answer = "North Co owes 54,000.00 USD on PO-00197."
         seen = []
 
-        def find(view, col, num):
-            seen.append((view, col, num))
-            return {"PO-00197": ["portal://sales_orders/so-197@v1"],
-                    "PO-00198": ["a://1", "a://2"]}.get(num, [])
-        got = ask_evidence.evidence_items(self._events(), answer_text=answer,
-                                          answer=ask_evidence.Answered("", answer), find_rows=find)
+        # a number is no identity across systems: PO-00198 is held only by another party's record
+        held = {("PO-00197", "North Co"): ["portal://sales_orders/so-197@v1"],
+                ("PO-00198", "South Ltd"): ["api://sage.oe_order_header/south-198@v1"]}
+
+        def find(view, col, num, party=None):
+            seen.append((view, col, num, party))
+            return [h for (n, p), hs in held.items() for h in hs
+                    if n == num and (party is None or p == party)]
+        both = "North Co owes 54,000.00 USD on PO-00197 and 100.00 USD on PO-00198."
+        got = ask_evidence.evidence_items(self._events(), answer_text=both,
+                                          answer=ask_evidence.Answered("", both), find_rows=find)
         row = next(g for g in got if g["handle"] == "portal://sales_orders/so-197@v1")
         self.assertTrue(row["open_url"].startswith("/source?handle="))
-        self.assertIn(("sales_orders", "so_number", "PO-00197"), seen)
+        self.assertIn(("sales_orders", "so_number", "PO-00197", "North Co"), seen)
+        # the badge is the found record's own system, not the view's default (Sage)
+        self.assertEqual(row["system"], "Portal")
+        # North Co's PO-00198 row never opens South Ltd's record; it stays the row as read
+        other = next(g for g in got if "PO-00198" in g["handle"])
+        self.assertEqual(other["handle"],
+                         ask_evidence.row_handle("sales_orders", "PO-00198", "North Co"))
+        self.assertIsNone(other["open_url"])
+        self.assertIsNone(ask_evidence.row_record(find, other["handle"]))
         self.assertFalse(any((g["open_url"] or "").startswith("/records?q=") for g in got))
         # unresolved (no finder): no link, and the row as read is shown
         got = ask_evidence.evidence_items(self._events(), answer_text=answer,
@@ -233,6 +246,10 @@ class QueryRowsTest(unittest.TestCase):
         # it opens as how it was worked out (``ask_queries``), never a dead end
         self.assertEqual(got[0]["open_url"], "/source?handle=sql%3A%2F%2Faaaaaaaaaaaaaaaaaaaa")
         self.assertIn("it opens here", got[0]["no_link"])
+        # our calculation is shown as one, never as a record of a system (12-04 QC answer: 13 of
+        # 22 cited items were calculations titled like FileMaker lots and receipts)
+        self.assertEqual(got[0]["kind"], "Calculation")
+        self.assertEqual(got[0]["title"], "Computed from sales invoices (1 row)")
 
     def test_identifiers_are_never_passed_unchecked(self) -> None:
         items = [{"handle": "record://x/1", "_view": "sales_orders; drop", "_num_col": "so_number", "_number": "1"}]

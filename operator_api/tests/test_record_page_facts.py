@@ -47,3 +47,50 @@ class RecordPageFacts(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LinkedItemNames(unittest.TestCase):
+    """A linked record whose type's display reads a code first (an item: code, then name) is
+    shown by its code and its name as this reader reads it; a name it may not read, or a
+    record of a type displayed by its name, keeps its own label."""
+
+    def test_a_linked_item_reads_code_and_name_and_a_withheld_name_keeps_the_code(self):
+        import threading
+        from operator_api.page_parts import _display_names
+        caller = threading.current_thread()
+
+        class View:
+            asked: list[str] = []
+
+            def _call(self, tool, args):
+                self.asked.append(args["object_id"])
+                assert args.get("properties") == ["name"], args   # the name alone, never the card
+                # in the request's own thread: its deadline, cancel flag and grant hold
+                assert threading.current_thread() is caller, threading.current_thread()
+                if args["object_id"].endswith("withheld"):
+                    return {"values": [], "withheld": {"properties": 1}}
+                return {"values": [{"property": "code", "value": "R-0676"},
+                                   {"property": "name", "value": "Glycerin USP"}]}
+
+        view = View()
+        got = _display_names(view, [
+            {"object_id": "Product:portal.app_product:{\"id\":\"a\"}", "object_type": "Product"},
+            {"object_id": "Product:portal.app_product:withheld", "object_type": "Product"},
+            {"object_id": "Customer:portal.app_customer:c", "object_type": "Customer"}])
+        self.assertEqual(got, {"Product:portal.app_product:{\"id\":\"a\"}": "Glycerin USP"})
+        self.assertNotIn("Customer:portal.app_customer:c", view.asked)
+
+
+class FormulaNote(unittest.TestCase):
+    def test_a_previous_version_over_100_percent_is_said_once_never_summed_away(self):
+        from operator_api.page_item import item_sections
+        line = {"formula_code": "F-26-1167", "material": "Aqua/Water/Eau", "material_code":
+                "R-0027", "material_handle": None, "percentage": "95.16", "phase": "A",
+                "previous_percentage": "141.03", "change": "changed",
+                "previous_formula_code": "F-26-1093", "previous_total": "146.1395"}
+        table = item_sections({}, {"product_formula": [line]})[0]
+        self.assertEqual(table.note, "F-26-1093, the version before, states 146.1395% in all, "
+                                     "as the Portal holds it; its percentages are compared as "
+                                     "stated.")
+        self.assertIsNone(item_sections({}, {"product_formula": [
+            {**line, "previous_total": "100.000"}]})[0].note)

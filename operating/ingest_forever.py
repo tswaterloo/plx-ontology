@@ -18,7 +18,10 @@ The config's ingest-mode source sections are this module's table (:data:`SOURCES
 ``portal``, ``bc``, ``mail``, ``sharepoint``, ``sharepoint_lists``, ``teams``, ``meetings``,
 ``mc``), each key checked against its CLI's fields (:func:`section_options`; a path must name a
 file); ``live_audience`` defaults to the host's ``capture_audience``, the Portal's
-``audience`` to its ``mirror_audience``, ``tenant`` and ``principal`` to the host's.
+``audience`` to its ``mirror_audience``, ``tenant`` and ``principal`` to the host's. The
+Portal's ``relations`` is optional: without it the capture reads every relation the catalog
+serves that the audience grants (the audience's denials are the list of what is never
+captured), and a catalog relation not served and never held counts as excluded.
 
 Each cycle (:func:`read_sources`) first checks the people-exclusion list
 (``integrations.people_exclusion.PeopleExclusion.from_env``: ``PLX_EXCLUDED_PEOPLE_OIDS``
@@ -633,8 +636,11 @@ def summarize_portal(report: Mapping[str, Any]) -> dict[str, Any]:
                             "error_code": run.get("failure_class") or outcome,
                             "cause": _PORTAL_CAUSES[outcome]})
     pages = sum(count(run.get("pages")) or 0 for run in runs)
+    # Relations the catalog lists but does not serve (no key, unavailable) and the mirror
+    # never held: outside the served set, counted as excluded (the sync names them).
+    excluded = len(report.get("not_served") or ())
     return _units(units, report, requests=pages + 1 if runs else 0, blocked=blocked,
-                  basis="pages")
+                  basis="pages", excluded=excluded)
 
 
 _GRAPH_FIELDS = {"scope": "path", "live_audience": "path", "budget_seconds": "seconds"}

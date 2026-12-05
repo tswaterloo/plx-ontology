@@ -82,6 +82,22 @@ class Catalogue(unittest.TestCase):
             n += 1
         self.assertGreater(n, 100)
 
+    def test_what_people_read_of_each_measure_names_no_column_or_parameter(self):
+        """12-05 owner: the definition under an answer read "open_state='live'", "payee_class",
+        "parameter bc_pilot=true". What a person reads of every catalogue measure (its
+        ``plain`` wording, else its definition) names no column, parameter or statement."""
+        import re
+        cols = {c.name for v in __import__("operating.pg.business_views", fromlist=["VIEWS"]).VIEWS.values()
+                for c in v.cols if "_" in c.name}
+        ids = set(measures.measures())
+        for mid, m in measures.base_measures().items():
+            said = measures.plain_of(mid)
+            self.assertTrue(said, mid)
+            words = set(re.findall(r"[a-z]+(?:_[a-z0-9]+)+", said))
+            self.assertFalse(words & (cols | ids), (mid, sorted(words & (cols | ids))))
+            self.assertNotRegex(said, r"[=<>]|'[^' ]+'|\bparameter\b|\bNOT\b", mid)
+        self.assertIsNone(measures.plain_of("no_such_measure"))
+
     def test_a_measure_leaves_out_pilot_rows_and_orders_of_no_record(self):
         """BC pilot invoices are not business (Sage is the system of record; plx.sql's
         rules say leave them out unless asked): every statement of a measure over a view

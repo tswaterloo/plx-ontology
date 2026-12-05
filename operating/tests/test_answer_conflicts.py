@@ -52,6 +52,36 @@ class SameFactDifferentValues(unittest.TestCase):
         self.assertEqual(set(found["values"][0]) >= {"value", "source", "trusted", "why"},
                          True)
 
+    def test_a_migrated_copys_day_never_outranks_its_origins(self):
+        """Portal PO4344 (12-05): the Portal's copy, migrated from FileMaker, says ordered
+        28 Mar 2026 (its load day) and outranks FileMaker's 11 Jun 2025 by declared
+        precedence; the origin's own day is the order's. Non-day values keep the old rule."""
+        fm = "api://public.generated_purchase_order/%7B%22id%22%3A4369%7D@v1"
+
+        def day(v, handle, lineage, rank):
+            out = value(v, handle, rank=rank, path="row.order_date")
+            out["citation"]["lineage"] = lineage
+            return out
+        conflict = {"kind": "value_disagreement", "subject": "PurchaseOrder.order_date",
+                    "values": [day("2026-03-28", PORTAL_PO, "gold_etl_from_fm", 0),
+                               day("2025-06-11", fm, "fm_bronze", 1)]}
+        # both read long ago: the age stays in as_of/age, never appended to the reason
+        dated = {(PORTAL_PO, "row.order_date"): "2026-08-01T09:00:00+00:00",
+                 (fm, "row.order_date"): "2026-08-01T09:00:00+00:00"}
+        [found] = ac.tool_conflicts([conflict], visible=everything, dated=dated, now=NOW)
+        values = by_source(found)
+        self.assertTrue(values[fm]["trusted"])
+        self.assertFalse(values[PORTAL_PO]["trusted"])
+        self.assertEqual(values[fm]["why"],
+                         "Original FileMaker date. The Portal copy shows its migration day.")
+        self.assertEqual(values[PORTAL_PO]["why"], "The Portal copy shows its migration day.")
+        self.assertEqual(values[fm]["system"], "FileMaker")   # never "Portal" by its handle
+        amounts = {**conflict, "values": [
+            dict(day("120", PORTAL_PO, "gold_etl_from_fm", 0), value_type="decimal"),
+            dict(day("96", fm, "fm_bronze", 1), value_type="decimal")]}
+        [found] = ac.tool_conflicts([amounts], visible=everything, now=NOW)
+        self.assertTrue(by_source(found)[PORTAL_PO]["trusted"])   # not a day: declared rank
+
     def test_a_rule_that_says_who_governs_wins(self):
         # po_status: BC lines govern receipt state
         disagree = [{"field": "receipt_state", "governs": "bc", "sides": [

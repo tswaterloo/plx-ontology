@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowUpRight, ExternalLink, FileText } from "@/lib/icons";
+import { ArrowUpRight } from "@/lib/icons";
 import Link from "next/link";
 import { useMemo, useState } from "react";
 import { useW } from "@/app/(w)/shell";
@@ -99,6 +99,45 @@ export function cleanEvidenceExcerpt(raw: string | null | undefined): string {
   // Drop excerpts that are purely a residual header label with no body
   if (/^(?:From|Sent|Date|To|Cc|Subject)\s*:/i.test(s) && s.length < 140) return "";
   return s;
+}
+
+const ISO_DAY_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ]00:00(?::00)?(?:\.0+)?Z?)?$/;
+const DECIMAL_RE = /^-?\d+\.\d+$/;
+/** Values said from a row whose sheet header was not kept with it (answers before 12-05). */
+const BARE_VALUES_MOST = 4;
+
+/** One spreadsheet or table row as text a person reads ("5099056 · 16 Jul 2025 · 2,775.50 ·
+ * Sidia Braless fragrance oil"): its cells in order, the row marker ("r5") and empty cells
+ * dropped, whole days as dates, decimals with thousands. Never guesses a column's meaning;
+ * text that is not a row stays as it was. */
+export function readableExcerpt(text: string): string {
+  const s = text.trim();
+  if ((s.match(/\s\|(?=\s)/g) ?? []).length < 3) return s;   // a row is at least four cells
+  const cells = s.split(/\s*\|\s*/);
+  const out: string[] = [];
+  cells.forEach((raw, i) => {
+    const c = raw.trim();
+    if (!c || (i === 0 && /^r\d+$/i.test(c))) return;
+    const day = ISO_DAY_RE.exec(c);
+    if (day) {
+      out.push(formatDate(`${day[1]}-${day[2]}-${day[3]}`));
+      return;
+    }
+    if (DECIMAL_RE.test(c)) {
+      const n = Number(c);
+      out.push(Number.isFinite(n) ? n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: Math.max(2, c.split(".")[1].length) }) : c);
+      return;
+    }
+    out.push(c);
+  });
+  // no header to name them: a few values, not a run of them (the row opens whole)
+  return out.slice(0, BARE_VALUES_MOST).join(" · ") + (out.length > BARE_VALUES_MOST ? " …" : "");
+}
+
+/** Why an item is listed, as a person needs it: how many other copies hold the same passage
+ * is the reader's bookkeeping, not the person's. */
+function whyOf(item: EvidenceItem): string {
+  return (item.why ?? "").replace(/;\s*the same passage is in \d+ other cop(?:y|ies)\.?/i, "").trim();
 }
 
 export function cleanEvidenceTitle(item: EvidenceItem): string {
@@ -250,10 +289,15 @@ export function EvidenceList({
     return Array.from(counts.entries());
   }, [dedupedItems]);
 
-  const hasCapturedCopies = useMemo(
-    () => dedupedItems.some((item) => !safeHref(item.external_url) && isCapturedCopyNote(item.no_link)),
-    [dedupedItems],
-  );
+  // a reason every item gives ("Named in the answer") says nothing about any one of them
+  const repeatedWhy = useMemo(() => {
+    const n = new Map<string, number>();
+    for (const item of dedupedItems) {
+      const w = whyOf(item).toLowerCase();
+      if (w) n.set(w, (n.get(w) ?? 0) + 1);
+    }
+    return new Set([...n.entries()].filter(([, c]) => c > 1).map(([w]) => w));
+  }, [dedupedItems]);
 
   const filtered = useMemo(() => {
     if (groupFilter === "all") return dedupedItems;
@@ -307,12 +351,6 @@ export function EvidenceList({
         </div>
       )}
 
-      {hasCapturedCopies && (
-        <p className="text-[11.5px] leading-4 text-muted" data-testid="evidence-copy-legend">
-          Captured copies open in-app as archived from the original mailbox.
-        </p>
-      )}
-
       <ul className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/80 bg-bg">
         {visible.map((item, idx) => {
           const identity = extractRecordIdentity({
@@ -343,21 +381,23 @@ export function EvidenceList({
           const badgeLabel = groupLabelFor(item);
           const whoText = item.who ? cleanSenderName(item.who) || item.who : "";
           const whenText = formatWhen(item.when);
+          // the kind the badge already says ("Calculation" beside "In-app calculation") is not said twice
           const kindText =
             item.kind &&
             !isGenericRecordTitle(item.kind) &&
-            item.kind.trim().toLowerCase() !== badgeLabel.trim().toLowerCase()
+            !badgeLabel.trim().toLowerCase().includes(item.kind.trim().toLowerCase())
               ? item.kind
               : "";
           const metaParts = [whoText, whenText, kindText].filter(Boolean);
-          const trimmedExcerpt = cleanEvidenceExcerpt(item.excerpt);
+          const trimmedExcerpt = readableExcerpt(cleanEvidenceExcerpt(item.excerpt));
           const showExcerpt =
             Boolean(trimmedExcerpt) &&
             trimmedExcerpt.toLowerCase() !== displayTitle.trim().toLowerCase() &&
             !/^source\s+of\s*:/i.test(trimmedExcerpt);
-          const trimmedWhy = (item.why ?? "").trim();
+          const trimmedWhy = whyOf(item);
           const showWhy =
             Boolean(trimmedWhy) &&
+            !repeatedWhy.has(trimmedWhy.toLowerCase()) &&
             !/^source\s+of\s*:/i.test(trimmedWhy) &&
             !/^(?:opened|read)\s+while\s+answering\.?$/i.test(trimmedWhy);
           const isSqlCalculation = item.handle.startsWith("sql://");
@@ -378,7 +418,7 @@ export function EvidenceList({
             <li
               key={`${item.handle}-${idx}`}
               data-testid="evidence-item"
-              className="flex flex-col gap-2 px-3 py-2 transition-colors hover:bg-hover/35 sm:flex-row sm:items-center sm:justify-between sm:gap-3"
+              className="group/ev flex flex-col gap-2 px-3 py-2 transition-colors hover:bg-hover/35 sm:flex-row sm:items-center sm:justify-between sm:gap-3"
             >
               <div className="flex min-w-0 flex-1 items-start gap-2.5">
                 <SystemCode system={item.system} size={18} bare className="mt-0.5 shrink-0" />
@@ -437,15 +477,6 @@ export function EvidenceList({
                         {badgeLabel}
                       </span>
                     )}
-                    {isCapturedCopy && (
-                      <span
-                        data-testid="evidence-copy-badge"
-                        title={item.no_link ?? "Captured copy from original mailbox"}
-                        className="inline-flex shrink-0 items-center rounded-sm border border-border/70 bg-surface px-1.5 py-px text-[10px] font-medium text-muted cursor-help"
-                      >
-                        Copy
-                      </span>
-                    )}
                     {!extHref && !isSqlCalculation && identity.onPremSystem && (
                       <span
                         data-testid="evidence-onprem-badge"
@@ -479,102 +510,41 @@ export function EvidenceList({
                 </div>
               </div>
 
+              {/* one action per row, always "Open" at the right edge (whatever opens it: the system, the
+                  captured copy, the record beside, the calculation); "Inspect" and the full page show
+                  on hover, to its left, where they add a view */}
               <div className="flex shrink-0 items-center gap-1 pl-6 sm:pl-0">
-                {extHref ? (
-                  <a
-                    href={extHref}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    data-testid="evidence-open-external"
-                    className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-border bg-bg px-2.5 text-[11.5px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent"
-                  >
-                    <span>{defaultExternalLabel(item)}</span>
-                    <ExternalLink className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-                  </a>
-                ) : recordSheetTarget ? (
-                  <button
-                    type="button"
-                    onClick={() => openRecord(recordSheetTarget.handle, recordSheetTarget.page)}
-                    data-testid="evidence-open-record-sheet"
-                    className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-border bg-bg px-2.5 text-[11.5px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent cursor-pointer"
-                  >
-                    <FileText className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-                    <span>Inspect record</span>
-                  </button>
-                ) : item.handle.startsWith("graph-mail://") && openHref?.startsWith("/source") ? (
-                  <Link
-                    href={openHref}
-                    data-testid="evidence-open-copy"
-                    className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-border bg-bg px-2.5 text-[11.5px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent"
-                  >
-                    <span>Open copy</span>
-                    <ArrowUpRight className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-                  </Link>
-                ) : isSqlCalculation && canDrawerInspect ? (
-                  <button
-                    type="button"
-                    onClick={() => setInspecting(item)}
-                    data-testid="evidence-open-calculation"
-                    className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-border bg-bg px-2.5 text-[11.5px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent cursor-pointer"
-                  >
-                    <FileText className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-                    <span>View calculation</span>
-                  </button>
-                ) : showExactRecordLink && exactHref ? (
-                  <Link
-                    href={exactHref}
-                    data-testid="evidence-open-record"
-                    className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-border bg-bg px-2.5 text-[11.5px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent"
-                  >
-                    <span>Open record</span>
-                    <ArrowUpRight className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-                  </Link>
-                ) : null}
-                {extHref && recordSheetTarget && (
-                  <button
-                    type="button"
-                    onClick={() => openRecord(recordSheetTarget.handle, recordSheetTarget.page)}
-                    data-testid="evidence-inspect"
-                    title="Inspect record details"
-                    className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-transparent px-2 text-[11.5px] font-medium text-muted transition-colors hover:border-border hover:bg-surface-2 hover:text-fg cursor-pointer"
-                  >
-                    <FileText className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-                    <span>Inspect</span>
-                  </button>
-                )}
+                {(() => {
+                  const quiet = "inline-flex h-7 items-center whitespace-nowrap rounded-md px-2 text-[11.5px] font-medium text-muted opacity-0 transition-opacity hover:text-fg focus-visible:opacity-100 group-hover/ev:opacity-100 cursor-pointer";
+                  // the primary already opens the drawer or the record: no second way to the same view
+                  if (extHref && recordSheetTarget) return <button type="button" onClick={() => openRecord(recordSheetTarget.handle, recordSheetTarget.page)} data-testid="evidence-inspect" className={quiet}>Inspect</button>;
+                  if (extHref && internalRouteHref && !canDrawerInspect) return <Link href={internalRouteHref} data-testid="evidence-inspect-link" className={quiet}>Inspect</Link>;
+                  if (canDrawerInspect && !isSqlCalculation && (extHref || recordSheetTarget || (item.handle.startsWith("graph-mail://") && openHref?.startsWith("/source")) || (showExactRecordLink && exactHref))) return <button type="button" onClick={() => setInspecting(item)} data-testid="evidence-inspect" className={quiet}>Inspect</button>;
+                  return null;
+                })()}
                 {recordSheetTarget && (
                   <Link
                     href={recordSheetTarget.page}
                     data-testid="evidence-open-page"
                     title="Open full page"
                     aria-label={`Open full page for ${displayTitle}`}
-                    className="inline-flex size-7 items-center justify-center rounded-md border border-transparent text-muted transition-colors hover:border-border hover:bg-surface-2 hover:text-fg"
+                    className="inline-flex h-7 items-center whitespace-nowrap rounded-md px-2 text-[11.5px] font-medium text-muted opacity-0 transition-opacity hover:text-fg focus-visible:opacity-100 group-hover/ev:opacity-100"
                   >
-                    <ArrowUpRight className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                    Full page
                   </Link>
                 )}
-                {canDrawerInspect && !recordSheetTarget && !isSqlCalculation && (
-                  <button
-                    type="button"
-                    onClick={() => setInspecting(item)}
-                    data-testid="evidence-inspect"
-                    title="Inspect source details"
-                    className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-transparent px-2 text-[11.5px] font-medium text-muted transition-colors hover:border-border hover:bg-surface-2 hover:text-fg cursor-pointer"
-                  >
-                    <FileText className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-                    <span>Inspect</span>
-                  </button>
-                )}
-                {!canDrawerInspect && !recordSheetTarget && internalRouteHref && (
-                  <Link
-                    href={internalRouteHref}
-                    data-testid="evidence-inspect-link"
-                    className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-transparent px-2 text-[11.5px] font-medium text-muted transition-colors hover:border-border hover:bg-surface-2 hover:text-fg"
-                  >
-                    <FileText className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-                    <span>Open record</span>
-                  </Link>
-                )}
+                {(() => {
+                  const cls = "inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-border bg-bg px-2.5 text-[11.5px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent cursor-pointer";
+                  const label = (<><span>Open</span><ArrowUpRight className="size-3 shrink-0" strokeWidth={2} aria-hidden /></>);
+                  if (extHref) return <a href={extHref} target="_blank" rel="noopener noreferrer" data-testid="evidence-open-external" title={defaultExternalLabel(item)} aria-label={defaultExternalLabel(item)} className={cls}>{label}</a>;
+                  if (recordSheetTarget) return <button type="button" onClick={() => openRecord(recordSheetTarget.handle, recordSheetTarget.page)} data-testid="evidence-open-record-sheet" title="Open the record beside the answer" aria-label="Open the record" className={cls}>{label}</button>;
+                  if (item.handle.startsWith("graph-mail://") && openHref?.startsWith("/source")) return <Link href={openHref} data-testid="evidence-open-copy" title={isCapturedCopy ? (item.no_link ?? undefined) : "Open the message"} aria-label={isCapturedCopy ? "Open the captured copy" : "Open the message"} className={cls}>{label}</Link>;
+                  if (isSqlCalculation && canDrawerInspect) return <button type="button" onClick={() => setInspecting(item)} data-testid="evidence-open-calculation" title="How this figure was worked out" aria-label="Open the calculation" className={cls}>{label}</button>;
+                  if (showExactRecordLink && exactHref) return <Link href={exactHref} data-testid="evidence-open-record" className={cls}>{label}</Link>;
+                  if (canDrawerInspect) return <button type="button" onClick={() => setInspecting(item)} data-testid="evidence-open-source" className={cls}>{label}</button>;
+                  if (internalRouteHref) return <Link href={internalRouteHref} data-testid="evidence-inspect-link" className={cls}>{label}</Link>;
+                  return null;
+                })()}
               </div>
             </li>
           );

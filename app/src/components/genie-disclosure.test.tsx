@@ -112,7 +112,8 @@ describe("GG2: Sources panel result profile and coverage rows", () => {
     // Coverage rows and missing coverage note inside Sources
     const coverage = screen.getByTestId("sources-coverage");
     expect(coverage).toHaveTextContent("Purchase orders");
-    expect(coverage).toHaveTextContent("read, 240 found");
+    expect(coverage).toHaveTextContent("240 found");
+    expect(coverage).not.toHaveTextContent("read, 240");
     expect(screen.getByTestId("sources-coverage-gaps")).toHaveTextContent(
       "Not captured: freight surcharges (expected in carrier invoices).",
     );
@@ -163,22 +164,24 @@ describe("Genie 2026 completeness: verified measures, how calculated, Chart/Tabl
         records: 2,
         as_of: "2026-11-25",
         query: "SELECT month, revenue FROM sales_invoices WHERE status = 'posted'",
-        work: { views: ["sales_invoices"], more_filters: 0, filters: [{ index: 0, text: "status = 'posted'" }] },
+        work: { views: ["sales_invoices"], more_filters: 0, filters: [{ index: 0, text: "status = 'posted'" }], said: ["status is posted"] },
       }],
     };
     const turn: Turn = { id: "t-genie", question: ans.question, phase: "done", streamed: "", answer: ans };
     render(<AnswerCard turn={turn} onAsk={onAsk} />);
 
-    // Verified measure badge
-    expect(screen.getByTestId("verified-measure-badge")).toHaveTextContent("Verified measure");
+    // one quiet line names the agreed definition; what it counts opens on a click
+    expect(screen.getByTestId("simple-definitions")).toHaveTextContent("Uses Finance's agreed definition of Revenue");
+    expect(screen.getByTestId("simple-definitions")).not.toHaveTextContent("v2a3b4c5d");
     // Attachment status shown on SimpleAnswer
     expect(screen.getByTestId("attachment-notes")).toHaveTextContent("Read from your attachment: targets.csv.");
     // Plain-language How this was calculated + Inspect SQL
     const verify = screen.getByTestId("simple-verification");
     expect(verify).toHaveTextContent("How this was calculated");
     await userEvent.click(verify.querySelector("summary")!);
-    expect(screen.getByTestId("how-calculated-steps")).toHaveTextContent("Used verified measure Revenue (Finance)");
-    expect(screen.getByTestId("how-calculated-steps")).toHaveTextContent("Read sales invoices filtered by status = 'posted'");
+    expect(screen.getByTestId("how-calculated-steps")).toHaveTextContent("Used Finance's agreed definition of Revenue.");
+    expect(screen.getByTestId("how-calculated-steps")).toHaveTextContent("Read sales invoices where status is posted (2 rows).");
+    expect(screen.getByTestId("how-calculated-steps")).not.toHaveTextContent("'posted'");
     expect(screen.getByTestId("how-calculated-sql")).toHaveTextContent("SELECT month, revenue FROM sales_invoices WHERE status = 'posted'");
     // Contextual follow-up chips submit cleanly
     const followUps = screen.getByTestId("simple-follow-ups");

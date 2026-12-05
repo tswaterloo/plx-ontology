@@ -10,7 +10,7 @@ import type { GalleryArtifact } from "@/components/artifacts/artifacts-studio";
 import { pinChartSpec, type CanvasArtifact } from "@/components/ask-answer-helpers";
 import { saveCsv } from "@/components/charts/export";
 import { SpreadsheetPreview } from "@/components/spreadsheet-preview";
-import { getSharePointFolders, saveInsight, type SharePointFolderInfo } from "@/lib/api";
+import { getSharePointFolders, reportHref, saveInsight, type SharePointFolderInfo } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
 import { formatDate, plural, safeHref } from "@/lib/format";
@@ -458,6 +458,17 @@ export function AskSidePanelContent({
               <FolderUp className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
               <span>Save to SharePoint</span>
             </button>
+            {reportHref(primaryDoc.download_url) && (
+              <a
+                href={reportHref(primaryDoc.download_url) ?? undefined}
+                target="_blank"
+                rel="noreferrer"
+                data-testid="side-panel-report"
+                className={PANEL_BTN}
+              >
+                <span>Open as report</span>
+              </a>
+            )}
             {primaryDownloadHref && (
               <a
                 href={primaryDownloadHref}

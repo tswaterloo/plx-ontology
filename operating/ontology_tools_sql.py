@@ -869,13 +869,13 @@ class SqlTool:
 
     def _comms_search(self, args: dict[str, Any], actor: Any, guarded: str
                       ) -> dict[str, Any]:
-        """One ranked top-k read of mail, Teams and (a full reader's) SharePoint files the
+        """One ranked top-k read of mail, Teams and SharePoint files the
         reader may read (``comms_search``): ``query`` words and/or ``participant``,
         ``since``/``until``, ``sources`` (graph_mail, teams, sharepoint), ``limit``,
         ``cursor``. One statement through the views of ``guarded``; None of it is read when
         they are not served (``not_served``). ``searched.sources`` names what was searched:
-        files only for a full reader on a host with an item gate (the caller searches them
-        the old way otherwise), each file row then passed through that gate before it is
+        files on a host with an item gate (``_files_searcher``; none: the caller searches them
+        the old way), each file row then passed through that gate before it is
         returned (``business_comms.FILES``); a refused row is left out unannounced, as the
         old search leaves it out, and the next page starts after the last row read."""
         from operating.pg import business_comms as bc
@@ -899,7 +899,7 @@ class SqlTool:
         except cs.SearchInputError as exc:
             raise ToolError("invalid_input", str(exc)) from None
         wanted = set(args.get("sources") or [s for _, _, s in cs.VIEWS.values()])
-        files = "sharepoint" in wanted and self._files_reader(actor)
+        files = "sharepoint" in wanted and self._files_searcher()
         if meaning_at is not None:
             return self._meaning_page(conn, settings, guarded, actor, args, words, since,
                                       until, limit, meaning_at, wanted, files)
@@ -1759,6 +1759,16 @@ class SqlTool:
         """Whether this search reads SharePoint files from their table: a full reader
         (``_full``) on a host whose item gate decides each file (none: the old way)."""
         return getattr(self.base, "item_gate", None) is not None and self._full(actor)
+
+    def _files_searcher(self) -> bool:
+        """Whether a search reads SharePoint files from their table, for any reader: a host
+        whose item gate decides each file. The door admits only the rows of the drives the
+        reader's policy grants (a staff reader: the shared drives and their own OneDrive,
+        ``operating.staff_scope``) and the item gate then decides every row before it is
+        returned (``_gated_files``): the two checks the old way applies. 12-04: a staff
+        reader's search sent files to the old way, which found none of the QC drive's
+        files the staff scope grants (a QA/QC reader's count of them read 0)."""
+        return getattr(self.base, "item_gate", None) is not None
 
     def _gated_files(self, rows: Sequence[Any], actor: Any, limit: int, k: int,
                      cur: Optional[Sequence[Any]] = None) -> tuple[list[Any], Optional[str]]:

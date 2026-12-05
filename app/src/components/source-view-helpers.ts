@@ -84,6 +84,12 @@ function extractFromHandle(handle: string | null | undefined): {
           null;
         const partyCode = byLow.get("idcust") ?? byLow.get("idvend") ?? null;
         if (docRef || partyCode) return { docRef, partyCode, tableHint };
+        // one composite key ({"_sage_pk": "BLAN01 | 1752"}): its party and its document
+        const composite = [...byLow.values()].find((v) => v.includes("|"));
+        if (composite) {
+          const pk = parseCompositePk(composite);
+          if (pk.docRef || pk.partyCode) return { ...pk, tableHint };
+        }
       } catch {
         // fall through
       }

@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { cn } from "@/lib/cn";
 import { formatDate, objectHref, readable, recordLabel, safeHref, SYSTEM_LABEL } from "@/lib/format";
 import { etaShown, promiseLate } from "@/lib/eta";
@@ -94,10 +94,11 @@ function Unconfirmed({ words }: { words: string }) {
   );
 }
 
-function Step({ step, group, last }: { step: TrailStep; group?: TrailStep[]; last?: boolean }) {
+function Step({ step, group, last, shared }: { step: TrailStep; group?: TrailStep[]; last?: boolean; shared?: boolean }) {
   const [open, setOpen] = useState(false);
   const kind = KIND[step.kind] ?? { label: "Step", status: "neutral" as Status };
-  const unconfirmed = UNCONFIRMED_WORDS[step.check];
+  // what every step of the list shares is said once above it, never on each row
+  const unconfirmed = shared ? undefined : UNCONFIRMED_WORDS[step.check];
   const many = group && group.length > 1;
   const dates = many ? group.map((g) => g.at).filter(Boolean) as string[] : [];
   const span =
@@ -116,8 +117,8 @@ function Step({ step, group, last }: { step: TrailStep; group?: TrailStep[]; las
     <>
       <span className="block break-words text-[13px] leading-5 text-fg">{title}</span>
       <span className="block text-[12px] leading-4 text-muted">
-        <span data-step-kind="">{kind.label}</span>
-        {from}
+        {!shared && <span data-step-kind="">{kind.label}</span>}
+        {from.replace(/^ from/, shared ? "From" : " from")}
         {sys && <span className="sr-only">, {sys}</span>}
       </span>
       {step.detail && !many && <span className="mt-0.5 block break-words text-[12px] leading-4 text-muted">{stepWords(step.detail)}</span>}
@@ -245,12 +246,37 @@ function Steps({ steps, label }: { steps: TrailStep[]; label: string }) {
   const shaped = shapeSteps(steps);
   if (shaped.length === 0) return null;
   const shown = all ? shaped : shaped.slice(0, 4);
+  // a run of steps of one kind and one check (four follow-ups that only mention the record):
+  // the kind and the check said once, as the run's label, never on each row
+  const runKey = (t: TrailStep) => `${t.kind}|${t.check ?? ""}`;
+  const runOf = (i: number) => {
+    const k = runKey(shown[i].step);
+    let a = i;
+    while (a > 0 && runKey(shown[a - 1].step) === k) a -= 1;
+    let b = i;
+    while (b < shown.length - 1 && runKey(shown[b + 1].step) === k) b += 1;
+    return { start: a, size: b - a + 1 };
+  };
   return (
     <div>
       <ol className="relative" aria-label={label}>
-        {shown.map((s, i) => (
-          <Step key={i} step={s.step} group={s.group} last={i === shown.length - 1} />
-        ))}
+        {shown.map((s, i) => {
+          const run = runOf(i);
+          const shared = run.size > 1;
+          const kind = KIND[s.step.kind];
+          const check = UNCONFIRMED_WORDS[s.step.check];
+          return (
+            <Fragment key={i}>
+              {shared && run.start === i && (
+                <li className="mb-2 list-none" data-testid="trail-shared">
+                  {kind && <span className="block text-[12px] leading-4 text-muted">{kind.label}</span>}
+                  {check && <Unconfirmed words={check} />}
+                </li>
+              )}
+              <Step step={s.step} group={s.group} last={i === shown.length - 1} shared={shared} />
+            </Fragment>
+          );
+        })}
       </ol>
       {shaped.length > 4 && (
         <button type="button" onClick={() => setAll((v) => !v)} aria-expanded={all} className="mt-3 ml-[30px] text-[12px] font-medium text-muted hover:text-fg cursor-pointer" data-testid="trail-show-all">

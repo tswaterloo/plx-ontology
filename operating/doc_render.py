@@ -256,6 +256,29 @@ def cell_value(text: str) -> tuple[str, Any, str]:
 W_NS = ('xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
         'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"')
 ACCENT, HEAD_FILL, RULE = "1F3864", "D9E2F3", "8EAADB"
+# the house design every made file shares (``xlsx_house``): a navy header row with white
+# type, thin grey rules between rows, dates as 16 Jul 2025
+HOUSE_NAVY, HOUSE_RULE, HOUSE_INK = "1F3A5F", "D9DEE5", "111827"
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def display(value: str) -> str:
+    """A table cell's words as every made file shows them: an ISO date (the tool's form) as
+    16 Jul 2025; anything else as written."""
+    m = _ISO_DATE.match(value.strip())
+    if not m:
+        return value
+    try:
+        day = dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return value
+    return f"{day.day} {_MONTHS[day.month - 1]} {day.year}"
+
+
+def is_statement(line: str) -> bool:
+    """A provenance line holding a whole SQL statement: it goes in the file's Sources at
+    the end, never under the chart or table it describes."""
+    return line.startswith("Statement: ")
 
 
 def _style(sid: str, name: str, ppr: str = "", rpr: str = "", kind: str = "paragraph",
@@ -318,11 +341,13 @@ class _Ids:
         return self.n
 
 
-def docx_runs(text: str, ids: _Ids, *, bold: bool = False, size: int = 0) -> str:
+def docx_runs(text: str, ids: _Ids, *, bold: bool = False, size: int = 0,
+              color: str = "") -> str:
     out = []
     for part, marks in runs(text):
         props = ("<w:b/>" if bold or "b" in marks else "") + ("<w:i/>" if "i" in marks else "") \
             + ("<w:strike/>" if "strike" in marks else "") \
+            + (f'<w:color w:val="{color}"/>' if color else "") \
             + (f'<w:sz w:val="{size}"/>' if size else "")
         rpr = f"<w:rPr>{props}</w:rPr>" if props else ""
         if "del" in marks:
@@ -339,14 +364,42 @@ def _width(text: str) -> int:
     return max((len(w) for w in plain(text).split()), default=1) + len(plain(text)) // 3
 
 
-def docx_table(rows: list[list[str]], has_header: bool, ids: _Ids) -> str:
+def _min_twips(rows: list[list[str]], kinds: Sequence[Optional[int]], c: int,
+               header: bool) -> int:
+    """The narrowest a column can be without breaking a word (or a number or date at all):
+    about 140 twips a character of 9-point bold type (a wide fallback face too), plus the cell's padding."""
+    longest = 1
+    for i, r in enumerate(rows):
+        text = plain(r[c]) if header and i == 0 else display(shown(r[c], kinds[c]))
+        whole = (kinds[c] is not None or _ISO_DATE.match(r[c].strip() or "x")) and \
+            not (header and i == 0)
+        longest = max(longest, len(text) if whole else
+                      max((len(w) for w in text.split()), default=1))
+    return 140 * longest + 260
+
+
+def table_needs(rows: list[list[str]], has_header: bool) -> int:
+    """The width (twips) a table needs so no word, number or date breaks."""
+    width = max(len(r) for r in rows)
+    rows = [r + [""] * (width - len(r)) for r in rows]
+    header = has_header or (len(rows) > 1 and all(plain(c).strip() and column_kinds(
+        [[c]], False)[0] is None for c in rows[0]))
+    kinds = column_kinds(rows, header)
+    return sum(_min_twips(rows, kinds, c, header) for c in range(width))
+
+
+def docx_table(rows: list[list[str]], has_header: bool, ids: _Ids,
+               text_width: int = TEXT_WIDTH) -> str:
     width = max(len(r) for r in rows)
     rows = [r + [""] * (width - len(r)) for r in rows]
     header = has_header or (len(rows) > 1 and all(plain(c).strip() and column_kinds(
         [[c]], False)[0] is None for c in rows[0]))
     kinds = column_kinds(rows, header)
     weights = [max(3, min(40, max(_width(r[c]) for r in rows))) for c in range(width)]
-    grid = [max(500, TEXT_WIDTH * w // sum(weights)) for w in weights]
+    floors = [_min_twips(rows, kinds, c, header) for c in range(width)]
+    spare = max(text_width - sum(floors), 0)
+    # every column at least its narrowest unbroken width; the room left shared by weight
+    grid = [f + spare * w // sum(weights) for f, w in zip(floors, weights)]
     out = [f'<w:tbl><w:tblPr><w:tblStyle w:val="PlainTable"/><w:tblW w:w="{sum(grid)}" '
            'w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>'
            + "".join(f'<w:gridCol w:w="{g}"/>' for g in grid) + "</w:tblGrid>"]
@@ -357,17 +410,19 @@ def docx_table(rows: list[list[str]], has_header: bool, ids: _Ids) -> str:
         tcs = []
         for c, value in enumerate(row):
             right = kinds[c] is not None
-            text = value if head else shown(value, kinds[c])
-            shade = f'<w:shd w:val="clear" w:color="auto" w:fill="{HEAD_FILL}"/>' if head else ""
-            tcs.append(f'<w:tc><w:tcPr><w:tcW w:w="{grid[c]}" w:type="dxa"/>{shade}</w:tcPr>'
-                       f'<w:p><w:pPr><w:pStyle w:val="TableText"/>'
+            text = value if head else display(shown(value, kinds[c]))
+            shade = f'<w:shd w:val="clear" w:color="auto" w:fill="{HOUSE_NAVY}"/>' if head else ""
+            nowrap = "<w:noWrap/>" if right and not head else ""
+            tcs.append(f'<w:tc><w:tcPr><w:tcW w:w="{grid[c]}" w:type="dxa"/>{shade}{nowrap}'
+                       f'</w:tcPr><w:p><w:pPr><w:pStyle w:val="TableText"/>'
                        f'{"<w:jc w:val=\"right\"/>" if right else ""}</w:pPr>'
-                       f"{docx_runs(text, ids, bold=head)}</w:p></w:tc>")
+                       f"{docx_runs(text, ids, bold=head, color='FFFFFF' if head else '')}"
+                       "</w:p></w:tc>")
         out.append(f"<w:tr>{trpr}{''.join(tcs)}</w:tr>")
     return "".join(out) + "</w:tbl><w:p/>"
 
 
-def docx_block(block: tuple, ids: _Ids) -> str:
+def docx_block(block: tuple, ids: _Ids, text_width: int = TEXT_WIDTH) -> str:
     kind = block[0]
     if kind == "heading":
         return (f'<w:p><w:pPr><w:pStyle w:val="Heading{block[1]}"/></w:pPr>'
@@ -380,7 +435,7 @@ def docx_block(block: tuple, ids: _Ids) -> str:
         return (f'<w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" '
                 f'w:color="{RULE}"/></w:pBdr></w:pPr></w:p>')
     if kind == "table":
-        return docx_table(block[1], block[2], ids)
+        return docx_table(block[1], block[2], ids, text_width)
     return f"<w:p>{docx_runs(block[1], ids)}</w:p>"
 
 
@@ -901,7 +956,12 @@ def pdf(content: str, charts: Sequence[Mapping[str, Any]] = (), title: str = "",
                                leading=14, spaceBefore=8, spaceAfter=4)}
     bullet = ParagraphStyle("bullet", parent=body, leftIndent=16, bulletIndent=4,
                             spaceAfter=3)
-    width = letter[0] - 1.5 * inch
+    # landscape when a table would break its words on a portrait page
+    from reportlab.lib.pagesizes import landscape
+    widest = max((table_needs(b[1], b[2]) / 20 for b in blocks(content, charts)
+                  if b[0] == "table"), default=0)
+    page = landscape(letter) if widest > letter[0] - 1.5 * inch else letter
+    width = page[0] - 1.5 * inch
 
     class ChartFlowable(Flowable):
         def __init__(self, chart: Mapping[str, Any]) -> None:
@@ -919,10 +979,17 @@ def pdf(content: str, charts: Sequence[Mapping[str, Any]] = (), title: str = "",
                           leading=chart_pdf.NOTE_LEAD, textColor=colors.HexColor("#6B7280"),
                           spaceAfter=0)
 
+    statements: list[list[str]] = []
+
     def chart_notes(chart: Mapping[str, Any]) -> list[Any]:
-        # the statement is the evidence of what the chart reads: never cut, it flows on
+        # what the chart reads under it; its statement (whole, never cut) in the Sources
         from operating import chart_ooxml as ox
-        return [Paragraph(escape(line), note) for line in ox.provenance(chart)]
+        lines = ox.provenance(chart)
+        said = [ln for ln in lines if is_statement(ln)]
+        if said:
+            statements.append([str(chart.get("title") or "Chart") + ":", *said])
+        return [Paragraph(escape(line), note) for line in lines if not is_statement(line)] + \
+            ([Paragraph("Its statement is under Sources at the end.", note)] if said else [])
 
     def table(rows: list[list[str]], has_header: bool) -> Table:
         n = max(len(r) for r in rows)
@@ -930,30 +997,37 @@ def pdf(content: str, charts: Sequence[Mapping[str, Any]] = (), title: str = "",
         header = has_header or (len(rows) > 1 and all(
             plain(c).strip() and column_kinds([[c]], False)[0] is None for c in rows[0]))
         kinds = column_kinds(rows, header)
-        size = 9 if n <= 6 else 8 if n <= 9 else 7
+        size = 9 if n <= 6 else 8 if n <= 9 else 7 if n <= 12 else 6
         cell = ParagraphStyle("cell", parent=body, fontSize=size, leading=size + 2.5,
                               spaceAfter=0)
         num = ParagraphStyle("num", parent=cell, alignment=TA_RIGHT)
-        head = ParagraphStyle("head", parent=cell, fontName="Helvetica-Bold")
+        head = ParagraphStyle("head", parent=cell, fontName="Helvetica-Bold",
+                              textColor=colors.white)
         headnum = ParagraphStyle("headnum", parent=head, alignment=TA_RIGHT)
         data = []
         for i, r in enumerate(rows):
             line = []
             for c, value in enumerate(r):
                 is_head = header and i == 0
-                text = value if is_head else shown(value, kinds[c])
+                text = value if is_head else display(shown(value, kinds[c]))
                 style = (headnum if kinds[c] is not None else head) if is_head else \
                     (num if kinds[c] is not None else cell)
                 line.append(Paragraph(_pdf_markup(text), style))
             data.append(line)
         weights = [max(4, min(40, max(_width(r[c]) for r in rows))) for c in range(n)]
-        widths = [width * w / sum(weights) for w in weights]
+        # each column at least its longest word (a number or date whole) at this size
+        floors = [_min_twips(rows, kinds, c, header) / 20 * size / 9 for c in range(n)]
+        spare = max(width - sum(floors), 0)
+        widths = [f + spare * w / sum(weights) for f, w in zip(floors, weights)]
+        if sum(widths) > width:
+            widths = [w * width / sum(widths) for w in widths]
         t = Table(data, colWidths=widths, repeatRows=1 if header else 0)
-        style = [("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#" + RULE)),
+        rule = colors.HexColor("#" + HOUSE_RULE)
+        style = [("LINEBELOW", (0, 0), (-1, -1), 0.4, rule),
                  ("VALIGN", (0, 0), (-1, -1), "TOP"),
                  ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3)]
         if header:
-            style.append(("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#" + HEAD_FILL)))
+            style.append(("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#" + HOUSE_NAVY)))
         t.setStyle(TableStyle(style))
         return t
 
@@ -973,27 +1047,32 @@ def pdf(content: str, charts: Sequence[Mapping[str, Any]] = (), title: str = "",
         elif kind == "table":
             story += [table(block[1], block[2]), Spacer(1, 8)]
         elif kind == "cite":
-            lines = table_notes.get(block[1]) if isinstance(table_notes, Mapping) else ()
-            if lines:
-                story += [Paragraph(escape(ln), note) for ln in lines] + [Spacer(1, 6)]
+            lines = list(table_notes.get(block[1]) or ()) \
+                if isinstance(table_notes, Mapping) else []
+            said = [ln for ln in lines if is_statement(ln)]
+            if said:
+                statements.append([lines[0] if lines else "Table", *said])
+            kept = [ln for ln in lines if not is_statement(ln)]
+            if kept:
+                story += [Paragraph(escape(ln), note) for ln in kept] + [Spacer(1, 6)]
         elif kind == "chart":
             notes = chart_notes(block[1])
             story.append(KeepTogether([ChartFlowable(block[1])] + notes[:2]))
             story += notes[2:] + [Spacer(1, 10)]
-    if citations:
+    if citations or statements:
         story.append(Paragraph("Sources and statements", heads[2]))
-        for entry in citations:
+        for entry in [*statements, *citations]:
             story += [Paragraph(escape(ln), note) for ln in entry] + [Spacer(1, 4)]
 
     def footer(canvas: Any, doc: Any) -> None:
         canvas.saveState()
         canvas.setFont("Helvetica", 8)
         canvas.setFillColor(colors.HexColor("#6B7280"))
-        canvas.drawRightString(letter[0] - 0.75 * inch, 0.5 * inch, f"Page {doc.page}")
+        canvas.drawRightString(page[0] - 0.75 * inch, 0.5 * inch, f"Page {doc.page}")
         canvas.restoreState()
 
     out = io.BytesIO()
-    doc = SimpleDocTemplate(out, pagesize=letter, leftMargin=0.75 * inch,
+    doc = SimpleDocTemplate(out, pagesize=page, leftMargin=0.75 * inch,
                             rightMargin=0.75 * inch, topMargin=0.75 * inch,
                             bottomMargin=0.8 * inch, title=title, author="", creator="",
                             producer="", invariant=1)

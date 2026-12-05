@@ -272,6 +272,13 @@ def page_title(object_type: str, display: Optional[str], object_id: str,
                                                                        linked)
         if got:
             return got
+    from operating.record_identity import record_number
+    # a core record is titled by the number staff quote, read from its own cells as its
+    # business view reads it (a migrated Portal PO's FileMaker PO5447, never the Portal
+    # series' PO100380 that BC's series reuses for another supplier's order)
+    quoted = record_number(object_type, held)
+    if quoted:
+        return quoted
     if readable(display, object_id, object_type):
         return str(display).strip()
     name = type_words(object_type)

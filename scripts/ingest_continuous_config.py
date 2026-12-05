@@ -3,7 +3,8 @@
     python3 scripts/ingest_continuous_config.py --from COLD.json --out CONTINUOUS.json \\
         [--priority-mailbox ADDRESS ...]
 
-Same sources, scopes, audiences and budgets as ``--from``; what changes is how they run
+Same sources, scopes, audiences and budgets as ``--from`` (the Portal's except its relation
+list: every served relation the mirror audience grants is captured); what changes is how they run
 (``operating.ingest_forever.Continuous``): every source in its own loop, all at once
 (``max_parallel`` one per source), each re-run ``min_interval_seconds`` after it ends
 (:data:`CADENCE`), and nothing built (``ingest.builds`` ``off``: the row deltas keep
@@ -54,6 +55,13 @@ def continuous(document: dict, base: Path) -> dict:
             if isinstance(section.get(key), str):
                 section[key] = str((base / section[key]).resolve())
         section.setdefault("min_interval_seconds", seconds)
+    portal = out.get("portal")
+    if isinstance(portal, dict):
+        # Served by default: the capture reads every relation the Portal catalog serves
+        # that the mirror audience grants (its exact and family denials are the one list of
+        # what is never captured), so a relation the Portal adds is captured without a
+        # config edit. A hand list fell behind: 248 of 1,178 served relations on 2026-12-04.
+        portal.pop("relations", None)
     ingest = dict(out.get("ingest") or {})
     configured = sum(1 for name in CADENCE if isinstance(out.get(name), dict))
     ingest.pop("build_inputs", None)
