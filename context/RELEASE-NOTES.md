@@ -339,6 +339,12 @@ Changed:
 - Wave 32A: Stefan bugs, Portal/BC source links, grounding opener strip, SSE 404 recovery, team alerts
 - Wave 32B: Whole-ontology Bucket C linking & Door-v2 view projections (receipt_lines, freight_bills, batches, lots, purchase_order_lines, supplier_invoices, receivable_documents, quotes, certificates_of_analysis, attachments, sharepoint_files)
 
+## Update 2026-12-05
+Changed:
+- Source mirror: every completed traversal logs relation, mode, rows read, pages and page size, so a source that stops at a round number shows in the log. Reviewed (lead): LAND.
+- Off-box restic: the backup step has no 6 h limit of its own (the unit's limit bounds it)
+- a first seed at ~2 MB/s outran it and resumes from what was indexed. Reviewed (lead): LAND.
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

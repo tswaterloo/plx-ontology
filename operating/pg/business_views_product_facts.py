@@ -91,12 +91,12 @@ def _number_of(raw: Any) -> Decimal | None:
 
 
 def fill_row(row: Row, thing: Thing, facts: Mapping[str, Any]) -> None:
+    from operating.pg import business_views_production as prod
     key = thing.rep.object_id
     # formula versions: the formula number orders them (one fixed version per number)
-    versions = sorted((_text(r.cell("formula_code").value) or "", r) for r in
-                      facts["formulas"].get(key, ()) if r.cell("formula_code"))
-    approved = [(c, r) for c, r in versions
-                if (_text(r.cell("status").value) if r.cell("status") else None) == "APPROVED"]
+    versions = sorted(((code, r) for r in facts["formulas"].get(key, ())
+                       if (code := prod.version_code(r))), key=lambda v: v[0])
+    approved = [(c, r) for c, r in versions if prod.version_approved(r)]
     row.values["formula_versions"] = len(versions) or None
     row.values["latest_formula_code"] = versions[-1][0] if versions else None
     row.values["current_formula_code"] = approved[-1][0] if approved else None

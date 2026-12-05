@@ -8,47 +8,6 @@
  },
  "object_types": [
   {
-   "id": "Formulation",
-   "description": "Generated not_served type: the Portal table public.formula. No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link. Curated id Formulation: The FM formula, authoritative for the formula code (identifiers.json formula_code); app_formulation is the gold copy.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.formula is read by 201 Portal API routes (source registry route scan) but is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.formula is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/admin/email/messages/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/admin/email/messages reads public.formula (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/admin/email/messages/[id]/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/admin/email/messages/[id] reads public.formula (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/admin/email/messages/[id]/cancel/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/admin/email/messages/[id]/cancel reads public.formula (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    }
-   ]
-  },
-  {
    "id": "RelPublicAppFeedback",
    "description": "Generated not_served type: the Portal table public.app_feedback (Prisma model Feedback). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
    "availability": {
@@ -1348,88 +1307,6 @@
      "path": "portal/src/app/api/external/products/route.ts",
      "commit": "52c9116f77ab",
      "note": "Route /api/external/products reads public.finproduct (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    }
-   ]
-  },
-  {
-   "id": "RelPublicFormulaItem",
-   "description": "Generated not_served type: the Portal table public.formula_item. No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.formula_item is read by 136 Portal API routes (source registry route scan) but is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.formula_item is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/admin/email/messages/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/admin/email/messages reads public.formula_item (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/admin/email/messages/[id]/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/admin/email/messages/[id] reads public.formula_item (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/admin/email/messages/[id]/cancel/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/admin/email/messages/[id]/cancel reads public.formula_item (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    }
-   ]
-  },
-  {
-   "id": "RelPublicFormulaProcedure",
-   "description": "Generated not_served type: the Portal table public.formula_procedure. No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.formula_procedure is read by 4 Portal API routes (source registry route scan) but is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.formula_procedure is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/mrp/formulas/[id]/duplicate/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/mrp/formulas/[id]/duplicate reads public.formula_procedure (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/mrp/formulas/[id]/procedure/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/mrp/formulas/[id]/procedure reads public.formula_procedure (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/mrp/formulas/[id]/procedure/[stepId]/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/mrp/formulas/[id]/procedure/[stepId] reads public.formula_procedure (source registry route scan: the route file or a first-party module it imports names it in SQL)."
     }
    ]
   },

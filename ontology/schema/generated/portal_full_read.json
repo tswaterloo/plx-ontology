@@ -2470,6 +2470,3561 @@
    ]
   },
   {
+   "id": "RelPublicDocumentRawSupplier",
+   "description": "Raw material supplier document: a document FileMaker files for a raw material as one supplier supplies it (category SDS, CoA, specification, ...): whether it is on file or missing. Generated raw type: one record of the Portal reporting-API relation public.document_raw_supplier. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
+   "availability": {
+    "state": "served"
+   },
+   "bindings": [
+    {
+     "id": "gen.public.document_raw_supplier",
+     "source": "portal_api",
+     "relation": "public.document_raw_supplier",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "fm_bronze"
+     },
+     "evidence": [
+      {
+       "kind": "live_trace",
+       "ref": "live GET /v1/relations@2026-12-04",
+       "note": "public.document_raw_supplier is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+      },
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ],
+     "note": "Lineage is the unconfirmed per-schema default; curated bindings add row-level lineage rules."
+    }
+   ],
+   "properties": [
+    {
+     "name": "id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.document_raw_supplier",
+       "path": "id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idrawsupp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.document_raw_supplier",
+       "path": "idrawsupp",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "status",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.document_raw_supplier",
+       "path": "status",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "type",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.document_raw_supplier",
+       "path": "type",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "category",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.document_raw_supplier",
+       "path": "category",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditcreator",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.document_raw_supplier",
+       "path": "auditcreator",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditeditor",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.document_raw_supplier",
+       "path": "auditeditor",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampcreated",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.document_raw_supplier",
+       "path": "audittimestampcreated",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampmodified",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.document_raw_supplier",
+       "path": "audittimestampmodified",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "description",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.document_raw_supplier",
+       "path": "description",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "datestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.document_raw_supplier",
+       "path": "datestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "amount",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.document_raw_supplier",
+       "path": "amount",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "finance"
+     ]
+    },
+    {
+     "name": "document",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.document_raw_supplier",
+       "path": "document",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "documentdata",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.document_raw_supplier",
+       "path": "documentdata",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "timestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.document_raw_supplier",
+       "path": "timestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "duplicate_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.document_raw_supplier",
+       "path": "duplicate_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "missingdoc_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.document_raw_supplier",
+       "path": "missingdoc_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "docnumber_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.document_raw_supplier",
+       "path": "docnumber_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "iddocname",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.document_raw_supplier",
+       "path": "iddocname",
+       "parser": "as_is"
+      }
+     ]
+    }
+   ],
+   "identity_keys": [
+    {
+     "name": "source_key",
+     "properties": [
+      "id"
+     ],
+     "tier": "lead",
+     "unique": false,
+     "scope": "within_binding",
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ]
+    }
+   ],
+   "evidence": [
+    {
+     "kind": "live_trace",
+     "ref": "live GET /v1/relations@2026-12-04",
+     "note": "public.document_raw_supplier is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+    }
+   ],
+   "display": [
+    "idrawsupp",
+    "category"
+   ]
+  },
+  {
+   "id": "RelPublicFormula",
+   "description": "FileMaker formula: one FileMaker formula version (formula number F-YY-NNNN, one fixed version per number) of a bulk product for a customer: its status (R&D, Final, Revised), progress, why it was made or revised, the R&D sample readings with their specifications, and the certifications it meets; the batch sheet's formula id names it. Generated raw type: one record of the Portal reporting-API relation public.formula. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
+   "availability": {
+    "state": "served"
+   },
+   "bindings": [
+    {
+     "id": "gen.public.formula",
+     "source": "portal_api",
+     "relation": "public.formula",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "fm_bronze"
+     },
+     "evidence": [
+      {
+       "kind": "live_trace",
+       "ref": "live GET /v1/relations@2026-12-04",
+       "note": "public.formula is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+      },
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ],
+     "note": "Lineage is the unconfirmed per-schema default; curated bindings add row-level lineage rules."
+    }
+   ],
+   "properties": [
+    {
+     "name": "id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "name",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "name",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "status",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "status",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "type",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "type",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "category",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "category",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditcreator",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "auditcreator",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditeditor",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "auditeditor",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampcreated",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "audittimestampcreated",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampmodified",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "audittimestampmodified",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "description",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "description",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "datestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "datestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "amount",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "amount",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "finance"
+     ]
+    },
+    {
+     "name": "documentdata",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "documentdata",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "timestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "timestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idbulk",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "idbulk",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "notes",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "notes",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "dateeffect",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "dateeffect",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "user",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "user",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "sampleno",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sampleno",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "samplesize",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "samplesize",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "fragsp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "fragsp",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "viscosp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "viscosp",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "solidsp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "solidsp",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "fragtm",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "fragtm",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "apptextsp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "apptextsp",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "phsp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "phsp",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "apptexttm",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "apptexttm",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "phtm",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "phtm",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "viscotm",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "viscotm",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "solidstm",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "solidstm",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "dateend",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "dateend",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "formulacode",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "formulacode",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "daterd",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "daterd",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "datesample",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "datesample",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "daterevised",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "daterevised",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "datefinal",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "datefinal",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "formulaidno",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "formulaidno",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idcust",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "idcust",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "thformulaqty",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "thformulaqty",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "projectdescrp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "projectdescrp",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "reason",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "reason",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "countitems_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "countitems_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "sumcost_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sumcost_c",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "finance"
+     ]
+    },
+    {
+     "name": "percleft_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "percleft_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "perccovered",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "perccovered",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "datestatus",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "datestatus",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "solids",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "solids",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "sampledatestarted",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sampledatestarted",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "sampledatefinished",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sampledatefinished",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "timeused",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "timeused",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "samplead",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "samplead",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "sampleph",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sampleph",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "samplevisc",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "samplevisc",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "samplesolids",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "samplesolids",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "samplesg",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "samplesg",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "samplefh",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "samplefh",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "sampleactiv",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sampleactiv",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "samplead24",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "samplead24",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "sampleph24",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sampleph24",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "samplevisc24",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "samplevisc24",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "samplesolids24",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "samplesolids24",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "samplesg24",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "samplesg24",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "samplefh24",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "samplefh24",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "sampleactiv24",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sampleactiv24",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "sampleadcomm",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sampleadcomm",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "samplephcomm",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "samplephcomm",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "samplevisccomm",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "samplevisccomm",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "samplesolidscomm",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "samplesolidscomm",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "samplesgcomm",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "samplesgcomm",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "samplefhcomm",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "samplefhcomm",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "sampleactivcomm",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sampleactivcomm",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "qtyformulaex",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "qtyformulaex",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "final",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "final",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "customerfeedback",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "customerfeedback",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "finance"
+     ]
+    },
+    {
+     "name": "console",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "console",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "grawsuppid",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "grawsuppid",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idformulaold",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "idformulaold",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "statusoverall",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "statusoverall",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "sumsampleactqty",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sumsampleactqty",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "sample",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sample",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "kilogramsum_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "kilogramsum_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "sumpercen_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sumpercen_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "sumpriceperbulk_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sumpriceperbulk_c",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "finance"
+     ]
+    },
+    {
+     "name": "sumqtyreq_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sumqtyreq_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "sumcostqtyreq_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sumcostqtyreq_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "wastecost_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "wastecost_c",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "finance"
+     ]
+    },
+    {
+     "name": "sumpriceperbulkandwaste_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sumpriceperbulkandwaste_c",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "finance"
+     ]
+    },
+    {
+     "name": "sumqtyreqwaste_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sumqtyreqwaste_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "sumwastecostreq_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sumwastecostreq_c",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "finance"
+     ]
+    },
+    {
+     "name": "sumcostqtyreqtotal_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sumcostqtyreqtotal_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "status2_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "status2_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "percleftconsole_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "percleftconsole_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "perccoveredconsole_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "perccoveredconsole_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "yearno_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "yearno_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "formulaidno_s",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "formulaidno_s",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "number1",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "number1",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "number2",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "number2",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "result_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "result_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "operator",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "operator",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "lastformitemid",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "lastformitemid",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "samplefrag0",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "samplefrag0",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "samplefrag24",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "samplefrag24",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "samplefragcomm",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "samplefragcomm",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "select_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "select_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "noingredients_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "noingredients_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "sampletpcyeastcomm",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sampletpcyeastcomm",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "sampletpcyeast",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sampletpcyeast",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "sampletpcyeast24",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sampletpcyeast24",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "revised_reason",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "revised_reason",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "countbatch_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "countbatch_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "certcredo",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "certcredo",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "certcrueltyfree",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "certcrueltyfree",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "certglutenfree",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "certglutenfree",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "certconsciousbeauty",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "certconsciousbeauty",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "certnongmo",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "certnongmo",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "certorganic",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "certorganic",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "certvegan",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "certvegan",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "certwholefood",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "certwholefood",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "certcleanbeauty",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "certcleanbeauty",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "procdata_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "procdata_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "lt_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "lt_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "insttest",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "insttest",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "documentreport",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "documentreport",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "documentft",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "documentft",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "documenthript",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "documenthript",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "documentpackcomp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "documentpackcomp",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "documentapproval",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "documentapproval",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "progress",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "progress",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "sampletrack",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "sampletrack",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "docapproval",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "docapproval",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "docfreezethaw",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "docfreezethaw",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "dochript",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "dochript",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "docpackcomp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "docpackcomp",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "docpet",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "docpet",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "docstability",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "docstability",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "plx_last_edited_at",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "plx_last_edited_at",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "plx_last_edited_by_user_id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula",
+       "path": "plx_last_edited_by_user_id",
+       "parser": "as_is"
+      }
+     ]
+    }
+   ],
+   "identity_keys": [
+    {
+     "name": "source_key",
+     "properties": [
+      "id"
+     ],
+     "tier": "lead",
+     "unique": false,
+     "scope": "within_binding",
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ]
+    }
+   ],
+   "evidence": [
+    {
+     "kind": "live_trace",
+     "ref": "live GET /v1/relations@2026-12-04",
+     "note": "public.formula is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+    }
+   ],
+   "display": [
+    "formulacode",
+    "id"
+   ]
+  },
+  {
+   "id": "RelPublicFormulaItem",
+   "description": "FileMaker formula ingredient line: an ingredient line of a FileMaker formula version: the raw material, trade item or semi-bulk it adds, its share of the formula (a fraction: 0.8451 is 84.51 %), phase and step. Generated raw type: one record of the Portal reporting-API relation public.formula_item. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
+   "availability": {
+    "state": "served"
+   },
+   "bindings": [
+    {
+     "id": "gen.public.formula_item",
+     "source": "portal_api",
+     "relation": "public.formula_item",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "fm_bronze"
+     },
+     "evidence": [
+      {
+       "kind": "live_trace",
+       "ref": "live GET /v1/relations@2026-12-04",
+       "note": "public.formula_item is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+      },
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ],
+     "note": "Lineage is the unconfirmed per-schema default; curated bindings add row-level lineage rules."
+    }
+   ],
+   "properties": [
+    {
+     "name": "id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "name",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "name",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "final",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "final",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "type",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "type",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "category",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "category",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditcreator",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "auditcreator",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditeditor",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "auditeditor",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampcreated",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "audittimestampcreated",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampmodified",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "audittimestampmodified",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "description",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "description",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "datestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "datestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "timestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "timestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idformula",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "idformula",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idraw",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "idraw",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "perctentry",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "perctentry",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "comments",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "comments",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idbulk",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "idbulk",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "thformulaqty",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "thformulaqty",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idrawsupp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "idrawsupp",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "costitem_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "costitem_c",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "finance"
+     ]
+    },
+    {
+     "name": "solids",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "solids",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "qtyperkg",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "qtyperkg",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "perctfinal_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "perctfinal_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "sampleperc",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "sampleperc",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idsemibulk",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "idsemibulk",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "thqty",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "thqty",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "zero",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "zero",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "by",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "by",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "statusformula_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "statusformula_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "costtoapply_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "costtoapply_c",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "finance"
+     ]
+    },
+    {
+     "name": "thformulacost",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "thformulacost",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "finance"
+     ]
+    },
+    {
+     "name": "portalrow",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "portalrow",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "thqtyexample",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "thqtyexample",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "currentmonth",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "currentmonth",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "currentyear",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "currentyear",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "costlayoutqty",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "costlayoutqty",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "costlayoutcosts",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "costlayoutcosts",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "finance"
+     ]
+    },
+    {
+     "name": "unitsbatch",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "unitsbatch",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "qtyperkg_c_layout",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "qtyperkg_c_layout",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "qtyperkgunits_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "qtyperkgunits_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "stepno_notused",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "stepno_notused",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "recordnumber",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "recordnumber",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "thqtyexample_layout",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "thqtyexample_layout",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "thqtyexample_units",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "thqtyexample_units",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "stepno_manual",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "stepno_manual",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "stepno_sucio",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "stepno_sucio",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "stepno",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "stepno",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "rawsuppempty",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "rawsuppempty",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "percfinalwpercent_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "percfinalwpercent_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "phase",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "phase",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "certmatchcredo",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "certmatchcredo",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "certmatchcrueltyfree",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "certmatchcrueltyfree",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "certmatchglutenfree",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "certmatchglutenfree",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "certmatchconsciousbeauty",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "certmatchconsciousbeauty",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "certmatchnongmo",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "certmatchnongmo",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "certmatchorganic",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "certmatchorganic",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "certmatchvegan",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "certmatchvegan",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "certmatchwholefood",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "certmatchwholefood",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "certmatch_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "certmatch_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "certmatchcleanbeauty",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "certmatchcleanbeauty",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idrawsupp_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "idrawsupp_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "qtyinvformula_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "qtyinvformula_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "procdata_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "procdata_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "lt_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "lt_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "rawsupp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "rawsupp",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "isauto",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_item",
+       "path": "isauto",
+       "parser": "as_is"
+      }
+     ]
+    }
+   ],
+   "identity_keys": [
+    {
+     "name": "source_key",
+     "properties": [
+      "id"
+     ],
+     "tier": "lead",
+     "unique": false,
+     "scope": "within_binding",
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ]
+    }
+   ],
+   "evidence": [
+    {
+     "kind": "live_trace",
+     "ref": "live GET /v1/relations@2026-12-04",
+     "note": "public.formula_item is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+    }
+   ],
+   "display": [
+    "idformula",
+    "idraw"
+   ]
+  },
+  {
+   "id": "RelPublicFormulaProcedure",
+   "description": "FileMaker formula procedure step: a numbered manufacturing procedure step of a FileMaker formula version: what to add, mix, heat or check. Generated raw type: one record of the Portal reporting-API relation public.formula_procedure. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
+   "availability": {
+    "state": "served"
+   },
+   "bindings": [
+    {
+     "id": "gen.public.formula_procedure",
+     "source": "portal_api",
+     "relation": "public.formula_procedure",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "fm_bronze"
+     },
+     "evidence": [
+      {
+       "kind": "live_trace",
+       "ref": "live GET /v1/relations@2026-12-04",
+       "note": "public.formula_procedure is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+      },
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ],
+     "note": "Lineage is the unconfirmed per-schema default; curated bindings add row-level lineage rules."
+    }
+   ],
+   "properties": [
+    {
+     "name": "id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_procedure",
+       "path": "id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "name",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_procedure",
+       "path": "name",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "status",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_procedure",
+       "path": "status",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "type",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_procedure",
+       "path": "type",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "category",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_procedure",
+       "path": "category",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditcreator",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_procedure",
+       "path": "auditcreator",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditeditor",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_procedure",
+       "path": "auditeditor",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampcreated",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_procedure",
+       "path": "audittimestampcreated",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampmodified",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_procedure",
+       "path": "audittimestampmodified",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "description",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_procedure",
+       "path": "description",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "datestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_procedure",
+       "path": "datestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "amount",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_procedure",
+       "path": "amount",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "finance"
+     ]
+    },
+    {
+     "name": "document",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_procedure",
+       "path": "document",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "documentdata",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_procedure",
+       "path": "documentdata",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "timestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_procedure",
+       "path": "timestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idformula",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_procedure",
+       "path": "idformula",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "comments",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_procedure",
+       "path": "comments",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "stepno",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_procedure",
+       "path": "stepno",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "gbatchid",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_procedure",
+       "path": "gbatchid",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "portalrow",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_procedure",
+       "path": "portalrow",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "recordnumber",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.formula_procedure",
+       "path": "recordnumber",
+       "parser": "as_is"
+      }
+     ]
+    }
+   ],
+   "identity_keys": [
+    {
+     "name": "source_key",
+     "properties": [
+      "id"
+     ],
+     "tier": "lead",
+     "unique": false,
+     "scope": "within_binding",
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ]
+    }
+   ],
+   "evidence": [
+    {
+     "kind": "live_trace",
+     "ref": "live GET /v1/relations@2026-12-04",
+     "note": "public.formula_procedure is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+    }
+   ],
+   "display": [
+    "idformula",
+    "stepno"
+   ]
+  },
+  {
+   "id": "RelPublicInciName",
+   "description": "INCI name: an INCI (International Nomenclature of Cosmetic Ingredients) name FileMaker records for the ingredient lists of formulas. Generated raw type: one record of the Portal reporting-API relation public.inci_name. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
+   "availability": {
+    "state": "served"
+   },
+   "bindings": [
+    {
+     "id": "gen.public.inci_name",
+     "source": "portal_api",
+     "relation": "public.inci_name",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "fm_bronze"
+     },
+     "evidence": [
+      {
+       "kind": "live_trace",
+       "ref": "live GET /v1/relations@2026-12-04",
+       "note": "public.inci_name is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+      },
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ],
+     "note": "Lineage is the unconfirmed per-schema default; curated bindings add row-level lineage rules."
+    }
+   ],
+   "properties": [
+    {
+     "name": "id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_name",
+       "path": "id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "name",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_name",
+       "path": "name",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "status",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_name",
+       "path": "status",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "type",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_name",
+       "path": "type",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "category",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_name",
+       "path": "category",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditcreator",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_name",
+       "path": "auditcreator",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditeditor",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_name",
+       "path": "auditeditor",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampcreated",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_name",
+       "path": "audittimestampcreated",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampmodified",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_name",
+       "path": "audittimestampmodified",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "description",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_name",
+       "path": "description",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "datestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_name",
+       "path": "datestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "amount",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_name",
+       "path": "amount",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "finance"
+     ]
+    },
+    {
+     "name": "document",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_name",
+       "path": "document",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "documentdata",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_name",
+       "path": "documentdata",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "timestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_name",
+       "path": "timestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "namefiltered_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_name",
+       "path": "namefiltered_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "gidformula",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_name",
+       "path": "gidformula",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "summultiper_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_name",
+       "path": "summultiper_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "multiper_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_name",
+       "path": "multiper_c",
+       "parser": "as_is"
+      }
+     ]
+    }
+   ],
+   "identity_keys": [
+    {
+     "name": "source_key",
+     "properties": [
+      "id"
+     ],
+     "tier": "lead",
+     "unique": false,
+     "scope": "within_binding",
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ]
+    }
+   ],
+   "evidence": [
+    {
+     "kind": "live_trace",
+     "ref": "live GET /v1/relations@2026-12-04",
+     "note": "public.inci_name is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+    }
+   ],
+   "display": [
+    "name"
+   ]
+  },
+  {
+   "id": "RelPublicInciRawMaterial",
+   "description": "Raw material INCI share: one INCI ingredient a FileMaker raw material is made of, with its share of the material (a fraction). Generated raw type: one record of the Portal reporting-API relation public.inci_raw_material. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
+   "availability": {
+    "state": "served"
+   },
+   "bindings": [
+    {
+     "id": "gen.public.inci_raw_material",
+     "source": "portal_api",
+     "relation": "public.inci_raw_material",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "fm_bronze"
+     },
+     "evidence": [
+      {
+       "kind": "live_trace",
+       "ref": "live GET /v1/relations@2026-12-04",
+       "note": "public.inci_raw_material is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+      },
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ],
+     "note": "Lineage is the unconfirmed per-schema default; curated bindings add row-level lineage rules."
+    }
+   ],
+   "properties": [
+    {
+     "name": "id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_raw_material",
+       "path": "id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "name",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_raw_material",
+       "path": "name",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "status",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_raw_material",
+       "path": "status",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "type",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_raw_material",
+       "path": "type",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "category",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_raw_material",
+       "path": "category",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditcreator",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_raw_material",
+       "path": "auditcreator",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditeditor",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_raw_material",
+       "path": "auditeditor",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampcreated",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_raw_material",
+       "path": "audittimestampcreated",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampmodified",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_raw_material",
+       "path": "audittimestampmodified",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "description",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_raw_material",
+       "path": "description",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "datestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_raw_material",
+       "path": "datestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "amount",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_raw_material",
+       "path": "amount",
+       "parser": "as_is"
+      }
+     ],
+     "markings": [
+      "finance"
+     ]
+    },
+    {
+     "name": "document",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_raw_material",
+       "path": "document",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "documentdata",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_raw_material",
+       "path": "documentdata",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "timestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_raw_material",
+       "path": "timestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idraw",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_raw_material",
+       "path": "idraw",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idinci",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_raw_material",
+       "path": "idinci",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "gidformula",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_raw_material",
+       "path": "gidformula",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "summultiperc_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.inci_raw_material",
+       "path": "summultiperc_c",
+       "parser": "as_is"
+      }
+     ]
+    }
+   ],
+   "identity_keys": [
+    {
+     "name": "source_key",
+     "properties": [
+      "id"
+     ],
+     "tier": "lead",
+     "unique": false,
+     "scope": "within_binding",
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ]
+    }
+   ],
+   "evidence": [
+    {
+     "kind": "live_trace",
+     "ref": "live GET /v1/relations@2026-12-04",
+     "note": "public.inci_raw_material is listed by GET /v1/relations (domain full-read); it is not in the pinned manifest."
+    }
+   ],
+   "display": [
+    "idraw",
+    "idinci"
+   ]
+  },
+  {
    "id": "RelPublicInventoryLabTest",
    "description": "Raw material lab lot: a received raw-material lot under its PLX lab ID in FileMaker: the supplier's lot number, its material-supplier item, expiry and status. Generated raw type: one record of the Portal reporting-API relation public.inventory_lab_test. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
    "availability": {

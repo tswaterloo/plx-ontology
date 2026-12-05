@@ -5539,6 +5539,450 @@
    ]
   },
   {
+   "id": "RelPublicRequisition",
+   "description": "FileMaker purchase requisition: a FileMaker request to buy a raw material or packaging item from a supplier: quantity, the date it is needed, status, and the batch line it is for. Generated raw type: one record of the Portal reporting-API relation public.requisition. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
+   "availability": {
+    "state": "served"
+   },
+   "bindings": [
+    {
+     "id": "gen.public.requisition",
+     "source": "portal_api",
+     "relation": "public.requisition",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "fm_bronze"
+     },
+     "evidence": [
+      {
+       "kind": "live_trace",
+       "ref": "live GET /v1/relations@2026-12-04",
+       "note": "public.requisition is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
+      },
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ],
+     "note": "Lineage is the unconfirmed per-schema default; curated bindings add row-level lineage rules."
+    }
+   ],
+   "properties": [
+    {
+     "name": "auditcreator",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "auditcreator",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditeditor",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "auditeditor",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampcreated",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "audittimestampcreated",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampmodified",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "audittimestampmodified",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "aux",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "aux",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "aux_free",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "aux_free",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "category",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "category",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "dateneed_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "dateneed_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "dateneeded",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "dateneeded",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "daterequested",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "daterequested",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "description",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "description",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idassem",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "idassem",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idassemitem",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "idassemitem",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idbatch",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "idbatch",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idbatchitem",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "idbatchitem",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idpoitem",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "idpoitem",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idproductsupp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "idproductsupp",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idsupp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "idsupp",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "name",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "name",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "oldqtyreqentrysystem",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "oldqtyreqentrysystem",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "qtyreqentry",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "qtyreqentry",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "qtyreqsystem_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "qtyreqsystem_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "qtyrequofmentry",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "qtyrequofmentry",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "qtyrequofmsystem_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "qtyrequofmsystem_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "rawpack",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "rawpack",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "reason",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "reason",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "req",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "req",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "status",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "status",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "timestart",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "timestart",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "type",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "type",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "unitsreq",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "unitsreq",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "urgent_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "urgent_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "user",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.requisition",
+       "path": "user",
+       "parser": "as_is"
+      }
+     ]
+    }
+   ],
+   "identity_keys": [
+    {
+     "name": "source_key",
+     "properties": [
+      "id"
+     ],
+     "tier": "lead",
+     "unique": false,
+     "scope": "within_binding",
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ]
+    }
+   ],
+   "evidence": [
+    {
+     "kind": "live_trace",
+     "ref": "live GET /v1/relations@2026-12-04",
+     "note": "public.requisition is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
+    }
+   ],
+   "display": [
+    "id",
+    "idsupp"
+   ]
+  },
+  {
    "id": "RelPublicSupplier",
    "description": "Generated raw type: one record of the Portal reporting-API relation public.supplier. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
    "availability": {

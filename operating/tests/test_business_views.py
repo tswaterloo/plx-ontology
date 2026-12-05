@@ -388,7 +388,7 @@ def production_fixture(s):
     s.link("base-m-p", f"{m}.material", line, raw, "verified")
     s.link("base-m-l", f"{m}.lab_lot", line, lot, "verified")
     f = obj(s, "RelPublicAppFormulation", "gen.public.app_formulation", "base-f", {
-        "formula_code": "F-20-0001", "status": "APPROVED"})
+        "formula_code": "F-20-0001", "status": "APPROVED", "external_id": "fm-form-1"})
     s.link("base-f-p", "RelPublicAppFormulation.bulk_product", f, bulk, "verified")
     i = obj(s, "RelPublicAppFormulationIngredient", "gen.public.app_formulation_ingredient",
             "base-i", {"percentage": "100", "phase": "A"})
@@ -397,9 +397,10 @@ def production_fixture(s):
     spec = obj(s, "RelPublicRawsupp", "gen.public.rawsupp", "base-spec", {"ph": "6 - 8"})
     s.link("base-spec-m", "RelPublicRawsupp.material", spec, raw, "verified")
     s.link("base-spec-s", "RelPublicRawsupp.supplier", spec, sup, "verified")
-    rd = obj(s, "RelPublicBulkFormula", "gen.public.bulk_formula", "base-rd", {
-        "formulacode": "F-20-0001"})
-    s.link("base-rd-p", "RelPublicBulkFormula.bulk_product", rd, bulk, "verified")
+    # FileMaker's own record of that formula (the Portal's base-f copies it: one version)
+    rd = obj(s, "RelPublicFormula", "gen.public.formula", "base-rd", {
+        "id": "1", "formulacode": "F-20-0001"})
+    s.link("base-rd-p", "RelPublicFormula.bulk_product", rd, bulk, "verified")
 
 
 def build():

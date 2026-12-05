@@ -6143,6 +6143,440 @@
    ]
   },
   {
+   "id": "RelPublicBatchItem",
+   "description": "FileMaker batch material line: a raw material a FileMaker batch needs or used: the lab-ID lot allocated or weighed, whether it is committed, available or back-ordered, the generated PO that buys it and the requisition status. Generated raw type: one record of the Portal reporting-API relation public.batch_item. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
+   "availability": {
+    "state": "served"
+   },
+   "bindings": [
+    {
+     "id": "gen.public.batch_item",
+     "source": "portal_api",
+     "relation": "public.batch_item",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "fm_bronze"
+     },
+     "evidence": [
+      {
+       "kind": "live_trace",
+       "ref": "live GET /v1/relations@2026-12-04",
+       "note": "public.batch_item is listed by GET /v1/relations (domain manufacturing); it is not in the pinned manifest."
+      },
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ],
+     "note": "Lineage is the unconfirmed per-schema default; curated bindings add row-level lineage rules."
+    }
+   ],
+   "properties": [
+    {
+     "name": "addedbyaccount",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "addedbyaccount",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "addedbytimestamp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "addedbytimestamp",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "addedcheckaccount",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "addedcheckaccount",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "addedchecktimestamp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "addedchecktimestamp",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditcreator",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "auditcreator",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditeditor",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "auditeditor",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampcreated",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "audittimestampcreated",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampmodified",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "audittimestampmodified",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "availability",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "availability",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "batchstatus",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "batchstatus",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "committed",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "committed",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "datemanuf",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "datemanuf",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idbatch",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "idbatch",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idbulk",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "idbulk",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idlabid",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "idlabid",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idpogen",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "idpogen",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idraw",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "idraw",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idrawsupp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "idrawsupp",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "labidfinished",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "labidfinished",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "lotinsystem",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "lotinsystem",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "lotnoth",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "lotnoth",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "rawbatch_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "rawbatch_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "rawpo",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "rawpo",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "requisitionstatus_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "requisitionstatus_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "rowno",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "rowno",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "statusresult_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "statusresult_c",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "unitsbatch",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "unitsbatch",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "used_inventory",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "used_inventory",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "weighbyaccount",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "weighbyaccount",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "weighbytimestamp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "weighbytimestamp",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "weighcheckaccount",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "weighcheckaccount",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "weighchecktimestamp",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.batch_item",
+       "path": "weighchecktimestamp",
+       "parser": "as_is"
+      }
+     ]
+    }
+   ],
+   "identity_keys": [
+    {
+     "name": "source_key",
+     "properties": [
+      "id"
+     ],
+     "tier": "lead",
+     "unique": false,
+     "scope": "within_binding",
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ]
+    }
+   ],
+   "evidence": [
+    {
+     "kind": "live_trace",
+     "ref": "live GET /v1/relations@2026-12-04",
+     "note": "public.batch_item is listed by GET /v1/relations (domain manufacturing); it is not in the pinned manifest."
+    }
+   ],
+   "display": [
+    "idbatch",
+    "idraw",
+    "idlabid"
+   ]
+  },
+  {
    "id": "RelPublicProduction",
    "description": "Generated raw type: one record of the Portal reporting-API relation public.production. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
    "availability": {

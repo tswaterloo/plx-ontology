@@ -230,6 +230,71 @@
     "label": "Portal department membership",
     "reason": "system: Portal access-control membership (pii)"
    },
+   "public.batch_item": {
+    "decision": "extends",
+    "label": "FileMaker batch material line",
+    "about": "a raw material a FileMaker batch needs or used: the lab-ID lot allocated or weighed, whether it is committed, available or back-ordered, the generated PO that buys it and the requisition status",
+    "extends": "Batch",
+    "display": [
+     "idbatch",
+     "idraw",
+     "idlabid"
+    ],
+    "joins": [
+     {
+      "name": "batch",
+      "to_binding": "portal.fm_batch",
+      "pairs": [
+       {
+        "from": "idbatch",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the batch the line belongs to"
+     },
+     {
+      "name": "material",
+      "to_binding": "portal.fm_raw_material",
+      "pairs": [
+       {
+        "from": "idraw",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the raw material of the line"
+     },
+     {
+      "name": "purchase_order",
+      "to_binding": "portal.fm_generated_purchase_order",
+      "pairs": [
+       {
+        "from": "idpogen",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the generated purchase order buying the material for this line"
+     },
+     {
+      "name": "supplier_item",
+      "to_binding": "portal.fm_raw_material_supplier",
+      "pairs": [
+       {
+        "from": "idrawsupp",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the material-supplier item the line names, when it names one"
+     }
+    ]
+   },
    "public.bulk_formula": {
     "decision": "type",
     "label": "R&D formula sample",
@@ -257,6 +322,213 @@
       ],
       "tier": "verified",
       "why": "the bulk product the formula is for"
+     }
+    ]
+   },
+   "public.document_raw_supplier": {
+    "decision": "extends",
+    "label": "Raw material supplier document",
+    "about": "a document FileMaker files for a raw material as one supplier supplies it (category SDS, CoA, specification, ...): whether it is on file or missing",
+    "extends": "SupplierItem",
+    "display": [
+     "idrawsupp",
+     "category"
+    ],
+    "joins": [
+     {
+      "name": "supplier_item",
+      "to_binding": "portal.fm_raw_material_supplier",
+      "pairs": [
+       {
+        "from": "idrawsupp",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the material-supplier item the document is for"
+     }
+    ]
+   },
+   "public.formula": {
+    "decision": "type",
+    "label": "FileMaker formula",
+    "about": "one FileMaker formula version (formula number F-YY-NNNN, one fixed version per number) of a bulk product for a customer: its status (R&D, Final, Revised), progress, why it was made or revised, the R&D sample readings with their specifications, and the certifications it meets; the batch sheet's formula id names it",
+    "display": [
+     "formulacode",
+     "id"
+    ],
+    "text": [
+     "reason",
+     "revised_reason",
+     "customerfeedback",
+     "notes"
+    ],
+    "joins": [
+     {
+      "name": "bulk_product",
+      "to_binding": "portal.fm_bulk_product",
+      "pairs": [
+       {
+        "from": "idbulk",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the bulk product the formula makes"
+     },
+     {
+      "name": "customer",
+      "to_binding": "portal.fm_customer",
+      "pairs": [
+       {
+        "from": "idcust",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the customer the formula is for"
+     }
+    ]
+   },
+   "public.formula_item": {
+    "decision": "extends",
+    "label": "FileMaker formula ingredient line",
+    "about": "an ingredient line of a FileMaker formula version: the raw material, trade item or semi-bulk it adds, its share of the formula (a fraction: 0.8451 is 84.51 %), phase and step",
+    "extends": "RelPublicFormula",
+    "display": [
+     "idformula",
+     "idraw"
+    ],
+    "joins": [
+     {
+      "name": "formula",
+      "to_binding": "gen.public.formula",
+      "pairs": [
+       {
+        "from": "idformula",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the formula version the line belongs to"
+     },
+     {
+      "name": "material",
+      "to_binding": "portal.fm_raw_material",
+      "pairs": [
+       {
+        "from": "idraw",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the raw material (or trade item) the line adds"
+     },
+     {
+      "name": "semi_bulk",
+      "to_binding": "portal.fm_bulk_product",
+      "pairs": [
+       {
+        "from": "idsemibulk",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the semi-bulk the line adds (lines marked Bulk)"
+     },
+     {
+      "name": "supplier_item",
+      "to_binding": "portal.fm_raw_material_supplier",
+      "pairs": [
+       {
+        "from": "idrawsupp",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the material-supplier item the line names, when it names one"
+     }
+    ]
+   },
+   "public.formula_procedure": {
+    "decision": "extends",
+    "label": "FileMaker formula procedure step",
+    "about": "a numbered manufacturing procedure step of a FileMaker formula version: what to add, mix, heat or check",
+    "extends": "RelPublicFormula",
+    "display": [
+     "idformula",
+     "stepno"
+    ],
+    "text": [
+     "description",
+     "comments"
+    ],
+    "joins": [
+     {
+      "name": "formula",
+      "to_binding": "gen.public.formula",
+      "pairs": [
+       {
+        "from": "idformula",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the formula version the step belongs to"
+     }
+    ]
+   },
+   "public.inci_name": {
+    "decision": "type",
+    "label": "INCI name",
+    "about": "an INCI (International Nomenclature of Cosmetic Ingredients) name FileMaker records for the ingredient lists of formulas",
+    "display": [
+     "name"
+    ]
+   },
+   "public.inci_raw_material": {
+    "decision": "extends",
+    "label": "Raw material INCI share",
+    "about": "one INCI ingredient a FileMaker raw material is made of, with its share of the material (a fraction)",
+    "extends": "Product",
+    "display": [
+     "idraw",
+     "idinci"
+    ],
+    "joins": [
+     {
+      "name": "inci",
+      "to_binding": "gen.public.inci_name",
+      "pairs": [
+       {
+        "from": "idinci",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the INCI name"
+     },
+     {
+      "name": "material",
+      "to_binding": "portal.fm_raw_material",
+      "pairs": [
+       {
+        "from": "idraw",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the raw material it is part of"
      }
     ]
    },
@@ -331,6 +603,60 @@
       ],
       "tier": "verified",
       "why": "the supplier the spec is for"
+     }
+    ]
+   },
+   "public.requisition": {
+    "decision": "type",
+    "label": "FileMaker purchase requisition",
+    "about": "a FileMaker request to buy a raw material or packaging item from a supplier: quantity, the date it is needed, status, and the batch line it is for",
+    "display": [
+     "id",
+     "idsupp"
+    ],
+    "text": [
+     "reason",
+     "description"
+    ],
+    "joins": [
+     {
+      "name": "batch",
+      "to_binding": "portal.fm_batch",
+      "pairs": [
+       {
+        "from": "idbatch",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the batch the requisition is for, when it is for one"
+     },
+     {
+      "name": "batch_line",
+      "to_binding": "gen.public.batch_item",
+      "pairs": [
+       {
+        "from": "idbatchitem",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the batch material line the requisition buys for"
+     },
+     {
+      "name": "supplier",
+      "to_binding": "portal.fm_supplier",
+      "pairs": [
+       {
+        "from": "idsupp",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the supplier asked"
      }
     ]
    },

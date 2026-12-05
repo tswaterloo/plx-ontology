@@ -12,8 +12,9 @@ through the generic primitives as the asking reader and resolves each to the for
 version its name states:
 
 * ``resolved``: one formula number, and exactly one formula record carries it;
-* ``named_unverified``: one formula number, but no formula record is readable (FileMaker
-  formulas are not served: ``formula_source_not_served``, the FileMaker formula access gap);
+* ``named_unverified``: one formula number, but no formula record is read (FileMaker
+  formulas not served: ``formula_source_not_served``; served, but the caller passed none:
+  ``formula_reader_not_declared``);
 * ``il_names_no_formula`` / ``il_names_several_formulas``: no number, or several;
 * ``formula_not_found``: formula records are read and none carries the number;
 * ``formula_code_reused``: two formula records carry one number (a mix-up).
@@ -25,9 +26,10 @@ numbers under one product name: an IL found by product name could be either), an
 the rule is one IL per formula number; copies with the same bytes are one file). A legacy
 number on the IL that differs from its formula's is ``legacy_number_disagrees``.
 
-Formula records come from the caller (cited records of another reader) while no source
-serves them; checking an IL's ingredients against the formula needs the formula lines,
-which no source serves (``formula_lines_not_readable``).
+Formula records come from the caller (cited records of another reader). FileMaker's formulas
+and their lines are served since 2026-12 (``RelPublicFormula``, ``RelPublicFormulaItem``); an
+IL's ingredients are not yet compared with the lines (``formula_lines_not_compared``; when the
+lines are not served: ``formula_lines_not_served``).
 """
 
 from __future__ import annotations
@@ -40,7 +42,8 @@ from ontology.identifiers import find_identifiers, normalize
 from .cited_reads import CitedReads, Record, gap, text_of
 
 ANSWER_FORMAT = "plx-formula-version-ils/v1"
-FORMULA_TYPE = "Formulation"
+FORMULA_TYPE = "RelPublicFormula"      # FileMaker's formulas (public.formula)
+LINE_TYPE = "RelPublicFormulaItem"     # their ingredient lines (public.formula_item)
 KIND = "formula_code"
 # Form #102 file naming as practised: "IL - <customer> <product>" / "IL- <...>".
 IL_NAME = re.compile(r"^\s*IL\s*-")
@@ -83,26 +86,41 @@ def _il(record: Record) -> dict[str, Any]:
             "citations": record.handles()}
 
 
+def _probe(call: Callable[..., Mapping[str, Any]], actor: Any, reads: CitedReads,
+           object_type: str, code: str, missing: str) -> bool:
+    """True when ``object_type`` is served and readable; otherwise a gap says why: not
+    served (``<code>_not_served``) or any other refusal of the probe read
+    (``<code>_unreadable``, with the error code): never read as served."""
+    error = call("plx.find", {"object_type": object_type, "limit": 1}, actor).get("error")
+    if not error:
+        return True
+    if error.get("code") == "not_served":
+        reads.add(gap(f"{code}_not_served", "not_ingested", object_type, missing))
+    else:
+        reads.add(gap(f"{code}_unreadable", "unknown", object_type,
+                      f"the {object_type} probe read was refused ({error.get('code')})"))
+    return False
+
+
 def ingredient_list_versions(call: Callable[..., Mapping[str, Any]], actor: Any, *,
                              name_prefix: str = "IL",
                              formulas: Sequence[Mapping[str, Any]] | None = None,
                              max_records: int = 200) -> dict[str, Any]:
     """Each visible IL file resolved to one formula version, plus the mix-ups found."""
     reads = CitedReads(call, actor, max_records=max_records)
-    probe = call("plx.find", {"object_type": FORMULA_TYPE, "limit": 1}, actor)
-    served = (probe.get("error") or {}).get("code") != "not_served"
-    if not served:
-        reads.add(gap("formula_source_not_served", "not_ingested", FORMULA_TYPE,
-                      "FileMaker R&D formulas (public.formula) are not served: a formula "
-                      "number on an IL cannot be checked against its formula record without "
-                      "FileMaker formula access"))
-    elif formulas is None:
+    served = _probe(call, actor, reads, FORMULA_TYPE, "formula_source",
+                    "FileMaker formulas (public.formula) are not served: a formula number on "
+                    "an IL cannot be checked against its formula record")
+    if served and formulas is None:
         reads.add(gap("formula_reader_not_declared", "unknown", FORMULA_TYPE,
                       "formula records are readable now, but this answer reads none: an IL "
                       "stays named_unverified"))
-    reads.add(gap("formula_lines_not_readable", "not_ingested", FORMULA_TYPE,
-                  "no source serves formula lines (raw, %, INCI): an IL's ingredients cannot "
-                  "be checked against its formula version"))
+    if _probe(call, actor, reads, LINE_TYPE, "formula_lines",
+              "FileMaker formula lines (public.formula_item) are not served: an IL's "
+              "ingredients cannot be checked against its formula version"):
+        reads.add(gap("formula_lines_not_compared", "unknown", LINE_TYPE,
+                      "formula lines are served, but this answer does not compare an IL's "
+                      "ingredients with them"))
     known: list[dict[str, Any]] | None = None
     if formulas is not None:
         known = []
@@ -178,4 +196,4 @@ def ingredient_list_versions(call: Callable[..., Mapping[str, Any]], actor: Any,
             "gaps": reads.gaps, "withheld": reads.withheld}
 
 
-__all__ = ["ANSWER_FORMAT", "FORMULA_TYPE", "IL_NAME", "ingredient_list_versions"]
+__all__ = ["ANSWER_FORMAT", "FORMULA_TYPE", "IL_NAME", "LINE_TYPE", "ingredient_list_versions"]

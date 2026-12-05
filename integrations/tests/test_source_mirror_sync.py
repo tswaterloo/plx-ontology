@@ -347,6 +347,26 @@ class FullSyncTests(SyncTestCase):
                                               "sync", *extra]), 0)
         self.assertEqual(seen, [False, True])
 
+    def test_a_relation_larger_than_one_page_is_read_to_the_end_and_the_total_is_logged(self):
+        # 1,000-row pages, as the live Portal serves them: the capture never stops at
+        # the first page, at a round row count, or at a page boundary.
+        for count in (999, 1000, 1001, 2000, 2500):
+            with self.subTest(rows=count):
+                name = f"public.paged_{count}"
+                generated_relation(self.fake, name, count)
+                mirror = self.mirror(page_size=1000)
+                with self.assertLogs("plx.source_mirror", level="INFO") as logged:
+                    run = {item["relation"]: item
+                           for item in mirror.sync(OPS, relations=[name])["runs"]}[name]
+                self.assertEqual(run["outcome"], "captured")
+                self.assertEqual(run["rows_received"], count)
+                self.assertEqual(run["pages"], -(-count // 1000))
+                self.assertEqual(mirror.rows(OPS, name, max_staleness=3600)["total_matched"],
+                                 count)
+                self.assertTrue(any(f"relation={name} " in line
+                                    and f"rows_received={count} " in line
+                                    for line in logged.output), logged.output)
+
     def test_sync_resumes_from_the_last_committed_page_after_a_failure(self):
         generated_relation(self.fake, "public.big", 10)
         mirror = self.mirror(page_size=3)

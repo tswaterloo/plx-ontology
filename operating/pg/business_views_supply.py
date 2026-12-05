@@ -88,8 +88,9 @@ PRODUCT_COLS = [
     ("unit_cost", "money", "unit cost (BC)"), ("unit_price", "money", "unit price (BC)"),
     ("on_hand", "numeric", "quantity on hand, all locations (BC)"),
     ("on_hand_unit", "text", "unit of on_hand"),
-    ("current_formula_code", "text", "a bulk's approved formula version (the highest APPROVED "
-     "formula number; join formulations on formula_code), empty when none is approved"),
+    ("current_formula_code", "text", "a bulk's approved formula version (the highest formula "
+     "number its source states approved: Portal APPROVED, FileMaker Final; join formulations "
+     "on formula_code), empty when none is approved"),
     ("latest_formula_code", "text", "its highest formula number, whatever its status"),
     ("formula_versions", "integer", "how many formula versions it has (formulations rows)"),
     ("batches_made", "integer", "batches made of it (batches rows with a realized date)"),
@@ -120,9 +121,10 @@ PRODUCT_COLS = [
       "versions, the batches made of it and their 24 h QC range, its raw-material specs, "
       "its received lots, the customers and orders it is on, and its supply cost.",
       PRODUCT_COLS,
-      reads=("Product", "Batch", "BatchSheet", "RelPublicAppFormulation", "RelPublicRawsupp",
-             "Lot", "SalesOrder", "SalesOrderLine", "SupplierItem"),
-      memos=("products", "formulations", "batch_rows", "lots", "sales_orders"), version=4)
+      reads=("Product", "Batch", "BatchSheet", "RelPublicAppFormulation",
+             "RelPublicAppFormulationIngredient", "RelPublicFormula", "RelPublicFormulaItem",
+             "RelPublicRawsupp", "Lot", "SalesOrder", "SalesOrderLine", "SupplierItem"),
+      memos=("products", "formulations", "batch_rows", "lots", "sales_orders"), version=5)
 def _products(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from operating.pg import business_views_product_facts as pf
     _recs, things = product_things(rd)
@@ -168,6 +170,9 @@ SHEET_COLS = (("qc_specific_gravity_24h", "specific gravity after 24 h"),
               ("formula_id", "the FileMaker formula (version) id the batch was made to "
                "(join formulations on fm_formula_id)"))
 BATCH_SHEET_LINK = "BatchSheet.sheet_of"
+FORMULATION = "RelPublicAppFormulation"   # the Portal's formulations (the production views')
+FM_FORMULA = "RelPublicFormula"   # FileMaker's formulas (public.formula)
+FM_LINE = "RelPublicFormulaItem"   # their ingredient lines (public.formula_item)
 
 
 def hold_of(status: str | None) -> bool | None:
@@ -206,12 +211,19 @@ def hold_of(status: str | None) -> bool | None:
        *((c, "text", d) for c, d in QC_COLS),
        *((c, "text", d) for c, d in SHEET_COLS),
        ("tested_by", "text", "who tested it"), ("checked_by", "text", "who checked it"),
+       ("formula_code", "text", "the formula number (F-YY-NNNN) of the formulation version "
+        "formula_id names (formulations.formula_code), empty unless formula_link = linked"),
+       ("formula_handle", "text", "that version (join formulations on handle; its lines: "
+        "formulation_ingredients.formulation_handle)"),
+       ("formula_link", "text", "linked; formula_not_found (formula_id names a formula no "
+        "formulation version holds); ambiguous (two carry it); no_formula_id (none stated)"),
        ("product_handle", "text", "canonical product handle (join products on handle)"),
        ("order_handles", "list", "handles of linked sales orders (join sales_orders on handle = ANY(order_handles))")],
       reads=("Batch", "BatchSchedule", "BatchAllocation", "SalesOrderLine", "SalesOrder", "Product",
-             "BatchSheet"),
-      memos=("products",), version=5)
+             "BatchSheet", FORMULATION, FM_FORMULA),
+      memos=("products", "formulations_by_fm_id"), version=7)
 def _batches(rd: Reader, as_of: dt.date) -> Iterator[Row]:
+    from operating.pg.business_views_production import join_batch_formula  # imports this one
     recs = rd.records("Batch", BATCH_PROPS)
     products, pthings = product_things(rd)
     prod_by_code = build_unique_index(unique_things(pthings), ("code", "erp_code"), min_len=2)
@@ -347,6 +359,7 @@ def _batches(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             row.marks.update(m for _o, m in sheet_ends if m)
         for column, _d in SHEET_COLS:
             fill(row, sheet, column, column)
+        join_batch_formula(rd, row)
 
         # order_handles: Batch.for_sales_order + BatchAllocation -> SOL -> SO + tokenized order_list / po_number
         o_things: list[Thing] = []

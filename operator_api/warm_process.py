@@ -549,8 +549,6 @@ def child(conn: Any, argv: list[str], settings: dict[str, Any], mode: str,
     if on_standby:
         settings = {**settings, "pg_dsn": dsn}
         os.environ["PLX_PG_DSN"] = dsn
-        # a standby's reader keeps its key sets on the primary (``reader_settings``)
-        os.environ.setdefault("PLX_PG_KEYSET_DSN", primary)
     from operating import parent_watch
     # ends with the API (stopped without its exit handlers it never sends None)
     parent_watch.die_with(parent_watch.spawned_parent())

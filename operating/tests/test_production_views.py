@@ -99,14 +99,60 @@ def _store():
         s.link(f"{key}-f", f"{i}.formulation", line, version, "verified")
         s.link(f"{key}-m", f"{i}.material", line, material, "verified")
 
+    # batches whose formula the view cannot or may not name: the formula id no formulation
+    # carries, none stated, one carried by two formulation records, one finance-marked
+    shared = [obj(s, f, "gen.public.app_formulation", k, {"formula_code": code,
+                                                         "external_id": "fm-form-4001"})
+              for k, code in (("pq-f4a", "F-26-4001"), ("pq-f4b", "F-26-4011"))]
+    obj(s, f, "gen.public.app_formulation", "pq-f5", {
+        "formula_code": "F-26-4002", "external_id": "fm-form-4002"}, markings='["finance"]')
+    for key, fm_id in (("pq-b2", "3817"), ("pq-b3", None), ("pq-b4", "4001"),
+                       ("pq-b5", "4002"), ("pq-b6", " 3783 ")):
+        code = "BC-261" + key[-1].zfill(2) + "A"
+        batch = obj(s, "Batch", "portal.fm_batch", key, {"batch_code": code})
+        if fm_id is not None:
+            sheet = obj(s, "BatchSheet", "portal.fm_batch.sheet", key, {"formula_id": fm_id})
+            s.link(f"{key}-sheet", "BatchSheet.sheet_of", sheet, batch, "verified")
+    assert len(shared) == 2
+
     spec = obj(s, "RelPublicRawsupp", "gen.public.rawsupp", "pq-spec", {
         "ph": "5.0 - 7.0", "specificgravity": "1.26", "viscosity": "NaN"})
     s.link("pq-spec-m", "RelPublicRawsupp.material", spec, glycerin, "verified")
     s.link("pq-spec-s", "RelPublicRawsupp.supplier", spec, supplier, "verified")
-    rd = obj(s, "RelPublicBulkFormula", "gen.public.bulk_formula", "pq-rd", {
-        "formulacode": "F-26-1167", "sampleph": "6.2", "samplephcomm": "drifted to 6.0 in 24 h",
-        "phsp": "NaN"})
-    s.link("pq-rd-p", "RelPublicBulkFormula.bulk_product", rd, bulk, "verified")
+    # FileMaker's own formula records: 3783 is the one the Portal copies (v2: one version,
+    # its FileMaker lines not read again); 3820 and 3821 no Portal record copies (versions of
+    # their own, live 12-05: 405 of 3,725); 3821 is finance-marked
+    fm, fl = "RelPublicFormula", "RelPublicFormulaItem"
+    rd = obj(s, fm, "gen.public.formula", "pq-rd", {
+        "id": "3783", "formulacode": "F-26-1167", "status": "Final", "sampleph": "6.2",
+        "samplephcomm": "drifted to 6.0 in 24 h", "phsp": "NaN"})
+    s.link("pq-rd-p", f"{fm}.bulk_product", rd, bulk, "verified")
+    copied_line = obj(s, fl, "gen.public.formula_item", "pq-fi0", {"perctfinal_c": "0.125"})
+    s.link("pq-fi0-f", f"{fl}.formula", copied_line, rd, "verified")
+    s.link("pq-fi0-m", f"{fl}.material", copied_line, glycerin, "verified")
+    semi = obj(s, "Product", "portal.fm_bulk_product", '{"id":78}', {"name": "Surfactant Premix",
+                                                                     "code": "SB-0078"})
+    own = obj(s, fm, "gen.public.formula", "pq-fm1", {
+        "id": "3820", "formulacode": "F-26-1203", "formulaidno": "1398", "status": "Final",
+        "sumpercen_c": "1", "audittimestampcreated": "2026-10-14T12:03:02Z",
+        "sampleph": "5.8"})
+    s.link("pq-fm1-p", f"{fm}.bulk_product", own, bulk, "verified")
+    for key, link, material, share, step, phase in (
+            ("pq-fi1", "material", glycerin, "0.125", "1", "A"),      # same as v2
+            ("pq-fi2", "semi_bulk", semi, "0.8451", "2.0", "B")):     # a Bulk line
+        line = obj(s, fl, "gen.public.formula_item", key, {
+            "perctfinal_c": share, "perctentry": "0.5", "stepno": step,
+            "phase": phase})   # the entered share is not the line's share
+        s.link(f"{key}-f", f"{fl}.formula", line, own, "verified")
+        s.link(f"{key}-m", f"{fl}.{link}", line, material, "verified")
+    closed = obj(s, fm, "gen.public.formula", "pq-fm2", {
+        "id": "3821", "formulacode": "F-26-1204", "status": "R&D"}, markings='["finance"]')
+    s.link("pq-fm2-p", f"{fm}.bulk_product", closed, semi, "verified")
+    for key, fm_id in (("pq-b7", "3820"), ("pq-b8", "3821")):
+        code = "BC-263" + key[-1].zfill(2) + "A"
+        batch = obj(s, "Batch", "portal.fm_batch", key, {"batch_code": code})
+        sheet = obj(s, "BatchSheet", "portal.fm_batch.sheet", key, {"formula_id": fm_id})
+        s.link(f"{key}-sheet", "BatchSheet.sheet_of", sheet, batch, "verified")
     return s
 
 
@@ -163,6 +209,36 @@ class ProductionViews(unittest.TestCase):
         self.assertIsNone(got[0]["qc_solids_24h"])                    # 'NaN' is no value
         self.assertEqual(got[0]["formula_id"], "3783")
 
+    def test_batch_names_its_exact_formula_version_or_says_why_not(self):
+        sql = ("SELECT batch_code, formula_id, formula_code, formula_handle, formula_link "
+               "FROM batches WHERE batch_code LIKE 'BC-261%'")
+        got = {r["batch_code"]: r for r in self.rows(sql)}
+        self.assertEqual(len(got), 6, got)
+        v2 = self.rows("SELECT handle FROM formulations WHERE formula_code = 'F-26-1167'")
+        made = got["BC-26100A"]
+        self.assertEqual((made["formula_code"], made["formula_handle"], made["formula_link"]),
+                         ("F-26-1167", v2[0]["handle"], "linked"))
+        # the page/Ask join is one equality on the handle, to the version's own lines
+        lines = self.rows("SELECT i.material_code FROM batches b JOIN formulation_ingredients i "
+                          "ON i.formulation_handle = b.formula_handle "
+                          "WHERE b.batch_code = 'BC-26100A' ORDER BY 1")
+        self.assertEqual([r["material_code"] for r in lines], ["RM-GLY", "RM-NACL"])
+        for code, link in (("BC-26102A", "formula_not_found"), ("BC-26103A", "no_formula_id"),
+                           ("BC-26104A", "ambiguous"), ("BC-26106A", "linked")):
+            self.assertEqual(got[code]["formula_link"], link, got[code])
+        for code in ("BC-26102A", "BC-26103A", "BC-26104A"):   # never one picked or guessed
+            self.assertEqual((got[code]["formula_code"], got[code]["formula_handle"]),
+                             (None, None), got[code])
+        self.assertEqual(got["BC-26106A"]["formula_code"], "F-26-1167")
+        self.assertEqual((got["BC-26105A"]["formula_code"], got["BC-26105A"]["formula_link"]),
+                         ("F-26-4002", "linked"))
+        # the finance-marked formulation closes its columns, never the batch, to ops
+        ops = {r["batch_code"]: r for r in self.rows(sql, OPS)}
+        self.assertEqual(set(ops), set(got))
+        self.assertEqual((ops["BC-26105A"]["formula_code"], ops["BC-26105A"]["formula_handle"],
+                          ops["BC-26105A"]["formula_link"]), (None, None, None))
+        self.assertEqual(ops["BC-26100A"]["formula_code"], "F-26-1167")
+
     def test_batch_materials_carry_lot_supplier_and_variance_and_obey_the_door(self):
         full = {r["lab_id"]: r for r in self.rows(
             "SELECT batch_code, material_code, planned_quantity, actual_quantity, variance, "
@@ -196,17 +272,64 @@ class ProductionViews(unittest.TestCase):
         self.assertEqual(versions["F-26-1167"]["item_code"], "DVS-9001")
         lines = {(r["formula_code"], r["material_code"]): r for r in self.rows(
             "SELECT formula_code, material_code, percentage, previous_percentage, change "
-            "FROM formulation_ingredients WHERE formula_code <> 'F-20-0001'")}
-        self.assertEqual(len(lines), 4)
+            "FROM formulation_ingredients WHERE formula_code IN ('F-25-0039', 'F-26-1167')")}
+        self.assertEqual(len(lines), 4)   # v2's FileMaker record's line is not read again
         gly = lines[("F-26-1167", "RM-GLY")]
         self.assertEqual((gly["change"], Decimal(str(gly["previous_percentage"]))),
                          ("changed", Decimal("10")))
         self.assertEqual(lines[("F-26-1167", "RM-NACL")]["change"], "added")
         self.assertEqual(lines[("F-25-0039", "RM-H2O")]["change"], "first")
-        # the batch made to the new version: batches.formula_id = formulations.fm_formula_id
+        # the batches made to the new version (BC-26106A's sheet pads the id with spaces)
         made = self.rows("SELECT b.batch_code FROM batches b JOIN formulations f ON "
-                         "f.fm_formula_id = b.formula_id WHERE f.formula_code = 'F-26-1167'")
-        self.assertEqual([r["batch_code"] for r in made], ["BC-26100A"])
+                         "f.handle = b.formula_handle WHERE f.formula_code = 'F-26-1167' "
+                         "ORDER BY 1")
+        self.assertEqual([r["batch_code"] for r in made], ["BC-26100A", "BC-26106A"])
+
+    def test_a_filemaker_formula_no_portal_record_copies_is_a_version_of_its_own(self):
+        got = self.rows("SELECT formula_code, source, status, version_number, fm_formula_id, "
+                        "total_percentage, previous_formula_code, created_date, item_code, "
+                        "handle FROM formulations WHERE fm_formula_id IN ('3783', '3820', "
+                        "'3821') ORDER BY formula_code")
+        self.assertEqual([(r["formula_code"], r["source"]) for r in got],
+                         [("F-26-1167", "Portal"), ("F-26-1203", "FileMaker"),
+                          ("F-26-1204", "FileMaker")])     # the copied one once, as the Portal's
+        own = got[1]
+        self.assertEqual((own["status"], own["version_number"], own["fm_formula_id"],
+                          own["previous_formula_code"], str(own["created_date"]),
+                          own["item_code"]),
+                         ("Final", "1398", "3820", "F-26-1167", "2026-10-14", "DVS-9001"))
+        self.assertEqual(Decimal(str(own["total_percentage"])), Decimal("100"))
+        # its lines: FileMaker's fraction reads as a percentage; compared with v2 (Portal)
+        lines = {r["material_code"]: r for r in self.rows(
+            "SELECT material_code, material, percentage, phase, order_of_addition, "
+            "previous_percentage, change FROM formulation_ingredients "
+            "WHERE formulation_handle = '" + own["handle"] + "'")}
+        self.assertEqual(set(lines), {"RM-GLY", "SB-0078"})
+        gly, semi = lines["RM-GLY"], lines["SB-0078"]
+        self.assertEqual((Decimal(str(gly["percentage"])), gly["change"]),
+                         (Decimal("12.500"), "same"))
+        self.assertEqual((Decimal(str(semi["percentage"])), semi["change"], semi["phase"],
+                          int(semi["order_of_addition"]), semi["material"]),
+                         (Decimal("84.5100"), "added", "B", 2, "Surfactant Premix"))
+        # the batch made to it links (batches.formula_id is FileMaker's formula id)
+        batch = self.rows("SELECT b.formula_code, b.formula_link, count(i.*) AS n FROM batches b "
+                          "JOIN formulation_ingredients i ON i.formulation_handle = "
+                          "b.formula_handle WHERE b.batch_code = 'BC-26307A' "
+                          "GROUP BY 1, 2")
+        self.assertEqual([(r["formula_code"], r["formula_link"], int(r["n"])) for r in batch],
+                         [("F-26-1203", "linked", 2)])
+        # the door: a finance-marked FileMaker formula is no row for ops, its batch stays
+        # (its formula columns closed); a reader with no scope sees nothing
+        full = self.rows("SELECT formula_code, formula_link FROM batches "
+                         "WHERE batch_code = 'BC-26308A'")
+        self.assertEqual(full, [{"formula_code": "F-26-1204", "formula_link": "linked"}])
+        ops = self.rows("SELECT formula_code, formula_link FROM batches "
+                        "WHERE batch_code = 'BC-26308A'", OPS)
+        self.assertEqual(ops, [{"formula_code": None, "formula_link": None}])
+        self.assertEqual(self.rows("SELECT formula_code FROM formulations "
+                                   "WHERE fm_formula_id = '3821'", OPS), [])
+        for view in ("formulations", "formulation_ingredients", "rd_samples"):
+            self.assertEqual(self.rows(f"SELECT * FROM {view}", NOBODY), [], view)
 
     def test_product_carries_its_formula_batches_and_specs(self):
         got = self.rows("SELECT item_code, current_formula_code, latest_formula_code, "
@@ -214,8 +337,9 @@ class ProductionViews(unittest.TestCase):
                         "ph_24h_max FROM products WHERE item_code LIKE 'DVS-9001%'")
         self.assertEqual(len(got), 1, got)    # the minted Portal item is the FM product
         bulk = got[0]
+        # FileMaker's own F-26-1203 (Final) is the newest approved version of either source
         self.assertEqual((bulk["current_formula_code"], bulk["latest_formula_code"],
-                          int(bulk["formula_versions"])), ("F-26-1167", "F-26-1167", 3))
+                          int(bulk["formula_versions"])), ("F-26-1203", "F-26-1203", 4))
         self.assertEqual((int(bulk["batches_made"]), bulk["last_batch_code"]), (1, "BC-26100A"))
         self.assertEqual(Decimal(str(bulk["ph_24h_min"])), Decimal(str(bulk["ph_24h_max"])))
         gly = self.rows("SELECT spec_suppliers FROM products WHERE item_code = 'RM-GLY'")
@@ -228,10 +352,13 @@ class ProductionViews(unittest.TestCase):
                                  "ph_spec": "5.0 - 7.0", "specific_gravity_spec": "1.26",
                                  "viscosity_spec": None}])
         rd = self.rows("SELECT item_code, formula_code, sample_ph, sample_ph_comment, ph_spec "
-                       "FROM rd_samples WHERE item_code LIKE 'DVS-9001%'")
+                       "FROM rd_samples WHERE item_code LIKE 'DVS-9001%' ORDER BY formula_code")
+        # every FileMaker formula, the ones the Portal copies too (one R&D record each)
         self.assertEqual(rd, [{"item_code": "DVS-9001", "formula_code": "F-26-1167",
                                "sample_ph": "6.2", "sample_ph_comment": "drifted to 6.0 in 24 h",
-                               "ph_spec": None}])
+                               "ph_spec": None},
+                              {"item_code": "DVS-9001", "formula_code": "F-26-1203",
+                               "sample_ph": "5.8", "sample_ph_comment": None, "ph_spec": None}])
 
 
 if __name__ == "__main__":

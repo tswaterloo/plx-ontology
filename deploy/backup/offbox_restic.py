@@ -105,7 +105,7 @@ class Repo:
             raise Fail(f"ssh_failed:{self.host}:{got.returncode}:{got.stderr.decode(errors='replace')[-200:]}")
         return got.stdout.decode()
 
-    def restic(self, *args: str, timeout: float = 6 * 3600, stdin: bytes | None = None
+    def restic(self, *args: str, timeout: float | None = 6 * 3600, stdin: bytes | None = None
                ) -> subprocess.CompletedProcess:
         env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "TZ", "USER")}
         env["RESTIC_PASSWORD_FILE"] = str(self.cfg.password)
@@ -179,9 +179,11 @@ def copy(cfg: Settings) -> tuple[int, dict[str, Any]]:
     try:
         # a night with a missing or damaged file still keeps what it could read, tagged
         # incomplete: never counted toward keep-last, so bad nights cannot age out good ones
+        # no own time limit: the unit's TimeoutStartSec bounds it (a first seed of ~83 GB at
+        # ~2 MB/s outran a 6 h limit; what it uploaded stays indexed and the next run resumes)
         done = repo.restic("backup", "--json", "--files-from-verbatim", listing,
                            "--host", "plx-box", "--tag", f"pg-{stamp or 'none'}",
-                           "--tag", "incomplete" if problems else "complete")
+                           "--tag", "incomplete" if problems else "complete", timeout=None)
     finally:
         os.unlink(listing)
     summary = {}

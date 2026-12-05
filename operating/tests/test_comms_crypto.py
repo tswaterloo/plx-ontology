@@ -276,6 +276,7 @@ class CensusTest(unittest.TestCase):
         "operating.pg.sql_views": "makes the views",
         "operating.pg.sql_narrow": "handles and word-index lookup; gated through guarded view",
         "operating.pg.business_views_supply": "handles and object_ids only",
+        "operating.pg.business_views_links": "handles, party and record arrays and the excluded flag of the parent email; no text column",
         "operating.needs_rank": "author_kind and is_bulk flags only",
         "operating.numbers_checks": "dates, mailbox counts, and message ids only",
         "operating.record_quality": "handles and timestamps only",

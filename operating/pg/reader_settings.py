@@ -13,14 +13,18 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 import threading
 from collections import OrderedDict
 from typing import Any, Callable, Mapping
 
 SEP = "\x1f"
-# where a standby's reader asks the primary to keep a set (a libpq DSN to the primary)
-KEYSET_DSN_ENV = "PLX_PG_KEYSET_DSN"
+# A reader on a hot standby never asks the primary to keep a set (12-05): every set written
+# there streams to the standby as WAL, and the standby is off the box (AWS egress). Asked by
+# the Spark runs' standby readers, ``reader_key_set_put`` wrote 253 GB of WAL from 11-13 to
+# 12-05 (84% of all WAL; 608,870 puts, about 445 KB each), and the sets were page batches
+# read again by the one process that asked (126,295 distinct keys among 126,596 kept rows).
+# Such a reader reads a set the primary already holds and binds every other list as an
+# array: the same rows, its planning paid on the standby's own host.
 SHARED_SETS_READABLE = (
     "SELECT to_regproc('ontology.reader_key_set_put') IS NOT NULL "
     "AND has_table_privilege('ontology.reader_key_set_heads', 'SELECT') "
@@ -102,15 +106,15 @@ def shared_sets(conn: Any, wanted: Mapping[str, int], *, idle: bool,
                 primary: bool) -> dict[str, str]:
     """Of ``wanted`` (a list's JSON text -> how many distinct members it holds), the lists
     the shared sets hold whole (their size written, and equal): text -> set name. A list
-    not held is bound as an array the first time this process reads it (``_seen``); read
-    again, it is asked for once a process, when ``conn`` is outside a transaction: on
-    ``conn`` itself on a primary (then read at once), else on the primary named by
-    ``PLX_PG_KEYSET_DSN`` (read once replayed); the caller binds it as an array meanwhile.
-    The put names a set from the text it reads, so what the reader trusts here is only
-    the size check against a set no caller can fill with another list's keys."""
+    not held is bound as an array by the caller. On a primary (``primary``) a list is kept
+    once this process reads it a second time (``_seen``), when ``conn`` is outside a
+    transaction, and read at once; on a standby nothing is ever asked of the primary (see
+    the note at ``SEP``). The put names a set from the text it reads, so what the reader
+    trusts here is only the size check against a set no caller can fill with another
+    list's keys."""
     names = {raw: digest(raw) for raw in wanted}
     held = _held(conn, names, wanted)
-    if not idle:
+    if not idle or not primary:
         return held
     with _asked_lock:
         ask = []
@@ -127,24 +131,12 @@ def shared_sets(conn: Any, wanted: Mapping[str, int], *, idle: bool,
         _asked.update(names[raw] for raw in ask)
     if not ask:
         return held
-    if primary:
-        try:
-            _put(conn, ask)
-        except Exception as exc:  # noqa: BLE001 - the array reads the same rows
-            log.warning("reader key set not kept: %s", type(exc).__name__)
-            return held
-        return _held(conn, names, wanted)
-    dsn = os.environ.get(KEYSET_DSN_ENV, "")
-    if dsn:
-        try:
-            import psycopg
-
-            with psycopg.connect(dsn, connect_timeout=10) as primary_conn:
-                primary_conn.autocommit = True
-                _put(primary_conn, ask)
-        except Exception as exc:  # noqa: BLE001 - the array reads the same rows
-            log.warning("reader key set not kept on the primary: %s", type(exc).__name__)
-    return held
+    try:
+        _put(conn, ask)
+    except Exception as exc:  # noqa: BLE001 - the array reads the same rows
+        log.warning("reader key set not kept: %s", type(exc).__name__)
+        return held
+    return _held(conn, names, wanted)
 
 
 def _held(conn: Any, names: Mapping[str, str], wanted: Mapping[str, int]) -> dict[str, str]:

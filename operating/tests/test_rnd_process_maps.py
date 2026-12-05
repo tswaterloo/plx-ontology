@@ -28,6 +28,7 @@ from ontology.project import CapturedRecord, build_store
 from ontology.types import Actor
 from operating import answer_gate, ontology_tools as ot
 from operating.ontology_tools_traverse import TOOL_NAMES as TRAVERSE, TraverseTools
+from operating import formula_versions as fv
 from operating.formula_versions import ingredient_list_versions
 from operating.material_samples import link_requests, quantity_left
 from operating.meeting_agenda import (AGENDA_DIR, AgendaTool, assemble, check_agenda,
@@ -257,7 +258,8 @@ class MeetingAgendaTests(unittest.TestCase):
                          ("lane_scope_not_given", "kb_channel"),
                          ("lane_scope_not_given", "sample_shipments"),
                          ("source_not_in_ontology", "R&D KB Board (Planner)"),
-                         ("source_not_served", "FileMaker R&D > Formulas (samples made, F-numbers)"),
+                         # served since 2026-12: readable, the agenda reads none of it yet
+                         ("lane_not_declared", "FileMaker R&D > Formulas (samples made, F-numbers)"),
                          ("source_not_served", "Portal R&D project (client + formula, status, "
                                                "waiting on, since when)")):
             self.assertIn(expected, codes)
@@ -602,8 +604,9 @@ class FormulaVersionTests(unittest.TestCase):
             "IL - Synth Tonic F-26-0002 copy.docx": "named_unverified",
             "IL - Synth Lotion.docx": "il_names_no_formula",
             "IL - Synth Mix F-26-0003 F-26-0004.docx": "il_names_several_formulas"})
-        self.assertEqual(out["formula_source"], "not_served")
-        self.assertTrue({"formula_source_not_served", "formula_lines_not_readable"}
+        # FileMaker's formulas are served (2026-12) but this call passes none: unverified
+        self.assertEqual(out["formula_source"], "served")
+        self.assertTrue({"formula_reader_not_declared", "formula_lines_not_compared"}
                         <= {g["code"] for g in out["gaps"]})
         self.assertEqual([(m["code"], m["formula_code"]) for m in out["mix_ups"]],
                          [("several_il_files_for_one_formula", "F-26-0002")])
@@ -629,6 +632,22 @@ class FormulaVersionTests(unittest.TestCase):
         self.assertEqual(flags["formula_code_reused"]["formula_code"], "F-26-0006")
         self.assertIn("several_il_files_for_one_formula", flags)
         self.assertIn("formula_refused", {g["code"] for g in out["gaps"]})
+        # a store that does not serve them says so; a refused probe is never read as served
+        for answer, codes, source in (
+                ({"error": {"code": "not_served"}},
+                 {"formula_source_not_served", "formula_lines_not_served"}, "not_served"),
+                ({"error": {"code": "unknown_object_type"}},
+                 {"formula_source_unreadable", "formula_lines_unreadable"}, "not_served")):
+            def probing(name, arguments, actor, answer=answer):
+                if name == "plx.find" and arguments.get("object_type") in (
+                        fv.FORMULA_TYPE, fv.LINE_TYPE):
+                    return {"records": [], **answer}
+                return self.call(name, arguments, actor)
+            got = ingredient_list_versions(probing, FULL)
+            gaps = {g["code"] for g in got["gaps"]}
+            self.assertEqual(got["formula_source"], source)
+            self.assertTrue(codes <= gaps, gaps)
+            self.assertNotIn("formula_reader_not_declared", gaps)
         # A reader granted no SharePoint unit reads no IL and is told it saw nothing.
         hidden = ingredient_list_versions(self.call, CHAT_ONLY)
         self.assertEqual((hidden["ingredient_lists"], hidden["mix_ups"]), ([], []))

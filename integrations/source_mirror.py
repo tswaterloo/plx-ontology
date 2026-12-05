@@ -182,6 +182,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, localcontext
 from hashlib import sha256
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -223,6 +224,7 @@ from .source_mirror_query import (
     _capture_dict, _index_forms, _matches, mirror_options, PROBE_PRINCIPAL, scan_freshness,
     _SCAN_STALENESS_MAX, soft_delete_counts, _sql_prefilter)
 
+LOG = logging.getLogger("plx.source_mirror")
 
 AUDIENCE_SCHEMA = "plx-source-mirror-audience/v1"
 MAX_ROWS_LIMIT = 500
@@ -1602,6 +1604,10 @@ class SourceMirror:
                                   deadline=deadline)
         self._db.execute("DELETE FROM refresh_failure WHERE relation = ?", (relation,))
         self._unrecorded.pop(relation, None)
+        # Every traversal's total is logged, so a source stopping at a round number shows.
+        LOG.info("mirror traversal complete: relation=%s mode=%s rows_received=%d pages=%d "
+                 "page_size=%d capture_id=%s", relation, progress["mode"],
+                 progress["rows_received"], progress["pages"], progress["page_size"], capture_id)
         return {"refreshed_now": progress["mode"], "reason": progress["reason"],
                 "capture_id": capture_id, "since_sent": progress["since_sent"],
                 "rows_received": progress["rows_received"], "pages": progress["pages"],

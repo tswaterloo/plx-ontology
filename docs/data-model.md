@@ -152,6 +152,7 @@ The three reasons:
 | `page_parts._customer_summary_pg` | plx.around | generic (door-backed customer summary fallback link check) |
 | `page_parts.customer_summary` | plx.around | generic (`<Type>.same_record_as`, verified tier) |
 | `page_parts._contacts` | plx.around | generic (the people who wrote from the customer mail, corroborated tier, along its own record and its confirmed copies) |
+| `page_parts._display_names` | plx.object | label (`name` only, read as this reader, to name a linked Product beside its code) |
 | `page_parts._order_worth` | plx.object | label (`total_amount` only, with its derived `order_value`) |
 | `page_parts.label_timeline` | plx.object | label (`status` only) |
 | `page_parts.order_state` | plx.around | generic (order copies, fulfilment existence) |

@@ -46,10 +46,10 @@ def _scratch_db() -> tuple[str, str]:
     """A throwaway database holding the ontology's schema as the served one does (every
     ontology migration, as the tests' stores are made: ``scratch_db.ontology_migrations``)."""
     import psycopg
-    from operating.pg import scratch_db as pg_testdb
-    name, dsn = pg_testdb.create_db()
+    from operating.pg import scratch_db
+    name, dsn = scratch_db.create_db()
     with psycopg.connect(dsn, autocommit=True) as pg:
-        pg_testdb.apply_migrations(pg, scratch_db.ontology_migrations())
+        scratch_db.apply_migrations(pg, scratch_db.ontology_migrations())
     return name, dsn
 
 

@@ -144,8 +144,13 @@ class Answers(unittest.TestCase):
                  "result": {**sql_out([["CAD", "5"]], ("currency", "total")),
                             "views": ["sales_orders"]}}
         table = sa.cited([event])[0]
-        self.assertEqual(table["work"], {"views": ["sales_orders"], "more_filters": 0,
-                                         "filters": [{"index": 0, "text": "status = 'open'"}]})
+        # what the statement itself gives; the plain-word fields (said, grouped, parts) are the
+        # model's optional ones, filled by ask_queries when the answer's steps are worded
+        self.assertEqual({k: v for k, v in table["work"].items() if v is not None},
+                         {"views": ["sales_orders"], "more_filters": 0,
+                          "filters": [{"index": 0, "text": "status = 'open'"}]})
+        self.assertEqual([table["work"][k] for k in ("said", "grouped", "parts")],
+                         [None, None, None])
         b = self._backend()
         got = b.statement_read(reader("ana"), sql, [{"index": 0, "text": "status = 'late'"}])
         self.assertEqual(b.reads.sql, [got.sql])

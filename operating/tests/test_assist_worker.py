@@ -121,7 +121,11 @@ class Worker(unittest.TestCase):
         self.assertEqual(got["f"], ("failed", "pay_or_hr"))
         self.assertEqual(got["r"], ("failed", "draft_failed:RuntimeError"))
         self.assertEqual(got["e"], ("failed", "no_draft"))        # empty is typed, never "nothing"
-        self.assertIn("Ask for it again", self.item(mids["f"])["note"])
+        # the item keeps its own words; the failed draft is its typed state beside them
+        failed = self.item(mids["f"])
+        self.assertEqual(failed["plan_status"], "failed")
+        self.assertTrue(failed["note"])
+        self.assertNotEqual(failed["note"], am.DRAFT_FAILED_NOTE)
         self.assertEqual(self.log("plan_failed"), 3)
 
     def test_a_matter_with_no_message_record_is_a_typed_failure(self):

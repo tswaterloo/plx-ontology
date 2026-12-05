@@ -20,7 +20,7 @@
   }
  },
  "counts": {
-  "entries": 1737,
+  "entries": 1745,
   "by_system": {
    "business-central": {
     "api_page": 5,
@@ -49,7 +49,7 @@
     "prisma_model": 286
    },
    "portal-reporting-api": {
-    "relation": 254
+    "relation": 262
    },
    "sharepoint": {
     "site": 6
@@ -59,7 +59,7 @@
    }
   }
  },
- "entries_digest": "sha256:c418ba8aecfcf8346990c30132b6a2cb73c028506999ccf22f719969d4ba0114",
+ "entries_digest": "sha256:5c45ef93a45c1b11d0b69bd15b2803a31f490b180973e6981f5bcb0132154116",
  "entries": [
   {"id": "business-central.api_page:plxCustomerShipTos", "system": "business-central", "kind": "api_page", "name": "plxCustomerShipTos", "evidence": ["plx-customer-portal:bc-extensions/plx-receipt-bridge/src/PlxCustomerShipTos.Page.al@52c9116f77ab:25"]},
   {"id": "business-central.api_page:plxPostedSalesInvoiceLines", "system": "business-central", "kind": "api_page", "name": "plxPostedSalesInvoiceLines", "evidence": ["plx-customer-portal:bc-extensions/plx-receipt-bridge/src/PlxPostedSalesInvoiceLines.Page.al@52c9116f77ab:20"]},
@@ -445,15 +445,22 @@
   {"id": "portal-reporting-api.relation:public.assembly_order_status", "system": "portal-reporting-api", "kind": "relation", "name": "public.assembly_order_status", "schema": "public", "domain": "manufacturing", "evidence": ["plx-customer-portal:services/workbench-api/manifest/allowlist.json@52c9116f77ab:1099"]},
   {"id": "portal-reporting-api.relation:public.batch", "system": "portal-reporting-api", "kind": "relation", "name": "public.batch", "schema": "public", "domain": "manufacturing", "evidence": ["plx-customer-portal:services/workbench-api/manifest/allowlist.json@52c9116f77ab:1130"]},
   {"id": "portal-reporting-api.relation:public.batch_calibration", "system": "portal-reporting-api", "kind": "relation", "name": "public.batch_calibration", "schema": "public", "domain": "manufacturing", "evidence": ["plx-customer-portal:services/workbench-api/manifest/allowlist.json@52c9116f77ab:1226"]},
+  {"id": "portal-reporting-api.relation:public.batch_item", "system": "portal-reporting-api", "kind": "relation", "name": "public.batch_item", "schema": "public", "domain": "manufacturing", "evidence": ["plx-customer-portal:live GET /v1/relations@2026-12-04 (read-only catalog; not in the pinned allowlist.json@52c9116f77ab)"]},
   {"id": "portal-reporting-api.relation:public.bc_invoice_snapshot", "system": "portal-reporting-api", "kind": "relation", "name": "public.bc_invoice_snapshot", "schema": "public", "domain": "customers", "evidence": ["plx-customer-portal:live GET /v1/relations@2026-12-04 (read-only catalog; not in the pinned allowlist.json@52c9116f77ab)"]},
   {"id": "portal-reporting-api.relation:public.bc_purchase_invoice_snapshot", "system": "portal-reporting-api", "kind": "relation", "name": "public.bc_purchase_invoice_snapshot", "schema": "public", "domain": "purchasing", "evidence": ["plx-customer-portal:live GET /v1/relations@2026-12-04 (read-only catalog; not in the pinned allowlist.json@52c9116f77ab)"]},
   {"id": "portal-reporting-api.relation:public.bulk_formula", "system": "portal-reporting-api", "kind": "relation", "name": "public.bulk_formula", "schema": "public", "domain": "full-read", "evidence": ["plx-customer-portal:live GET /v1/relations@2026-12-04 (read-only catalog; not in the pinned allowlist.json@52c9116f77ab)"]},
   {"id": "portal-reporting-api.relation:public.bulk_product", "system": "portal-reporting-api", "kind": "relation", "name": "public.bulk_product", "schema": "public", "domain": "products", "evidence": ["plx-customer-portal:services/workbench-api/manifest/allowlist.json@52c9116f77ab:1250"]},
   {"id": "portal-reporting-api.relation:public.customer", "system": "portal-reporting-api", "kind": "relation", "name": "public.customer", "schema": "public", "domain": "customers", "evidence": ["plx-customer-portal:services/workbench-api/manifest/allowlist.json@52c9116f77ab:1276"]},
+  {"id": "portal-reporting-api.relation:public.document_raw_supplier", "system": "portal-reporting-api", "kind": "relation", "name": "public.document_raw_supplier", "schema": "public", "domain": "full-read", "evidence": ["plx-customer-portal:live GET /v1/relations@2026-12-04 (read-only catalog; not in the pinned allowlist.json@52c9116f77ab)"]},
   {"id": "portal-reporting-api.relation:public.finished_product", "system": "portal-reporting-api", "kind": "relation", "name": "public.finished_product", "schema": "public", "domain": "products", "evidence": ["plx-customer-portal:services/workbench-api/manifest/allowlist.json@52c9116f77ab:1325"]},
   {"id": "portal-reporting-api.relation:public.finished_product_item", "system": "portal-reporting-api", "kind": "relation", "name": "public.finished_product_item", "schema": "public", "domain": "products", "evidence": ["plx-customer-portal:services/workbench-api/manifest/allowlist.json@52c9116f77ab:1378"]},
+  {"id": "portal-reporting-api.relation:public.formula", "system": "portal-reporting-api", "kind": "relation", "name": "public.formula", "schema": "public", "domain": "full-read", "evidence": ["plx-customer-portal:live GET /v1/relations@2026-12-04 (read-only catalog; not in the pinned allowlist.json@52c9116f77ab)"]},
+  {"id": "portal-reporting-api.relation:public.formula_item", "system": "portal-reporting-api", "kind": "relation", "name": "public.formula_item", "schema": "public", "domain": "full-read", "evidence": ["plx-customer-portal:live GET /v1/relations@2026-12-04 (read-only catalog; not in the pinned allowlist.json@52c9116f77ab)"]},
+  {"id": "portal-reporting-api.relation:public.formula_procedure", "system": "portal-reporting-api", "kind": "relation", "name": "public.formula_procedure", "schema": "public", "domain": "full-read", "evidence": ["plx-customer-portal:live GET /v1/relations@2026-12-04 (read-only catalog; not in the pinned allowlist.json@52c9116f77ab)"]},
   {"id": "portal-reporting-api.relation:public.generated_purchase_order", "system": "portal-reporting-api", "kind": "relation", "name": "public.generated_purchase_order", "schema": "public", "domain": "purchasing", "evidence": ["plx-customer-portal:services/workbench-api/manifest/allowlist.json@52c9116f77ab:1414"]},
   {"id": "portal-reporting-api.relation:public.generated_purchase_order_item", "system": "portal-reporting-api", "kind": "relation", "name": "public.generated_purchase_order_item", "schema": "public", "domain": "purchasing", "evidence": ["plx-customer-portal:services/workbench-api/manifest/allowlist.json@52c9116f77ab:1480"]},
+  {"id": "portal-reporting-api.relation:public.inci_name", "system": "portal-reporting-api", "kind": "relation", "name": "public.inci_name", "schema": "public", "domain": "full-read", "evidence": ["plx-customer-portal:live GET /v1/relations@2026-12-04 (read-only catalog; not in the pinned allowlist.json@52c9116f77ab)"]},
+  {"id": "portal-reporting-api.relation:public.inci_raw_material", "system": "portal-reporting-api", "kind": "relation", "name": "public.inci_raw_material", "schema": "public", "domain": "full-read", "evidence": ["plx-customer-portal:live GET /v1/relations@2026-12-04 (read-only catalog; not in the pinned allowlist.json@52c9116f77ab)"]},
   {"id": "portal-reporting-api.relation:public.inventory_lab_test", "system": "portal-reporting-api", "kind": "relation", "name": "public.inventory_lab_test", "schema": "public", "domain": "full-read", "evidence": ["plx-customer-portal:live GET /v1/relations@2026-12-04 (read-only catalog; not in the pinned allowlist.json@52c9116f77ab)"]},
   {"id": "portal-reporting-api.relation:public.manufacturer", "system": "portal-reporting-api", "kind": "relation", "name": "public.manufacturer", "schema": "public", "domain": "purchasing", "evidence": ["plx-customer-portal:services/workbench-api/manifest/allowlist.json@52c9116f77ab:1524"]},
   {"id": "portal-reporting-api.relation:public.order_entry", "system": "portal-reporting-api", "kind": "relation", "name": "public.order_entry", "schema": "public", "domain": "orders", "evidence": ["plx-customer-portal:services/workbench-api/manifest/allowlist.json@52c9116f77ab:1551"]},
@@ -469,6 +476,7 @@
   {"id": "portal-reporting-api.relation:public.receipt", "system": "portal-reporting-api", "kind": "relation", "name": "public.receipt", "schema": "public", "domain": "purchasing", "evidence": ["plx-customer-portal:services/workbench-api/manifest/allowlist.json@52c9116f77ab:1844"]},
   {"id": "portal-reporting-api.relation:public.receipt_packaging", "system": "portal-reporting-api", "kind": "relation", "name": "public.receipt_packaging", "schema": "public", "domain": "purchasing", "evidence": ["plx-customer-portal:services/workbench-api/manifest/allowlist.json@52c9116f77ab:1882"]},
   {"id": "portal-reporting-api.relation:public.receipt_raw_material", "system": "portal-reporting-api", "kind": "relation", "name": "public.receipt_raw_material", "schema": "public", "domain": "purchasing", "evidence": ["plx-customer-portal:services/workbench-api/manifest/allowlist.json@52c9116f77ab:1914"]},
+  {"id": "portal-reporting-api.relation:public.requisition", "system": "portal-reporting-api", "kind": "relation", "name": "public.requisition", "schema": "public", "domain": "purchasing", "evidence": ["plx-customer-portal:live GET /v1/relations@2026-12-04 (read-only catalog; not in the pinned allowlist.json@52c9116f77ab)"]},
   {"id": "portal-reporting-api.relation:public.supplier", "system": "portal-reporting-api", "kind": "relation", "name": "public.supplier", "schema": "public", "domain": "purchasing", "evidence": ["plx-customer-portal:services/workbench-api/manifest/allowlist.json@52c9116f77ab:1944"]},
   {"id": "portal-reporting-api.relation:sage.ap_aged", "system": "portal-reporting-api", "kind": "relation", "name": "sage.ap_aged", "schema": "sage", "domain": "purchasing", "evidence": ["plx-customer-portal:live GET /v1/relations@2026-12-04 (read-only catalog; not in the pinned allowlist.json@52c9116f77ab)"]},
   {"id": "portal-reporting-api.relation:sage.ap_bta", "system": "portal-reporting-api", "kind": "relation", "name": "sage.ap_bta", "schema": "sage", "domain": "purchasing", "evidence": ["plx-customer-portal:live GET /v1/relations@2026-12-04 (read-only catalog; not in the pinned allowlist.json@52c9116f77ab)"]},

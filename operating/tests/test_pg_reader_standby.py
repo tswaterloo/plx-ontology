@@ -174,21 +174,44 @@ class SharedKeySetTests(unittest.TestCase):
         self.assertEqual(pg.execute(self.QUERY, {"aud": aud}).fetchone()[0], want)
         self.assertIn("ontology.reader_key_sets", self.sent[-1][0])
 
-    def test_a_standby_reads_an_array_until_the_primary_keeps_the_set(self):
-        aud = self.keys("b")
-        want = self.reader(stateless=False).execute(self.QUERY, {"aud": aud}).fetchone()[0]
-        pg = self.reader()
-        pg._recovery = True   # a standby: the set is asked of the primary named in the env
-        with mock.patch.dict(os.environ, {"PLX_PG_KEYSET_DSN": ""}):
-            self.assertEqual(pg.execute(self.QUERY, {"aud": aud}).fetchone()[0], want)
-        self.assertNotIn("reader_key_sets", self.sent[-1][0])
-        self.assertEqual(self.held(), {})
+    def test_a_standby_never_asks_the_primary_to_keep_a_set(self):
+        # 12-05: every set a standby's reader had the primary keep streamed back as WAL
+        # (253 GB, 84% of all WAL since 11-13). A standby's reader binds each list it does
+        # not find held as an array (the same rows), whatever names a primary (the retired
+        # PLX_PG_KEYSET_DSN included), and writes nothing there: 1, 10 and 60 lists, each
+        # read three times
         from operating.pg import reader_settings
-        reader_settings._asked.clear()
-        with mock.patch.dict(os.environ, {"PLX_PG_KEYSET_DSN": self.dsn}):
-            self.assertEqual(pg.execute(self.QUERY, {"aud": aud}).fetchone()[0], want)
-            self.assertNotIn("reader_key_sets", self.sent[-1][0])   # asked, not yet read
-            self.assertEqual(pg.execute(self.QUERY, {"aud": aud}).fetchone()[0], want)
+        full = self.reader(stateless=False)
+        pg = self.reader()
+        pg._recovery = True   # a standby
+        connects = []
+        import psycopg
+        real_connect = psycopg.connect
+
+        def spy(*args, **kwargs):
+            connects.append(args)
+            return real_connect(*args, **kwargs)
+        with mock.patch.dict(os.environ, {"PLX_PG_KEYSET_DSN": self.dsn}), \
+                mock.patch.object(psycopg, "connect", spy), \
+                mock.patch.object(reader_settings, "_put",
+                                  side_effect=AssertionError("a standby asked for a put")):
+            for n in (1, 10, 60):
+                with self.subTest(n=n):
+                    lists = [self.keys(f"sb{n}-{i}") for i in range(n)]
+                    for _ in range(3):
+                        for aud in lists:
+                            want = full.execute(self.QUERY, {"aud": aud}).fetchone()[0]
+                            self.assertEqual(pg.execute(self.QUERY, {"aud": aud}).fetchone()[0],
+                                             want)
+                            self.assertIn("::text[]", self.sent[-1][0])   # the array
+        self.assertEqual(connects, [])
+        self.assertEqual(self.held(), {})
+        # a set the primary already holds is read from there
+        aud = self.keys("sb-held")
+        with psycopg.connect(self.dsn, autocommit=True) as admin:
+            admin.execute("SELECT ontology.reader_key_set_put(%s)", (aud,))
+        want = full.execute(self.QUERY, {"aud": aud}).fetchone()[0]
+        self.assertEqual(pg.execute(self.QUERY, {"aud": aud}).fetchone()[0], want)
         self.assertIn("ontology.reader_key_sets", self.sent[-1][0])
 
     def test_not_in_and_a_set_of_another_size_stay_arrays(self):
