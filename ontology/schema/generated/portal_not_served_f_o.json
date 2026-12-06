@@ -153,64 +153,6 @@
    ]
   },
   {
-   "id": "RelPublicAppFgRoutePlan",
-   "description": "Generated not_served type: the Portal table public.app_fg_route_plan (Prisma model FgRoutePlan). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_fg_route_plan (Prisma model FgRoutePlan) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_fg_route_plan is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "FgRoutePlan",
-     "lines": "8728-8745",
-     "note": "model FgRoutePlan @@map(\"app_fg_route_plan\"); /// Routes by volume. One immutable, versioned band set per FG (DR-1 project key). At most one active per project (partial unique index `app_fg_route_plan_one_active_per_project` in SQL). Rows are never edited; a change writes a new version and demotes the old one (`isActive` is the only column that changes).; origin: /// backfill | legacy-save | setup-fa | tier-proposal | seed-proposal"
-    }
-   ]
-  },
-  {
-   "id": "RelPublicAppFgRoutePlanBand",
-   "description": "Generated not_served type: the Portal table public.app_fg_route_plan_band (Prisma model FgRoutePlanBand). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_fg_route_plan_band (Prisma model FgRoutePlanBand) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_fg_route_plan_band is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "FgRoutePlanBand",
-     "lines": "8750-8763",
-     "note": "model FgRoutePlanBand @@map(\"app_fg_route_plan_band\"); /// One band of a plan: finished units in [minQty, maxQty). maxQty null = open (last band). SQL CHECKs: `min_qty >= 0`; `max_qty IS NULL OR max_qty > min_qty`. Coverage (0 to ∞, no gaps or overlaps) is checked in code, because band rows are never updated."
-    }
-   ]
-  },
-  {
    "id": "RelPublicAppFgRouting",
    "description": "Generated not_served type: the Portal table public.app_fg_routing (Prisma model FgRouting). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
    "availability": {
@@ -559,35 +501,6 @@
    ]
   },
   {
-   "id": "RelPublicAppIncomingQcRecord",
-   "description": "Generated not_served type: the Portal table public.app_incoming_qc_record (Prisma model IncomingQcRecord). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_incoming_qc_record (Prisma model IncomingQcRecord) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_incoming_qc_record is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "IncomingQcRecord",
-     "lines": "3977-4005",
-     "note": "model IncomingQcRecord @@map(\"app_incoming_qc_record\"); /// TASK-2627: Form #012, incoming QC of a packaging receipt line (SOP QC-003). Snapshots the customer-approved artwork version as the standard the pack is checked against, computes the MIL-STD-105E S-4 sample size from the lot size and logs the retained sample. PASS lets the receipt release; FAIL opens an NCR (an app_deviation row, deviationId). Attachment and deviation ids are plain ids with no FK.; outcome: /// PASS | FAIL; null until the inspector decides."
-    }
-   ]
-  },
-  {
    "id": "RelPublicAppIngredient",
    "description": "Generated not_served type: the Portal table public.app_ingredient (Prisma model Ingredient). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
    "availability": {
@@ -613,93 +526,6 @@
      "symbol": "Ingredient",
      "lines": "1790-1818",
      "note": "model Ingredient @@map(\"app_ingredient\")"
-    }
-   ]
-  },
-  {
-   "id": "RelPublicAppInventory",
-   "description": "Generated not_served type: the Portal table public.app_inventory (Prisma model Inventory). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_inventory (Prisma model Inventory) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_inventory is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "Inventory",
-     "lines": "3156-3185",
-     "note": "model Inventory @@map(\"app_inventory\")"
-    }
-   ]
-  },
-  {
-   "id": "RelPublicAppInventoryItemTransaction",
-   "description": "Generated not_served type: the Portal table public.app_inventory_item_transaction (Prisma model InventoryItemTransaction). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_inventory_item_transaction (Prisma model InventoryItemTransaction) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_inventory_item_transaction is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "InventoryItemTransaction",
-     "lines": "3187-3207",
-     "note": "model InventoryItemTransaction @@map(\"app_inventory_item_transaction\")"
-    }
-   ]
-  },
-  {
-   "id": "RelPublicAppInventoryTransaction",
-   "description": "Generated not_served type: the Portal table public.app_inventory_transaction (Prisma model InventoryTransaction). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_inventory_transaction (Prisma model InventoryTransaction) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_inventory_transaction is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "InventoryTransaction",
-     "lines": "3334-3359",
-     "note": "model InventoryTransaction @@map(\"app_inventory_transaction\")"
     }
    ]
   },
@@ -762,64 +588,6 @@
    ]
   },
   {
-   "id": "RelPublicAppLabelComplaint",
-   "description": "Generated not_served type: the Portal table public.app_label_complaint (Prisma model LabelComplaint). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_label_complaint (Prisma model LabelComplaint) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_label_complaint is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "LabelComplaint",
-     "lines": "9894-9931",
-     "note": "model LabelComplaint @@map(\"app_label_complaint\")"
-    }
-   ]
-  },
-  {
-   "id": "RelPublicAppLabelComplaintLotDisposition",
-   "description": "Generated not_served type: the Portal table public.app_label_complaint_lot_disposition (Prisma model LabelComplaintLotDisposition). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_label_complaint_lot_disposition (Prisma model LabelComplaintLotDisposition) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_label_complaint_lot_disposition is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "LabelComplaintLotDisposition",
-     "lines": "9949-9970",
-     "note": "model LabelComplaintLotDisposition @@map(\"app_label_complaint_lot_disposition\")"
-    }
-   ]
-  },
-  {
    "id": "RelPublicAppLabelComplaintPhoto",
    "description": "Generated not_served type: the Portal table public.app_label_complaint_photo (Prisma model LabelComplaintPhoto). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
    "availability": {
@@ -874,35 +642,6 @@
      "symbol": "Lead",
      "lines": "8936-8972",
      "note": "model Lead @@map(\"app_lead\"); /// W5a / OD-16 — Lead: an unverified inbound identity living ONLY in the lead inbox (/mrp/leads). A lead can hold nothing — no projects, briefs, quotes, samples, or portal account; spam dies here. The AM verify action promotes lead → Prospect via the Wave-4 one-motion (customer status Prospect + project + attached brief in one flow); the lead row then just records the promotion (verified_customer_ref / verified_project_key) for audit.; source: /// 'public_form' | 'referral' | 'other'; status: /// 'NEW' | 'VERIFIED' | 'DISCARDED' — transitions in lib/leads/lifecycle.ts.; brief: /// Raw public \"Start your project\" submission (category, description, benchmarks, target market, volumes chip, target retail/cost, launch timing, pack preference). Shape: lib/leads/schema.ts.; verified_by_user_id: /// Stamped by the one-motion verify claim: who verified, when, and what was minted (unified /mrp customer key + DR-1 project key)."
-    }
-   ]
-  },
-  {
-   "id": "RelPublicAppLicensePlate",
-   "description": "Generated not_served type: the Portal table public.app_license_plate (Prisma model LicensePlate). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_license_plate (Prisma model LicensePlate) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_license_plate is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "LicensePlate",
-     "lines": "3441-3470",
-     "note": "model LicensePlate @@map(\"app_license_plate\")"
     }
    ]
   },
@@ -1006,47 +745,6 @@
    ]
   },
   {
-   "id": "RelPublicAppLineProductDiagram",
-   "description": "Generated not_served type: the Portal table public.app_line_product_diagram. No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_line_product_diagram is read by 160 Portal API routes (source registry route scan) but is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_line_product_diagram is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/admin/email/messages/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/admin/email/messages reads public.app_line_product_diagram (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/admin/email/messages/[id]/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/admin/email/messages/[id] reads public.app_line_product_diagram (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/admin/email/messages/[id]/cancel/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/admin/email/messages/[id]/cancel reads public.app_line_product_diagram (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    }
-   ]
-  },
-  {
    "id": "RelPublicAppLineTrial",
    "description": "Generated not_served type: the Portal table public.app_line_trial (Prisma model LineTrial). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
    "availability": {
@@ -1101,64 +799,6 @@
      "symbol": "LinkKind",
      "lines": "9322-9328",
      "note": "model LinkKind @@map(\"app_link_kind\"); /// Fixed list of relationship kinds. Adding a kind is a one-row INSERT, not a schema change. All eight are directed (from → to)."
-    }
-   ]
-  },
-  {
-   "id": "RelPublicAppLocation",
-   "description": "Generated not_served type: the Portal table public.app_location (Prisma model Location). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_location (Prisma model Location) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_location is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "Location",
-     "lines": "3137-3154",
-     "note": "model Location @@map(\"app_location\")"
-    }
-   ]
-  },
-  {
-   "id": "RelPublicAppMaintenanceWorkOrder",
-   "description": "Generated not_served type: the Portal table public.app_maintenance_work_order (Prisma model MaintenanceWorkOrder). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_maintenance_work_order (Prisma model MaintenanceWorkOrder) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_maintenance_work_order is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "MaintenanceWorkOrder",
-     "lines": "4845-4870",
-     "note": "model MaintenanceWorkOrder @@map(\"app_maintenance_work_order\")"
     }
    ]
   },
@@ -1246,40 +886,6 @@
      "symbol": "OrderPrepayment",
      "lines": "4123-4150",
      "note": "model OrderPrepayment @@map(\"app_order_prepayment\")"
-    }
-   ]
-  },
-  {
-   "id": "RelPublicFinishedProductInventoryItem",
-   "description": "Generated not_served type: the Portal table public.finished_product_inventory_item. No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.finished_product_inventory_item is read by 2 Portal API routes (source registry route scan) but is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.finished_product_inventory_item is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/mrp/assembly/[id]/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/mrp/assembly/[id] reads public.finished_product_inventory_item (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/mrp/assembly/[id]/label-line-qc/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/mrp/assembly/[id]/label-line-qc reads public.finished_product_inventory_item (source registry route scan: the route file or a first-party module it imports names it in SQL)."
     }
    ]
   },
@@ -1471,88 +1077,6 @@
      "path": "portal/src/app/api/mrp/raw-materials/[id]/route.ts",
      "commit": "52c9116f77ab",
      "note": "Route /api/mrp/raw-materials/[id] reads public.inciraw (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    }
-   ]
-  },
-  {
-   "id": "RelPublicInventoryItem",
-   "description": "Generated not_served type: the Portal table public.inventory_item. No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.inventory_item is read by 7 Portal API routes (source registry route scan) but is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.inventory_item is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/mrp/batching/[id]/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/mrp/batching/[id] reads public.inventory_item (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/mrp/batching/[id]/items/[itemId]/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/mrp/batching/[id]/items/[itemId] reads public.inventory_item (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/mrp/batching/[id]/planning/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/mrp/batching/[id]/planning reads public.inventory_item (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    }
-   ]
-  },
-  {
-   "id": "RelPublicInventoryRaw",
-   "description": "Generated not_served type: the Portal table public.inventory_raw. No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.inventory_raw is read by 4 Portal API routes (source registry route scan) but is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.inventory_raw is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/mrp/generate-po/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/mrp/generate-po reads public.inventory_raw (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/mrp/generate-po/debug/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/mrp/generate-po/debug reads public.inventory_raw (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/mrp/generate-po/reorder-items/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/mrp/generate-po/reorder-items reads public.inventory_raw (source registry route scan: the route file or a first-party module it imports names it in SQL)."
     }
    ]
   },

@@ -49,7 +49,7 @@ export function isCapturedCopyNote(note: string | null | undefined): boolean {
     || /\b(?:not in your mailbox|opens here as captured|another person'?s mailbox)\b/i.test(note);
 }
 
-function defaultExternalLabel(item: EvidenceItem): string {
+export function defaultExternalLabel(item: EvidenceItem): string {
   if (item.external_label) return item.external_label;
   if (item.system === "Email") return "Open in Outlook";
   if (item.system === "Teams") return "Open in Teams";
@@ -223,6 +223,9 @@ export function deduplicateEvidence(items: EvidenceItem[]): EvidenceItem[] {
         when: existing.when || item.when,
         no_link: existing.no_link || item.no_link,
         why: existing.why || item.why,
+        thread: existing.thread || item.thread,
+        backs: (existing.backs ?? []).length > 0 ? existing.backs : item.backs,
+        read_in: [...new Set([...(existing.read_in ?? []), ...(item.read_in ?? [])])],
         title: isGenericRecordTitle(existing.title) && !isGenericRecordTitle(item.title) ? item.title : existing.title,
       });
     }

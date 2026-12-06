@@ -9,6 +9,7 @@ import { cn } from "@/lib/cn";
 import { hoverPrefetchProps } from "@/lib/prefetch";
 import { currencyCode, fieldKey, fieldLabel, fieldValue, formatDate, formatDateTime, formatMoney, isInternalField, isUnsetDate, mailField, recordKind, safeHref, sourceHref, SYSTEM_LABEL } from "@/lib/format";
 import type { Source, SourceSystem } from "@/lib/types";
+import { readableFields } from "./source-fields";
 import { SystemCode } from "./ui/glyphs";
 import { Sheet } from "./ui/sheet";
 import { ShowAll } from "./show-all";
@@ -50,23 +51,28 @@ export interface CuratedFields {
 }
 
 /**
- * A captured record's fields as a person reads them: internal keys (row.id, hashes, change
- * keys, mail headers) hidden, labels in words, the field the answer cited first, then a
- * curated set (number, status, vendor or customer, totals with their currency, dates),
- * never the first fields alphabetically. Only scalar values; nested data is not dumped.
+ * A captured record's fields as a person reads them: every value by the one rule for values
+ * (``readableFields``: JSON as the name it carries, cut-short JSON said so, ids, tags and
+ * digests left out), internal keys (row.id, hashes, change keys, mail headers) hidden, labels
+ * in words, the same name and value once, the field the answer cited first, then a curated set
+ * (number, status, vendor or customer, totals with their currency, dates), never the first
+ * fields alphabetically.
  */
 export function curatedFields(fields: Source["fields"], cited: string[] = []): CuratedFields {
   if (!fields || typeof fields !== "object" || Array.isArray(fields)) return { lead: [], more: [] };
   const entries: [string, string][] = [];
   const wanted = cited.map(norm).filter(Boolean);
-  for (const [k, v] of Object.entries(fields)) {
-    if (v === null || v === undefined || v === "") continue;
-    if (typeof v !== "string" && typeof v !== "number" && typeof v !== "boolean") continue;
+  const seen = new Set<string>();
+  for (const [k, v] of Object.entries(readableFields(null, fields as Record<string, unknown>) ?? {})) {
+    if (!v) continue;
     // a field the answer cites always shows (with a plain label), whatever its name
     if (isInternalField(k) && !wanted.includes(norm(k))) continue;
-    if (isUnsetDate(String(v))) continue; // BC's empty date: no date, never "1 Jan 1"
-    const shown = fieldValue(k, String(v));
+    if (isUnsetDate(v)) continue; // BC's empty date: no date, never "1 Jan 1"
+    const shown = fieldValue(k, v);
     if (!shown) continue;
+    const id = `${norm(k)}|${shown}`;      // "title" and a list's own "Title": once
+    if (seen.has(id)) continue;
+    seen.add(id);
     entries.push([k, shown]);
   }
   const currencyEntry = entries.find(([k]) => /^(?:currency|currencycode)$/.test(norm(k)));

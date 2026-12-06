@@ -174,6 +174,17 @@ class VocabularyTest(unittest.TestCase):
         self.assertEqual(ps.bc("Released", None).reason, "status_missing")
         self.assertEqual(ps.bc("Released", "maybe").reason, "status_missing")
 
+    def test_a_fully_received_flag_reads_in_every_form_a_capture_states_it(self):
+        """5160d5ecf3 parsed the flag as bool, text or number; the one reader is ``_flag``
+        and the reason a closed order is closed is the one ``CLOSED_BY`` says."""
+        for raw in (True, "true", " True ", "TRUE", "1", 1):
+            self.assertEqual(ps.bc("Released", raw), ps.PoStatus(ps.CLOSED, "RECEIVED"), raw)
+        for raw in (False, "false", "0", 0):
+            self.assertEqual(ps.bc("Released", raw).cls, ps.OPEN, raw)
+        self.assertEqual(ps.bc("Released", "").reason, "status_missing")
+        from operating.pg import business_views_supply as bvs
+        self.assertEqual(bvs.CLOSED_BY[ps.bc("Released", "true").code], "received_in_full")
+
     def test_twins_that_disagree_are_disputed_and_unknowns_decide_nothing(self):
         open_, closed = ps.classify("Pending", D(5), D(0)), ps.bc("Released", True)
         self.assertEqual(ps.combine([open_, closed]),
@@ -676,10 +687,37 @@ class LineNeedDateTest(unittest.TestCase):
         self.assertEqual((po.need.lo, po.need.governing, po.need.others),
                          (date(2026, 10, 1), ("line-a",), ("line-b",)))
 
-    def test_a_header_date_governs_before_any_line_date(self):
+    def test_an_open_line_is_judged_against_its_own_date_not_the_headers(self):
+        """Judged per unreceived line (M6): a line past its own date makes the order late
+        whatever the header says; days late come from that line's date."""
         po = self.read(header=[(0, date(2026, 12, 1), "hdr")],
                        line_dates=[(date(2026, 10, 1), "line-a")])
-        self.assertEqual((po.verdict, po.need.governing), ((ps.NEITHER, None), ("hdr",)))
+        self.assertEqual(po.verdict, (ps.LATE, None))
+        self.assertEqual((po.need.hi, po.need.source, po.need.header_hi),
+                         (date(2026, 10, 1), "line", date(2026, 12, 1)))
+        self.assertEqual(po.need.governing[0], "line-a")
+
+    def test_a_line_dated_after_a_passed_header_date_is_not_late_until_its_own_date(self):
+        po = self.read(header=[(0, date(2026, 10, 1), "hdr")],
+                       line_dates=[(date(2026, 12, 1), "line-a")])
+        self.assertEqual(po.verdict, (ps.NEITHER, None))
+        self.assertEqual((po.need.source, po.need.header_hi), ("line", date(2026, 10, 1)))
+
+    def test_an_undated_open_line_takes_the_headers_date_beside_dated_lines(self):
+        late = self.read(header=[(0, date(2026, 10, 1), "hdr")],
+                         line_dates=[(date(2026, 12, 1), "a"), (None, "b")])
+        self.assertEqual((late.verdict, late.need.hi), ((ps.LATE, None), date(2026, 10, 1)))
+        self.assertEqual(late.need.undated, ("b",))
+        early = self.read(header=[(0, date(2026, 12, 1), "hdr")],
+                          line_dates=[(date(2026, 10, 5), "a"), (None, "b")])
+        self.assertEqual((early.verdict, early.need.hi), ((ps.LATE, None), date(2026, 10, 5)))
+
+    def test_lines_that_agree_with_the_header_change_nothing(self):
+        po = self.read(header=[(0, date(2026, 10, 1), "hdr")],
+                       line_dates=[(date(2026, 10, 1), "a")])
+        self.assertEqual((po.verdict, po.need.source, po.need.header_hi),
+                         ((ps.LATE, None), "header", None))
+        self.assertEqual(ps.line_judged(po.need, []), po.need)
 
     def test_at_risk_when_the_promise_is_after_the_line_date(self):
         po = self.read(line_dates=[(date(2026, 11, 5), "line-a")],

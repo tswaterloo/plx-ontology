@@ -41,7 +41,25 @@ INDEXES = (
     ("meetings", "gin", "organizer gin_trgm_ops"),
     ("meetings", "btree", "ical_uid"),
     ("meetings", "btree", "mailbox, start_at"),
+    # a record's messages, files and meetings at ANY data version of the record (a reload
+    # moves every version; the links keep theirs): ``plx_ops.record_keys(records) && keys``
+    # (``operating.record_handles``, migrations 0111/0112; 12-05: 91,458 of 91,589 Portal PO
+    # links in emails at an old version, PO pages lost their files)
+    *((t, "gin", "plx_ops.record_keys(records)") for t in (
+        "emails", "attachments", "sharepoint_files", "teams_messages", "meetings",
+        "meeting_transcripts")),
 )
+# a key calling a function a migration makes (0111): made only once the function is there
+FUNCTIONS = {"plx_ops.record_keys(records)": "plx_ops.record_keys(text[])"}
+
+
+def missing_function(conn: object, key: str) -> str | None:
+    """The function ``key`` needs that the store ``conn`` lacks (None: none needed, or there)."""
+    want = FUNCTIONS.get(key)
+    if want is None:
+        return None
+    (ok,) = conn.execute("SELECT to_regprocedure(%s) IS NOT NULL", (want,)).fetchone()
+    return None if ok else want
 
 
 def for_table(table: str) -> tuple[tuple[str, str], ...]:

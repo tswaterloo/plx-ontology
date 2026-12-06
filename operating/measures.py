@@ -90,6 +90,24 @@ def record_class_sql(rel: str, through: str = "pilot") -> str:
     return f"coalesce({j} ->> 'record_class', CASE {' '.join(whens)} END, '')"
 
 
+def bc_pilot_sql(rel: str) -> str:
+    """SQL true for a BC pilot record of business view ``rel`` (or its alias in the FROM): its
+    record class is 'pilot' (BC holds it and no other system issued it; a record a test rule
+    marks is a test, never a pilot). The one pilot condition of every reader, for any record
+    kind: the measures' ``bc_pilot`` exclusions, the alerts, the briefs, the page reads, the
+    checks and the ``{pilot:<alias>}`` fill, never the row's raw ``pilot`` flag. Read through
+    the row's JSON (``record_class_sql``), so a table built before the class reads its flags."""
+    return f"({record_class_sql(rel)} = 'pilot')"
+
+
+def pilot_or_test_sql(rel: str) -> str:
+    """SQL true for a record of ``rel`` that a read leaves out by default: a BC pilot record
+    or a test record, the two exclusions every measure leaves out unless asked for
+    (``bc_pilot``, ``test_records``). A BC record a test rule marks is both flagged pilot and
+    classed test: it stays out, so the raw flag's reads and this one leave out the same rows."""
+    return f"({record_class_sql(rel)} IN ('pilot', 'test'))"
+
+
 def parameters_of(m: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The measure's stated exclusions (``parameters``: id, default, excludes_where, says):
     rows its definition leaves out unless the reader counts them in, always said beside
@@ -176,6 +194,22 @@ def effective_where(m: Mapping[str, Any], on: Mapping[str, Any] = {},
 _WHERE_REF = re.compile(r"\{where:([a-z_]+)\}")
 
 
+_PILOT_REF = re.compile(r"\{(pilot|pilot_or_test):([a-z_][a-z0-9_]*)\}")
+
+
+_NOT_RETIRED_REF = re.compile(r"\{not_retired:([a-z_][a-z0-9_.]*)\}")
+
+
+def not_retired_sql(expr: str) -> str:
+    """``expr`` (a name column) is no retired account's: the SQL form of
+    ``document_tables.RETIRED``, the one definition of "retired by its name" (the party index,
+    the autopilot's customer resolution), derived from its pattern and never retyped: Python's
+    ``\\b`` is Postgres' ``\\y``, its ``(?i)`` the case-insensitive match."""
+    from operating.document_tables import RETIRED
+    pattern = RETIRED.pattern.replace("(?i)", "").replace("\\b", "\\y").replace("'", "''")
+    return f"coalesce({expr}, '') !~* '{pattern}'"
+
+
 _NOT_AUTOMATED_REF = re.compile(r"\{not_automated:([a-z_][a-z0-9_]*)\}")
 
 
@@ -192,9 +226,17 @@ def not_automated_sql(alias: str) -> str:
 def fill(sql: str) -> str:
     """A tile's statement with its placeholders filled: the company's time zone
     (``{business_tz}``), a measure's own row definition (``{where:<measure>}``) and the
-    person's-mail screen of a mail row (``{not_automated:<alias>}``)."""
+    person's-mail screen of a mail row (``{not_automated:<alias>}``), a BC pilot record
+    (``{pilot:<alias>}``, ``bc_pilot_sql``), a pilot or test record (``{pilot_or_test:<alias>}``,
+    ``pilot_or_test_sql``) and the one definition of
+    customer mail waiting on us (``{customer_conversations}``, ``operating.mail_conversations``)."""
     from operating.pg.business_views import BUSINESS_TZ
+    if "{customer_conversations}" in sql:
+        from operating.mail_conversations import customer_conversations_sql
+        sql = sql.replace("{customer_conversations}", customer_conversations_sql())
+    sql = _NOT_RETIRED_REF.sub(lambda m: not_retired_sql(m.group(1)), sql)
     sql = _NOT_AUTOMATED_REF.sub(lambda m: not_automated_sql(m.group(1)), sql)
+    sql = _PILOT_REF.sub(lambda m: (bc_pilot_sql if m.group(1) == "pilot" else pilot_or_test_sql)(m.group(2)), sql)
     return _WHERE_REF.sub(lambda m: where_sql(m.group(1)), sql.replace("{business_tz}", BUSINESS_TZ))
 
 
@@ -234,6 +276,13 @@ def counted_where(name: str, on: Mapping[str, Any] = {}) -> str:
     """The rows measure ``name`` counts with ``on`` switched on: ``where_sql`` itself (the
     same text) when nothing is switched on."""
     return where_sql(name) if not on else f"({effective_where(measures()[name], on)})"
+
+
+def exclusions_sql(name: str, on: Mapping[str, Any] = {}) -> str:
+    """Only the stated exclusions of measure ``name`` (a pilot or test record out), without its
+    own ``where``: the rows of the same records for a sum that nets what ``where`` leaves out
+    (sales net of credit notes, which ``invoices_issued`` does not count as invoices)."""
+    return effective_where({**measures()[name], "where": ""}, on)
 
 
 def count_columns(name: str, key: str, on: Mapping[str, Any] = {}) -> str:

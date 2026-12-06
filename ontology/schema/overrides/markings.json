@@ -479,6 +479,71 @@
      "relation": "public.tier_pricing",
      "column": "dlt_costlanded_c",
      "reason": "FileMaker's computed landed cost of the price tier"
+    },
+    {
+     "relation": "sage.ic_item_location",
+     "column": "stdcost",
+     "reason": "the item's standard unit cost at the location"
+    },
+    {
+     "relation": "sage.ic_item_location",
+     "column": "recentcost",
+     "reason": "the item's most recent unit cost at the location"
+    },
+    {
+     "relation": "sage.ic_item_location",
+     "column": "lastcost",
+     "reason": "the item's last unit cost at the location"
+    },
+    {
+     "relation": "sage.ic_item_location",
+     "column": "cost1",
+     "reason": "Sage's user-defined unit cost 1 of the item at the location"
+    },
+    {
+     "relation": "sage.ic_item_location",
+     "column": "cost2",
+     "reason": "Sage's user-defined unit cost 2 of the item at the location"
+    },
+    {
+     "relation": "public.standard_cost",
+     "column": "cost",
+     "reason": "a FileMaker standard production cost"
+    },
+    {
+     "relation": "public.standard_cost",
+     "column": "costfix_c",
+     "reason": "the fixed part of a FileMaker standard production cost"
+    },
+    {
+     "relation": "public.standard_cost",
+     "column": "costvar_c",
+     "reason": "the variable (per unit) part of a FileMaker standard production cost"
+    },
+    {
+     "relation": "public.standard_cost",
+     "column": "costvar_c_copy",
+     "reason": "FileMaker's copy of the variable standard cost"
+    },
+    {
+     "relation": "public.standard_cost_item",
+     "column": "costfix_c",
+     "reason": "the fixed cost of a standard cost step"
+    },
+    {
+     "relation": "public.standard_cost_item",
+     "column": "costvar_c",
+     "reason": "the variable cost of a standard cost step"
+    },
+    {
+     "relation": "public.app_inventory",
+     "column": "unit_cost",
+     "reason": "the unit cost of a Portal stock level"
+    },
+    {
+     "relation": "public.app_inventory_item_transaction",
+     "column": "unit_cost",
+     "reason": "the unit cost of a Portal stock level move"
     }
    ],
    "properties": [
@@ -662,6 +727,1141 @@
      "relation": "public.project",
      "column": "userincharge",
      "reason": "the person in charge of the FileMaker project ('user in charge': values Vince, Test on the 2026-12-05 mirror), not a charge"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amtallocated",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amtreceived",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amtordered_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amtadjusted",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amtrequested",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amtremovefromallocation",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amtremovefromonhand",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amtactual",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amtcommitted",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amtremovefromcommitted",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amttotalallocation_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amttotalcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amtcommitted_text_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amtallocated_text_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amtorderedfixed_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amtallocated_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amtonhand_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amtonhandcount",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amttotalallocated_ai",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amttotalcommitted_ai",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amtreceived_s",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amttotalallocated_s",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amttotalcommitted_s",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amtadjusted_s",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amtactual_s",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_item",
+     "column": "amtonhand_s",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory_item",
+     "column": "amtallocated",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory_item",
+     "column": "amtbackordered_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory_item",
+     "column": "amtreceived",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory_item",
+     "column": "amtordered_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory_item",
+     "column": "amtadjusted",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory_item",
+     "column": "amtrequested",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory_item",
+     "column": "amtremovefromallocation",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory_item",
+     "column": "amtremovefromonhand",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory_item",
+     "column": "amtactual",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory_item",
+     "column": "amtfree_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory_item",
+     "column": "amtcommitted",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory_item",
+     "column": "amtremovefromcommitted",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory_item",
+     "column": "amttotalallocation_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory_item",
+     "column": "amttotalcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory_item",
+     "column": "amtonhand_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory_item",
+     "column": "amtonhandcount",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory_item",
+     "column": "amttotalallocated_ai",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory_item",
+     "column": "amttotalcommitted_ai",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_item",
+     "column": "amtallocated",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_item",
+     "column": "amtreceived",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_item",
+     "column": "amtadjusted",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_item",
+     "column": "amtrequested",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_item",
+     "column": "amtremovefromallocation",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_item",
+     "column": "amtremovefromonhand",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_item",
+     "column": "amtactual",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_item",
+     "column": "amtfree_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_item",
+     "column": "amtcommitted",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_item",
+     "column": "amtremovefromcommitted",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_item",
+     "column": "amttotalallocation_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_item",
+     "column": "amttotalcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_item",
+     "column": "amtallocated_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_item",
+     "column": "amtonhand_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_item",
+     "column": "amtonhandcount",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_item",
+     "column": "amttotalallocated_ai_batch",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_item",
+     "column": "amttotalcommitted_ai_batch",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_item",
+     "column": "amttotalallocated_ai_assem",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_item",
+     "column": "amttotalcommitted_ai_assem",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.finished_product_inventory_item",
+     "column": "amtproduced",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.finished_product_inventory_item",
+     "column": "amtadjusted",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.finished_product_inventory_item",
+     "column": "amtremovefromallocation",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.finished_product_inventory_item",
+     "column": "amtremovefromonhand",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.finished_product_inventory_item",
+     "column": "amtactual",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.finished_product_inventory_item",
+     "column": "amtonhand_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.finished_product_inventory_item",
+     "column": "amtonhandcount",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtonhandopen",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtorderedopen",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amttotalallocatedopen",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtbackorderedopen",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtadjusted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtallocated_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtbackordered_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtinventory_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtonhand_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtrfonhand_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtordered_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtrfallocation_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amttotalcommittedopen",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtfree_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtrfcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amttotal_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtactual_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtreceived_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amttotalallocated_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amttotalcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtbackordered_c_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtordered_c_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtfree_c_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amttotal_c_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amttotalallocated_c_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtonhand_c_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amttotalcommitted_c_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "checkamtallocated_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "checkamtcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "checkamtonhand_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtexpired_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_raw",
+     "column": "amtavailable_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amtonhandopen",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amtallocatedopen",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amtadjusted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amtallocated_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amtbackordered_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amtinventory_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amtonhand_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amtrfonhand_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amtordered_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amtrfallocation_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amtcommittedopen",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amtfree_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amtrfcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amtcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amttotal_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amtactual_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amtreceived_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amttotalallocated_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amttotalcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amtbackordered_c_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amtordered_c_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amtfree_c_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amttotal_c_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amttotalallocated_c_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amtonhand_c_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amttotalcommitted_c_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "checkamtallocated_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "checkamtcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "checkamtonhand_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.inventory_trade",
+     "column": "amtexpired_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory",
+     "column": "amtonhandopen",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory",
+     "column": "amtallocatedopen",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory",
+     "column": "amtadjusted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory",
+     "column": "amtallocated_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory",
+     "column": "amtonhand_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory",
+     "column": "amtrfonhand_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory",
+     "column": "amtordered_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory",
+     "column": "amtrfallocation_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory",
+     "column": "amtcommittedopen",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory",
+     "column": "amtfree_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory",
+     "column": "amtrfcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory",
+     "column": "amtcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory",
+     "column": "amttotal_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory",
+     "column": "amtactual_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory",
+     "column": "amtreceived_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory",
+     "column": "amttotalallocated_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory",
+     "column": "amttotalcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory",
+     "column": "amttotal_c_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory",
+     "column": "checkamtallocated_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory",
+     "column": "checkamtcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.packaging_inventory",
+     "column": "checkamtonhand_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtonhandopen",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtorderedopen",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtallocatedopen",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtbackorderedopen",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtadjusted",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtadjusted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtallocated_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtbackordered_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtinventory_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtonhand_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtrfonhand_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtordered_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtrfallocation_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtcommittedopen",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtfree_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtrfcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtfreeopen",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amttotal_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtactual_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtreceived_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amttotalallocated_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amttotalcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtbackordered_c_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtordered_c_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amtfree_c_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amttotal_c_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "amttotalallocated_c_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "checkamtallocated_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "checkamtcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory",
+     "column": "checkamtonhand_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.finished_product_inventory",
+     "column": "amtonhandopen",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.finished_product_inventory",
+     "column": "amtorderedopen",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.finished_product_inventory",
+     "column": "amtadjusted",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.finished_product_inventory",
+     "column": "amtactualopen",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.finished_product_inventory",
+     "column": "amtadjusted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.finished_product_inventory",
+     "column": "amtonhand_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.finished_product_inventory",
+     "column": "amtrfonhand_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.finished_product_inventory",
+     "column": "amtordered_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.finished_product_inventory",
+     "column": "amtactual_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.finished_product_inventory",
+     "column": "amtproduced_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.finished_product_inventory",
+     "column": "checkamtonhand_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtonhand",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtordered",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtallocated",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtbackordered",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtadjusted",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtactual",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtadjusted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtallocated_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtbackordered_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtinventory_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtonhand_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtrfonhand_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtordered_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtrfallocation_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtcommitted",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtfree_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtrfcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtfree",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amttotal_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtactual_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtonhand_script",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtreceived_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amttotalallocated_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amttotalcommitted_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amttotal_c_grams",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "public.bulk_inventory_lab_id",
+     "column": "amtonhandbeforedate_c",
+     "reason": "a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags"
+    },
+    {
+     "relation": "sage.ic_item_location",
+     "column": "costunit",
+     "reason": "the unit costs are stated in (EA, CSE, ...), not money"
+    },
+    {
+     "relation": "sage.ic_item_location",
+     "column": "costconv",
+     "reason": "the conversion factor of the costing unit, not money"
+    },
+    {
+     "relation": "public.standard_cost_item",
+     "column": "idstdcost",
+     "reason": "the id of the standard cost the step belongs to, not money"
+    },
+    {
+     "relation": "public.standard_cost_item",
+     "column": "typecost",
+     "reason": "whether the step's cost is Fixed or Variable, not money"
     }
    ]
   }
@@ -744,6 +1944,20 @@
     ]
    },
    "applied": "Free text of Sage GL lines and their comments names staff on payroll, wage, salary, commission and bonus lines: the descriptions, references and comments are pii and finance on every GL line, and are never search text (review of lane raw-tables, 2026-11-08)."
+  },
+  {
+   "source": "portal_api",
+   "relation": "sage.ic_hist",
+   "markings": [],
+   "columns": {
+    "homeextcst": [
+     "finance"
+    ],
+    "srcextcst": [
+     "finance"
+    ]
+   },
+   "applied": "Sage IC history's extended cost in home and source currency is an item ledger value (staff-costs rule of 2026-12-04: item ledger values keep finance); its name ('extcst') escapes the money name rule, so it is marked here. Quantities, dates and document numbers stay open to staff (step C, 2026-12-06)."
   }
  ],
  "row_markings": [

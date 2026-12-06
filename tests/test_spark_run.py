@@ -58,6 +58,11 @@ class StatePlan(unittest.TestCase):
                     "mail-capture/people_prep_cache.json",
                     "mail-capture/mailbox-locks/abc.lock",
                     "sharepoint-capture/.lookup.sqlite.lock", "autopilot/queue.json",
+                    # derived per-code-version caches: a Spark run builds its own
+                    "sharepoint-capture/.sharepoint-lookup-ac558b02c1fb0ba8.sqlite",
+                    "sharepoint-capture/.sharepoint-lookup.sqlite",
+                    "sharepoint-capture/.identifier-index-3fabce4b6b99e1c7.json",
+                    "sharepoint-capture/.file-facts.json",
                     "answer-bank/bank.json", "host/logs/a.log", "case-runtime/cases.sqlite"):
             self.put(rel)
         got = {r["rel"]: r["kind"] for r in sync.plan(self.root)}
@@ -119,6 +124,47 @@ class StatePlan(unittest.TestCase):
         self.put("windows/holds/x")
         self.assertEqual(sync.plan(self.root), [])
 
+    def test_the_second_spark_is_synced_from_the_first_over_the_lan_never_from_the_box(self):
+        # 12-05: the copy went from the box to each Spark in turn, twice across AWS a run
+        from unittest import mock
+        home = self.root / "s7d3d-home"
+        (home / "plx-state-copy").mkdir(parents=True)
+        fake = self.root / "fake-ssh"   # "ssh <opts> s7d3d <cmd>": runs <cmd> as s7d3d would
+        fake.write_text('#!/bin/sh\nwhile [ "$1" != s7d3d ]; do shift; done; shift\n'
+                        f'HOME={home} exec sh -c "$1"\n')
+        fake.chmod(0o755)
+        err = io.StringIO()
+        with mock.patch.object(sync, "ssh_base", lambda config=None: [str(fake)]), \
+                redirect_stderr(err):
+            # no LAN settings on s7d3d: fails closed (the box never sends sb4ec's copy itself)
+            code = sync.main(["--host", "sb4ec", "--via", "s7d3d", "--text-blobs"])
+        self.assertEqual(code, 2)
+        self.assertEqual((home / sync.RELAY_SCRIPT).read_bytes(),
+                         (ROOT / "deploy/spark/spark_state_sync.py").read_bytes())
+        # with them, the script runs on s7d3d over its copy toward sb4ec, with those settings
+        # (a Host sb4ec that cannot connect: the run stops at reaching sb4ec, never the box)
+        (home / ".ssh").mkdir()
+        (home / sync.RELAY_SSH_CONFIG).write_text("Host sb4ec\n  ProxyCommand false\n")
+        (home / "plx-ai/bin/sqlite3_rsync").write_text("#!/bin/sh\nexit 0\n")
+        (home / "plx-ai/bin/sqlite3_rsync").chmod(0o755)
+        _db(home / "plx-state-copy" / "mail-capture" / "capture.db", wal=True)
+        proc = subprocess.run(["sh", "-c", sync.relay_command(sync.argparse.Namespace(
+            host="sb4ec", via="s7d3d", dest="plx-state-copy", jobs=2, blobs=False,
+            text_blobs=True, only=[]))], env={**os.environ, "HOME": str(home)},
+            capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("cannot reach sb4ec", proc.stderr)
+        with self.assertRaises(SystemExit):   # --via names the other Spark
+            sync.main(["--host", "s7d3d", "--via", "s7d3d"])
+
+    def test_a_run_says_what_it_sent(self):
+        got = sync.sent_summary([{"rel": "a.db", "sent": 5}, {"rel": "<files>", "sent": 7},
+                                 {"rel": "b.db", "state": "failed", "sent": None}])
+        self.assertEqual(got, {"sent_bytes": 12, "sent_top": [["<files>", 7], ["a.db", 5]],
+                               "sent_unknown": 1})
+        self.assertEqual(sync._rsync_sent("Number of files: 3\nTotal bytes sent: 1,234,567\n"),
+                         1234567)
+
     def test_a_bad_destination_refuses(self):
         for dest in ("../x", "/home/x", "a b", "x;rm"):
             with self.assertRaises(SystemExit):
@@ -144,7 +190,7 @@ class StatePlan(unittest.TestCase):
         self.put("host/keep.json", "{}")
         calls = []
 
-        def fake_run(cmd, *, timeout):
+        def fake_run(cmd, *, timeout, keep=""):
             lst_path = cmd[cmd.index("--files-from") + 1]
             batch = Path(lst_path).read_text().splitlines()
             calls.append(batch)
@@ -152,7 +198,7 @@ class StatePlan(unittest.TestCase):
 
         with mock.patch.object(sync, "_run", side_effect=fake_run):
             res = sync.sync_files(self.root, ["host/keep.json", "host/vanished.json"], "s7d3d", "dest")
-        self.assertEqual(res, {"state": "ok", "files": 1, "vanished": 1})
+        self.assertEqual(res, {"state": "ok", "files": 1, "sent": None, "vanished": 1})
         self.assertEqual(calls, [["host/keep.json", "host/vanished.json"], ["host/keep.json"]])
 
         # sync_files still fails when rsync exits 23 and every listed file still exists

@@ -144,8 +144,38 @@ def unit_of(pid: int, proc: Path = Path("/proc")) -> str:
     return ("user:" if user and parts[-1] != user else "") + parts[-1]
 
 
+def ledgers(reg: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """What units that count their own sent bytes say (``ledger`` in a registry path:
+    ``glob`` of status files, the ``*`` being the template's instance, ``sent`` the key of
+    the cumulative bytes sent, ``run`` the key that changes when the process restarts).
+    A sender that opens a connection per batch (the WAL shipper: one ssh per 2-minute
+    batch, done in 6-60 s) is never seen by a once-a-minute socket listing; its own count
+    is exact. A status file that cannot be read or has no count is left out (said in the
+    status as ``ledger_missing``), never guessed."""
+    out: dict[str, dict[str, Any]] = {}
+    for name, entry in (reg.get("paths") or {}).items():
+        spec = entry.get("ledger")
+        if not spec:
+            continue
+        pattern = str(spec["glob"])
+        head, _, tail = pattern.partition("*")
+        for path in sorted(Path("/").glob(pattern.lstrip("/"))) if "*" in pattern else [Path(pattern)]:
+            text = str(path)
+            instance = text[len(head):len(text) - len(tail)] if "*" in pattern else ""
+            unit = name.replace("@.", f"@{instance}.") if instance else name
+            try:
+                got = json.loads(path.read_text())
+                sent = int(got[spec["sent"]])
+            except (OSError, ValueError, KeyError, TypeError):
+                out[unit] = {"missing": True}
+                continue
+            out[unit] = {"sent": sent, "run": got.get(spec.get("run", "")), "missing": False}
+    return out
+
+
 def sample(dev_text: str, ss_text: str, now: float,
-           unit_for: Callable[[int], str] = unit_of) -> dict[str, Any]:
+           unit_for: Callable[[int], str] = unit_of, ss_ok: bool = True,
+           ledger: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
     socks = {}
     for s in parse_ss(ss_text):
         if not is_egress(s["local"], s["remote"]):
@@ -157,7 +187,8 @@ def sample(dev_text: str, ss_text: str, now: float,
         tail = iface_tx(dev_text, TAILNET_IFACE)
     except ValueError:
         tail = None
-    return {"t": now, "tx": iface_tx(dev_text), "tailnet_tx": tail, "socks": socks}
+    return {"t": now, "tx": iface_tx(dev_text), "tailnet_tx": tail, "socks": socks,
+            "ss_ok": ss_ok, "ledgers": dict(ledger or {})}
 
 
 def label(s: Mapping[str, Any]) -> str:
@@ -166,31 +197,59 @@ def label(s: Mapping[str, Any]) -> str:
 
 
 def charge(prev: Mapping[str, Any], cur: Mapping[str, Any]) -> dict[str, Any]:
-    """Bytes per unit between two samples (a socket first seen is charged from 0 only when it
-    was not open at the last sample's time: never its whole history), the interface's
-    total, and what the sockets did not explain."""
+    """Bytes per unit between two samples, the interface's total, and what neither the
+    sockets nor the ledgers explain (``unattributed``).
+
+    A socket seen at both samples is charged its growth. A socket first seen now (or whose
+    count went back: its address pair was reused) was opened since the last sample, so all
+    it sent is in this interval: it is charged whole, but only when the last listing was
+    complete (``ss_ok``) and its count fits in what the interface sent meanwhile; else it
+    was open before and missed, and its history is never charged (from here on it is).
+    A unit with a ledger (``ledgers``) is charged its own count's growth instead of its
+    sockets (never both): a new run (``run`` changed, or the count went back) is charged
+    its whole count; with no count at both samples (first seen, unreadable) its sockets are
+    charged as any unit's."""
     per: dict[str, int] = {}
     tailnet: dict[str, int] = {}
     pids: dict[str, list[Any]] = {}
+    total = max(0, cur["tx"] - prev["tx"])
+    # the ledgers first: a unit whose count is known at both samples is charged by it
+    led_before = prev.get("ledgers") or {}
+    ledger_bytes: dict[str, int] = {}
+    for unit, now_l in (cur.get("ledgers") or {}).items():
+        was = led_before.get(unit)
+        if now_l.get("missing") or was is None or was.get("missing"):
+            continue     # no count to compare: its sockets are charged instead
+        if now_l.get("run") != was.get("run") or now_l["sent"] < was["sent"]:
+            ledger_bytes[unit] = now_l["sent"]   # restarted since: all it counted is new
+        else:
+            ledger_bytes[unit] = now_l["sent"] - was["sent"]
+    for unit, grew in ledger_bytes.items():
+        if grew > 0:
+            per[unit] = per.get(unit, 0) + grew
+            tailnet[unit] = tailnet.get(unit, 0) + grew
+    complete = bool(prev.get("ss_ok", False))
     for key, s in cur["socks"].items():
         before = prev["socks"].get(key)
-        grew = s["acked"] - before["acked"] if before and s["acked"] >= before["acked"] else 0
-        if before is None:
-            grew = 0        # opened since: its bytes before now are unknown; charged from here
-        if grew <= 0:
-            continue
+        if before is not None and s["acked"] >= before["acked"]:
+            grew = s["acked"] - before["acked"]
+        elif complete and s["acked"] <= total:
+            grew = s["acked"]    # opened since the last (complete) listing
+        else:
+            grew = 0             # open before and not listed: its history is unknown
         unit = label(s)
+        if grew <= 0 or unit in ledger_bytes:
+            continue
         per[unit] = per.get(unit, 0) + grew
         if s["tailnet"]:
             tailnet[unit] = tailnet.get(unit, 0) + grew
             if s["pid"]:
                 got = pids.setdefault(str(s["pid"]), [unit, s["comm"], 0])
                 got[2] += grew
-    total = max(0, cur["tx"] - prev["tx"])
     a, b = prev.get("tailnet_tx"), cur.get("tailnet_tx")
     tail_total = max(0, b - a) if a is not None and b is not None else None
     return {"t0": prev["t"], "t1": cur["t"], "total": total, "units": per, "tailnet": tailnet,
-            "tailnet_total": tail_total, "pids": pids,
+            "tailnet_total": tail_total, "pids": pids, "ledger": ledger_bytes,
             "unattributed": max(0, total - sum(per.values()))}
 
 
@@ -395,9 +454,11 @@ def run_once(no_kill: bool, registry: Path) -> dict[str, Any]:
     time.tzset()
     reg = json.loads(registry.read_text())
     now = time.time()
-    ss = subprocess.run(["ss", "-tinpH", "state", "established"], capture_output=True,
-                        text=True, timeout=60).stdout
-    cur = sample(Path("/proc/net/dev").read_text(), ss, now)
+    got = subprocess.run(["ss", "-tinpH", "state", "established"], capture_output=True,
+                         text=True, timeout=60)
+    led = ledgers(reg)
+    cur = sample(Path("/proc/net/dev").read_text(), got.stdout, now,
+                 ss_ok=got.returncode == 0, ledger=led)
     STATE.mkdir(parents=True, exist_ok=True)
     last_path, charges_path = STATE / "last.json", STATE / "charges.jsonl"
     prev = None
@@ -411,6 +472,7 @@ def run_once(no_kill: bool, registry: Path) -> dict[str, Any]:
     write_atomic(charges_path, "".join(json.dumps(c) + "\n" for c in charges), 0o600)
     write_atomic(last_path, json.dumps(cur), 0o600)
     status = decide(charges, now, reg, cur)
+    status["ledger_missing"] = sorted(u for u, v in led.items() if v.get("missing"))
     status["stopped"] = [] if no_kill or not status["kill_due"] else enforce(status, cur)
     prior = {}
     try:

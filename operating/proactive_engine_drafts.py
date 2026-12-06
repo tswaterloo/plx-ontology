@@ -261,7 +261,8 @@ def late_order_draft(lines: Sequence[Mapping[str, Any]], facts: Mapping[str, Any
     elif due is not None:
         fact("due_date", due[0], due[2], basis=due[1])
         words = {"requested": "our requested date", "vendor_eta": "your confirmed date",
-                 "lead_time": "the order's lead time, due"}[due[1]]
+                 "lead_time": "the order's lead time, due",
+                 "supplier_lead_time": "your lead time for these items, expected"}[due[1]]
         basis = f"These lines are past {words} {say_date(due[0])} and not fully received:\n"
     else:
         basis = "These lines are past our expected date and not fully received:\n"

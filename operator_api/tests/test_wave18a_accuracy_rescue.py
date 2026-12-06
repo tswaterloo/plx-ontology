@@ -104,7 +104,10 @@ class Bug4CatalogViewDiscoveryHintsTests(unittest.TestCase):
 
 
 class Bug5CurrencyDecimalFormattingTests(unittest.TestCase):
-    def test_print_refs_rounds_4_decimal_currency_totals_but_preserves_unit_prices_fx_tables_and_subdollar(self):
+    def test_print_refs_prints_stored_figures_with_their_own_digits_in_every_currency_context(self):
+        """h18 (HARD20, 12-05): a value is printed with the digits it is stored with, beside a
+        currency or not: never rounded (a money total, a unit price, an FX rate, a sub-dollar
+        figure, a table's cells) and never padded. Rounding is the reference's own ``| N``."""
         rid = "sql://" + "c" * 20
         ev = {
             "type": "tool_call",
@@ -130,22 +133,23 @@ class Bug5CurrencyDecimalFormattingTests(unittest.TestCase):
                 },
             }),
         }
-        # Money totals round cleanly to 2 decimals
-        self.assertEqual(ar.print_refs(f"CA${{{{{rid}#row=0.total_cad}}}}", [ev])[0], "CA$67,898.77")
-        self.assertEqual(ar.print_refs(f"{{{{{rid}#row=0.total_cad}}}} CAD", [ev])[0], "67,898.77 CAD")
-        # Space-separated unit tokens (ea, carton, bag, M, 1,000, pcs) preserve 4 decimals
+        # Money totals print as stored; rounding is asked for with | N
+        self.assertEqual(ar.print_refs(f"CA${{{{{rid}#row=0.total_cad}}}}", [ev])[0], "CA$67,898.7677")
+        self.assertEqual(ar.print_refs(f"{{{{{rid}#row=0.total_cad}}}} CAD", [ev])[0], "67,898.7677 CAD")
+        self.assertEqual(ar.print_refs(f"CA${{{{{rid}#row=0.total_cad | 2}}}}", [ev])[0], "CA$67,898.77")
+        # Space-separated unit tokens (ea, carton, bag, M, 1,000, pcs): as stored
         self.assertEqual(ar.print_refs(f"CA${{{{{rid}#row=0.raw_num}}}} ea", [ev])[0], "CA$14.2505 ea")
         self.assertEqual(ar.print_refs(f"US${{{{{rid}#row=0.raw_num}}}} carton", [ev])[0], "US$14.2505 carton")
         self.assertEqual(ar.print_refs(f"CA${{{{{rid}#row=0.raw_num}}}} M", [ev])[0], "CA$14.2505 M")
         self.assertEqual(ar.print_refs(f"CA${{{{{rid}#row=0.raw_num}}}} per 1,000", [ev])[0], "CA$14.2505 per 1,000")
         self.assertEqual(ar.print_refs(f"CA${{{{{rid}#row=0.unit_price}}}}/kg", [ev])[0], "CA$0.0425/kg")
-        # FX conversion quotes preserve 4 decimals
+        # FX conversion quotes: as stored
         self.assertEqual(ar.print_refs(f"1 USD = {{{{{rid}#row=0.fx}}}} CAD", [ev])[0], "1 USD = 1.3845 CAD")
         self.assertEqual(ar.print_refs(f"FX: CA${{{{{rid}#row=0.fx}}}}", [ev])[0], "FX: CA$1.3845")
-        # Sub-dollar (< 1) values preserve 4 decimals unless explicitly in a sum/total context
+        # Sub-dollar (< 1) values: as stored, in a total's context too
         self.assertEqual(ar.print_refs(f"CA${{{{{rid}#row=0.sub_val}}}}", [ev])[0], "CA$0.1875")
-        self.assertEqual(ar.print_refs(f"Total CA${{{{{rid}#row=0.sub_val}}}}", [ev])[0], "Total CA$0.19")
-        # Multi-row markdown table preserves Unit Price column cells while rounding Extended Total column
+        self.assertEqual(ar.print_refs(f"Total CA${{{{{rid}#row=0.sub_val}}}}", [ev])[0], "Total CA$0.1875")
+        # A markdown table's Unit Price and Extended Total cells: each as stored
         tbl = (
             "| Item | Unit Price | Extended Total |\n"
             "|---|---|---|\n"
@@ -153,11 +157,11 @@ class Bug5CurrencyDecimalFormattingTests(unittest.TestCase):
             f"| Cap B | CA${{{{{rid}#row=1.raw_num}}}} | CA${{{{{rid}#row=1.total_cad}}}} |"
         )
         rendered_tbl = ar.print_refs(tbl, [ev])[0]
-        self.assertIn("| Cap A | CA$14.2505 | CA$67,898.77 |", rendered_tbl)
-        self.assertIn("| Cap B | CA$2.3456 | CA$12,500.43 |", rendered_tbl)
+        self.assertIn("| Cap A | CA$14.2505 | CA$67,898.7677 |", rendered_tbl)
+        self.assertIn("| Cap B | CA$2.3456 | CA$12,500.4321 |", rendered_tbl)
         # Explicit | 4 precision is honored
         self.assertEqual(ar.print_refs(f"CA${{{{{rid}#row=0.total_cad | 4}}}}", [ev])[0], "CA$67,898.7677")
-        # Non-currency numbers are untouched
+        # Non-currency numbers past 4 decimals: rounded to 4
         self.assertEqual(ar.print_refs(f"Ratio {{{{{rid}#row=0.ratio}}}}", [ev])[0], "Ratio 1.2346")
 
 

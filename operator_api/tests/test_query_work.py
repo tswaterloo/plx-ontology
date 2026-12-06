@@ -51,6 +51,12 @@ class Statements(unittest.TestCase):
             # 12-05: test records are the record class's stated bucket, the last
             "(coalesce(to_jsonb(sales_orders) ->> 'record_class', CASE WHEN "
             "(to_jsonb(sales_orders) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test') "
+            "IS NOT TRUE",
+            # 12-05 (988c024dc9): BC pilot orders are left out by default too, by the same
+            # class (the record class is pilot), after the test records
+            "(coalesce(to_jsonb(sales_orders) ->> 'record_class', CASE WHEN "
+            "(to_jsonb(sales_orders) ->> 'is_test') = 'true' THEN 'test' WHEN "
+            "(to_jsonb(sales_orders) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot') "
             "IS NOT TRUE"])
         self.assertEqual(ins.work_of(sql).views, ["sales_orders"])
 

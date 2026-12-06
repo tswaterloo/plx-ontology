@@ -129,10 +129,13 @@ class OneDefinitionOfLate(unittest.TestCase):
         self.assertEqual([p["id"] for p in measures.parameters_of(m)],
                          ["copy_of_record", "order_entry_forms", "not_live", "test_records",
                           "bc_pilot"])
-        # a BC pilot order is a real order: counted in by default and flagged
+        # 12-05 (988c024dc9): one default for every measure, a BC pilot order is left out and
+        # said (record_class = 'pilot'); asked for, it counts
         pilot = {p["id"]: p for p in measures.parameters_of(m)}["bc_pilot"]
-        self.assertIs(pilot["default"], True)
-        self.assertIn("'pilot'", pilot["excludes_where"])
+        self.assertIs(pilot["default"], False)
+        self.assertEqual(pilot["excludes_where"], f"{measures.record_class_sql('sales_orders')} = 'pilot'")
+        self.assertIn(f"({pilot['excludes_where']}) IS NOT TRUE", where)
+        self.assertNotIn(pilot["excludes_where"], measures.effective_where(m, {"bc_pilot": True}))
         self.assertIn("'copy_of_record') IS NOT TRUE", where)
         # switched on, the not-live orders count (the copies of record stay left out)
         self.assertNotIn("'live') <> 'live'", measures.effective_where(m, {"not_live": True}))

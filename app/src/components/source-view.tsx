@@ -1147,6 +1147,7 @@ export function SourceDocument({
   actions,
   wide = false,
   after,
+  below,
   aside,
   context,
   listedAttachmentsCount = 0,
@@ -1163,6 +1164,8 @@ export function SourceDocument({
   actions?: React.ReactNode;
   wide?: boolean;
   after?: React.ReactNode;
+  /** the foot of the content column (the page's "Ask about this"): its left edge and width */
+  below?: React.ReactNode;
   /** more inspector parts (the full page's records citing it) */
   aside?: React.ReactNode;
   /** one line under the title: where it sits ("Read into PO 90412") */
@@ -1487,6 +1490,7 @@ export function SourceDocument({
         extLabel={extLabel}
         actions={actions}
         context={context}
+        below={below}
         body={
           <div className="space-y-4">
             {view.changed_since && (
@@ -1515,6 +1519,7 @@ export function SourceDocument({
     return (
       <div className="min-w-0 space-y-5" data-testid="source-document">
         {content}
+        {below}
       </div>
     );
 
@@ -1522,7 +1527,10 @@ export function SourceDocument({
     <div className="@container flex min-w-0 flex-1 flex-col" data-testid="source-document">
       <div className="grid min-w-0 flex-1 @min-[880px]:grid-cols-[minmax(0,1fr)_340px]">
         <article className="min-w-0 px-5 pt-7 pb-14 sm:px-10 sm:pt-9">
-          <div className="mx-auto max-w-[760px] space-y-6">{content}</div>
+          <div className="mx-auto max-w-[760px] space-y-6">
+            {content}
+            {below}
+          </div>
         </article>
         <aside
           className="min-w-0 space-y-7 border-t border-border bg-[color-mix(in_srgb,var(--surface)_70%,var(--bg))] px-5 py-6 sm:px-10 @min-[880px]:border-t-0 @min-[880px]:border-l @min-[880px]:px-6 @min-[880px]:pt-9"
@@ -1550,6 +1558,14 @@ export function SourceDocument({
               )}
             </dl>
           </section>
+          {(view.custody ?? []).length > 0 && (
+            <section data-testid="source-custody">
+              <InspectorTitle>Chain of custody</InspectorTitle>
+              <ol className="space-y-1.5 text-[13.5px] leading-5 text-muted">
+                {(view.custody ?? []).map((line, i) => <li key={i}>{line}</li>)}
+              </ol>
+            </section>
+          )}
           {aside}
           {/* with a summary the lead block holds the record; every field stays in the fold below it */}
           {!message && rest.length > 0 && !view.summary && (
@@ -1588,6 +1604,7 @@ export function SourceLoader({
   wide = false,
   onView,
   aside,
+  below,
   recordsGot,
   context,
   listedAttachmentsCount = 0,
@@ -1602,6 +1619,8 @@ export function SourceLoader({
   wide?: boolean;
   onView?: (view: SourceView) => void;
   aside?: React.ReactNode;
+  /** the foot of the document's content column (the page's "Ask about this") */
+  below?: React.ReactNode;
   recordsGot?: SourceRecords | null | "failed";
   context?: string | null;
   listedAttachmentsCount?: number;
@@ -1695,7 +1714,7 @@ export function SourceLoader({
   if (view.query)
     return (
       <div className={cn("min-w-0", wide && "flex flex-1 flex-col")}>
-        <QuerySource view={view} headingLevel={headingLevel} titleId={titleId} />
+        <QuerySource view={view} headingLevel={headingLevel} titleId={titleId} below={below} />
       </div>
     );
   return (
@@ -1710,6 +1729,7 @@ export function SourceLoader({
         actions={actions?.(view)}
         wide={wide}
         aside={aside}
+        below={below}
         recordsGot={recordsGot}
         context={context}
         listedAttachmentsCount={listedAttachmentsCount}

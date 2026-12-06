@@ -394,19 +394,16 @@ class ProactiveDocumentGenerationTests(unittest.TestCase):
             matter={"title": "Draft PO for 10,000 8oz bottles", "counterpart": "Berlin Packaging"},
             output_dir=self.tmp,
         )
-        self.assertTrue(art["download_ready"])
+        # owner 12-05: a document a person reads is designed from the records when its
+        # person opens it (Ask, every figure bound), never a fixed fill made ahead
+        self.assertFalse(art["download_ready"])
+        self.assertTrue(art["made_on_open"])
         self.assertEqual(art["kind"], "docx")
         self.assertEqual(art["doc_type"], "purchase_order")
-        self.assertTrue(art["filename"].endswith(".docx"))
-        self.assertTrue(art["sections"])
-
-        xml = _zip_text(Path(art["path"]))
-        self.assertIn("10,000", xml)
-        self.assertIn("8oz bottles", xml)
-        self.assertIn("Berlin Packaging", xml)
-        self.assertIn(doc_prep.TBD_PLACEHOLDER, xml)
-        self.assertNotIn("\u2014", xml)
-        self.assertIsNone(re.search(r"\$\d", xml))
+        self.assertIn("10,000 8oz bottles", art["ask"])      # the matter's own words
+        self.assertNotIn(doc_prep.TBD_PLACEHOLDER, art["ask"])
+        self.assertNotIn("path", art)                       # nothing written ahead
+        self.assertEqual(list(self.tmp.iterdir()), [])
 
     def test_quote_pdf_and_csv_and_grounded_records_work_cleanly(self):
         quote_art = doc_prep.prepare_document_artifact(
@@ -416,7 +413,8 @@ class ProactiveDocumentGenerationTests(unittest.TestCase):
         )
         self.assertEqual(quote_art["kind"], "docx")
         self.assertEqual(quote_art["doc_type"], "quote")
-        self.assertIn("5,000", _zip_text(Path(quote_art["path"])))
+        self.assertTrue(quote_art["made_on_open"])
+        self.assertIn("5,000 pump caps", quote_art["ask"])
 
         pdf_art = doc_prep.prepare_document_artifact(
             {"act": "prepare_document", "about": "Prepare PDF summary of open Dandylion lots", "document": {"kind": "pdf"}},

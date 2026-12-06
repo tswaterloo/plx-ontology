@@ -35,7 +35,7 @@ from urllib.parse import quote, urlsplit
 
 from fastapi import Body, Depends, FastAPI, Path as PathParam, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse as _JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse as _JSONResponse, PlainTextResponse, StreamingResponse
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import cookie_parser
@@ -2319,11 +2319,15 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                     payload = ask_queries.present(ask_queries.finish(
                         payload, ask_queries.keep(backend, who, payload, dmark),
                         ops_reader(who)))
+                    from . import ask_backs, ask_rerender
+                    ask_backs.threads(backend, who, [payload])
                     notes.ask(who, payload, review={
                         "steps": steps[:40],
                         "stream_ms": stream_ms,
                         **({"cost": spent} if spent else {})},
-                        door_mark=dmark)
+                        door_mark=dmark,
+                        # what its text was printed from, when that prints it again exactly
+                        raw=ask_rerender.checked(ask_rerender.take(payload.answer_id), payload))
                     # the door's parts under that mark, so a reopen tells a widened door from
                     # a narrowed one (``ask_reopen_door``); off the answer's path
                     from .ask_reopen_door import remember
@@ -3217,6 +3221,28 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         sources, from the same model as the file (printable as PDF from the page)."""
         out = m.InstructReport(**backend.instruct_file_report(who, file_id))
         return JSONResponse(out.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/instruct/files/{file_id}/report.html", tags=["actions"],
+             response_class=HTMLResponse,
+             responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse}})
+    def instruct_file_report_page(file_id: str, theme: str = Query("light", pattern="^(light|dark)$"),
+                                  who: Reader = Depends(reader)) -> Response:
+        """A page the model designed (filled and checked when made, ``report_page``), read
+        through the file's own door, under its own content policy (``report_pages.CSP``)."""
+        from . import report_pages
+        page, headers = report_pages.page_html(backend, who, file_id, theme)
+        return HTMLResponse(page, headers=headers)
+
+    @app.get("/api/instruct/files/{file_id}/report.{fmt}", tags=["actions"],
+             responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse},
+                        503: {"model": m.ErrorResponse}})
+    def instruct_file_report_as(file_id: str, fmt: str = PathParam(pattern="^(pdf|pptx|docx|xlsx)$"),
+                                who: Reader = Depends(reader)) -> Response:
+        """The designed page as a file of any kind: the A4 PDF of the page, the deck of its
+        slides, the Word file, or the workbook with every table whole."""
+        from . import report_pages
+        data, media, headers = report_pages.page_file(backend, who, file_id, fmt)
+        return Response(data, media_type=media, headers=headers)
 
     @app.get("/api/instruct/files/{file_id}", tags=["actions"],
              responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse}})
@@ -5076,8 +5102,11 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                 if withheld_seqs is not None and isinstance(turn_seq, int):
                     withheld_seqs.add(turn_seq)
             elif isinstance(turn.get("answer"), dict):
+                # opened for this reader: its text printed again by the host's code now, from
+                # what it kept (``ask_rerender``; none kept or not printable: as printed)
+                from . import ask_queries, ask_rerender
+                ask_rerender.reopened(turn["answer"])
                 # a turn kept before its working was worded reads as people read it now
-                from . import ask_queries
                 ask_queries.present(turn["answer"])
                 if rechecked:
                     turn["rechecked"] = ask_reopen.RECHECKED
@@ -5091,6 +5120,10 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                 turn["answer"].pop("_cited", None)
                 turn["answer"].pop("_review", None)
                 turn["answer"].pop("_door_mark", None)
+        # each email source's thread, one read for every turn, so a thread is listed once
+        from . import ask_backs
+        ask_backs.threads(backend, who, [t["answer"] for t in resumed.get("turns") or ()
+                                         if isinstance(t.get("answer"), dict)])
         return resumed
 
     @app.post("/api/work-log/threads/{thread:path}", response_model=m.WorkLogThread,

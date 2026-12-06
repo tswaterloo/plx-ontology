@@ -1361,7 +1361,7 @@ _ROLE_INSIGHT_PRIORITY: dict[str, tuple[str, ...]] = {
         "waiting_on_others", "approvals_waiting", "decisions_said",
     ),
     "customer_service": (
-        "customers_waiting", "customer_mail", "stock_vs_open_orders",
+        "customers_waiting", "customers_reply_unknown", "customer_mail", "stock_vs_open_orders",
         "customers_lost", "complaints_latest", "feedback_topics",
         "customers_price_dropped", "customers_below_cost", "requests_topics",
     ),
@@ -1401,6 +1401,7 @@ _DEPT_INSIGHT_ALLOWED_ROLES: dict[str, frozenset[str]] = {
     "customers_lost": frozenset({"customer_service", "finance"}),
     "customer_mail": frozenset({"customer_service", "finance"}),
     "customers_waiting": frozenset({"customer_service", "finance"}),
+    "customers_reply_unknown": frozenset({"customer_service", "finance"}),
     "supplier_lead_time": frozenset({"purchasing", "production", "finance_ap", "finance"}),
 }
 

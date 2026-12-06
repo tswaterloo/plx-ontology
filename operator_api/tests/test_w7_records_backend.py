@@ -81,6 +81,33 @@ class W7RecordsBackendTests(unittest.TestCase):
         self.assertIn("$1,559.00 CAD", total_fact.text)
         self.assertEqual(total_fact.sources[0].fields, {})
 
+    def test_a_sum_over_priced_po_lines_says_how_many_lines_it_leaves_out(self) -> None:
+        """The order header holds 0, so the page sums its lines. A line the view does not trust
+        has no price (NULL): it adds nothing, and the sum says so, never silently."""
+        facts = [m.Fact(text="Total cost: $0.00 CAD", sources=[], check="read_from_record")]
+        rows = [{"handle": "h1", "item_code": "A", "ordered_quantity": "2", "unit_price": "3",
+                 "unit_price_currency": "CAD", "line_total": "6", "line_total_currency": "CAD"},
+                {"handle": "h2", "item_code": "B", "ordered_quantity": "5", "unit_price": None,
+                 "line_total": None},
+                {"handle": "h3", "item_code": "C", "ordered_quantity": "1", "unit_price": None,
+                 "line_total": None}]
+        fake_backend = SimpleNamespace(_source=lambda v, h, **kw: m.Source(
+            system="Portal", handle=h, label="line", fields={}))
+        with mock.patch.object(be, "plx_page_resolve", return_value="po-h"), \
+                mock.patch.object(be, "plx_page_rows", return_value=(
+                    {"po_lines_by_number": rows}, {})):
+            out = be._order_line_facts(
+                fake_backend, SimpleNamespace(_call=lambda t, a: {}), "PurchaseOrder",
+                {"object_id": "PurchaseOrder:portal.app_purchase_order:p1"},
+                [{"property": "po_number", "value": "PO-1"}, {"property": "total_cost",
+                                                                "value": "0"}], facts, "CAD")
+        total = next(f for f in out if f.text.startswith("Total cost:"))
+        # said as the PO page says it: no verified total, the priced lines beside, the count left out
+        self.assertEqual(
+            "Total cost: no verified total. The priced "
+            "lines come to $6.00 CAD (from 1 line item; order header holds $0.00). "
+            "2 of 3 lines have no verified price and are counted in no sum.", total.text)
+
     def test_trail_clean_trim_strips_filemaker_seed_and_never_slices_mid_clause(self) -> None:
         raw = (
             "no planned (requested-by) date is recorded in any source; "

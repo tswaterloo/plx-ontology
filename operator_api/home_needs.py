@@ -6,8 +6,8 @@ Assist matters are placed by what the person actually does (``operating.needs_ra
 12-02): what to act on now, ranked by the learned share of asks they act on; waits only once a
 nudge is due; quiet, answered-on or handled items in ``older_items`` ("Older, maybe done");
 recurring Planner series and app or bulk notices in ``recurring_items``; not-due-yet items in
-``later_items``. Alerts and late orders fold by age (``split_older``), as does any matter that
-could not be placed (said on the work part). Nothing is capped or dropped. Mission Control
+``later_items``. Alerts fold by age and a late order by whether the data confirms it open
+(``split_older``), as does any matter that could not be placed (said on the work part). Nothing is capped or dropped. Mission Control
 approvals are excluded because they are decided in Mission Control itself.
 """
 from __future__ import annotations
@@ -36,7 +36,7 @@ from .page_core import (
     clip_words,
     fix_po_prefix,
 )
-from .presentation import counted_words
+from .presentation import counted_words, stamps_in_words
 from .serving import object_url
 
 LOG = logging.getLogger(__name__)
@@ -76,6 +76,7 @@ MC_APPROVAL_EVENT = "mc_approval_pending"
 MC_APPROVAL_TYPE = "MCApproval"
 LATE_PO_EVENT = "po_late"
 OLDER_NEEDS_AFTER_DAYS = 90
+from operating.time_window import business_day, business_today
 from operating.briefs import STALE_ALERT_DAYS  # one definition: a late alert older than this is stale
 STALE_MC_TASK_DAYS = 21
 FRESH_ACTIVITY_DAYS = 14
@@ -216,12 +217,7 @@ def _moment(value: Any) -> Optional[datetime]:
 
 def _et_now() -> tuple[datetime, date]:
     now = datetime.now(timezone.utc)
-    try:
-        from zoneinfo import ZoneInfo
-        local = now.astimezone(ZoneInfo("America/New_York"))
-    except Exception:  # noqa: BLE001 - a host without tzdata: UTC is the stated fallback
-        local = now
-    return now, local.date()
+    return now, business_today(now)
 
 
 def _part(source: str, status: str, *, total: Optional[int] = None, note: str = "",
@@ -239,7 +235,7 @@ def _part(source: str, status: str, *, total: Optional[int] = None, note: str = 
         source=source,
         label=SOURCE_WORDS.get(source, source),
         status=named,
-        note=note or None,
+        note=stamps_in_words(note) or None,
         total=total,
         as_of=_iso(as_of),
     )
@@ -1321,7 +1317,7 @@ def _late_item(po: m.LatePo, *, uncertain: bool = False) -> m.HomeNeedItem:
         href=po.open_url or object_url(object_type or "PurchaseOrder", po.object_id),
         object_id=object_id or po.object_id,
         object_type=object_type or "PurchaseOrder",
-        amount=None if uncertain else po.amount,
+        amount=None if uncertain or po.amount_suspect else po.amount,
         days_late=po.days_late,
         rank=1,
     )
@@ -3166,7 +3162,8 @@ def rank(rows: list[m.HomeNeedItem], *, now: Optional[datetime] = None) -> list[
     most recent first), then due today, then waiting/gone quiet, then newest current work,
     then stale overdue (>30 days), then demoted incomplete rows (such as orders with no
     order number); impact breaks ties within the same currency."""
-    now, today = _et_now() if now is None else (now, now.date())
+    now = _et_now()[0] if now is None else now
+    today = business_today(now)
     by_currency: dict[str, list[Decimal]] = {}
     for row in rows:
         if row.amount is not None:
@@ -3186,7 +3183,7 @@ def rank(rows: list[m.HomeNeedItem], *, now: Optional[datetime] = None) -> list[
             return (2, -row.score, 0.0, -basis.timestamp(), row.title.lower(), row.id)
         if _is_null_order_number_item(row):
             return (5, -basis.timestamp(), -float(impact(row)), -basis.timestamp(), row.title.lower(), row.id)
-        due_day = due.date() if due else None
+        due_day = business_day(row.due_at)
         overdue = due_day is not None and due_day < today
         overdue_days = (today - due_day).days if overdue and due_day is not None else 0
         recent_overdue = overdue and overdue_days <= RECENT_OVERDUE_DAYS
@@ -3212,11 +3209,11 @@ def rank(rows: list[m.HomeNeedItem], *, now: Optional[datetime] = None) -> list[
 
     def reasons(row: m.HomeNeedItem) -> list[str]:
         out: list[str] = []
-        due = _moment(row.due_at)
-        if due and due.date() < today:
-            days = (today - due.date()).days
+        due_day = business_day(row.due_at)
+        if due_day and due_day < today:
+            days = (today - due_day).days
             out.append(f"overdue by {days} {'day' if days == 1 else 'days'}" if days > 0 else "overdue")
-        elif due and due.date() == today:
+        elif due_day == today:
             out.append("due today")
         elif row.still_open or row.kind == "waiting":
             out.append("waiting on a follow-up")
@@ -3260,8 +3257,8 @@ def split_older(
     *,
     now: Optional[datetime] = None,
 ) -> tuple[list[m.HomeNeedItem], list[m.HomeNeedItem]]:
-    """Split into ``(current, older)``: active QC/lot holds always stay in ``current``;
-    other items strictly older than ``OLDER_NEEDS_AFTER_DAYS``, plus stale non-hold
+    """Split into ``(current, older)``: active QC/lot holds and open late POs always stay in
+    ``current`` (a late PO the data cannot confirm open is ``older``); other items strictly older than ``OLDER_NEEDS_AFTER_DAYS``, plus stale non-hold
     alerts/replies/waits older than ``STALE_ALERT_DAYS`` and stale MC tasks older than
     ``STALE_MC_TASK_DAYS`` without fresh human activity, move to ``older``."""
     now = now or _et_now()[0]
@@ -3275,6 +3272,10 @@ def split_older(
         if _is_active_qc_hold(row):
             current.append(row)
             continue
+        if row.kind == "late_po":
+            # a late order's state is its own data: open stays current however old
+            (older if row.state == "uncertain" else current).append(row)
+            continue
         at = _age_moment(row)
         basis = _moment(row.basis_at)
         due = _moment(row.due_at)
@@ -3284,7 +3285,7 @@ def split_older(
         )
         if not is_old and _is_null_order_number_item(row):
             is_old = True
-        if not is_old and (row.kind in ("alert", "late_po") or row.source == "alerts"):
+        if not is_old and (row.kind == "alert" or row.source == "alerts"):
             is_old = (
                 (row.days_late is not None and row.days_late > STALE_ALERT_DAYS)
                 or (

@@ -353,6 +353,11 @@ def present(answer: Any) -> Any:
         except Exception as error:  # noqa: BLE001 - its conditions stay unsaid, logged
             LOG.warning("ask present: conditions not worded (%s)", type(error).__name__)
     _kept_inspect(answer, cited)
+    # a kept turn's sources stay as they were kept: machine files were judged when it was
+    # answered, by file name and folder (``sources_left_out``), and a kept source carries only
+    # its display title, which never decides that (a "Price list 2026.11" is a business file)
+    from . import ask_backs
+    ask_backs.backs(answer)     # what each source backs and where it was read
     for d in _get(answer, "definitions") or []:
         mid = _get(d, "id")
         if mid and not _get(d, "plain"):
@@ -907,12 +912,20 @@ def _records(backend: Any, reader: Any, trace: Mapping[str, Any], sql: str, offs
     else:
         shown = [c for c in dict.fromkeys([cols[0], *named])
                  if c != "handle" and not c.endswith("_handle")]
+        # newest first by the first date shown (else the view's first), a blank or junk key
+        # (no two letters or digits in a row) last, then by its number
+        day = next((c for c in shown if kinds.get(c) in ("date", "timestamp")), None) or next(
+            (c.name for c in view.cols if c.kind in ("date", "timestamp")), None)
+        sort_cols = [day] if day and day not in shown else []
         inner = ", ".join(dict.fromkeys(["handle", f"{pair or 'handle'} AS opens", *shown,
-                                         *sys_col]))
+                                         *sort_cols, *sys_col]))
+        junk_last = f"(CAST({cols[0]} AS text) IS NULL OR CAST({cols[0]} AS text) !~ '[[:alnum:]]{{2}}')"
+        order = ", ".join(x for x in (junk_last, f"{day} DESC NULLS LAST" if day else "",
+                                      cols[0], "handle") if x)
         page_sql = (
             f"WITH k AS (SELECT {inner} FROM {head}) "
             f"SELECT p.*, (SELECT count(*) FROM k) AS plx_total{sys_out} "
-            f"FROM (SELECT * FROM k ORDER BY {cols[0]}, handle LIMIT {RECORDS_PAGE} "
+            f"FROM (SELECT * FROM k ORDER BY {order} LIMIT {RECORDS_PAGE} "
             f"OFFSET {int(offset)}) p")
     got = insights.read_sql(backend, reader, page_sql)
     names = [str(c) for c in got.get("columns") or []]
@@ -964,6 +977,120 @@ def _records(backend: Any, reader: Any, trace: Mapping[str, Any], sql: str, offs
 
 # ---------------------------------------------------------------------------- opening
 
+_FOCUS = re.compile(r"^(sql://[0-9a-f]{20})#rows=([0-9]{1,5}(?:,[0-9]{1,5}){0,99})$")
+
+
+def _literal_sql(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _select_columns(sql: str) -> list[Optional[str]]:
+    """Each top-level item of the statement's SELECT list: the column it reads when it is a
+    bare (or table-qualified) column, with or without an alias; else None."""
+    from operating import sql_work
+    toks = sql_work.tokens(sql.strip()) or []
+    out: list[Optional[str]] = []
+    depth, item, started = 0, [], False
+    for t in toks:
+        word = t.text.lower() if t.kind == "word" else t.text
+        if not started:
+            started = word == "select"
+            continue
+        if t.kind == "punct" and t.text == "(":
+            depth += 1
+        elif t.kind == "punct" and t.text == ")":
+            depth -= 1
+        if depth == 0 and (word == "from" or (t.kind == "punct" and t.text == ",")):
+            out.append(_bare_column(item))
+            item = []
+            if word == "from":
+                break
+            continue
+        item.append(t)
+    return out
+
+
+def _bare_column(item: Sequence[Any]) -> Optional[str]:
+    texts = [t.text for t in item]
+    if len(texts) >= 2 and texts[-2].lower() == "as":
+        texts = texts[:-2]
+    if len(texts) == 3 and texts[1] == ".":
+        texts = texts[2:]
+    if len(texts) == 1 and item and item[0].kind in ("word", "qident"):
+        return texts[0].strip('"')
+    return None
+
+
+def _groups_where(trace: Mapping[str, Any], columns: Sequence[str],
+                  rows: Sequence[Sequence[Any]], view_cols: Sequence[str],
+                  selected: Sequence[Optional[str]] = ()) -> Optional[str]:
+    """The condition keeping the view's rows of the result ``rows`` (groups of a grouped
+    statement): each group's key columns (its GROUP BY, by name or position) equal to the
+    row's values, as text. None when the statement groups by anything other than the view's
+    own columns (its records are then the whole statement's)."""
+    keys: list[tuple[int, str]] = []
+    names = {c.lower(): c for c in view_cols}
+
+    def reads(at: int, named: str) -> Optional[str]:
+        # the column the select item at ``at`` reads (an alias names the result, not the
+        # view); None for a calculated value, even one renamed to a view column's name
+        # ("date_trunc('month', invoice_date) AS invoice_date"): its value is not the column's
+        if len(selected) == len(columns):   # one select item per result column (no "*")
+            return selected[at]
+        return named
+
+    for g in trace.get("grouped_by") or ():
+        g = str(g).strip().strip('"')
+        if g.isdigit():
+            at = int(g) - 1
+            if not 0 <= at < len(columns):
+                return None
+            col = reads(at, str(columns[at]))
+        else:
+            col = g.split(".")[-1]
+            if col in columns:
+                at = list(columns).index(col)
+                col = reads(at, col)
+            elif col in selected:
+                at = list(selected).index(col)
+            else:
+                return None
+        if col is None or col.lower() not in names:
+            return None
+        keys.append((at, names[col.lower()]))
+    if not keys or not rows:
+        return None
+    ors = []
+    for r in rows:
+        ands = []
+        for at, col in keys:
+            v = r[at] if at < len(r) else None
+            ands.append(f'"{col}" IS NULL' if v is None or str(v) == "" else
+                        f'lower(CAST("{col}" AS text)) = {_literal_sql(str(v).lower())}')
+        ors.append("(" + " AND ".join(ands) + ")")
+    return "(" + " OR ".join(ors) + ")"
+
+
+def _access_changed(backend: Any, reader: Any, kept: Mapping[str, Any]) -> bool:
+    """Whether the reader's access differs from the one the answer was read under: their
+    door's parts now against the parts kept for its mark (``ask_reopen_door``). Unknown
+    (no parts kept, or a read that fails, logged) is not said as a change."""
+    mark = kept.get("door_mark")
+    if not mark:
+        return False
+    try:
+        from .ask_reopen_door import kept_parts, moved, parts_now
+        then = kept_parts(backend, str(mark), str(getattr(reader, "key", "")))
+        now = parts_now(backend, reader) if then is not None else None
+        differ = moved(then, now) if then is not None and now is not None else []
+        if differ:
+            LOG.info("ask source: access changed since the answer (%s)", ", ".join(differ[:8]))
+        return bool(differ)
+    except Exception as error:  # noqa: BLE001 - not said as a change, logged
+        LOG.warning("ask source: access change not read (%s)", type(error).__name__)
+        return False
+
+
 def kept_for(backend: Any, reader: Any, handle: str) -> dict[str, Any]:
     """The kept result ``handle`` when it was kept for this reader; else ``RecordNotFound``
     (another reader's, unknown and never kept read the same)."""
@@ -985,11 +1112,29 @@ def open_source(backend: Any, reader: Any, handle: str, text_offset: int,
     from operating import sql_work
     from . import insights
     from .errors import UserFacing
+    shown_handle = handle
+    focus: list[int] = []
+    at_rows = _FOCUS.match(handle)
+    if at_rows:
+        # the rows of the result the answer's figures came from (``ask_backs``): their records
+        handle = at_rows.group(1)
+        focus = [int(x) for x in at_rows.group(2).split(",") if x]
     kept = kept_for(backend, reader, handle)
     sql = kept["statement"]
     known = tuple(bv.VIEWS)
     work = sql_work.work(sql, known) or {"views": [], "filters": [], "more_filters": 0}
     trace = traced(sql, known)
+    focus_labels: list[str] = []
+    if trace is not None and focus:
+        narrowed = _groups_where(trace, kept["columns"], [kept["rows"][i] for i in focus
+                                                          if 0 <= i < len(kept["rows"])],
+                                 [c.name for c in bv.VIEWS[trace["view"]].cols],
+                                 _select_columns(sql))
+        if narrowed:
+            trace = {**trace, "where": f"({trace['where']}) AND {narrowed}" if trace.get("where")
+                     else narrowed}
+            focus_labels = [str(kept["rows"][i][0] if kept["rows"][i] else "") for i in focus
+                            if 0 <= i < len(kept["rows"])]
     reads, conditions, grouped = worded(sql, kept["columns"])
     measure = kept.get("measure") if isinstance(kept.get("measure"), Mapping) else None
     door_fn = getattr(backend, "_ask_door_mark", None)
@@ -1003,9 +1148,10 @@ def open_source(backend: Any, reader: Any, handle: str, text_offset: int,
             again = insights.read_sql(backend, reader, sql)
             columns = [str(c) for c in again.get("columns") or []]
             rows, rows_from = _rows_of(again), "now"
-            note = ("Read again now with your access" + (
-                ", which has changed since the answer was given." if not same_door else
-                f": the answer kept {len(kept['rows'])} of its {kept['records']} rows."))
+            note = ("Read again now with your access, which has changed since the answer was "
+                    "given." if not same_door and _access_changed(backend, reader, kept)
+                    else f"Read again now: the answer kept {len(kept['rows'])} of its "
+                    f"{kept['records']} rows." if same_door else "Read again now.")
         except UserFacing as error:
             if not same_door:
                 raise RecordNotFound("citation_unresolvable_for_actor") from None
@@ -1039,8 +1185,10 @@ def open_source(backend: Any, reader: Any, handle: str, text_offset: int,
     query.update(records)
     if records_note:
         query["records_note"] = records_note
+    if focus_labels:
+        query["records_for"] = focus_labels
     q = m.SourceQuery(**query)
-    return m.SourceView(handle=handle, system=system_of_tally(tally), label="How this figure was worked out",
+    return m.SourceView(handle=shown_handle, system=system_of_tally(tally), label="How this figure was worked out",
                         kind="text", title=q.about, text=summary(q),
                         as_of=kept.get("as_of") or kept["at"], text_offset=text_offset,
                         next_offset=None, query=q)
@@ -1117,6 +1265,9 @@ def _flag(text: str) -> Optional[tuple[str, bool]]:
             toks = toks[:-2]
         else:
             break
+    if re.search(r"'record_class'", " ".join(t.text for t in toks)) and \
+            re.search(r"=\s*'pilot'$", " ".join(t.text for t in toks)):
+        return "pilot", want   # the record class that is pilot (``measures.bc_pilot_sql``): the pilot flag's words
     parts = [t for t in toks if not (t.kind == "punct" and t.text == ".")]
     if parts and len(parts) <= 2 and len(toks) == 2 * len(parts) - 1 and \
             all(t.kind in ("word", "qident") for t in parts):

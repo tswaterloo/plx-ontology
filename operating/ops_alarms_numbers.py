@@ -4,9 +4,11 @@ words in ``docs/ops-alarms.md``).
 
 Reads ``<state>/numbers-check/status.json``. A breach when any number differs from its
 independent database query (the line names which, the first few), when the run left numbers it
-could not read (said, never counted as matching), when the check could not run, or when its
-last run is over ``AGE_HOURS`` old. A timer that is enabled and never ran is a breach; no timer
-and no status is no check. A partial run (``--only``) never writes the status, so it cannot
+could not read (said, never counted as matching), when the check could not run, when its last
+run is over ``AGE_HOURS`` old, or when the share of orders that state a total and lines that
+disagree is higher than at the record-quality check's last run of an earlier day (a count that
+rises with the table, a standing share, a fall and a first run are information in the line). A timer that is
+enabled and never ran is a breach; no timer and no status is no check. A partial run (``--only``) never writes the status, so it cannot
 clear an alarm.
 
 The daily ops mail carries ``digest_line``: how many of the numbers matched last night.
@@ -37,6 +39,18 @@ def _status(state: Path) -> Optional[Mapping[str, Any]]:
 
 def _ids(status: Mapping[str, Any], which: str) -> list[str]:
     return [str(r.get("id")) for r in status.get("results") or () if r.get("status") == which]
+
+
+def disagreement_worse(quality: Any) -> int:
+    """How many kinds have a higher share of orders that state a total and lines that disagree
+    than at the last record-quality run of an earlier day (``record_quality``
+    ``disagreements[kind].share_change``, in points). A real worsening, a breach like a
+    differing number. A count that rises with the table is not one (said in the line), nor
+    are a fall, a first run and a view not yet rebuilt (no change to read)."""
+    found = (quality or {}).get("disagreements") if isinstance(quality, dict) else None
+    return sum(1 for d in (found or {}).values() if isinstance(d, dict)
+               and isinstance(d.get("share_change"), (int, float))
+               and not isinstance(d["share_change"], bool) and d["share_change"] > 0)
 
 
 def numbers_check(state: Path, now: datetime, installed: bool) -> Optional[Check]:
@@ -70,7 +84,8 @@ def numbers_check(state: Path, now: datetime, installed: bool) -> Optional[Check
         quality = status.get("record_quality")
         if isinstance(quality, dict) and quality.get("line"):
             line += f"; {quality['line']}"
-        check = _check(NAME, bad + unread, 0, bad + unread > 0, "numbers", line)
+        worse = disagreement_worse(quality)
+        check = _check(NAME, bad + unread + worse, 0, bad + unread + worse > 0, "numbers", line)
     check["level"] = "high"
     return check
 

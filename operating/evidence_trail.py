@@ -62,9 +62,13 @@ STALE_CONFIRMATION_DAYS = 7
 # Where a due date comes from (the lateness entry's ``governing``, ``po_status``
 # ``Need.basis``) and how a trail says a labelled one.
 DUE_BASIS = {"expected": "requested", "vendor_promise": "vendor_eta",
-             "lead_time": "lead_time"}
+             "lead_time": "lead_time", "supplier_lead_time": "supplier_lead_time"}
 DUE_WORDS = {"vendor_eta": "the supplier's confirmed date: no record states a requested-by "
                            "date",
+             "supplier_lead_time": "expected from the supplier's lead time: the order date "
+                                   "plus the lead time the supplier's item record states; no "
+                                   "record states a requested-by date, a confirmed date or "
+                                   "the order's own lead time",
              "lead_time": "the order date plus the order's lead time: no record states a "
                           "requested-by date or a confirmed date"}
 LEAD_TIME_PROPS = ("order_date", ps.LEAD_TIME)
@@ -302,11 +306,11 @@ def po_trail(call: Callable[[str, Mapping[str, Any]], Any], oid: str, *,
                               detail="an open line's expected receipt date: the due date, "
                                      "as no header records a requested-by date"))
             due_handle = due_handle or handle_of(v)
-    if basis in ("vendor_eta", "lead_time") and governing:
+    if basis in ("vendor_eta", "lead_time", "supplier_lead_time") and governing:
         # a labelled due date: the first governing value the entry cites (the supplier's
         # confirmed date, or the order date and lead time it is counted from)
         cited = next((handle_of(v) for v in values if handle_of(v) and (
-            basis == "lead_time" and v.get("property") in LEAD_TIME_PROPS
+            basis in ("lead_time", "supplier_lead_time") and v.get("property") in LEAD_TIME_PROPS
             or basis == "vendor_eta" and v.get("property") in PROPS["promised"]
             and day_of(v.get("value")) == governing)), None)
         steps.append(step("due_date", f"Due by {governing}", handle=cited, date=governing,

@@ -395,10 +395,20 @@ class BusinessViewsDataIntegrityTest(unittest.TestCase):
             self.assertNotIn(fm_lines[k][0].object_id, lines[lp[k].object_id].reads)
         head = bv.VIEWS["purchase_orders"].build(rd, self.AS_OF)
         (row,) = list(head)
-        # the shown lines sum FileMaker's 2,775.00, never the migration's 0.00 for that line
-        self.assertEqual((row.values["lines_total"], row.values["lines_total_currency"]),
-                         (Decimal("6369.00"), "USD"))
-        self.assertEqual(row.values["total"], Decimal("3135.75"))
+        # line b is a migrated copy of 600 whose FileMaker twin states 20: no origin line checks
+        # it, so it has no trusted price (NULL; the source's figures are kept apart) and the
+        # order has no lines total (never a sum over it), its header stands and the
+        # disagreement is unknown, not false
+        b = lines[lp["b"].object_id]
+        self.assertEqual((b.values["unit_price"], b.values["line_total"], b.values["amount_basis"]),
+                         (None, None, "migrated_unverified"))
+        self.assertEqual((b.values["stated_unit_price"], b.values["stated_line_total"]),
+                         (Decimal("5.99"), Decimal("3594")))
+        self.assertEqual((a.values["stated_unit_price"], a.values["stated_line_total"]), (None, None))
+        self.assertEqual((row.values["lines_total"], row.values["lines_total_currency"],
+                          row.values["lines_basis"]), (None, None, "unverified"))
+        self.assertEqual((row.values["total"], row.values["header_lines_differ"]),
+                         (Decimal("3135.75"), None))
 
     def test_sales_order_lines_uom_falls_back_to_ordered_quantity_unit(self) -> None:
         cust = _rec("Customer:portal.sage_ar_customer:1", "Customer",
@@ -442,6 +452,61 @@ class BusinessViewsDataIntegrityTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0].values["uom"], "CSE")
 
+
+
+class InvoiceRemainingFromItsReceivable(unittest.TestCase):
+    """A Sage invoice's ``remaining`` is its own receivable document's amount due (open),
+    0 (settled), and empty when none is held, the key is ambiguous, a settled one still states
+    an amount, or the only document of that number is another kind (a credit note)."""
+
+    @staticmethod
+    def cell(value):
+        return bv.Cell(value=value, num=None, currency=None, field_path="f", rank=0, marks="[]",
+                       handle="h")
+
+    def rec(self, oid, number, code, paid, due, kind="1"):
+        r = bv.Rec(oid, bv.AR_OPEN, "sage.arobl", "k", handles={"h": "[]"})
+        r.cells = {"idinvc": [self.cell(number)], "idcust": [self.cell(code)],
+                   "swpaid": [self.cell(paid)], "amtduetc": [self.cell(due)],
+                   "codecurn": [self.cell("CAD")], "trxtypetxt": [self.cell(kind)]}
+        return r
+
+    def run_for(self, number, code):
+        docs = {"o1": self.rec("o1", "IN1", "a", "0", "125.50"),
+                "o2": self.rec("o2", "IN2", "a", "1", "0"),
+                "o3": self.rec("o3", "IN3", "a", "1", "40"),
+                # a settled credit note numbered like an invoice that has no document of its own
+                "o4": self.rec("o4", "IN4", "a", "1", "0", kind="3"),
+                # the same number and customer, two invoice documents: ambiguous, never last-wins
+                "o5": self.rec("o5", "IN5", "a", "0", "10"), "o6": self.rec("o6", "IN5", "a", "0", "20"),
+                # a credit note beside the invoice of its number: the invoice's own document stands
+                "o7": self.rec("o7", "IN1", "a", "1", "0", kind="3")}
+        memo = {"ar_open": (docs, {}, {}, {})}
+        rd = type("Rd", (), {"memo": lambda self_, k, f: memo[k] if k in memo else memo.setdefault(k, f())})()
+        row = type("R", (), {})()
+        row.values, row.cites, row.col_marks, row.marks = (
+            {"invoice_number": number, "customer_code": code}, {}, {}, set())
+        row.col_reads = {}
+        row.read = lambda cell, column, value=None, rec=None: bv.Row.read(row, cell, column, value, rec=rec)
+        row.read_record = lambda oid, handle="*", column=None: row.col_reads.setdefault(column, set()).add(oid)
+        from operating.pg.business_views_credits import remaining_from_receivable
+        remaining_from_receivable(row, rd)
+        return row
+
+    def test_open_settled_and_unknown_are_told_apart(self):
+        open_ = self.run_for("IN1", "a")
+        self.assertEqual((open_.values["remaining"], open_.values["remaining_currency"]),
+                         (Decimal("125.50"), "CAD"))
+        self.assertEqual(set(open_.col_reads), {"remaining", "remaining_currency"})   # cut per invoice
+        self.assertEqual(open_.col_reads["remaining"], {"o1"})   # the credit note's class is never read
+        self.assertEqual(self.run_for("IN2", "a").values["remaining"], Decimal("0"))
+        # a settled document still stating an amount, no document held, another customer's number
+        for number, code in (("IN3", "a"), ("IN9", "a"), ("IN1", "zz")):
+            self.assertIsNone(self.run_for(number, code).values.get("remaining"), (number, code))
+
+    def test_a_credit_note_of_the_same_number_is_no_receivable_and_an_ambiguous_key_is_unknown(self):
+        self.assertIsNone(self.run_for("IN4", "a").values.get("remaining"))   # not read as paid (0)
+        self.assertIsNone(self.run_for("IN5", "a").values.get("remaining"))   # not the last of two
 
 if __name__ == "__main__":
     unittest.main()

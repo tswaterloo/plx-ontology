@@ -204,7 +204,9 @@ class InsightsGovernedTruthTests(unittest.TestCase):
             sql = by_id[tid]["sql"]
             self.assertIn("{where:revenue}", sql, tid)
             filled = measures_mod.fill(sql)
-            self.assertIn("(pilot) IS NOT TRUE", filled, tid)
+            # the revenue measure's own pilot exclusion: the record class, never the raw flag
+            self.assertIn(f"{measures_mod.bc_pilot_sql('sales_invoice_lines')} IS NOT TRUE", filled, tid)
+            self.assertNotIn("(pilot) IS NOT TRUE", filled, tid)
         svo = by_id["stock_vs_open_orders"]["sql"]
         self.assertIn("open_state", svo)
         self.assertIn("quote", svo)

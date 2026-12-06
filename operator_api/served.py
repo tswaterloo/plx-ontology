@@ -15,7 +15,7 @@ import contextvars
 import json
 import logging
 import time
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 from . import errors
 from . import models as m
@@ -143,15 +143,14 @@ def biz_page(backend: Any, reader: Any, kind: str, handle: str = "", chain: str 
         SRC.set("views")
         at = page_sql.resolve(backend, reader, kind, record) \
             if record and not handle and kind != "chain" else handle
-        if kind in ("purchase_order", "sales_order"):
-            return page_sql.order(backend, reader, kind, at)
-        if kind == "product":
-            return page_sql.item(backend, reader, at)
-        if kind == "batch":
-            return page_sql.batch(backend, reader, at)
-        if kind == "supplier_invoice":
-            return page_sql.supplier_invoice(backend, reader, at)
-        return page_sql.account(backend, reader, kind, handle=at, chain=chain)
+        try:
+            return _views_page(backend, reader, kind, at, chain)
+        except page_sql.NotFound:
+            # a handle from before a reload (a saved link): the same record's row now
+            now = _current(backend, reader, kind, at) if handle else None
+            if now is None:
+                raise
+            return _views_page(backend, reader, kind, now, chain)
     except page_sql.NotFound:
         if record and not handle and kind in _CARD_FALLBACK_TYPE:
             fallback = _biz_page_from_card(backend, reader, kind, record)
@@ -166,6 +165,37 @@ def biz_page(backend: Any, reader: Any, kind: str, handle: str = "", chain: str 
                "isn't built yet" if exc.code == "not_ready" else "couldn't be read")
         raise errors.UserFacing("page_unavailable", f"The record's figures {why}; "
                                 "try again in a minute.", 503) from None
+
+
+def _current(backend: Any, reader: Any, kind: str, handle: str) -> Optional[str]:
+    """The handle of the door's row ``kind`` naming the record ``handle`` names, at the data
+    version it is now (``operating.record_handles``: a saved ``/order?h=`` from before a
+    reload moved every version); None when no row names it, or it is already ``handle``."""
+    from operating.record_handles import record_key
+    from . import page_sql
+    view = page_sql._VIEW_OF.get(kind)
+    if view is None or not handle or len(handle) > 4096 or record_key(handle) == handle:
+        return None
+    out = page_sql._call(backend, reader, {"resolve": {"view": view, "handle": handle}})
+    if not isinstance(out, Mapping) or "error" in out:
+        err = (out or {}).get("error") if isinstance(out, Mapping) else None
+        raise page_sql.PageDoorUnavailable(str((err or {}).get("code") or "unreadable"))
+    got = out.get("handle")
+    return got if isinstance(got, str) and got and got != handle else None
+
+
+def _views_page(backend: Any, reader: Any, kind: str, at: str, chain: str) -> m.BizPage:
+    """``biz_page``'s read from the business views of the row ``at``."""
+    from . import page_sql
+    if kind in ("purchase_order", "sales_order"):
+        return page_sql.order(backend, reader, kind, at)
+    if kind == "product":
+        return page_sql.item(backend, reader, at)
+    if kind == "batch":
+        return page_sql.batch(backend, reader, at)
+    if kind == "supplier_invoice":
+        return page_sql.supplier_invoice(backend, reader, at)
+    return page_sql.account(backend, reader, kind, handle=at, chain=chain)
 
 
 # ---- the served store (speed specs 1.2): one statement over ``<biz>_page.page_items`` ---------

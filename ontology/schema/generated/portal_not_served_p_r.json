@@ -386,35 +386,6 @@
    ]
   },
   {
-   "id": "RelPublicAppPickLine",
-   "description": "Generated not_served type: the Portal table public.app_pick_line (Prisma model PickLine). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_pick_line (Prisma model PickLine) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_pick_line is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "PickLine",
-     "lines": "3390-3436",
-     "note": "model PickLine @@map(\"app_pick_line\")"
-    }
-   ]
-  },
-  {
    "id": "RelPublicAppPinnedCommunication",
    "description": "Generated not_served type: the Portal table public.app_pinned_communication (Prisma model PinnedCommunication). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
    "availability": {
@@ -560,64 +531,6 @@
    ]
   },
   {
-   "id": "RelPublicAppPreweighLine",
-   "description": "Generated not_served type: the Portal table public.app_preweigh_line (Prisma model PreWeighLine). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_preweigh_line (Prisma model PreWeighLine) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_preweigh_line is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "PreWeighLine",
-     "lines": "3498-3523",
-     "note": "model PreWeighLine @@map(\"app_preweigh_line\")"
-    }
-   ]
-  },
-  {
-   "id": "RelPublicAppPreweighTask",
-   "description": "Generated not_served type: the Portal table public.app_preweigh_task (Prisma model PreWeighTask). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_preweigh_task (Prisma model PreWeighTask) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_preweigh_task is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "PreWeighTask",
-     "lines": "3478-3496",
-     "note": "model PreWeighTask @@map(\"app_preweigh_task\")"
-    }
-   ]
-  },
-  {
    "id": "RelPublicAppPrinterOrderConfirmation",
    "description": "Generated not_served type: the Portal table public.app_printer_order_confirmation (Prisma model PrinterOrderConfirmation). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
    "availability": {
@@ -676,47 +589,6 @@
    ]
   },
   {
-   "id": "RelPublicAppProdLineGroupLookup",
-   "description": "Generated not_served type: the Portal table public.app_prod_line_group_lookup. No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_prod_line_group_lookup is read by 160 Portal API routes (source registry route scan) but is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_prod_line_group_lookup is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/admin/email/messages/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/admin/email/messages reads public.app_prod_line_group_lookup (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/admin/email/messages/[id]/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/admin/email/messages/[id] reads public.app_prod_line_group_lookup (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/admin/email/messages/[id]/cancel/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/admin/email/messages/[id]/cancel reads public.app_prod_line_group_lookup (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    }
-   ]
-  },
-  {
    "id": "RelPublicAppProductCategory",
    "description": "Generated not_served type: the Portal table public.app_product_category (Prisma model ProductCategory). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
    "availability": {
@@ -771,93 +643,6 @@
      "symbol": "ProductLineOverride",
      "lines": "8529-8545",
      "note": "model ProductLineOverride @@map(\"app_product_line_override\"); /// Portal-owned product → line-group override. Highest precedence inside `resolveAoLineChoices`. Survives FM re-ingestion of the ETL lookup.; source: /// excel | confirmed | draft | inferred"
-    }
-   ]
-  },
-  {
-   "id": "RelPublicAppProductPackSpec",
-   "description": "Generated not_served type: the Portal table public.app_product_pack_spec (Prisma model ProductPackSpec). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_product_pack_spec (Prisma model ProductPackSpec) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_product_pack_spec is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "ProductPackSpec",
-     "lines": "2006-2050",
-     "note": "model ProductPackSpec @@map(\"app_product_pack_spec\"); /// Packaging / pallet dimensions & weights for finished goods (MRP-M-033). Imperial inches / lb. Fed by FM+Sage ETL; portal edits set source=PORTAL."
-    }
-   ]
-  },
-  {
-   "id": "RelPublicAppProductUomBarcode",
-   "description": "Generated not_served type: the Portal table public.app_product_uom_barcode (Prisma model ProductUomBarcode). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_product_uom_barcode (Prisma model ProductUomBarcode) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_product_uom_barcode is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "ProductUomBarcode",
-     "lines": "2056-2077",
-     "note": "model ProductUomBarcode @@map(\"app_product_uom_barcode\"); /// 1:N CSE/EA barcodes per SKU (MRP-M-170). Ledger qty stays eaches on InventoryLot. Different pack qty (12 vs 24) = different barcode row, not a second inventory SKU. The same barcode may sit on two products (an FG and its Amazon variant at a different fill). Sharing is a warning, not a unique constraint.; uom: /// EA | CSE | …; units_per_case: /// Eaches represented by one scan of this barcode. 1 for EA."
-    }
-   ]
-  },
-  {
-   "id": "RelPublicAppProductionVessel",
-   "description": "Generated not_served type: the Portal table public.app_production_vessel (Prisma model ProductionVessel). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_production_vessel (Prisma model ProductionVessel) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_production_vessel is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "ProductionVessel",
-     "lines": "7051-7074",
-     "note": "model ProductionVessel @@map(\"app_production_vessel\"); min_working_volume_kg: /// Q2-A (QD-4): registry-canonical minimum working volume in kg. Everything is kg — compounding standards read this from the registry, never copy it. NULL = not seeded yet (reported-missing on the Compounding standards tab)."
     }
    ]
   },
@@ -1587,93 +1372,6 @@
    ]
   },
   {
-   "id": "RelPublicAppQcSpecification",
-   "description": "Generated not_served type: the Portal table public.app_qc_specification (Prisma model QcSpecification). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_qc_specification (Prisma model QcSpecification) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_qc_specification is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "QcSpecification",
-     "lines": "4408-4427",
-     "note": "model QcSpecification @@map(\"app_qc_specification\")"
-    }
-   ]
-  },
-  {
-   "id": "RelPublicAppQcTest",
-   "description": "Generated not_served type: the Portal table public.app_qc_test (Prisma model QcTest). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_qc_test (Prisma model QcTest) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_qc_test is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "QcTest",
-     "lines": "4429-4459",
-     "note": "model QcTest @@map(\"app_qc_test\")"
-    }
-   ]
-  },
-  {
-   "id": "RelPublicAppQualityTest",
-   "description": "Generated not_served type: the Portal table public.app_quality_test (Prisma model QualityTest). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_quality_test (Prisma model QualityTest) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_quality_test is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "QualityTest",
-     "lines": "4461-4498",
-     "note": "model QualityTest @@map(\"app_quality_test\")"
-    }
-   ]
-  },
-  {
    "id": "RelPublicAppQualityTestAttachment",
    "description": "Generated not_served type: the Portal table public.app_quality_test_attachment (Prisma model QualityTestAttachment). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
    "availability": {
@@ -1699,35 +1397,6 @@
      "symbol": "QualityTestAttachment",
      "lines": "4520-4533",
      "note": "model QualityTestAttachment @@map(\"app_quality_test_attachment\")"
-    }
-   ]
-  },
-  {
-   "id": "RelPublicAppQualityTestMeasurement",
-   "description": "Generated not_served type: the Portal table public.app_quality_test_measurement (Prisma model QualityTestMeasurement). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_quality_test_measurement (Prisma model QualityTestMeasurement) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_quality_test_measurement is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "QualityTestMeasurement",
-     "lines": "4500-4518",
-     "note": "model QualityTestMeasurement @@map(\"app_quality_test_measurement\")"
     }
    ]
   },
@@ -1848,35 +1517,6 @@
    ]
   },
   {
-   "id": "RelPublicAppReorderRule",
-   "description": "Generated not_served type: the Portal table public.app_reorder_rule (Prisma model ReorderRule). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.app_reorder_rule (Prisma model ReorderRule) is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.app_reorder_rule is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/prisma/schema.prisma",
-     "commit": "52c9116f77ab",
-     "symbol": "ReorderRule",
-     "lines": "3708-3735",
-     "note": "model ReorderRule @@map(\"app_reorder_rule\")"
-    }
-   ]
-  },
-  {
    "id": "RelPublicAppRunVolumeTier",
    "description": "Generated not_served type: the Portal table public.app_run_volume_tier (Prisma model RunVolumeTier). No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
    "availability": {
@@ -1943,67 +1583,6 @@
      "path": "portal/src/app/api/integrations/business-central/health/route.ts",
      "commit": "52c9116f77ab",
      "note": "Route /api/integrations/business-central/health reads public.pack (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    }
-   ]
-  },
-  {
-   "id": "RelPublicPackagingInventory",
-   "description": "Generated not_served type: the Portal table public.packaging_inventory. No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.packaging_inventory is read by 1 Portal API route (source registry route scan) but is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.packaging_inventory is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/mrp/generate-po/debug/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/mrp/generate-po/debug reads public.packaging_inventory (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    }
-   ]
-  },
-  {
-   "id": "RelPublicPackagingInventoryItem",
-   "description": "Generated not_served type: the Portal table public.packaging_inventory_item. No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "public.packaging_inventory_item is read by 2 Portal API routes (source registry route scan) but is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "public.packaging_inventory_item is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/mrp/assembly/[id]/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/mrp/assembly/[id] reads public.packaging_inventory_item (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/mrp/assembly/[id]/label-line-qc/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/mrp/assembly/[id]/label-line-qc reads public.packaging_inventory_item (source registry route scan: the route file or a first-party module it imports names it in SQL)."
     }
    ]
   },

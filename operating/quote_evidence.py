@@ -42,6 +42,8 @@ from __future__ import annotations
 
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from operating.measures import pilot_or_test_sql
+
 Q = Callable[[str, Mapping[str, Any]], list]
 
 # the record sources FileMaker's components come from, by what the record is
@@ -244,7 +246,7 @@ def purchase_lines(q: Q, item_codes: Sequence[str]) -> list[dict[str, Any]]:
                     "l.unit_price_currency, l.line_total, l.line_total_currency, l.po_status, "
                     "l.source_systems, l.handle, l.withheld FROM purchase_order_lines l LEFT "
                     "JOIN purchase_orders o ON o.handle = l.po_handle WHERE l.item_code = "
-                    "ANY(%(c)s) AND l.pilot IS NOT TRUE ORDER BY o.order_date DESC NULLS LAST, "
+                    "ANY(%(c)s) AND NOT " + pilot_or_test_sql("l") + " ORDER BY o.order_date DESC NULLS LAST, "
                     "l.po_number DESC", {"c": codes})
 
 
@@ -252,7 +254,8 @@ def invoice_lines(q: Q, item_code: str, customer_code: Optional[str] = None
                   ) -> list[dict[str, Any]]:
     """The item's invoice lines with a quantity, newest first; one customer's when named.
     Test (pilot) lines are left out: they are test data, as on purchase order lines."""
-    where = "item_code = %(i)s AND quantity > 0 AND pilot IS NOT TRUE"
+    where = ("item_code = %(i)s AND quantity > 0 AND NOT "
+             + pilot_or_test_sql("sales_invoice_lines"))
     params: dict[str, Any] = {"i": item_code}
     if customer_code:
         where += " AND customer_code = %(c)s"
@@ -301,6 +304,7 @@ def exchange_rates(q: Q, today: str) -> list[dict[str, Any]]:
                     "label": "Business Central exchange-rate table (USD)"})
     sage = _rows(q, "SELECT invoice_number, invoice_date AS as_of, exchange_rate, handle FROM "
                     "sales_invoices WHERE total_currency = 'USD' AND exchange_rate IS NOT NULL "
+                    "AND document_kind = 'invoice' "
                     "AND invoice_date <= %(d)s ORDER BY invoice_date DESC, invoice_number DESC "
                     "LIMIT 1", {"d": today})
     for r in sage:

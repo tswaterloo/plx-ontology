@@ -23,22 +23,31 @@ are polished before the host's values go in: ``ask_refs.print_refs``).
   ``backend.doors.get(reader)``; they must be the same signed-in employee, and never a view-as
   session (whose API door is the viewed person's view-as door, not the claims the host holds).
 
+A table's header is its columns' names as words (``presentation.field_label``:
+``avg_days_wk`` reads "Avg days wk"; a name the query already gave in words stays as
+written); its cells are the values exactly.
+
 Each block starts with a caption line beginning ``HOST_MARK`` (host words only: counts and
 the record's kind, never a cell) and may end with a line beginning ``NOTE_MARK`` (host words).
-``placeholders`` replaces each such block in an earlier answer by its caption in brackets, so
-the conversation fed back to the model (and the thread state read from it) holds the model's
+A table that is the whole result, every row as the answer read it, has no caption line: the
+reader is told nothing they need not know; it is known by its rule row (``|:--|``, the
+host's only, ``ask_refs.HOST_RULE_CELL``), its caption read again from its rows.
+``placeholders`` replaces each block in an earlier answer by its caption in brackets, so the
+conversation fed back to the model (and the thread state read from it) holds the model's
 own words and a mark of each block, never host-printed cell text presented as the
 assistant's."""
 from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from dataclasses import replace
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 from . import ask_refs
 from .ask_refs import BlockRef, RefError, Result
+from .presentation import field_label
 
 LOG = logging.getLogger("operator_api.ask")
 
@@ -53,20 +62,36 @@ READ_AGAIN_SECONDS = 60.0
 escape_cell = ask_refs.inert
 
 
+# a column name that is a code (``avg_days_wk``, ``vendorName``) rather than words
+_CODE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+
+
 def md_table(header: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
-    """A markdown table of ``header`` and ``rows``, every cell escaped."""
+    """A markdown table of ``header`` and ``rows``, every cell escaped, with the host's own
+    rule row (``ask_refs.HOST_RULE``)."""
     head = "| " + " | ".join(escape_cell(h) for h in header) + " |"
-    rule = "|" + "|".join("---" for _ in header) + "|"
+    rule = "|" + "|".join(ask_refs.HOST_RULE_CELL for _ in header) + "|"
     return "\n".join([head, rule, *("| " + " | ".join(escape_cell(c) for c in r) + " |"
                                     for r in rows)])
 
 
+def label(column: str) -> str:
+    """A table column's header: a name that is a code as words, the way a record page
+    labels a field (``presentation.field_label``: ``booked_days_4w`` is "Booked days 4w",
+    ``po_number`` "PO number"); a name the query gave in words ("Share of currency %")
+    as written."""
+    if _CODE_NAME.fullmatch(column) is None:
+        return column
+    return field_label(column)
+
+
 def regions(text: str) -> list[tuple[Optional[str], str]]:
     """``text`` (an answer as the person saw it) in order as (caption, the block's lines) for
-    each host-printed block (its ``HOST_MARK`` caption, the table under it and its
-    ``NOTE_MARK`` note) and (None, the lines) for the words between them: the one reading
-    of where the host's blocks are (``placeholders``, ``simple_ask.told_stated``)."""
-    if HOST_MARK not in text:
+    each host-printed block (its ``HOST_MARK`` caption, or a whole result's table known by
+    its rule row, its caption read from its rows; the table and its ``NOTE_MARK`` note) and
+    (None, the lines) for the words between them: the one reading of where the host's
+    blocks are (``placeholders``, ``simple_ask.told_stated``)."""
+    if HOST_MARK not in text and ask_refs.HOST_RULE_CELL not in text:
         return [(None, text)]
     lines = text.split("\n")
     out: list[tuple[Optional[str], str]] = []
@@ -74,13 +99,18 @@ def regions(text: str) -> list[tuple[Optional[str], str]]:
     i = 0
     while i < len(lines):
         line = lines[i]
-        if line.strip().startswith(HOST_MARK):
-            j = i + 1
-            while j < len(lines) and not lines[j].strip():
+        captioned = line.strip().startswith(HOST_MARK)
+        whole = not captioned and line.lstrip().startswith("|") and i + 1 < len(lines) \
+            and ask_refs.HOST_RULE.fullmatch(lines[i + 1].strip()) is not None
+        if captioned or whole:
+            j = i + 1 if captioned else i
+            while captioned and j < len(lines) and not lines[j].strip():
                 j += 1
             k = j
             while k < len(lines) and lines[k].lstrip().startswith("|"):
                 k += 1
+            if whole:   # the caption it would have had (``Blocks.whole``)
+                line = f"{HOST_MARK} " + Blocks.whole(k - j - 2)
             if k > j:
                 # the host's note under the table is part of the block
                 n = k
@@ -143,6 +173,34 @@ def _kept_nulls(got: Any) -> Any:
                             if isinstance(r, dict) else r for r in got["rows"]]}
 
 
+def markdown(block: Mapping[str, Any]) -> str:
+    """A block as printed in the answer, from its payload (``AnswerBlock``, as made here or as
+    kept with the answer): the live printer's and a kept answer's re-render's one markdown
+    (``ask_rerender``). A table's caption is said above it unless the table is the whole
+    result as the answer read it (``Blocks.whole``: nothing to tell the reader, and
+    ``regions`` reads that caption again from its rows); its notes under it. A record card:
+    its caption, its facts and, when it has lines, each line."""
+    caption = str(block.get("caption") or "")
+    rows = list(block.get("rows") or ())
+    if block.get("kind") == "record":
+        card = block.get("record") or {}
+        md = f"{HOST_MARK} {caption}.\n\n" + md_table(list(block.get("columns") or ()), rows)
+        lines = list(card.get("lines") or ())
+        if lines:
+            n = len(lines)
+            md += (f"\n\n{HOST_MARK} its {n} line{'' if n == 1 else 's'}.\n\n"
+                   + md_table(list(card.get("line_columns") or ()),
+                              [[c or "" for c in line.get("cells") or ()] for line in lines]))
+        return md
+    said = caption != Blocks.whole(len(rows))
+    md = (f"{HOST_MARK} {caption}.\n\n" if said else "") + md_table(
+        list(block.get("columns") or ()), rows)
+    notes = list(block.get("notes") or ())
+    if notes:
+        md += f"\n\n{NOTE_MARK} " + escape_cell("; ".join(notes)) + "."
+    return md
+
+
 class Blocks:
     """The block printer of one answer's final render (``ask_refs.render(blocks=...)``):
     each block printed once (the same table or card asked twice is read once)."""
@@ -154,6 +212,11 @@ class Blocks:
 
     def refusal(self) -> Optional[str]:
         return reader_refusal(self.backend, self.reader, self.session)
+
+    def printed(self) -> dict[tuple, dict[str, Any]]:
+        """Each block reference's key (``BlockRef.key``) and the payload it printed; a
+        block that could not be printed is not listed."""
+        return {k: v[1] for k, v in self._done.items() if isinstance(v, tuple)}
 
     def render(self, blk: BlockRef) -> tuple[str, dict[str, Any]]:
         """(the block's markdown, its payload); a block that cannot be printed raises
@@ -247,13 +310,17 @@ class Blocks:
             notes.append(f"the read cut {cut} long text cell{'' if cut == 1 else 's'} short")
         if res.partial:
             notes.append("some cells are withheld at your access level")
-        md = f"{HOST_MARK} {caption}.\n\n" + md_table(header, printed)
-        if notes:
-            md += f"\n\n{NOTE_MARK} " + escape_cell("; ".join(notes)) + "."
-        return md, {"kind": "table", "result": blk.rid, "caption": caption,
-                    "columns": header, "rows": printed, "shown": len(printed),
-                    "total": total if blk.sel is None else whole, "complete": complete,
-                    "notes": notes, "record": None}
+        payload = {"kind": "table", "result": blk.rid, "caption": caption,
+                   "columns": header, "rows": printed, "shown": len(printed),
+                   "total": total if blk.sel is None else whole, "complete": complete,
+                   "notes": notes, "record": None}
+        return markdown(payload), payload
+
+    @classmethod
+    def whole(cls, n: int) -> str:
+        """The caption of a table of ``n`` rows that is the whole result, every row as the
+        answer read it (held, unfiltered): the one caption never printed (``markdown``)."""
+        return cls._caption(n, n, n, filtered=False, source="held", complete=True)
 
     @staticmethod
     def _caption(n: int, whole: int, total: Optional[int], *, filtered: bool, source: str,
@@ -273,7 +340,8 @@ class Blocks:
     @staticmethod
     def _cells(res: Result, cols: list[str], rows: Sequence[Sequence[Any]]
                ) -> tuple[list[str], list[list[str]]]:
-        """(the header, every row's cells as printed, whole)."""
+        """(the header: each column's name as words, ``label``; every row's cells as
+        printed, whole)."""
         names = {c.casefold() for c in cols}
         currency_shown = any(n in ("currency", "ccy") or n.endswith("_currency") for n in names)
         header, unit_shown = [], {}
@@ -281,7 +349,7 @@ class Blocks:
             at = ask_refs.unit_column(res, c) if ask_refs.is_quantity(res, c) else None
             unit_shown[c] = at is not None and res.columns[at].casefold() in names
             no_unit = ask_refs.is_quantity(res, c) and at is None
-            header.append(f"{c} {ask_refs.NO_UNIT_COLUMN}" if no_unit else c)
+            header.append(f"{label(c)} {ask_refs.NO_UNIT_COLUMN}" if no_unit else label(c))
         printed = []
         for r in rows:
             line = []
@@ -318,16 +386,11 @@ class Blocks:
         rows = [[card.party_label, card.party]] if card.party_label and card.party else []
         rows += [[f.label, f.value] for f in card.facts]
         rows += [[f.label, f.value] for f in card.related]
-        md = f"{HOST_MARK} {caption}.\n\n" + md_table([card.kind, card.number or ""], rows)
-        if card.lines:
-            n = len(card.lines)
-            md += (f"\n\n{HOST_MARK} its {n} line{'' if n == 1 else 's'}.\n\n"
-                   + md_table(card.line_columns, [[c or "" for c in line.cells]
-                                                  for line in card.lines]))
-        return md, {"kind": "record", "result": blk.rid, "caption": caption,
-                    "columns": [card.kind, card.number or ""], "rows": rows,
-                    "shown": len(rows), "total": len(rows), "complete": True, "notes": [],
-                    "record": card.model_dump()}
+        payload = {"kind": "record", "result": blk.rid, "caption": caption,
+                   "columns": [card.kind, card.number or ""], "rows": rows,
+                   "shown": len(rows), "total": len(rows), "complete": True, "notes": [],
+                   "record": card.model_dump()}
+        return markdown(payload), payload
 
     def _card(self, handle: str) -> Any:
         """The record page's summary of ``handle`` for the reader, read once per handle."""

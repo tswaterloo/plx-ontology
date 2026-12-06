@@ -67,10 +67,18 @@ SOURCES = (
                        "FROM teams_messages WHERE records && {have}"))
 
 
-def messages_sql(handles: list[str], views: tuple[str, ...] = ("emails", "teams_messages")
-                 ) -> str:
-    """One statement over the messages (mail and Teams) whose ``records`` hold any of
-    ``handles``, newest first."""
+def messages_sql(handles: list[str], views: tuple[str, ...] = ("emails", "teams_messages"),
+                 keys: bool = True) -> str:
+    """One statement over the messages (mail and Teams) whose ``records`` name any record of
+    ``handles``, newest first. ``keys``: at any data version (``operating.record_handles``:
+    a reload moves every version, a message's links keep theirs; the store's ``record_keys``,
+    migration 0111, on the door's path); else the exact versions ``handles`` are."""
+    from operating.record_handles import record_keys
+    if keys:
+        have = "ARRAY[" + ", ".join(_literal(k) for k in record_keys(handles)) + "]::text[]"
+        parts = [sql.format(have=have).replace("records && ", "record_keys(records) && ")
+                 for view, sql in SOURCES if view in views]
+        return " UNION ALL ".join(parts) + " ORDER BY at DESC, handle"
     have = "ARRAY[" + ", ".join(_literal(h) for h in handles) + "]::text[]"
     parts = [sql.format(have=have) for view, sql in SOURCES if view in views]
     return " UNION ALL ".join(parts) + " ORDER BY at DESC, handle"
@@ -675,7 +683,19 @@ def card(tool: Any, conn: Any, scope: Any, actor: Any, args: Mapping[str, Any]
         from operating.call_phases import phase
         try:
             with phase("card.messages"):
-                got = tool._call({"sql": messages_sql(handles)}, actor)
+                try:
+                    got = tool._call({"sql": messages_sql(handles)}, actor)
+                except ToolError as exc:
+                    got = {"error": {"code": exc.code, "message": str(exc)}, "_raised": exc}
+                err = got.get("error") if isinstance(got, Mapping) else None
+                if isinstance(err, Mapping) and "record_keys" in str(err.get("message")):
+                    # a store without migration 0111's record_keys: the exact versions,
+                    # said in the log (links a reload moved are not found there)
+                    log.warning("card messages by record key failed (%s): exact versions",
+                                err.get("code"))
+                    got = tool._call({"sql": messages_sql(handles, keys=False)}, actor)
+                elif isinstance(got, Mapping) and "_raised" in got:
+                    raise got["_raised"]
         except ToolError as exc:
             # said in the card, never an empty list that reads as "no messages"
             mail["messages_unavailable"] = f"{exc.code}: {exc}"

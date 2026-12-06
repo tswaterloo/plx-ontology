@@ -127,13 +127,16 @@ class Refs(unittest.TestCase):
         got = render(f"{{{{max({B}.v) | 2}}}}", [big])
         self.assertEqual(got.text, r.UNRESOLVED)
 
-    def test_money_in_several_currencies_must_name_one(self):
+    def test_money_in_several_currencies_is_its_parts_never_one_total(self):
         two = sql(B, ["v", "c"], [["1", "CAD"], ["2", "USD"]], {"rows": 2, "columns": [
             {"column": "v", "sum": [{"currency": "CAD", "sum": "1"},
                                     {"currency": "USD", "sum": "2"}]}]})
         got = render(f"{{{{sum({B}.v)}}}}", [two])
-        self.assertIn("per currency (CAD, USD)", got.bad[0])
+        self.assertEqual((got.text, got.bad), ("1 CAD + 2 USD", []))
         self.assertEqual(render(f"{{{{sum({B}.v, USD)}}}}", [two]).text, "2")
+        # a mean across currencies has no split: refused, with why
+        mean = render(f"{{{{avg({B}.v)}}}}", [two])
+        self.assertIn("per currency (CAD, USD)", mean.bad[0])
 
     def test_typed_figures_must_be_held_by_a_result_or_the_person(self):
         """HARD20 C1: '108 open POs' (the result held 109), '4 meetings' above 5 rows, a
@@ -143,6 +146,25 @@ class Refs(unittest.TestCase):
                      "ships 500 kg on 12 Nov 2026 (R-0098); 3 Oct; as of 23 Nov; top 5.",
                      asked=["top 5 please"])
         self.assertEqual(got.untraced, ["3 Oct", "PO999123", "108"])
+
+    def test_a_figure_typed_inside_hand_arithmetic_needs_review(self):
+        """Live 12-05: "pays US$19.80 per case of 4 gallons, which works out to US$19.56/4 =
+        4.95 a gallon": 19.80 printed from the record, 19.56 typed and held by no result. A
+        decimal joined to "/" was never read as a figure, so it was never listed; now it is,
+        and the inspection says it was found in no read. A date or fraction (12/07, 3/4)
+        is still no figure, and a held figure divided passes."""
+        cost = sql(B, ["item", "case_price", "case_gallons"], [["X-1", "19.80", "4"]],
+                   {"rows": 1, "exact": True})
+        got = render(f"It pays US${{{{{B}#row=0.case_price}}}} per case of "
+                     f"{{{{{B}#row=0.case_gallons}}}} gallons, which works out to "
+                     "US$19.56/4 = 4.95 a gallon; 3/4 of them came 12/07.", [cost])
+        self.assertEqual(got.bad, [])
+        self.assertEqual(got.untraced, ["19.56", "4.95"])
+        from operator_api import ask_inspect
+        _held, _worked, missing = ask_inspect.sort_figures(
+            got.untraced, r.backing([cost], today=TODAY), got.text)
+        self.assertIn("19.56", missing)
+        self.assertEqual(render("works out to US$19.80/4 = 4.95", [cost]).untraced, ["4.95"])
 
     def test_chart_blocks_and_links_are_left_as_written(self):
         got = render("```chart\n{\"a\": {\"b\": 77}}\n```\nSee [x](https://x/7777)")
@@ -317,8 +339,11 @@ class ToolsPrintReferences(unittest.TestCase):
 
 
 class Form(unittest.TestCase):
-    """Spec 13.4 P3: money prints with 2 decimals, any other stored number without trailing
-    zeros or more than 4 decimals; money is the profile's own kind, never a name or a value."""
+    """A number read as stored prints its own digits, never padded (h18 12-05: a share
+    stored as 16.9 printed "16.90"); trailing zeros past the second decimal (a numeric's
+    scale) go, a fraction longer than 4 decimals is rounded to 4, and a column the profile
+    declares money is in cents at least. Money is the profile's own kind, never a name or a
+    value."""
 
     def sql(self):
         return sql(B, ["supplier", "owed", "unit_price", "ratio", "n"],
@@ -331,11 +356,11 @@ class Form(unittest.TestCase):
                        {"column": "ratio", "nulls": 0, "distinct": 1, "sum": "3.123456"},
                        {"column": "n", "nulls": 0, "distinct": 1, "sum": "12.500"}]})
 
-    def test_money_has_two_decimals_and_other_numbers_are_trimmed(self):
+    def test_stored_digits_print_to_4_decimals_with_no_scale_zeros(self):
         got = render(f"{{{{{B}#row=0.owed}}}} | {{{{{B}#row=0.unit_price}}}} | "
                      f"{{{{{B}#row=0.ratio}}}} | {{{{{B}#row=0.n}}}} | "
                      f"{{{{sum({B}.owed, CAD)}}}}", events=[self.sql()])
-        self.assertEqual(got.text, "873,195.75 | 114.21 | 3.1235 | 12.5 | 873,195.75")
+        self.assertEqual(got.text, "873,195.75 | 114.2104 | 3.1235 | 12.50 | 873,195.75")
         self.assertEqual(got.bad, [])
 
     def test_a_whole_number_stored_at_a_scale_prints_whole(self):
@@ -390,6 +415,29 @@ class Form(unittest.TestCase):
         self.assertEqual(render(f"{{{{{B}#row=0.rev}}}} CAD", events=[ev]).text, "1,160,132.10 CAD")
         self.assertEqual(render(f"${{{{{B}#row=0.rev}}}}", events=[ev]).text, "$1,160,132.10")
         self.assertEqual(render(f"{{{{{B}#row=0.rev | 1}}}} CAD", events=[ev]).text, "1,160,132.1 CAD")
+
+    def test_a_rounded_share_and_cents_print_as_stored_never_padded(self):
+        """h18 (HARD20, 12-05): the query rounded a share to one decimal (16.9, 25.5) in a
+        result with a currency column, and the host printed "16.90" and "25.50": a
+        precision the record does not have. Each prints with its stored digits; an amount
+        stored in cents keeps them; a declared money column is in cents at least."""
+        ev = sql(B, ["Rank", "currency", "Share of currency %", "revenue", "booked"],
+                 [["1", "CAD", "16.9", "1168912.90", "1168912.9"],
+                  ["2", "CAD", "25.5", "0.30000000000000004", "80"]],
+                 {"rows": 2, "exact": True, "columns": [
+                     {"column": "Share of currency %", "nulls": 0, "distinct": 2,
+                      "sum": [{"currency": "CAD", "sum": "42.4"}]},
+                     {"column": "revenue", "nulls": 0, "distinct": 2,
+                      "sum": [{"currency": "CAD", "sum": "1168913.2"}]},
+                     {"column": "booked", "kind": "money", "nulls": 0, "distinct": 2,
+                      "sum": [{"currency": "CAD", "sum": "1168992.9"}]}]})
+        got = render(f'({{{{{B}[Rank=1]."Share of currency %"}}}}% of CAD revenue), '
+                     f'{{{{{B}[Rank=2]."Share of currency %"}}}}%; '
+                     f"{{{{{B}#row=0.revenue}}}} CAD; ${{{{{B}#row=1.revenue}}}}; "
+                     f"{{{{{B}#row=0.booked}}}} | {{{{{B}#row=1.booked}}}}", events=[ev])
+        self.assertEqual(got.bad, [])
+        self.assertEqual(got.text, "(16.9% of CAD revenue), 25.5%; 1,168,912.90 CAD; $0.3; "
+                                   "1,168,912.90 | 80.00")
 
     def test_unquoted_spaced_or_parenthesized_column_aliases_resolve_cleanly(self):
         ev = sql(

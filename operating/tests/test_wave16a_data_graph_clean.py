@@ -11,6 +11,7 @@ from operating import assist_waits as aw
 from operating import record_evidence as rev
 from operating.pg import business_views as bv
 from operating.pg import business_views_supply as bvs
+from operating.pg import business_views_supply_pricing as bvp
 from operator_api import home_needs as hn
 
 
@@ -168,88 +169,113 @@ class GeneralizedLeadLinkContradictionTests(unittest.TestCase):
         ))
 
 
-class PortalDoubleMultipliedPoLinesTests(unittest.TestCase):
-    def test_detects_portal_etl_double_multiplied_line_totals_and_skips_normal_lines(self):
-        # Synthetic PO: header total = 5,231.90 (4,630 + 13% tax), Portal stored extended
-        # 4,630 in unit_price and multiplied by qty 10,000 -> 46,300,000 line_total.
-        bad_line = _rec("PurchaseOrderLine:portal.app_purchase_order_line:1",
-                        "portal.app_purchase_order_line", {
-                            "ordered_quantity": _cell(Decimal("10000")),
-                            "unit_price": _cell(Decimal("4630"), currency="CAD"),
-                            "line_total": _cell(Decimal("46300000"), currency="CAD"),
-                        })
-        self.assertTrue(bvs._portal_lines_double_multiplied(
-            [(bad_line, "[]")], Decimal("5231.90"),
-            header_currency="CAD", order_currency="CAD",
-        ))
+def _migrated(oid, qty, up, lt, *, uom=None, currency="CAD"):
+    props = {"unit_price": _cell(Decimal(up), currency=currency),
+             "line_total": _cell(Decimal(lt), currency=currency)}
+    if qty is not None:
+        props["ordered_quantity"] = _cell(Decimal(qty))
+    if uom is not None:
+        props["uom"] = _cell(uom, num=None, currency=None)
+    rec = _rec(f"PurchaseOrderLine:portal.app_purchase_order_line:{oid}",
+               "portal.app_purchase_order_line", props)
+    rec.lineages = {"gold_etl_from_fm"}
+    return rec
 
-        # Normal Portal line: qty=10,000, unit_price=0.463, line_total=4,630
-        good_line = _rec("PurchaseOrderLine:portal.app_purchase_order_line:2",
-                         "portal.app_purchase_order_line", {
-                             "ordered_quantity": _cell(Decimal("10000")),
-                             "unit_price": _cell(Decimal("0.463"), currency="CAD"),
-                             "line_total": _cell(Decimal("4630"), currency="CAD"),
-                         })
-        self.assertFalse(bvs._portal_lines_double_multiplied(
-            [(good_line, "[]")], Decimal("5231.90"),
-            header_currency="CAD", order_currency="CAD",
-        ))
 
-        # BC line must never be rewritten
-        bc_line = _rec("PurchaseOrderLine:bc.purchase_order_lines:3",
-                       "bc.purchase_order_lines", {
-                           "ordered_quantity": _cell(Decimal("10000")),
-                           "unit_price": _cell(Decimal("4630"), currency="CAD"),
-                           "line_total": _cell(Decimal("46300000"), currency="CAD"),
-                       })
-        self.assertFalse(bvs._portal_lines_double_multiplied(
-            [(bc_line, "[]")], Decimal("5231.90"),
-            header_currency="CAD", order_currency="CAD",
-        ))
+def _fm(oid, qty, cost, *, uom=None, currency=None):
+    props = {"ordered_quantity": _cell(Decimal(qty)),
+             "fm_item_cost": _cell(Decimal(cost), currency=currency)}
+    if uom is not None:
+        props["uom"] = _cell(uom, num=None, currency=None)
+    rec = _rec(f"PurchaseOrderLine:portal.fm_generated_purchase_order_item:{oid}",
+               "portal.fm_generated_purchase_order_item", props)
+    rec.lineages = {"fm_bronze"}
+    return rec
 
-        # Missing or zero header total (total_basis='lines') must never trigger
-        self.assertFalse(bvs._portal_lines_double_multiplied(
-            [(bad_line, "[]")], Decimal("0"),
-            header_currency="CAD", order_currency="CAD",
-        ))
-        self.assertFalse(bvs._portal_lines_double_multiplied(
-            [(bad_line, "[]")], None,
-            header_currency="CAD", order_currency="CAD",
-        ))
 
-    def test_rejects_negative_credit_lines_and_currency_mismatch_and_guards_fractional_qty(self):
-        bad_line = _rec("PurchaseOrderLine:portal.app_purchase_order_line:10",
-                        "portal.app_purchase_order_line", {
-                            "ordered_quantity": _cell(Decimal("10000")),
-                            "unit_price": _cell(Decimal("4630"), currency="CAD"),
-                            "line_total": _cell(Decimal("46300000"), currency="CAD"),
-                        })
-        credit_line = _rec("PurchaseOrderLine:portal.app_purchase_order_line:11",
-                           "portal.app_purchase_order_line", {
-                               "ordered_quantity": _cell(Decimal("1")),
-                               "unit_price": _cell(Decimal("-100"), currency="CAD"),
-                               "line_total": _cell(Decimal("-100"), currency="CAD"),
-                           })
-        # Any negative credit/discount line disables double-multiplication heuristic
-        self.assertFalse(bvs._portal_lines_double_multiplied(
-            [(bad_line, "[]"), (credit_line, "[]")], Decimal("5231.90"),
-            header_currency="CAD", order_currency="CAD",
-        ))
+class MigratedPoLinesPricedByTheirOriginTests(unittest.TestCase):
+    """A line the Portal migrated from FileMaker holds the cost as unit_price for one order and
+    cost x quantity for another (measured live: 136 and 118 of 270 multi-unit orders), then
+    multiplies by quantity into line_total. The FileMaker line of the same order prices it."""
 
-        # Currency mismatch between header (USD) and line (CAD) disables heuristic
-        self.assertFalse(bvs._portal_lines_double_multiplied(
-            [(bad_line, "[]")], Decimal("5231.90"),
-            header_currency="USD", order_currency="CAD",
-        ))
+    def test_origin_line_prices_a_migrated_line_whichever_way_the_migration_copied_it(self):
+        # unit_price holds the extended 4,630 (qty 10,000 at 0.463): total multiplied again
+        extended = _migrated(1, "10000", "4630", "46300000")
+        fm = _fm(1, "10000", "0.463")
+        origin = bvp.origin_price(extended, [fm])
+        self.assertIs(origin, fm)
+        up, lt, basis = bvp.line_money(extended, origin)
+        self.assertEqual((_dec(up), _dec(lt), basis),
+                         (Decimal("0.463"), Decimal("4630.00"), bvp.ORIGIN_PRICED))
+        # unit_price holds the cost: the migration's total was right, the origin says the same
+        per_unit = _migrated(2, "4", "446", "1784")
+        fm2 = _fm(2, "4", "446")
+        up, lt, basis = bvp.line_money(per_unit, bvp.origin_price(per_unit, [fm2]))
+        self.assertEqual((_dec(up), _dec(lt), basis),
+                         (Decimal("446"), Decimal("1784.00"), bvp.ORIGIN_PRICED))
 
-        # Fractional qty (0 < qty <= 1) line keeps lt_cell in _lines_total (matching _purchase_order_lines)
+    def test_no_single_matching_origin_line_leaves_the_migration_figure_unverified(self):
+        line = _migrated(3, "10000", "4630", "46300000")
+        # a different quantity, two lines, a zero cost, another system's line: none prices it
+        for twins in ([_fm(3, "9", "0.463")], [_fm(4, "10000", "1"), _fm(5, "10000", "2")],
+                      [_fm(6, "10000", "0")], []):
+            self.assertIsNone(bvp.origin_price(line, twins))
+        other = _fm(7, "10000", "0.463")
+        other.lineages = {"bc_odata"}
+        self.assertIsNone(bvp.origin_price(line, [other]))
+        up, lt, basis = bvp.line_money(line, None)
+        self.assertEqual((_dec(up), _dec(lt), basis),
+                         (Decimal("4630"), Decimal("46300000"), bvp.MIGRATED_UNVERIFIED))
+
+    def test_a_line_stating_no_quantity_matches_no_twin_and_is_unverified(self):
+        """Portal line with no ordered quantity: the old pairing let it match any twin."""
+        line = _migrated(13, None, "4630", "46300000")
+        self.assertIsNone(bvp.origin_price(line, [_fm(13, "10000", "0.463")]))
+        self.assertEqual(bvp.line_money(line, None)[2], bvp.MIGRATED_UNVERIFIED)
+
+    def test_a_quantity_under_one_is_as_ambiguous_as_one_over_it(self):
+        """Price per unit or extended cannot be told apart for any quantity but 1."""
+        for qty in ("0.5", "0.25", "2", None):
+            line = _migrated(19, qty, "100", "50")
+            self.assertEqual(bvp.line_money(line, None)[2], bvp.MIGRATED_UNVERIFIED, qty)
+        self.assertEqual(bvp.line_money(_migrated(20, "1", "100", "100"), None)[2], bvp.STATED)
+
+    def test_a_unit_that_differs_when_both_state_one_is_no_match(self):
+        line = _migrated(14, "5", "100", "500", uom="KG")
+        self.assertIsNone(bvp.origin_price(line, [_fm(14, "5", "100", uom="drum")]))
+        self.assertEqual(bvp.line_money(line, None)[2], bvp.MIGRATED_UNVERIFIED)
+        # the same unit written another way, or one side stating none, still pairs
+        same = _fm(15, "5", "100", uom="kg")
+        self.assertIs(bvp.origin_price(line, [same]), same)
+        silent = _fm(16, "5", "100")
+        self.assertIs(bvp.origin_price(line, [silent]), silent)
+
+    def test_an_origin_priced_line_keeps_its_own_currency_else_the_orders(self):
+        usd = _migrated(17, "10", "50", "500", currency="USD")
+        fm = _fm(17, "10", "5", currency="CAD")
+        up, lt, _basis = bvp.line_money(usd, bvp.origin_price(usd, [fm]))
+        self.assertEqual((up.currency, lt.currency), ("USD", "USD"))
+        none = _migrated(18, "10", "50", "500", currency=None)
+        fm2 = _fm(18, "10", "5", currency="CAD")
+        up, lt, _basis = bvp.line_money(none, bvp.origin_price(none, [fm2]))
+        # no currency of the line's own: left to the order's (the origin cell's never wins)
+        self.assertEqual((up.currency, lt.currency), (None, None))
+
+    def test_lines_that_need_no_check_are_stated_and_nothing_is_rewritten_by_ratio(self):
+        one_unit = _migrated(8, "1", "2033.5", "2033.5")
+        native = _rec("PurchaseOrderLine:bc.purchase_order_lines:9", "bc.purchase_order_lines", {
+            "ordered_quantity": _cell(Decimal("10000")),
+            "unit_price": _cell(Decimal("4630"), currency="CAD"),
+            "line_total": _cell(Decimal("46300000"), currency="CAD")})
+        for rec in (one_unit, native):
+            up, lt, basis = bvp.line_money(rec, None)
+            self.assertEqual(basis, bvp.STATED)
+            self.assertEqual((_dec(up), _dec(lt)), (_dec(rec.cell("unit_price")),
+                                                    _dec(rec.cell("line_total"))))
+        self.assertFalse(hasattr(bvs, "_portal_lines_double_multiplied"))
+
+    def _lines_total(self, line_ids, prices, *lines):
         from collections import Counter
-        frac_line = _rec("PurchaseOrderLine:portal.app_purchase_order_line:12",
-                         "portal.app_purchase_order_line", {
-                             "ordered_quantity": _cell(Decimal("0.5")),
-                             "unit_price": _cell(Decimal("200"), currency="CAD"),
-                             "line_total": _cell(Decimal("100"), currency="CAD"),
-                         })
         po_rec = bv.Rec("PurchaseOrder:portal.app_purchase_order:99", "PurchaseOrder",
                         "portal.app_purchase_order", "all",
                         handles={"api://portal.app_purchase_order/99@v1": "[]"})
@@ -257,24 +283,62 @@ class PortalDoubleMultipliedPoLinesTests(unittest.TestCase):
         thing = bv.Thing([po_rec])
         po = bvs.Purchase(
             thing=thing, read=None, verdict=None, verdict_reason=None, days_late=None,
-            marks=set(),
-            lines=[(bad_line.object_id, "[]"), (frac_line.object_id, "[]")],
-            reads=bvs.Sources(), cols={}, carrier=po_rec.object_id, pilot=False,
-        )
-        lines_map = {bad_line.object_id: bad_line, frac_line.object_id: frac_line}
-        held = Counter({bad_line.object_id: 1, frac_line.object_id: 1})
+            marks=set(), lines=[(i, "[]") for i in line_ids], reads=bvs.Sources(), cols={},
+            carrier=po_rec.object_id, pilot=False)
         row = bv.Row(thing)
-        bvs._lines_total(
-            row, po, lines_map, held,
-            header_total=Decimal("5231.90"), header_currency="CAD",
-        )
-        # bad_line (qty=10000 > 1) -> 4630; frac_line (qty=0.5 <= 1) -> line_total 100 (NOT unit_price 200)
-        self.assertEqual(row.values["lines_total"], Decimal("4730.00"))
-        self.assertEqual(row.values["lines_total_currency"], "CAD")
+        bvs._lines_total(row, po, {r.object_id: r for r in lines},
+                         Counter({i: 1 for i in line_ids}), prices=prices)
+        return row
 
-        # View versions bumped to >= 6 for automatic rebuild on deploy
-        self.assertGreaterEqual(bv.VIEWS["purchase_orders"].version, 6)
-        self.assertGreaterEqual(bv.VIEWS["purchase_order_lines"].version, 6)
+    def test_the_orders_lines_total_uses_the_origin_and_has_no_sum_over_an_unverified_line(self):
+        priced = _migrated(10, "10000", "4630", "46300000")
+        fm = _fm(10, "10000", "0.463")
+        frac = _migrated(12, "1", "100", "100")   # one unit: nothing to tell apart
+        both = [priced.object_id, frac.object_id]
+        got = self._lines_total(both, {priced.object_id: fm}, priced, frac).values
+        self.assertEqual((got["lines_total"], got["lines_basis"]),
+                         (Decimal("4730.00"), "verified"))
+        # no origin line: the sum would be the migration's multiplied figure; there is none
+        row = self._lines_total([priced.object_id], {}, priced)
+        self.assertEqual((row.values["lines_total"], row.values["lines_total_currency"],
+                          row.values["lines_basis"]), (None, None, "unverified"))
+        self.assertTrue(row.cites["lines_basis"])
+        # one unverified line among trusted ones: still no partial sum
+        row = self._lines_total(both, {}, priced, frac)
+        self.assertEqual((row.values["lines_total"], row.values["lines_basis"]),
+                         (None, "unverified"))
+        self.assertGreaterEqual(bv.VIEWS["purchase_orders"].version, 13)
+        self.assertGreaterEqual(bv.VIEWS["purchase_order_lines"].version, 13)
+
+    def test_a_total_built_from_lines_is_stated_only_when_every_line_is_trusted(self):
+        """No header states a price: the lines are the only source. Trusted lines make the
+        total; an unverified line leaves it unknown and says why, never a false 'agree'."""
+        thing = bv.Thing([bv.Rec("PurchaseOrder:x:1", "PurchaseOrder", "portal.app_purchase_order",
+                                 "all", handles={"api://x/1@v1": "[]"})])
+
+        def settle(**values):
+            row = bv.Row(thing)
+            row.values.update({"total": None, "total_basis": None, "lines_total": None,
+                               "lines_basis": None, "total_currency": "CAD",
+                               "lines_total_currency": "CAD", **values})
+            bvp.settle_total(row)
+            return row.values
+        unverified = settle(total=Decimal("0"), lines_basis="unverified")
+        self.assertEqual((unverified["total"], unverified["total_basis"],
+                          unverified["header_lines_differ"]), (None, "lines_unverified", None))
+        # a header that is stated while the lines are unverified: its value stands, the
+        # disagreement is unknown, never False
+        header = settle(total=Decimal("100"), total_basis="header", lines_basis="unverified")
+        self.assertEqual((header["total"], header["header_lines_differ"]), (Decimal("100"), None))
+        built = settle(total=Decimal("50"), total_basis="lines", lines_total=Decimal("50"),
+                       lines_basis="verified")
+        self.assertEqual((built["total"], built["header_lines_differ"]), (Decimal("50"), False))
+        none = settle(total=Decimal("0"))
+        self.assertEqual((none["total"], none["total_basis"]), (None, None))
+
+
+def _dec(cell):
+    return Decimal(str(cell.num if cell.num is not None else cell.value))
 
 
 class AssistNextStepAndNeedsYouPrecisionTests(unittest.TestCase):

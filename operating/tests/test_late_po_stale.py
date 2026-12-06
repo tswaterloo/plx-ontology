@@ -17,7 +17,8 @@ CREATE TABLE purchase_orders (handle text, po_number text, supplier text, days_l
   total_currency text, purchaser text, line_count int, withheld text[], source_systems text,
   verdict text, pilot boolean);
 CREATE TABLE record_links (link_type text, to_handle text);
-CREATE TABLE purchase_order_lines (po_handle text, line_total numeric, line_total_currency text);
+CREATE TABLE purchase_order_lines (po_handle text, line_total numeric, line_total_currency text,
+  ordered_quantity numeric, received_quantity numeric, unit_price numeric, unit_price_currency text);
 CREATE TABLE alerts (rule text, state text, handle text);
 CREATE TABLE records (handle text, record_id text, changed_at text, first_seen text);
 """
@@ -75,6 +76,53 @@ class Stale(unittest.TestCase):
     def test_nothing_is_stale_while_there_is_no_closed_order_to_measure(self):
         self.add(po("a", 400))
         self.assertEqual(self.split(), (["a"], []))
+
+    def test_the_list_values_only_what_is_still_to_receive_per_line(self):
+        """M6: open lines (ordered above received) x unit price, one currency; an unpriced open
+        line is counted, never valued; a received line never counts."""
+        self.add(po("a", 5))
+        for q, r, up, cur in ((10, 4, "2.5", "USD"), (3, 3, "9", "USD"), (5, None, None, "USD"),
+                              (2, 0, "1", "USD")):
+            self.c.execute("INSERT INTO purchase_order_lines (po_handle, ordered_quantity, "
+                           "received_quantity, unit_price, unit_price_currency) VALUES "
+                           "('a', %s, %s, %s, %s)", (q, r, up, cur))
+        rows = self.q("late_po_list", limit=5, offset=0)
+        row = dict(zip(self.cols, rows[0]))
+        self.assertEqual((row["open_lines"], row["open_unpriced"], row["open_currencies"],
+                          row["open_currency"], row["open_value"]), (3, 1, 1, "USD", 17))
+
+    def open_row(self, handle, lines):
+        """The late list's row of one order whose lines are (ordered, received, unit price, line
+        total, currency)."""
+        self.add(po(handle, 5))
+        for q, r, up, lt, cur in lines:
+            self.c.execute("INSERT INTO purchase_order_lines (po_handle, ordered_quantity, "
+                           "received_quantity, unit_price, unit_price_currency, line_total, "
+                           "line_total_currency) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                           (handle, q, r, up, cur, lt, cur if lt is not None else None))
+        rows = self.q("late_po_list", limit=5, offset=0)
+        return dict(zip(self.cols, rows[0]))
+
+    def test_open_value_is_the_lines_own_total_not_quantity_times_a_price_of_another_basis(self):
+        """A line priced per lot (2,000 each at 1,500 per 1,000) states a total of 3,000; quantity
+        x price would say 3,000,000. The stated total is the value; the disagreement is counted."""
+        row = self.open_row("a", [(2000, 0, "1500", "3000", "CAD")])
+        self.assertEqual((row["open_value"], row["open_currency"], row["open_basis_differs"]),
+                         (3000, "CAD", 1))
+
+    def test_a_partly_received_line_is_valued_by_its_unreceived_share_of_its_total(self):
+        row = self.open_row("a", [(10, 4, "10", "100", "USD"), (5, 5, "9", "45", "USD")])
+        self.assertEqual((row["open_lines"], row["open_value"], row["open_basis_differs"]),
+                         (1, 60, 0))
+
+    def test_a_line_without_a_total_falls_back_to_quantity_times_price_and_a_mix_is_summed(self):
+        row = self.open_row("a", [(10, 4, "2.5", None, "USD"), (4, 0, "7", "28", "USD")])
+        self.assertEqual((row["open_value"], row["open_basis_differs"], row["open_unpriced"]),
+                         (43, 0, 0))
+
+    def test_a_total_that_differs_only_by_rounding_is_no_disagreement(self):
+        row = self.open_row("a", [(3, 0, "3.3333", "10.00", "USD")])
+        self.assertEqual((row["open_value"], row["open_basis_differs"]), (10, 0))
 
     def test_a_very_late_order_with_no_sign_of_life_is_stale_and_a_less_late_one_is_not(self):
         self.lead_basis()

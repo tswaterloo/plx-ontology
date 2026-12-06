@@ -66,7 +66,7 @@ def _reads(sql: str) -> dict:
             "rows": [{"cells": r} for r in ROWS]}
 
 
-LEAD = ["invoice_date", "customer", "customer_chain", "item_code", "item_name", "category",
+LEAD = ["document_kind", "invoice_date", "customer", "customer_chain", "item_code", "item_name", "category",
         "description", "line_type"]
 
 
@@ -83,7 +83,7 @@ def grouped_reply(docs, *, agree=3, total=None, lines=None, systems="sage:%d") -
             *[f"plx_all{i}" for i in range(len(LEAD))], "plx_systems"]
     rows = []
     for handle, number, date, customer, revenue, n in docs:
-        head = [date, customer, None, "X-1", "Soap", "Cat", "d", "item"]
+        head = ["invoice", date, customer, None, "X-1", "Soap", "Cat", "d", "item"]
         rows.append({"cells": [handle, number, *head, *flags, revenue, "CAD", handle + "#l",
                                str(n), str(total), str(lines), *flags,
                                systems % lines if "%d" in systems else systems]})
@@ -161,10 +161,34 @@ class QuerySourceOpens(Fixture):
     def test_after_an_access_change_the_rows_are_read_again_as_the_reader_is_now(self) -> None:
         self._keep()
         self.door[0] = "door-2"
-        q = aq.open_source(self.backend, self.vince, RID, 0).query
+        # the door's parts kept for the answer's mark differ from the parts now: said
+        with mock.patch("operator_api.ask_reopen_door.kept_parts", return_value={"rule": "a"}), \
+                mock.patch("operator_api.ask_reopen_door.parts_now", return_value={"rule": "b"}):
+            q = aq.open_source(self.backend, self.vince, RID, 0).query
         self.assertEqual(q.rows_from, "now")
         self.assertIn("changed since", q.rows_note)
         self.assertIn(STATEMENT, self.view.asked)
+
+    def test_a_mark_that_moved_with_no_change_on_record_is_read_again_without_a_claim(self) -> None:
+        # 12-05: every reopened answer said "your access, which has changed" when only the
+        # mark had moved and no part of the door was known to differ
+        self._keep()
+        self.door[0] = "door-2"
+        q = aq.open_source(self.backend, self.vince, RID, 0).query
+        self.assertEqual(q.rows_from, "now")
+        self.assertEqual(q.rows_note, "Read again now.")
+
+    def test_a_result_opened_at_its_rows_lists_only_their_records(self) -> None:
+        # 12-05 QC answer: "62 blocked lots" listed all 8,950 lots; opened at the rows its
+        # figures came from, the records are those groups' (the statement's own GROUP BY)
+        self._keep()
+        got = aq.open_source(self.backend, self.vince, RID + "#rows=1", 0)
+        self.assertEqual(got.handle, RID + "#rows=1")      # paging keeps the rows
+        self.assertEqual(got.query.records_for, ["USD"])
+        page = [sql for sql in self.view.asked if sql.startswith("WITH k AS")][-1]
+        self.assertIn("lower(CAST(\"total_currency\" AS text)) = 'usd'", page)
+        # a blank or junk key last, never first
+        self.assertIn("!~ '[[:alnum:]]{2}'", page)
 
     def test_a_result_kept_in_part_is_read_whole_again(self) -> None:
         many = [_event(rows=ROWS)]
@@ -340,7 +364,7 @@ class MeasureResults(Fixture):
             if sql.startswith("WITH k AS"):
                 self.assertIn("invoice_handle AS opens", sql)
                 return grouped_reply([(invoice, "IN7", "2026-09-04", "Stoney Creek YMCa",
-                                       "472011.04", 3)])
+                                       "472011.04", 3)], agree=4)
             raise AssertionError(sql)
         self.view.answer = reads
         q = aq.open_source(self.backend, self.vince, RID, 0).query
@@ -348,11 +372,12 @@ class MeasureResults(Fixture):
         self.assertIn("Business Central records left out", q.conditions)
         self.assertEqual([(r.handle, r.label) for r in q.records], [(invoice, "IN7")])
         # a document, not a line: its header columns the lines agree on, its sum, its line count
-        self.assertEqual(q.records_columns, ["invoice_number", "invoice_date", "customer",
-                                             "customer_chain", "revenue", "revenue_currency",
-                                             "lines"])
-        self.assertEqual(q.records[0].cells, ["IN7", "2026-09-04", "Stoney Creek YMCa", None,
-                                              "472011.04", "CAD", "3"])
+        # (the view's lines lead with document_kind: its header leads with it too)
+        self.assertEqual(q.records_columns, ["invoice_number", "document_kind", "invoice_date",
+                                             "customer", "customer_chain", "revenue",
+                                             "revenue_currency", "lines"])
+        self.assertEqual(q.records[0].cells, ["IN7", "invoice", "2026-09-04", "Stoney Creek YMCa",
+                                              None, "472011.04", "CAD", "3"])
         self.assertEqual((q.records_group, q.records_by_line, q.records_total, q.records_lines),
                          ("invoice", False, 1, 3))
 
@@ -392,11 +417,13 @@ class RecordsByDocument(Fixture):
 
     def test_the_header_columns_stop_where_a_document_lines_disagree(self) -> None:
         docs = [("api://sage.oe_invoice_header/1@v1", "IN1", "2026-09-01", "Acme", "5.00", 2)]
-        q = self._open(lambda sql: grouped_reply(docs, agree=1) if sql.startswith("WITH k AS")
+        q = self._open(lambda sql: grouped_reply(docs, agree=2) if sql.startswith("WITH k AS")
                        else _reads(sql))
-        self.assertEqual(q.records_columns, ["invoice_number", "invoice_date", "revenue",
-                                             "revenue_currency", "lines"])
-        self.assertEqual(q.records[0].cells, ["IN1", "2026-09-01", "5.00", "CAD", "2"])
+        # the view's lines lead with document_kind, then the invoice's date: the header takes
+        # the leading columns the document's lines agree on (two here) and stops at the customer
+        self.assertEqual(q.records_columns, ["invoice_number", "document_kind", "invoice_date",
+                                             "revenue", "revenue_currency", "lines"])
+        self.assertEqual(q.records[0].cells, ["IN1", "invoice", "2026-09-01", "5.00", "CAD", "2"])
 
     def test_each_line_is_one_request_away_and_still_opens_its_document(self) -> None:
         def reply(sql):
@@ -602,3 +629,29 @@ class WorkingForAClerk(unittest.TestCase):
         # a CSV reads the same; text that is not a row stays as quoted
         self.assertEqual(words("[rows: 2]\nr1 | PO | Qty\nr2 | PO4344 | 50", "r2 | PO4344 | 50"), "PO PO4344 \u00b7 Qty 50")
         self.assertIsNone(words(sheet, "Paid in full on 9 Oct."))
+
+
+class RowsOfARenamedValue(unittest.TestCase):
+    """12-05 review: a result opened at its rows (``#rows=``) listed zero records when the
+    statement renamed a calculated value to a view column's name: the row's value (a month)
+    was matched against the column (a day). A calculated key cannot narrow the records (the
+    whole statement's are listed); a bare column under an alias narrows by the column read."""
+
+    VIEW_COLS = ["handle", "invoice_date", "total_currency", "subtotal"]
+
+    def where(self, sql: str, grouped: list, columns: list, row: list):
+        return aq._groups_where({"grouped_by": grouped}, columns, [row], self.VIEW_COLS,
+                                aq._select_columns(sql))
+
+    def test_a_calculated_value_under_a_column_name_never_narrows(self):
+        sql = ("SELECT date_trunc('month', invoice_date) AS invoice_date, sum(subtotal) AS subtotal "
+               "FROM sales_invoices GROUP BY 1")
+        for grouped in (["1"], ["invoice_date"]):
+            with self.subTest(grouped=grouped):
+                self.assertIsNone(self.where(sql, grouped, ["invoice_date", "subtotal"],
+                                             ["2026-11-01 00:00:00+00", "10.00"]))
+
+    def test_a_bare_column_under_an_alias_narrows_by_the_column_read(self):
+        sql = "SELECT total_currency AS currency, sum(subtotal) AS subtotal FROM sales_invoices GROUP BY currency"
+        got = self.where(sql, ["currency"], ["currency", "subtotal"], ["USD", "1.00"])
+        self.assertIn("lower(CAST(\"total_currency\" AS text)) = 'usd'", got or "")

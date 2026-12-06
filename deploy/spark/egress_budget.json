@@ -14,7 +14,8 @@
     "plx-standby-wal-ship@.service": {
       "budget_gb_day": 40,
       "kill": false,
-      "what": "WAL to the s7d3d hot standby as zstd -19 batches every 120 s (measured 12-05: 0.32-0.66 of the WAL bytes; budget: ~60 GB/day of WAL x 0.45 = 27 GB plus headroom); quiet-hour pg_switch_wal segments pack to almost nothing. sb4ec's archive cascades from s7d3d over the LAN. Needed bytes: alarm only"
+      "what": "WAL to the s7d3d hot standby as zstd -19 batches every 120 s (measured 12-05: 0.32-0.66 of the WAL bytes; budget: ~60 GB/day of WAL x 0.45 = 27 GB plus headroom); quiet-hour pg_switch_wal segments pack to almost nothing. sb4ec's archive cascades from s7d3d over the LAN. Needed bytes: alarm only. Metered by its own count (ledger: one ssh per batch, 6-60 s, is never seen by the once-a-minute socket listing)",
+      "ledger": {"glob": "/data/plx-state/wal-ship/*/status.json", "sent": "sent_bytes", "run": "started_at"}
     },
     "plx-offbox-copy.service": {
       "budget_gb_day": 70,

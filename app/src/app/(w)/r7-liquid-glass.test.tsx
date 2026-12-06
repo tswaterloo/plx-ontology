@@ -239,9 +239,22 @@ describe("R7 light-only lock, Apple Liquid Glass optics, fluid glide pills, and 
     expect(wCss).toContain("--w-page: #ffffff;");
     expect(wCss).toContain("--w-gutter: #f3f4f6;");
     expect(wCss).toContain("--w-ink-3: #4b5563;");
-    // the beige belongs only to Home's own scope
-    const theme = wCss.slice(0, wCss.indexOf("/* Home keeps its own skin"));
-    expect(theme).not.toMatch(/#f8f7f4|#f5f3ee|#eceae4|#526275/i);
+    // 12-06 (owner, option A): every page sits on the warm page colour, defined once for all page
+    // content; v2's darker ink stays the base, and nothing above that one block brings beige back
+    const warmAt = wCss.indexOf("/* Every page sits on the warm page colour");
+    expect(warmAt).toBeGreaterThan(0);
+    expect(wCss.slice(0, warmAt)).not.toMatch(/#f8f7f4|#f5f3ee|#eceae4|#526275/i);
+    const warm = wCss.slice(warmAt, wCss.indexOf("}", warmAt));
+    expect(warm).toContain('[data-dir="w"] #wmain, :root[data-shell] .w-app::before, [data-dir="w"] .side {');
+    // the sidebar is exactly as before v2 (owner 12-06): its pre-v2 tokens are scoped to it, and its panel is white
+    expect(wCss).toContain('.home-keep, [data-dir="w"] .side {');
+    expect(wCss).not.toMatch(/\.side[^{}]*\{[^}]*background: var\(--w-side\)/);
+    expect(warm).toContain("--w-page: #f8f7f4;");
+    // surfaces only: no ink, accent, glass or blur token and no gradient in the warm block
+    const decls = warm.slice(warm.indexOf("{")).split(";").map((d) => d.trim()).filter((d) => d.startsWith("--"));
+    expect(decls.length).toBeGreaterThan(20);
+    for (const d of decls) expect(d).not.toMatch(/^--(w-ink|fg|foreground|accent|w-accent|w-lg|w-glass|w-wash|wash)|gradient|blur/);
+    expect(wCss.match(/--w-page: #f8f7f4;/g)).toHaveLength(1);
     expect(wCss).not.toMatch(/\.w-app \{ background:[^}]*gradient/);
     expect(wCss).toContain("var(--lg-filter, )");
     expect(wCss).toContain("var(--lg-rim, none)");

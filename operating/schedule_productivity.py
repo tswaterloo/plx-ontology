@@ -41,6 +41,8 @@ from urllib.parse import quote
 
 LOG = logging.getLogger(__name__)
 
+from operating import fx_rate
+from operating.measures import bc_pilot_sql, pilot_or_test_sql
 from operating.po_status import business_today
 from operating.schedule_productivity_measures import (  # noqa: F401 - re-exported for callers
     PAST_DATE_NOT_LATE,
@@ -1206,9 +1208,13 @@ def build_schedule_productivity_overview(
         if _is_pilot(row):
             continue
         cur = str(row.get("currency") or row.get("total_currency") or "").strip().upper()
-        rate = _parse_decimal(row.get("exchange_rate"))
         inv_dt = _parse_date(row.get("invoice_date") or row.get("as_of"))
-        if not cur or rate is None or rate <= 0:
+        # the one meaning of a rate (``fx_rate``): usable and stating its source and date, else
+        # it is never applied (the audit's rule, so a backlog converts what the audit converts)
+        stated = fx_rate.read(row.get("exchange_rate"), row.get("source_systems"),
+                              inv_dt.isoformat() if inv_dt else None)
+        rate = stated.rate if stated.attributed else None
+        if not cur or rate is None:
             continue
         existing = fx_by_currency.get(cur)
         if existing is None or (inv_dt is not None and (existing[1] is None or inv_dt >= existing[1])):
@@ -2269,19 +2275,22 @@ def load_biz_schedule_inputs_from_pg(
     # definition), over the guarded view named as the measures name it
     open_so_rows = _fetch_dicts(pg, open_orders_sql(schema))
 
-    # 3. Latest real Sage exchange rates per currency (strictly NOT pilot!, date-bounded for index speed)
+    # 3. Latest real Sage exchange rates per currency (no pilot or test invoice; a rate that is
+    # usable and states its source, the one meaning of ``fx_rate``; date-bounded for index speed)
     fx_since_90 = today - timedelta(days=90)
+    fx_source = "NULLIF(btrim(source_systems), '')"
     fx_sql = f"""
         SELECT DISTINCT ON (upper(total_currency))
                upper(total_currency) AS currency,
                exchange_rate,
                invoice_date,
-               pilot
+               {bc_pilot_sql('sales_invoices')} AS pilot,
+               {fx_source} AS source_systems
         FROM {schema}.sales_invoices
         WHERE invoice_date >= %s
-          AND NOT coalesce(pilot, false)
-          AND exchange_rate IS NOT NULL
-          AND exchange_rate > 0
+          AND NOT {pilot_or_test_sql('sales_invoices')}
+          AND document_kind = 'invoice'
+          AND {fx_rate.applied_sql("exchange_rate", fx_source)}
           AND total_currency IS NOT NULL
           AND total_currency <> ''
         ORDER BY upper(total_currency), invoice_date DESC NULLS LAST
@@ -2419,12 +2428,12 @@ def load_biz_schedule_inputs_from_pg(
           (SELECT count(*) FROM {schema}.batches WHERE lower(status) = 'realized' AND realized_date BETWEEN %s AND %s) AS batches_made_prior_7d,
           (SELECT count(DISTINCT order_number) FROM {schema}.assembly_orders WHERE lower(status) = 'realized' AND realized_date BETWEEN %s AND %s) AS runs_done_7d,
           (SELECT count(DISTINCT order_number) FROM {schema}.assembly_orders WHERE lower(status) = 'realized' AND realized_date BETWEEN %s AND %s) AS runs_done_prior_7d,
-          (SELECT count(DISTINCT order_number) FROM {schema}.shipments WHERE NOT coalesce(pilot, false) AND ship_date BETWEEN %s AND %s) AS orders_shipped_7d,
-          (SELECT count(DISTINCT order_number) FROM {schema}.shipments WHERE NOT coalesce(pilot, false) AND ship_date BETWEEN %s AND %s) AS orders_shipped_prior_7d,
-          (SELECT count(*) FROM {schema}.shipments WHERE NOT coalesce(pilot, false) AND ship_date BETWEEN %s AND %s) AS shipments_7d,
-          (SELECT count(*) FROM {schema}.shipments WHERE NOT coalesce(pilot, false) AND ship_date BETWEEN %s AND %s) AS shipments_prior_7d,
-          (SELECT count(*) FROM {schema}.receipts WHERE NOT coalesce(pilot, false) AND received_date BETWEEN %s AND %s) AS receipts_7d,
-          (SELECT count(*) FROM {schema}.receipts WHERE NOT coalesce(pilot, false) AND received_date BETWEEN %s AND %s) AS receipts_prior_7d
+          (SELECT count(DISTINCT order_number) FROM {schema}.shipments WHERE NOT {pilot_or_test_sql('shipments')} AND ship_date BETWEEN %s AND %s) AS orders_shipped_7d,
+          (SELECT count(DISTINCT order_number) FROM {schema}.shipments WHERE NOT {pilot_or_test_sql('shipments')} AND ship_date BETWEEN %s AND %s) AS orders_shipped_prior_7d,
+          (SELECT count(*) FROM {schema}.shipments WHERE NOT {pilot_or_test_sql('shipments')} AND ship_date BETWEEN %s AND %s) AS shipments_7d,
+          (SELECT count(*) FROM {schema}.shipments WHERE NOT {pilot_or_test_sql('shipments')} AND ship_date BETWEEN %s AND %s) AS shipments_prior_7d,
+          (SELECT count(*) FROM {schema}.receipts WHERE NOT {pilot_or_test_sql('receipts')} AND received_date BETWEEN %s AND %s) AS receipts_7d,
+          (SELECT count(*) FROM {schema}.receipts WHERE NOT {pilot_or_test_sql('receipts')} AND received_date BETWEEN %s AND %s) AS receipts_prior_7d
         """,
         (cur_start, today, prev_start, prev_end) * 5,
     )
@@ -2435,9 +2444,10 @@ def load_biz_schedule_inputs_from_pg(
     receipt_rows = _fetch_dicts(
         pg,
         f"""
-        SELECT receipt_number, received_date, supplier, po_number, source_systems, pilot, handle
+        SELECT receipt_number, received_date, supplier, po_number, source_systems,
+               {bc_pilot_sql('receipts')} AS pilot, handle
         FROM {schema}.receipts
-        WHERE received_date BETWEEN %s AND %s AND NOT coalesce(pilot, false)
+        WHERE received_date BETWEEN %s AND %s AND NOT {pilot_or_test_sql('receipts')}
         """,
         (cur_start, today),
     )

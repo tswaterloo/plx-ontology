@@ -1232,6 +1232,26 @@ def _write_private_bytes(base_dir: Path, artifact_id: str, filename: str, data: 
     return dest
 
 
+DESIGNED_TYPES = ("quote", "memo", "purchase_order")
+_DESIGNED_WORDS = {"quote": "quotation", "memo": "memo", "summary": "document",
+                   "purchase_order": "purchase order draft"}
+
+
+def _made_on_open(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """A prepared document that is made when its person opens it: the question Ask runs
+    (the matter's own words, nothing typed here), no file yet, nothing sent."""
+    what = _DESIGNED_WORDS.get(str(spec.get("doc_type")), "document")
+    title = str(spec.get("title") or "").strip()
+    about = str(spec.get("about") or "").strip()
+    ask = (f"Make the {what} \"{title}\" as a designed {spec.get('kind') or 'docx'} for me to "
+           f"check before anything is sent. What it is for: {about}").strip()
+    return {"kind": spec.get("kind"), "doc_type": spec.get("doc_type"), "title": title,
+            "name": title, "summary": f"Made from the records when you open it: the {what} is "
+                                      "laid out with every price, quantity and total taken from "
+                                      "the records.",
+            "download_ready": False, "made_on_open": True, "ask": ask, "preview_lines": []}
+
+
 def prepare_document_artifact(
     act: Mapping[str, Any],
     *,
@@ -1265,6 +1285,13 @@ def prepare_document_artifact(
             }
 
     requested_kind = spec["kind"]
+    if requested_kind in ("docx", "pdf") and spec.get("doc_type") in DESIGNED_TYPES \
+            and not str(spec.get("source_path") or "").strip():
+        # a document a person reads (a quote, a memo, a letter, a PO draft) is designed by
+        # the model from the records when the person opens it (Ask, plx.make_document
+        # page: every price, quantity and total bound to the records and checked), never a
+        # fixed fill made ahead with placeholders; sending stays behind its own gates
+        return _made_on_open(spec)
     actual_kind = "docx" if requested_kind == "fill_form" else requested_kind
     fallback_from = ""
     form_template_needed = requested_kind == "fill_form"

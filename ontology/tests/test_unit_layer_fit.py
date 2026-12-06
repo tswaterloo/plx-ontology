@@ -603,7 +603,7 @@ class ParallelUnitsTests(tp.ProjectionCase):
     resumes merging only the tasks not merged, to the same rows."""
 
     def layer(self, scratch: Path, units, *, mode: str, resume_dir: Path | None = None,
-              stop_at: int | None = None):
+              stop_at: int | None = None, mirror: Path | None = None, opened=None):
         from ontology import project_incremental as pi
         from ontology import project_parallel as par
         from ontology.store import StoreBuilder
@@ -625,7 +625,9 @@ class ParallelUnitsTests(tp.ProjectionCase):
             with mock.patch.dict(os.environ, {fit.UNITS_ENV: mode}), \
                     mock.patch.object(par, "_merge_rows", stopping), \
                     fit.fitted(self.schema, workers=3, resume=resume) as seen, \
-                    P.MirrorCaptures(self.mirror_path) as captures:   # as the build opens it
+                    P.MirrorCaptures(mirror or self.mirror_path) as captures:   # as the build opens it
+                if opened is not None:
+                    opened()
                 projector = P.Projector(self.schema, {"portal_api": captures},
                                         normalizer=tp.normalizer, scratch_dir=scratch,
                                         scope=scope, emit=units)
@@ -669,15 +671,17 @@ class ParallelUnitsTests(tp.ProjectionCase):
             self.assertEqual(resumed, one)
 
     def test_a_source_without_a_watermark_projects_its_units_here_to_the_same_rows(self):
-        """A capture store whose snapshot has no watermark (written while it opened) is
-        not reopened by a worker: its units are projected in this process, named, and the
-        layer holds the one projector's rows."""
+        """A capture store whose snapshot has no watermark (written while it opened) and
+        no record marks either (no change counters it can vouch for) is not reopened by a
+        worker: its units are projected in this process, named, and the layer holds the
+        one projector's rows."""
         from ontology import project_incremental as pi
         every = sorted(pi.plan(self.schema).units)
         with tempfile.TemporaryDirectory() as tmp:
             scratch = Path(tmp)
             one, _, _ = self.layer(scratch, every, mode="serial")
-            with mock.patch.object(P.MirrorCaptures, "watermark", return_value=None):
+            with mock.patch.object(P.MirrorCaptures, "watermark", return_value=None), \
+                    mock.patch.object(P.MirrorCaptures, "relation_marks", return_value=None):
                 many, stats, _ = self.layer(scratch, every, mode="parallel")
             self.assertEqual(stats["serial_sources"], ["portal_api"])
             self.assertEqual(stats["serial_units"], len(every))
@@ -685,6 +689,48 @@ class ParallelUnitsTests(tp.ProjectionCase):
             self.assertTrue(any(one.values()))
             self.assertEqual(many, one)
 
+    def test_a_mirror_the_capture_writes_during_the_build_stays_on_the_workers(self):
+        """The Portal capture writes the live mirror every few seconds, so its file marks
+        name no snapshot (12-05 staff-costs layer: ``source_watermark_unknown``, all 88
+        units on one core for 3.6 h). A write to another relation, after the build opened
+        the mirror and again before its workers open it, leaves the marks of the records
+        the units read equal: every unit goes to the workers. A write to a relation they
+        read moves its marks: the mirror is marked again and the units still go to the
+        workers. Either way the layer holds the one projector's rows."""
+        from ontology import project_incremental as pi
+        from ontology import project_parallel as par
+        every = sorted(pi.plan(self.schema).units)
+        read = "public.app_purchase_order"   # every unit set here reads it
+        real = par.project
+        for written, repinned in (("public.not_in_this_layer", None), (read, 1)):
+            with self.subTest(written=written), tempfile.TemporaryDirectory() as tmp:
+                scratch = Path(tmp)
+                live = scratch / "live-mirror.sqlite"
+                with sqlite3.connect(self.mirror_path) as src, sqlite3.connect(live) as dst:
+                    src.backup(dst)
+
+                def write(relation):   # what a capture's trigger does on a row it writes
+                    with sqlite3.connect(live) as conn:
+                        conn.execute("INSERT INTO relation_change (relation, n) VALUES (?, 1) "
+                                     "ON CONFLICT(relation) DO UPDATE SET n = n + 1",
+                                     (relation,))
+                one, _, _ = self.layer(scratch, every, mode="serial", mirror=live)
+                calls = [0]
+
+                def project(builder, **kwargs):
+                    calls[0] += 1
+                    write(written if calls[0] == 1 else "public.not_in_this_layer")
+                    return real(builder, **kwargs)
+                with mock.patch.object(par, "project", project):
+                    many, stats, _ = self.layer(
+                        scratch, every, mode="parallel", mirror=live,
+                        opened=lambda: write("public.not_in_this_layer"))
+                self.assertEqual(stats.get("content_marks"), ["portal_api"], stats)
+                self.assertEqual(stats["serial_units"], 0, stats)
+                self.assertGreaterEqual(stats.get("tasks", 0), 2, stats)
+                self.assertEqual((stats.get("repinned") or {}).get("portal_api"), repinned, stats)
+                self.assertTrue(any(one.values()))
+                self.assertEqual(many, one)
 
     def test_a_source_changed_under_the_workers_is_marked_again_then_projected_here(self):
         """A live capture written between the build's mark and the workers' opening (the
@@ -721,13 +767,14 @@ class ParallelUnitsTests(tp.ProjectionCase):
 
     def test_a_changed_source_written_while_it_opens_again_goes_here_alone(self):
         """Opened again while it is written (no watermark: the 11-13 Portal mirror mid-
-        sync), the changed source's units are projected here; the build never sends a
+        sync) and with no record marks to pin it by, the changed source's units are projected here; the build never sends a
         source without a mark to the workers (which refused every unit of the 11-13
         resumed build), and the layer holds the one projector's rows."""
         from ontology import project_incremental as pi
         from ontology import project_parallel as par
         every = sorted(pi.plan(self.schema).units)
         real, real_mark = par.project, P.MirrorCaptures.watermark
+        real_marks = P.MirrorCaptures.relation_marks
         with tempfile.TemporaryDirectory() as tmp:
             scratch = Path(tmp)
             one, _, _ = self.layer(scratch, every, mode="serial")
@@ -743,7 +790,10 @@ class ParallelUnitsTests(tp.ProjectionCase):
                 opened[0] += 1 if calls[0] else 0
                 return None if calls[0] else real_mark(self_)
             with mock.patch.object(par, "project", project), \
-                    mock.patch.object(P.MirrorCaptures, "watermark", watermark):
+                    mock.patch.object(P.MirrorCaptures, "watermark", watermark), \
+                    mock.patch.object(P.MirrorCaptures, "relation_marks",
+                                      lambda self_, rels: None if calls[0] else
+                                      real_marks(self_, rels)):
                 many, stats, _ = self.layer(scratch, every, mode="parallel")
             self.assertEqual(stats["repinned"], {"portal_api": 1}, stats)
             self.assertEqual(stats["serial_sources"], ["portal_api"], stats)

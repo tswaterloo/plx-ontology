@@ -89,6 +89,12 @@ export function PreparedOutputs({ item }: { item: PreparedItem }) {
                       Download
                     </a>
                   )}
+                  {!href && typeof d.ask === "string" && d.ask.trim() && (
+                    // made from the records when opened (Ask designs it); nothing is sent from here
+                    <a href={`/ask?q=${encodeURIComponent(d.ask)}`} className="btn btn-sm shrink-0" data-testid="prepared-document-make">
+                      Make it
+                    </a>
+                  )}
                 </li>
               );
             })}

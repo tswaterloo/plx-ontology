@@ -65,6 +65,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequenc
 from urllib.parse import quote, unquote, urlsplit
 
 from . import ask_progress
+from .late_po_rows import unverified_lines_note
 from . import errors
 from .errors import RecordAmbiguous, RecordNotFound, source_refused
 from . import models as m
@@ -4274,7 +4275,8 @@ def _order_line_facts(backend: WorkspaceBackend, view: Any, kind: str, page: Map
 
     def _replace_zero_po_header(out_facts: list[m.Fact], line_sum: Decimal,
                                 line_sum_count: int, line_ccys: set[str],
-                                line_handles: list[str]) -> list[m.Fact]:
+                                line_handles: list[str], line_unpriced: int = 0
+                                ) -> list[m.Fact]:
         if kind != "PurchaseOrder" or line_sum_count <= 0 or line_sum <= 0:
             return out_facts
         header_totals: list[tuple[str, Decimal]] = []
@@ -4306,8 +4308,15 @@ def _order_line_facts(backend: WorkspaceBackend, view: Any, kind: str, page: Map
             if sk not in seen_derived:
                 seen_derived.add(sk)
                 derived_srcs.append(s)
+        priced = f"${line_sum:,.2f}{ccy_tail} (from {line_sum_count} {noun}; order header holds $0.00)"
+        # a sum over only some lines is no total: said as the order's page says it, with the
+        # priced lines' sum beside and how many lines it leaves out (no cause named: a line is
+        # unpriced for whatever reason its row gives, migrated copy or none stated)
+        text = (f"Total cost: no verified total. The priced lines come to {priced}. "
+                f"{unverified_lines_note(line_unpriced, line_sum_count + line_unpriced)}"
+                if line_unpriced else f"Total cost: {priced}")
         out_facts.insert(0, m.Fact(
-            text=f"Total cost: ${line_sum:,.2f}{ccy_tail} (from {line_sum_count} {noun}; order header holds $0.00)",
+            text=text,
             sources=derived_srcs[:LINK_EVIDENCE],
             check="derived_from_records",
         ))
@@ -4413,7 +4422,7 @@ def _order_line_facts(backend: WorkspaceBackend, view: Any, kind: str, page: Map
             if rows:
                 line_facts = []
                 line_sum = Decimal("0")
-                line_sum_count = 0
+                line_sum_count = line_unpriced = 0
                 line_ccys: set[str] = set()
                 line_handles: list[str] = []
                 by_oid_label: dict[str, str] = {}
@@ -4434,7 +4443,9 @@ def _order_line_facts(backend: WorkspaceBackend, view: Any, kind: str, page: Map
                                or currency or "").strip().rstrip("$").upper()
                     if ltot is None and unit_p is not None and ord_dec is not None:
                         ltot = (ord_dec * unit_p).quantize(Decimal("0.01"))
-                    if ltot is not None:
+                    if ltot is None:
+                        line_unpriced += 1
+                    else:
                         line_sum += ltot
                         line_sum_count += 1
                         if lccy:
@@ -4471,7 +4482,8 @@ def _order_line_facts(backend: WorkspaceBackend, view: Any, kind: str, page: Map
                     for ref_idx, ref in enumerate(related):
                         if ref.object_id in by_oid_label:
                             related[ref_idx] = ref.model_copy(update={"label": by_oid_label[ref.object_id]})
-                out = _replace_zero_po_header(list(facts), line_sum, line_sum_count, line_ccys, line_handles)
+                out = _replace_zero_po_header(list(facts), line_sum, line_sum_count, line_ccys,
+                                              line_handles, line_unpriced)
                 return out + line_facts
 
     line_ids: list[str] = []

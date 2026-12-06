@@ -1,6 +1,6 @@
 {
  "format": "plx-ontology-skeleton-coverage/v1",
- "catalog_digest": "sha256:41fcb4276930592c27c1db91563bd24117f112ab7347a99782e069d38b563e08",
+ "catalog_digest": "sha256:6bfab90d80ab2bfd1245a70e454cffa6604e42becb8023b8d0ac60e50d0cbd48",
  "catalog_evidence_mode": "upstream-manifest",
  "inputs": {
   "catalog": {
@@ -37,14 +37,14 @@
   ]
  },
  "counts": {
-  "catalog_relations": 270,
-  "served_relations": 270,
-  "bound_relations": 270,
+  "catalog_relations": 353,
+  "served_relations": 353,
+  "bound_relations": 353,
   "excluded_relations": 0,
-  "object_types": 270,
-  "link_types": 89,
-  "properties": 10110,
-  "not_served_types": 297
+  "object_types": 353,
+  "link_types": 99,
+  "properties": 11731,
+  "not_served_types": 239
  },
  "relations": {
   "public.app_access_policy_grant": {
@@ -83,6 +83,34 @@
    "object_type": "RelPublicAppBcEntityMap",
    "binding": "gen.public.app_bc_entity_map"
   },
+  "public.app_bin_location": {
+   "object_type": "RelPublicAppBinLocation",
+   "binding": "gen.public.app_bin_location"
+  },
+  "public.app_calibration_record": {
+   "object_type": "RelPublicAppCalibrationRecord",
+   "binding": "gen.public.app_calibration_record"
+  },
+  "public.app_capa": {
+   "object_type": "RelPublicAppCapa",
+   "binding": "gen.public.app_capa"
+  },
+  "public.app_capa_action": {
+   "object_type": "RelPublicAppCapaAction",
+   "binding": "gen.public.app_capa_action"
+  },
+  "public.app_capacity_scenario": {
+   "object_type": "RelPublicAppCapacityScenario",
+   "binding": "gen.public.app_capacity_scenario"
+  },
+  "public.app_changeover_event": {
+   "object_type": "RelPublicAppChangeoverEvent",
+   "binding": "gen.public.app_changeover_event"
+  },
+  "public.app_crew_shift_capacity": {
+   "object_type": "RelPublicAppCrewShiftCapacity",
+   "binding": "gen.public.app_crew_shift_capacity"
+  },
   "public.app_customer": {
    "object_type": "RelPublicAppCustomer",
    "binding": "gen.public.app_customer"
@@ -91,13 +119,57 @@
    "object_type": "RelPublicAppCustomerLocation",
    "binding": "gen.public.app_customer_location"
   },
+  "public.app_cycle_count": {
+   "object_type": "RelPublicAppCycleCount",
+   "binding": "gen.public.app_cycle_count"
+  },
+  "public.app_cycle_count_line": {
+   "object_type": "RelPublicAppCycleCountLine",
+   "binding": "gen.public.app_cycle_count_line"
+  },
   "public.app_department": {
    "object_type": "RelPublicAppDepartment",
    "binding": "gen.public.app_department"
   },
+  "public.app_deviation": {
+   "object_type": "RelPublicAppDeviation",
+   "binding": "gen.public.app_deviation"
+  },
+  "public.app_eqms_event": {
+   "object_type": "RelPublicAppEqmsEvent",
+   "binding": "gen.public.app_eqms_event"
+  },
+  "public.app_eqms_link": {
+   "object_type": "RelPublicAppEqmsLink",
+   "binding": "gen.public.app_eqms_link"
+  },
+  "public.app_eqms_section": {
+   "object_type": "RelPublicAppEqmsSection",
+   "binding": "gen.public.app_eqms_section"
+  },
+  "public.app_eqms_sequence": {
+   "object_type": "RelPublicAppEqmsSequence",
+   "binding": "gen.public.app_eqms_sequence"
+  },
+  "public.app_equipment": {
+   "object_type": "RelPublicAppEquipment",
+   "binding": "gen.public.app_equipment"
+  },
+  "public.app_equipment_asset": {
+   "object_type": "RelPublicAppEquipmentAsset",
+   "binding": "gen.public.app_equipment_asset"
+  },
   "public.app_fg_item": {
    "object_type": "RelPublicAppFgItem",
    "binding": "gen.public.app_fg_item"
+  },
+  "public.app_fg_route_plan": {
+   "object_type": "RelPublicAppFgRoutePlan",
+   "binding": "gen.public.app_fg_route_plan"
+  },
+  "public.app_fg_route_plan_band": {
+   "object_type": "RelPublicAppFgRoutePlanBand",
+   "binding": "gen.public.app_fg_route_plan_band"
   },
   "public.app_formulation": {
    "object_type": "RelPublicAppFormulation",
@@ -111,6 +183,50 @@
    "object_type": "RelPublicAppGroupTasks",
    "binding": "gen.public.app_group_tasks"
   },
+  "public.app_incoming_qc_record": {
+   "object_type": "RelPublicAppIncomingQcRecord",
+   "binding": "gen.public.app_incoming_qc_record"
+  },
+  "public.app_inventory": {
+   "object_type": "RelPublicAppInventory",
+   "binding": "gen.public.app_inventory"
+  },
+  "public.app_inventory_item_transaction": {
+   "object_type": "RelPublicAppInventoryItemTransaction",
+   "binding": "gen.public.app_inventory_item_transaction"
+  },
+  "public.app_inventory_lot": {
+   "object_type": "RelPublicAppInventoryLot",
+   "binding": "gen.public.app_inventory_lot"
+  },
+  "public.app_inventory_transaction": {
+   "object_type": "RelPublicAppInventoryTransaction",
+   "binding": "gen.public.app_inventory_transaction"
+  },
+  "public.app_label_complaint": {
+   "object_type": "RelPublicAppLabelComplaint",
+   "binding": "gen.public.app_label_complaint"
+  },
+  "public.app_label_complaint_lot_disposition": {
+   "object_type": "RelPublicAppLabelComplaintLotDisposition",
+   "binding": "gen.public.app_label_complaint_lot_disposition"
+  },
+  "public.app_license_plate": {
+   "object_type": "RelPublicAppLicensePlate",
+   "binding": "gen.public.app_license_plate"
+  },
+  "public.app_line_product_diagram": {
+   "object_type": "RelPublicAppLineProductDiagram",
+   "binding": "gen.public.app_line_product_diagram"
+  },
+  "public.app_location": {
+   "object_type": "RelPublicAppLocation",
+   "binding": "gen.public.app_location"
+  },
+  "public.app_maintenance_work_order": {
+   "object_type": "RelPublicAppMaintenanceWorkOrder",
+   "binding": "gen.public.app_maintenance_work_order"
+  },
   "public.app_manufacturer": {
    "object_type": "RelPublicAppManufacturer",
    "binding": "gen.public.app_manufacturer"
@@ -123,21 +239,61 @@
    "object_type": "RelPublicAppManufacturingOrder",
    "binding": "gen.public.app_manufacturing_order"
   },
+  "public.app_manufacturing_order_allocation": {
+   "object_type": "RelPublicAppManufacturingOrderAllocation",
+   "binding": "gen.public.app_manufacturing_order_allocation"
+  },
   "public.app_manufacturing_order_line": {
    "object_type": "RelPublicAppManufacturingOrderLine",
    "binding": "gen.public.app_manufacturing_order_line"
+  },
+  "public.app_manufacturing_order_step": {
+   "object_type": "RelPublicAppManufacturingOrderStep",
+   "binding": "gen.public.app_manufacturing_order_step"
+  },
+  "public.app_pick_line": {
+   "object_type": "RelPublicAppPickLine",
+   "binding": "gen.public.app_pick_line"
+  },
+  "public.app_planning_slot": {
+   "object_type": "RelPublicAppPlanningSlot",
+   "binding": "gen.public.app_planning_slot"
   },
   "public.app_pr_line_item": {
    "object_type": "RelPublicAppPrLineItem",
    "binding": "gen.public.app_pr_line_item"
   },
+  "public.app_preweigh_line": {
+   "object_type": "RelPublicAppPreweighLine",
+   "binding": "gen.public.app_preweigh_line"
+  },
+  "public.app_preweigh_task": {
+   "object_type": "RelPublicAppPreweighTask",
+   "binding": "gen.public.app_preweigh_task"
+  },
+  "public.app_prod_line_group_lookup": {
+   "object_type": "RelPublicAppProdLineGroupLookup",
+   "binding": "gen.public.app_prod_line_group_lookup"
+  },
   "public.app_product": {
    "object_type": "RelPublicAppProduct",
    "binding": "gen.public.app_product"
   },
+  "public.app_product_group_assignments": {
+   "object_type": "RelPublicAppProductGroupAssignments",
+   "binding": "gen.public.app_product_group_assignments"
+  },
+  "public.app_product_pack_spec": {
+   "object_type": "RelPublicAppProductPackSpec",
+   "binding": "gen.public.app_product_pack_spec"
+  },
   "public.app_product_selling_price": {
    "object_type": "RelPublicAppProductSellingPrice",
    "binding": "gen.public.app_product_selling_price"
+  },
+  "public.app_product_uom_barcode": {
+   "object_type": "RelPublicAppProductUomBarcode",
+   "binding": "gen.public.app_product_uom_barcode"
   },
   "public.app_production_groups": {
    "object_type": "RelPublicAppProductionGroups",
@@ -146,6 +302,10 @@
   "public.app_production_task": {
    "object_type": "RelPublicAppProductionTask",
    "binding": "gen.public.app_production_task"
+  },
+  "public.app_production_vessel": {
+   "object_type": "RelPublicAppProductionVessel",
+   "binding": "gen.public.app_production_vessel"
   },
   "public.app_purchase_order": {
    "object_type": "RelPublicAppPurchaseOrder",
@@ -158,6 +318,34 @@
   "public.app_purchase_requisition": {
    "object_type": "RelPublicAppPurchaseRequisition",
    "binding": "gen.public.app_purchase_requisition"
+  },
+  "public.app_qc_specification": {
+   "object_type": "RelPublicAppQcSpecification",
+   "binding": "gen.public.app_qc_specification"
+  },
+  "public.app_qc_test": {
+   "object_type": "RelPublicAppQcTest",
+   "binding": "gen.public.app_qc_test"
+  },
+  "public.app_qc_test_result": {
+   "object_type": "RelPublicAppQcTestResult",
+   "binding": "gen.public.app_qc_test_result"
+  },
+  "public.app_qms_form": {
+   "object_type": "RelPublicAppQmsForm",
+   "binding": "gen.public.app_qms_form"
+  },
+  "public.app_qms_form_submission": {
+   "object_type": "RelPublicAppQmsFormSubmission",
+   "binding": "gen.public.app_qms_form_submission"
+  },
+  "public.app_quality_test": {
+   "object_type": "RelPublicAppQualityTest",
+   "binding": "gen.public.app_quality_test"
+  },
+  "public.app_quality_test_measurement": {
+   "object_type": "RelPublicAppQualityTestMeasurement",
+   "binding": "gen.public.app_quality_test_measurement"
   },
   "public.app_quote": {
    "object_type": "RelPublicAppQuote",
@@ -175,6 +363,10 @@
    "object_type": "RelPublicAppReceiptLine",
    "binding": "gen.public.app_receipt_line"
   },
+  "public.app_reorder_rule": {
+   "object_type": "RelPublicAppReorderRule",
+   "binding": "gen.public.app_reorder_rule"
+  },
   "public.app_sales_order": {
    "object_type": "RelPublicAppSalesOrder",
    "binding": "gen.public.app_sales_order"
@@ -187,17 +379,57 @@
    "object_type": "RelPublicAppShipRelease",
    "binding": "gen.public.app_ship_release"
   },
+  "public.app_ship_release_line": {
+   "object_type": "RelPublicAppShipReleaseLine",
+   "binding": "gen.public.app_ship_release_line"
+  },
   "public.app_shipment": {
    "object_type": "RelPublicAppShipment",
    "binding": "gen.public.app_shipment"
+  },
+  "public.app_shipment_allocation": {
+   "object_type": "RelPublicAppShipmentAllocation",
+   "binding": "gen.public.app_shipment_allocation"
+  },
+  "public.app_shipment_dock_scan": {
+   "object_type": "RelPublicAppShipmentDockScan",
+   "binding": "gen.public.app_shipment_dock_scan"
   },
   "public.app_shipment_line": {
    "object_type": "RelPublicAppShipmentLine",
    "binding": "gen.public.app_shipment_line"
   },
+  "public.app_sop": {
+   "object_type": "RelPublicAppSop",
+   "binding": "gen.public.app_sop"
+  },
+  "public.app_sop_version": {
+   "object_type": "RelPublicAppSopVersion",
+   "binding": "gen.public.app_sop_version"
+  },
+  "public.app_stability_study": {
+   "object_type": "RelPublicAppStabilityStudy",
+   "binding": "gen.public.app_stability_study"
+  },
+  "public.app_stability_test": {
+   "object_type": "RelPublicAppStabilityTest",
+   "binding": "gen.public.app_stability_test"
+  },
+  "public.app_stability_time_point": {
+   "object_type": "RelPublicAppStabilityTimePoint",
+   "binding": "gen.public.app_stability_time_point"
+  },
+  "public.app_stock_movement": {
+   "object_type": "RelPublicAppStockMovement",
+   "binding": "gen.public.app_stock_movement"
+  },
   "public.app_supplier": {
    "object_type": "RelPublicAppSupplier",
    "binding": "gen.public.app_supplier"
+  },
+  "public.app_supplier_certification": {
+   "object_type": "RelPublicAppSupplierCertification",
+   "binding": "gen.public.app_supplier_certification"
   },
   "public.app_supplier_product": {
    "object_type": "RelPublicAppSupplierProduct",
@@ -215,6 +447,18 @@
    "object_type": "RelPublicAppTemporaryElevationRequest",
    "binding": "gen.public.app_temporary_elevation_request"
   },
+  "public.app_test_lot": {
+   "object_type": "RelPublicAppTestLot",
+   "binding": "gen.public.app_test_lot"
+  },
+  "public.app_test_lot_allocation": {
+   "object_type": "RelPublicAppTestLotAllocation",
+   "binding": "gen.public.app_test_lot_allocation"
+  },
+  "public.app_training_record": {
+   "object_type": "RelPublicAppTrainingRecord",
+   "binding": "gen.public.app_training_record"
+  },
   "public.app_user": {
    "object_type": "RelPublicAppUser",
    "binding": "gen.public.app_user"
@@ -226,6 +470,26 @@
   "public.app_user_department_membership": {
    "object_type": "RelPublicAppUserDepartmentMembership",
    "binding": "gen.public.app_user_department_membership"
+  },
+  "public.app_warehouse": {
+   "object_type": "RelPublicAppWarehouse",
+   "binding": "gen.public.app_warehouse"
+  },
+  "public.app_warehouse_transfer": {
+   "object_type": "RelPublicAppWarehouseTransfer",
+   "binding": "gen.public.app_warehouse_transfer"
+  },
+  "public.app_warehouse_transfer_line": {
+   "object_type": "RelPublicAppWarehouseTransferLine",
+   "binding": "gen.public.app_warehouse_transfer_line"
+  },
+  "public.app_working_day_calendar": {
+   "object_type": "RelPublicAppWorkingDayCalendar",
+   "binding": "gen.public.app_working_day_calendar"
+  },
+  "public.app_zone": {
+   "object_type": "RelPublicAppZone",
+   "binding": "gen.public.app_zone"
   },
   "public.assembly_order": {
    "object_type": "RelPublicAssemblyOrder",
@@ -267,6 +531,18 @@
    "object_type": "RelPublicBulkFormula",
    "binding": "gen.public.bulk_formula"
   },
+  "public.bulk_inventory": {
+   "object_type": "RelPublicBulkInventory",
+   "binding": "gen.public.bulk_inventory"
+  },
+  "public.bulk_inventory_item": {
+   "object_type": "RelPublicBulkInventoryItem",
+   "binding": "gen.public.bulk_inventory_item"
+  },
+  "public.bulk_inventory_lab_id": {
+   "object_type": "RelPublicBulkInventoryLabId",
+   "binding": "gen.public.bulk_inventory_lab_id"
+  },
   "public.bulk_product": {
    "object_type": "RelPublicBulkProduct",
    "binding": "gen.public.bulk_product"
@@ -282,6 +558,14 @@
   "public.finished_product": {
    "object_type": "RelPublicFinishedProduct",
    "binding": "gen.public.finished_product"
+  },
+  "public.finished_product_inventory": {
+   "object_type": "RelPublicFinishedProductInventory",
+   "binding": "gen.public.finished_product_inventory"
+  },
+  "public.finished_product_inventory_item": {
+   "object_type": "RelPublicFinishedProductInventoryItem",
+   "binding": "gen.public.finished_product_inventory_item"
   },
   "public.finished_product_item": {
    "object_type": "RelPublicFinishedProductItem",
@@ -315,9 +599,21 @@
    "object_type": "RelPublicInciRawMaterial",
    "binding": "gen.public.inci_raw_material"
   },
+  "public.inventory_item": {
+   "object_type": "RelPublicInventoryItem",
+   "binding": "gen.public.inventory_item"
+  },
   "public.inventory_lab_test": {
    "object_type": "RelPublicInventoryLabTest",
    "binding": "gen.public.inventory_lab_test"
+  },
+  "public.inventory_raw": {
+   "object_type": "RelPublicInventoryRaw",
+   "binding": "gen.public.inventory_raw"
+  },
+  "public.inventory_trade": {
+   "object_type": "RelPublicInventoryTrade",
+   "binding": "gen.public.inventory_trade"
   },
   "public.manufacturer": {
    "object_type": "RelPublicManufacturer",
@@ -343,13 +639,29 @@
    "object_type": "RelPublicPackaging",
    "binding": "gen.public.packaging"
   },
+  "public.packaging_inventory": {
+   "object_type": "RelPublicPackagingInventory",
+   "binding": "gen.public.packaging_inventory"
+  },
+  "public.packaging_inventory_item": {
+   "object_type": "RelPublicPackagingInventoryItem",
+   "binding": "gen.public.packaging_inventory_item"
+  },
   "public.packaging_supplier": {
    "object_type": "RelPublicPackagingSupplier",
    "binding": "gen.public.packaging_supplier"
   },
+  "public.people": {
+   "object_type": "RelPublicPeople",
+   "binding": "gen.public.people"
+  },
   "public.production": {
    "object_type": "RelPublicProduction",
    "binding": "gen.public.production"
+  },
+  "public.production_people": {
+   "object_type": "RelPublicProductionPeople",
+   "binding": "gen.public.production_people"
   },
   "public.project": {
    "object_type": "RelPublicProject",
@@ -382,6 +694,18 @@
   "public.requisition": {
    "object_type": "RelPublicRequisition",
    "binding": "gen.public.requisition"
+  },
+  "public.sample_item": {
+   "object_type": "RelPublicSampleItem",
+   "binding": "gen.public.sample_item"
+  },
+  "public.standard_cost": {
+   "object_type": "RelPublicStandardCost",
+   "binding": "gen.public.standard_cost"
+  },
+  "public.standard_cost_item": {
+   "object_type": "RelPublicStandardCostItem",
+   "binding": "gen.public.standard_cost_item"
   },
   "public.supplier": {
    "object_type": "RelPublicSupplier",
@@ -979,9 +1303,17 @@
    "object_type": "RelSageGlSrce",
    "binding": "gen.sage.gl_srce"
   },
+  "sage.ic_hist": {
+   "object_type": "RelSageIcHist",
+   "binding": "gen.sage.ic_hist"
+  },
   "sage.ic_item": {
    "object_type": "RelSageIcItem",
    "binding": "gen.sage.ic_item"
+  },
+  "sage.ic_item_location": {
+   "object_type": "RelSageIcItemLocation",
+   "binding": "gen.sage.ic_item_location"
   },
   "sage.ic_item_uom": {
    "object_type": "RelSageIcItemUom",
@@ -1335,11 +1667,6 @@
    "upstream_name": "BillOfMaterials",
    "declared_by": "generated"
   },
-  "public.app_bin_location": {
-   "object_type": "RelPublicAppBinLocation",
-   "upstream_name": "BinLocation",
-   "declared_by": "generated"
-  },
   "public.app_bom_line": {
    "object_type": "RelPublicAppBomLine",
    "upstream_name": "BomLine",
@@ -1353,26 +1680,6 @@
   "public.app_bulk_inventory_lab_id": {
    "object_type": "RelPublicAppBulkInventoryLabId",
    "upstream_name": "BulkInventoryLabId",
-   "declared_by": "generated"
-  },
-  "public.app_calibration_record": {
-   "object_type": "RelPublicAppCalibrationRecord",
-   "upstream_name": "CalibrationRecord",
-   "declared_by": "generated"
-  },
-  "public.app_capa": {
-   "object_type": "RelPublicAppCapa",
-   "upstream_name": "Capa",
-   "declared_by": "generated"
-  },
-  "public.app_capacity_scenario": {
-   "object_type": "RelPublicAppCapacityScenario",
-   "upstream_name": "CapacityScenario",
-   "declared_by": "generated"
-  },
-  "public.app_changeover_event": {
-   "object_type": "RelPublicAppChangeoverEvent",
-   "upstream_name": "ChangeoverEvent",
    "declared_by": "generated"
   },
   "public.app_client_error": {
@@ -1413,11 +1720,6 @@
   "public.app_credit_application": {
    "object_type": "RelPublicAppCreditApplication",
    "upstream_name": "CreditApplication",
-   "declared_by": "generated"
-  },
-  "public.app_crew_shift_capacity": {
-   "object_type": "RelPublicAppCrewShiftCapacity",
-   "upstream_name": "CrewShiftCapacity",
    "declared_by": "generated"
   },
   "public.app_customer_contact": {
@@ -1463,21 +1765,6 @@
   "public.app_customer_supplied_item": {
    "object_type": "RelPublicAppCustomerSuppliedItem",
    "upstream_name": "CustomerSuppliedItem",
-   "declared_by": "generated"
-  },
-  "public.app_cycle_count": {
-   "object_type": "RelPublicAppCycleCount",
-   "upstream_name": "CycleCount",
-   "declared_by": "generated"
-  },
-  "public.app_cycle_count_line": {
-   "object_type": "RelPublicAppCycleCountLine",
-   "upstream_name": "CycleCountLine",
-   "declared_by": "generated"
-  },
-  "public.app_deviation": {
-   "object_type": "RelPublicAppDeviation",
-   "upstream_name": "Deviation",
    "declared_by": "generated"
   },
   "public.app_document": {
@@ -1530,39 +1817,9 @@
    "upstream_name": "EntraReconciliationCursor",
    "declared_by": "generated"
   },
-  "public.app_eqms_event": {
-   "object_type": "RelPublicAppEqmsEvent",
-   "upstream_name": "EqmsEvent",
-   "declared_by": "generated"
-  },
-  "public.app_eqms_link": {
-   "object_type": "RelPublicAppEqmsLink",
-   "upstream_name": "EqmsLink",
-   "declared_by": "generated"
-  },
   "public.app_eqms_record": {
    "object_type": "QualityRecord",
    "upstream_name": "EqmsRecord",
-   "declared_by": "generated"
-  },
-  "public.app_eqms_section": {
-   "object_type": "RelPublicAppEqmsSection",
-   "upstream_name": "EqmsSection",
-   "declared_by": "generated"
-  },
-  "public.app_eqms_sequence": {
-   "object_type": "RelPublicAppEqmsSequence",
-   "upstream_name": "EqmsSequence",
-   "declared_by": "generated"
-  },
-  "public.app_equipment": {
-   "object_type": "RelPublicAppEquipment",
-   "upstream_name": "Equipment",
-   "declared_by": "generated"
-  },
-  "public.app_equipment_asset": {
-   "object_type": "RelPublicAppEquipmentAsset",
-   "upstream_name": null,
    "declared_by": "generated"
   },
   "public.app_feedback": {
@@ -1588,16 +1845,6 @@
   "public.app_fg_pack_draft": {
    "object_type": "RelPublicAppFgPackDraft",
    "upstream_name": "FgPackDraft",
-   "declared_by": "generated"
-  },
-  "public.app_fg_route_plan": {
-   "object_type": "RelPublicAppFgRoutePlan",
-   "upstream_name": "FgRoutePlan",
-   "declared_by": "generated"
-  },
-  "public.app_fg_route_plan_band": {
-   "object_type": "RelPublicAppFgRoutePlanBand",
-   "upstream_name": "FgRoutePlanBand",
    "declared_by": "generated"
   },
   "public.app_fg_routing": {
@@ -1660,34 +1907,9 @@
    "upstream_name": "GridConfiguration",
    "declared_by": "generated"
   },
-  "public.app_incoming_qc_record": {
-   "object_type": "RelPublicAppIncomingQcRecord",
-   "upstream_name": "IncomingQcRecord",
-   "declared_by": "generated"
-  },
   "public.app_ingredient": {
    "object_type": "RelPublicAppIngredient",
    "upstream_name": "Ingredient",
-   "declared_by": "generated"
-  },
-  "public.app_inventory": {
-   "object_type": "RelPublicAppInventory",
-   "upstream_name": "Inventory",
-   "declared_by": "generated"
-  },
-  "public.app_inventory_item_transaction": {
-   "object_type": "RelPublicAppInventoryItemTransaction",
-   "upstream_name": "InventoryItemTransaction",
-   "declared_by": "generated"
-  },
-  "public.app_inventory_lot": {
-   "object_type": "InventoryLot",
-   "upstream_name": "InventoryLot",
-   "declared_by": "pending/people_lots.json"
-  },
-  "public.app_inventory_transaction": {
-   "object_type": "RelPublicAppInventoryTransaction",
-   "upstream_name": "InventoryTransaction",
    "declared_by": "generated"
   },
   "public.app_knowledge_gap": {
@@ -1700,16 +1922,6 @@
    "upstream_name": "LabelChangeCheck",
    "declared_by": "generated"
   },
-  "public.app_label_complaint": {
-   "object_type": "RelPublicAppLabelComplaint",
-   "upstream_name": "LabelComplaint",
-   "declared_by": "generated"
-  },
-  "public.app_label_complaint_lot_disposition": {
-   "object_type": "RelPublicAppLabelComplaintLotDisposition",
-   "upstream_name": "LabelComplaintLotDisposition",
-   "declared_by": "generated"
-  },
   "public.app_label_complaint_photo": {
    "object_type": "RelPublicAppLabelComplaintPhoto",
    "upstream_name": "LabelComplaintPhoto",
@@ -1718,11 +1930,6 @@
   "public.app_lead": {
    "object_type": "RelPublicAppLead",
    "upstream_name": "Lead",
-   "declared_by": "generated"
-  },
-  "public.app_license_plate": {
-   "object_type": "RelPublicAppLicensePlate",
-   "upstream_name": "LicensePlate",
    "declared_by": "generated"
   },
   "public.app_line_action_setup_standard": {
@@ -1740,11 +1947,6 @@
    "upstream_name": "LineOverheadRate",
    "declared_by": "generated"
   },
-  "public.app_line_product_diagram": {
-   "object_type": "RelPublicAppLineProductDiagram",
-   "upstream_name": null,
-   "declared_by": "generated"
-  },
   "public.app_line_trial": {
    "object_type": "RelPublicAppLineTrial",
    "upstream_name": "LineTrial",
@@ -1753,16 +1955,6 @@
   "public.app_link_kind": {
    "object_type": "RelPublicAppLinkKind",
    "upstream_name": "LinkKind",
-   "declared_by": "generated"
-  },
-  "public.app_location": {
-   "object_type": "RelPublicAppLocation",
-   "upstream_name": "Location",
-   "declared_by": "generated"
-  },
-  "public.app_maintenance_work_order": {
-   "object_type": "RelPublicAppMaintenanceWorkOrder",
-   "upstream_name": "MaintenanceWorkOrder",
    "declared_by": "generated"
   },
   "public.app_material_evidence": {
@@ -1840,11 +2032,6 @@
    "upstream_name": "PersonaQaRun",
    "declared_by": "generated"
   },
-  "public.app_pick_line": {
-   "object_type": "RelPublicAppPickLine",
-   "upstream_name": "PickLine",
-   "declared_by": "generated"
-  },
   "public.app_pick_list": {
    "object_type": "PickList",
    "upstream_name": "PickList",
@@ -1875,16 +2062,6 @@
    "upstream_name": "PolicyRequirementType",
    "declared_by": "generated"
   },
-  "public.app_preweigh_line": {
-   "object_type": "RelPublicAppPreweighLine",
-   "upstream_name": "PreWeighLine",
-   "declared_by": "generated"
-  },
-  "public.app_preweigh_task": {
-   "object_type": "RelPublicAppPreweighTask",
-   "upstream_name": "PreWeighTask",
-   "declared_by": "generated"
-  },
   "public.app_printer_order_confirmation": {
    "object_type": "RelPublicAppPrinterOrderConfirmation",
    "upstream_name": "PrinterOrderConfirmation",
@@ -1895,11 +2072,6 @@
    "upstream_name": "PrinterOrderConfirmationLine",
    "declared_by": "generated"
   },
-  "public.app_prod_line_group_lookup": {
-   "object_type": "RelPublicAppProdLineGroupLookup",
-   "upstream_name": null,
-   "declared_by": "generated"
-  },
   "public.app_product_category": {
    "object_type": "RelPublicAppProductCategory",
    "upstream_name": "ProductCategory",
@@ -1908,21 +2080,6 @@
   "public.app_product_line_override": {
    "object_type": "RelPublicAppProductLineOverride",
    "upstream_name": "ProductLineOverride",
-   "declared_by": "generated"
-  },
-  "public.app_product_pack_spec": {
-   "object_type": "RelPublicAppProductPackSpec",
-   "upstream_name": "ProductPackSpec",
-   "declared_by": "generated"
-  },
-  "public.app_product_uom_barcode": {
-   "object_type": "RelPublicAppProductUomBarcode",
-   "upstream_name": "ProductUomBarcode",
-   "declared_by": "generated"
-  },
-  "public.app_production_vessel": {
-   "object_type": "RelPublicAppProductionVessel",
-   "upstream_name": "ProductionVessel",
    "declared_by": "generated"
   },
   "public.app_project": {
@@ -2050,29 +2207,9 @@
    "upstream_name": "PulseTemplate",
    "declared_by": "generated"
   },
-  "public.app_qc_specification": {
-   "object_type": "RelPublicAppQcSpecification",
-   "upstream_name": "QcSpecification",
-   "declared_by": "generated"
-  },
-  "public.app_qc_test": {
-   "object_type": "RelPublicAppQcTest",
-   "upstream_name": "QcTest",
-   "declared_by": "generated"
-  },
-  "public.app_quality_test": {
-   "object_type": "RelPublicAppQualityTest",
-   "upstream_name": "QualityTest",
-   "declared_by": "generated"
-  },
   "public.app_quality_test_attachment": {
    "object_type": "RelPublicAppQualityTestAttachment",
    "upstream_name": "QualityTestAttachment",
-   "declared_by": "generated"
-  },
-  "public.app_quality_test_measurement": {
-   "object_type": "RelPublicAppQualityTestMeasurement",
-   "upstream_name": "QualityTestMeasurement",
    "declared_by": "generated"
   },
   "public.app_quote_volume": {
@@ -2093,11 +2230,6 @@
   "public.app_record_type": {
    "object_type": "RelPublicAppRecordType",
    "upstream_name": "RecordType",
-   "declared_by": "generated"
-  },
-  "public.app_reorder_rule": {
-   "object_type": "RelPublicAppReorderRule",
-   "upstream_name": "ReorderRule",
    "declared_by": "generated"
   },
   "public.app_run_volume_tier": {
@@ -2130,21 +2262,6 @@
    "upstream_name": "AppSetting",
    "declared_by": "generated"
   },
-  "public.app_ship_release_line": {
-   "object_type": "RelPublicAppShipReleaseLine",
-   "upstream_name": "ShipReleaseLine",
-   "declared_by": "generated"
-  },
-  "public.app_shipment_allocation": {
-   "object_type": "RelPublicAppShipmentAllocation",
-   "upstream_name": "ShipmentAllocation",
-   "declared_by": "generated"
-  },
-  "public.app_shipment_dock_scan": {
-   "object_type": "RelPublicAppShipmentDockScan",
-   "upstream_name": "ShipmentDockScan",
-   "declared_by": "generated"
-  },
   "public.app_shipment_order": {
    "object_type": "RelPublicAppShipmentOrder",
    "upstream_name": "ShipmentOrder",
@@ -2170,21 +2287,6 @@
    "upstream_name": "AssemblySourcingVendorPackageLine",
    "declared_by": "generated"
   },
-  "public.app_stability_study": {
-   "object_type": "RelPublicAppStabilityStudy",
-   "upstream_name": "StabilityStudy",
-   "declared_by": "generated"
-  },
-  "public.app_stability_time_point": {
-   "object_type": "RelPublicAppStabilityTimePoint",
-   "upstream_name": "StabilityTimePoint",
-   "declared_by": "generated"
-  },
-  "public.app_stock_movement": {
-   "object_type": "RelPublicAppStockMovement",
-   "upstream_name": "StockMovement",
-   "declared_by": "generated"
-  },
   "public.app_storage_finalize_job": {
    "object_type": "RelPublicAppStorageFinalizeJob",
    "upstream_name": "StorageFinalizeJob",
@@ -2193,11 +2295,6 @@
   "public.app_storage_location": {
    "object_type": "RelPublicAppStorageLocation",
    "upstream_name": "StorageLocation",
-   "declared_by": "generated"
-  },
-  "public.app_supplier_certification": {
-   "object_type": "RelPublicAppSupplierCertification",
-   "upstream_name": "SupplierCertification",
    "declared_by": "generated"
   },
   "public.app_supplier_contact": {
@@ -2218,16 +2315,6 @@
   "public.app_template_compounding_cost_matrix": {
    "object_type": "RelPublicAppTemplateCompoundingCostMatrix",
    "upstream_name": "TemplateCompoundingCostMatrix",
-   "declared_by": "generated"
-  },
-  "public.app_test_lot": {
-   "object_type": "RelPublicAppTestLot",
-   "upstream_name": "AppTestLot",
-   "declared_by": "generated"
-  },
-  "public.app_test_lot_allocation": {
-   "object_type": "RelPublicAppTestLotAllocation",
-   "upstream_name": "AppTestLotAllocation",
    "declared_by": "generated"
   },
   "public.app_theoretical_fg": {
@@ -2335,21 +2422,6 @@
    "upstream_name": "VerificationToken",
    "declared_by": "generated"
   },
-  "public.app_warehouse": {
-   "object_type": "Warehouse",
-   "upstream_name": "Warehouse",
-   "declared_by": "pending/bc_warehouse.json"
-  },
-  "public.app_warehouse_transfer": {
-   "object_type": "RelPublicAppWarehouseTransfer",
-   "upstream_name": "WarehouseTransfer",
-   "declared_by": "generated"
-  },
-  "public.app_warehouse_transfer_line": {
-   "object_type": "RelPublicAppWarehouseTransferLine",
-   "upstream_name": "WarehouseTransferLine",
-   "declared_by": "generated"
-  },
   "public.app_work_center_equipment": {
    "object_type": "RelPublicAppWorkCenterEquipment",
    "upstream_name": "WorkCenterEquipment",
@@ -2385,19 +2457,9 @@
    "upstream_name": "WorkflowTemplate",
    "declared_by": "generated"
   },
-  "public.app_working_day_calendar": {
-   "object_type": "RelPublicAppWorkingDayCalendar",
-   "upstream_name": "WorkingDayCalendar",
-   "declared_by": "generated"
-  },
   "public.app_workstream": {
    "object_type": "RelPublicAppWorkstream",
    "upstream_name": "Workstream",
-   "declared_by": "generated"
-  },
-  "public.app_zone": {
-   "object_type": "RelPublicAppZone",
-   "upstream_name": "Zone",
    "declared_by": "generated"
   },
   "public.batchitem": {
@@ -2450,16 +2512,6 @@
    "upstream_name": null,
    "declared_by": "generated"
   },
-  "public.bulk_inventory_item": {
-   "object_type": "RelPublicBulkInventoryItem",
-   "upstream_name": null,
-   "declared_by": "generated"
-  },
-  "public.finished_product_inventory_item": {
-   "object_type": "RelPublicFinishedProductInventoryItem",
-   "upstream_name": null,
-   "declared_by": "generated"
-  },
   "public.finproduct": {
    "object_type": "RelPublicFinproduct",
    "upstream_name": null,
@@ -2485,16 +2537,6 @@
    "upstream_name": null,
    "declared_by": "generated"
   },
-  "public.inventory_item": {
-   "object_type": "RelPublicInventoryItem",
-   "upstream_name": null,
-   "declared_by": "generated"
-  },
-  "public.inventory_raw": {
-   "object_type": "RelPublicInventoryRaw",
-   "upstream_name": null,
-   "declared_by": "generated"
-  },
   "public.inventoryitem": {
    "object_type": "RelPublicInventoryitem",
    "upstream_name": null,
@@ -2507,16 +2549,6 @@
   },
   "public.pack": {
    "object_type": "RelPublicPack",
-   "upstream_name": null,
-   "declared_by": "generated"
-  },
-  "public.packaging_inventory": {
-   "object_type": "RelPublicPackagingInventory",
-   "upstream_name": null,
-   "declared_by": "generated"
-  },
-  "public.packaging_inventory_item": {
-   "object_type": "RelPublicPackagingInventoryItem",
    "upstream_name": null,
    "declared_by": "generated"
   },
@@ -2659,36 +2691,6 @@
   },
   {
    "from": "public.app_batch_record",
-   "field": "equipment",
-   "to": "public.app_equipment",
-   "reason": "target relation not served",
-   "link": {
-    "name": "equipment",
-    "cardinality": "N:1",
-    "description": "Prisma foreign key BatchRecord.equipment (public.app_batch_record.equipment_id -> public.app_equipment.id).",
-    "pairs": [
-     {
-      "from": "equipment_id",
-      "to": "id",
-      "compare": "text_id"
-     }
-    ],
-    "evidence": [
-     {
-      "kind": "upstream_code",
-      "repo": "plx-customer-portal",
-      "path": "portal/prisma/schema.prisma",
-      "commit": "52c9116f77ab",
-      "symbol": "BatchRecord",
-      "lines": "2942",
-      "note": "@relation(fields: [equipment_id], references: [id])"
-     }
-    ]
-   },
-   "target_type": "RelPublicAppEquipment"
-  },
-  {
-   "from": "public.app_batch_record",
    "field": "formulation",
    "to": "public.app_formulation",
    "reason": "column not served: formula_id"
@@ -2761,36 +2763,6 @@
   },
   {
    "from": "public.app_manufacturing_order",
-   "field": "assignedEquipment",
-   "to": "public.app_equipment",
-   "reason": "target relation not served",
-   "link": {
-    "name": "assigned_equipment",
-    "cardinality": "N:1",
-    "description": "Prisma foreign key ManufacturingOrder.assignedEquipment (public.app_manufacturing_order.assigned_equipment_id -> public.app_equipment.id).",
-    "pairs": [
-     {
-      "from": "assigned_equipment_id",
-      "to": "id",
-      "compare": "text_id"
-     }
-    ],
-    "evidence": [
-     {
-      "kind": "upstream_code",
-      "repo": "plx-customer-portal",
-      "path": "portal/prisma/schema.prisma",
-      "commit": "52c9116f77ab",
-      "symbol": "ManufacturingOrder",
-      "lines": "2724",
-      "note": "@relation(fields: [assigned_equipment_id], references: [id])"
-     }
-    ]
-   },
-   "target_type": "RelPublicAppEquipment"
-  },
-  {
-   "from": "public.app_manufacturing_order",
    "field": "bom",
    "to": "public.app_bill_of_materials",
    "reason": "target relation not served",
@@ -2826,36 +2798,6 @@
    "reason": "column not served: formulation_id"
   },
   {
-   "from": "public.app_manufacturing_order",
-   "field": "vessel",
-   "to": "public.app_production_vessel",
-   "reason": "target relation not served",
-   "link": {
-    "name": "vessel",
-    "cardinality": "N:1",
-    "description": "Prisma foreign key ManufacturingOrder.vessel (public.app_manufacturing_order.vessel_id -> public.app_production_vessel.id).",
-    "pairs": [
-     {
-      "from": "vessel_id",
-      "to": "id",
-      "compare": "text_id"
-     }
-    ],
-    "evidence": [
-     {
-      "kind": "upstream_code",
-      "repo": "plx-customer-portal",
-      "path": "portal/prisma/schema.prisma",
-      "commit": "52c9116f77ab",
-      "symbol": "ManufacturingOrder",
-      "lines": "2726",
-      "note": "@relation(fields: [vessel_id], references: [id])"
-     }
-    ]
-   },
-   "target_type": "RelPublicAppProductionVessel"
-  },
-  {
    "from": "public.app_pr_line_item",
    "field": "ingredient",
    "to": "public.app_ingredient",
@@ -2886,36 +2828,6 @@
    "target_type": "RelPublicAppIngredient"
   },
   {
-   "from": "public.app_pr_line_item",
-   "field": "reorderRule",
-   "to": "public.app_reorder_rule",
-   "reason": "target relation not served",
-   "link": {
-    "name": "reorder_rule",
-    "cardinality": "N:1",
-    "description": "Prisma foreign key PRLineItem.reorderRule (public.app_pr_line_item.reorder_rule_id -> public.app_reorder_rule.id).",
-    "pairs": [
-     {
-      "from": "reorder_rule_id",
-      "to": "id",
-      "compare": "text_id"
-     }
-    ],
-    "evidence": [
-     {
-      "kind": "upstream_code",
-      "repo": "plx-customer-portal",
-      "path": "portal/prisma/schema.prisma",
-      "commit": "52c9116f77ab",
-      "symbol": "PRLineItem",
-      "lines": "3786",
-      "note": "@relation(fields: [reorder_rule_id], references: [id])"
-     }
-    ]
-   },
-   "target_type": "RelPublicAppReorderRule"
-  },
-  {
    "from": "public.app_product",
    "field": "category",
    "to": "public.app_product_category",
@@ -2944,36 +2856,6 @@
     ]
    },
    "target_type": "RelPublicAppProductCategory"
-  },
-  {
-   "from": "public.app_purchase_order",
-   "field": "warehouse",
-   "to": "public.app_warehouse",
-   "reason": "target relation not served",
-   "link": {
-    "name": "warehouse",
-    "cardinality": "N:1",
-    "description": "Prisma foreign key PurchaseOrder.warehouse (public.app_purchase_order.warehouse_id -> public.app_warehouse.id).",
-    "pairs": [
-     {
-      "from": "warehouse_id",
-      "to": "id",
-      "compare": "text_id"
-     }
-    ],
-    "evidence": [
-     {
-      "kind": "upstream_code",
-      "repo": "plx-customer-portal",
-      "path": "portal/prisma/schema.prisma",
-      "commit": "52c9116f77ab",
-      "symbol": "PurchaseOrder",
-      "lines": "3627",
-      "note": "@relation(fields: [warehouse_id], references: [id])"
-     }
-    ]
-   },
-   "target_type": "Warehouse"
   },
   {
    "from": "public.app_quote_line",
@@ -3036,36 +2918,6 @@
    "target_type": "RelPublicAppCustomerMaterialRequest"
   },
   {
-   "from": "public.app_receipt",
-   "field": "warehouse",
-   "to": "public.app_warehouse",
-   "reason": "target relation not served",
-   "link": {
-    "name": "warehouse",
-    "cardinality": "N:1",
-    "description": "Prisma foreign key Receipt.warehouse (public.app_receipt.warehouse_id -> public.app_warehouse.id).",
-    "pairs": [
-     {
-      "from": "warehouse_id",
-      "to": "id",
-      "compare": "text_id"
-     }
-    ],
-    "evidence": [
-     {
-      "kind": "upstream_code",
-      "repo": "plx-customer-portal",
-      "path": "portal/prisma/schema.prisma",
-      "commit": "52c9116f77ab",
-      "symbol": "Receipt",
-      "lines": "3918",
-      "note": "@relation(fields: [warehouse_id], references: [id])"
-     }
-    ]
-   },
-   "target_type": "Warehouse"
-  },
-  {
    "from": "public.app_receipt_line",
    "field": "cmrLine",
    "to": "public.app_customer_material_request_line",
@@ -3094,126 +2946,6 @@
     ]
    },
    "target_type": "RelPublicAppCustomerMaterialRequestLine"
-  },
-  {
-   "from": "public.app_sales_order",
-   "field": "warehouse",
-   "to": "public.app_warehouse",
-   "reason": "target relation not served",
-   "link": {
-    "name": "warehouse",
-    "cardinality": "N:1",
-    "description": "Prisma foreign key SalesOrder.warehouse (public.app_sales_order.warehouse_id -> public.app_warehouse.id).",
-    "pairs": [
-     {
-      "from": "warehouse_id",
-      "to": "id",
-      "compare": "text_id"
-     }
-    ],
-    "evidence": [
-     {
-      "kind": "upstream_code",
-      "repo": "plx-customer-portal",
-      "path": "portal/prisma/schema.prisma",
-      "commit": "52c9116f77ab",
-      "symbol": "SalesOrder",
-      "lines": "4063",
-      "note": "@relation(fields: [warehouse_id], references: [id])"
-     }
-    ]
-   },
-   "target_type": "Warehouse"
-  },
-  {
-   "from": "public.app_sales_order_line",
-   "field": "warehouse",
-   "to": "public.app_warehouse",
-   "reason": "target relation not served",
-   "link": {
-    "name": "warehouse",
-    "cardinality": "N:1",
-    "description": "Prisma foreign key SalesOrderLine.warehouse (public.app_sales_order_line.warehouse_id -> public.app_warehouse.id).",
-    "pairs": [
-     {
-      "from": "warehouse_id",
-      "to": "id",
-      "compare": "text_id"
-     }
-    ],
-    "evidence": [
-     {
-      "kind": "upstream_code",
-      "repo": "plx-customer-portal",
-      "path": "portal/prisma/schema.prisma",
-      "commit": "52c9116f77ab",
-      "symbol": "SalesOrderLine",
-      "lines": "4102",
-      "note": "@relation(fields: [warehouse_id], references: [id])"
-     }
-    ]
-   },
-   "target_type": "Warehouse"
-  },
-  {
-   "from": "public.app_shipment",
-   "field": "warehouse",
-   "to": "public.app_warehouse",
-   "reason": "target relation not served",
-   "link": {
-    "name": "warehouse",
-    "cardinality": "N:1",
-    "description": "Prisma foreign key Shipment.warehouse (public.app_shipment.warehouse_id -> public.app_warehouse.id).",
-    "pairs": [
-     {
-      "from": "warehouse_id",
-      "to": "id",
-      "compare": "text_id"
-     }
-    ],
-    "evidence": [
-     {
-      "kind": "upstream_code",
-      "repo": "plx-customer-portal",
-      "path": "portal/prisma/schema.prisma",
-      "commit": "52c9116f77ab",
-      "symbol": "Shipment",
-      "lines": "4188",
-      "note": "@relation(fields: [warehouse_id], references: [id])"
-     }
-    ]
-   },
-   "target_type": "Warehouse"
-  },
-  {
-   "from": "public.app_shipment_line",
-   "field": "lot",
-   "to": "public.app_inventory_lot",
-   "reason": "target relation not served",
-   "link": {
-    "name": "lot",
-    "cardinality": "N:1",
-    "description": "Prisma foreign key ShipmentLine.lot (public.app_shipment_line.lot_id -> public.app_inventory_lot.id).",
-    "pairs": [
-     {
-      "from": "lot_id",
-      "to": "id",
-      "compare": "text_id"
-     }
-    ],
-    "evidence": [
-     {
-      "kind": "upstream_code",
-      "repo": "plx-customer-portal",
-      "path": "portal/prisma/schema.prisma",
-      "commit": "52c9116f77ab",
-      "symbol": "ShipmentLine",
-      "lines": "4278",
-      "note": "@relation(fields: [lot_id], references: [id])"
-     }
-    ]
-   },
-   "target_type": "InventoryLot"
   }
  ],
  "link_contracts": {
@@ -3389,6 +3121,7 @@
    "served_relations_with_column": [
     "public.assembly_order_item",
     "public.finished_product_item",
+    "public.packaging_inventory_item",
     "public.packaging_supplier",
     "public.receipt_packaging",
     "public.warehouse_location_product"
@@ -3433,9 +3166,13 @@
     "public.batch_item",
     "public.formula_item",
     "public.inci_raw_material",
+    "public.inventory_item",
     "public.inventory_lab_test",
+    "public.inventory_raw",
+    "public.inventory_trade",
     "public.raw_material_supplier",
     "public.rawsupp",
+    "public.sample_item",
     "public.warehouse_location_product"
    ],
    "note": "Curation lead only: FM_SOURCE_FK names the column, not the relation pair; add a link contract or a curated link."
@@ -3458,6 +3195,9 @@
     "public.batch",
     "public.batch_item",
     "public.bulk_formula",
+    "public.bulk_inventory",
+    "public.bulk_inventory_item",
+    "public.bulk_inventory_lab_id",
     "public.finished_product",
     "public.finished_product_item",
     "public.formula",
@@ -3473,7 +3213,8 @@
    "semantic": "productId",
    "served_relations_with_column": [
     "public.order_entry_item",
-    "public.project"
+    "public.project",
+    "public.standard_cost"
    ],
    "note": "Curation lead only: FM_SOURCE_FK names the column, not the relation pair; add a link contract or a curated link."
   },
@@ -3517,9 +3258,13 @@
   "public.app_quote_line.tooling_cost": "money: currency from its header's currency column (RelPublicAppQuoteLine.quote) (finance-marked)",
   "public.app_quote_line.total_price": "money: currency from its header's currency column (RelPublicAppQuoteLine.quote) (finance-marked)",
   "public.app_quote_line.unit_price": "money: currency from its header's currency column (RelPublicAppQuoteLine.quote); price per the unit in uom (finance-marked)",
+  "public.app_equipment.purchase_cost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_fg_item.retail_price": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_formulation.actual_cost_per_kg": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_formulation.target_cost_per_kg": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.app_inventory.unit_cost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.app_inventory_item_transaction.unit_cost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.app_maintenance_work_order.cost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_manufacturing_order_line.actual_amount": "not money: the quantity of the component used, not money (devloop/CONTEXT/03-PORTAL.md section 3.8: ManufacturingOrderLine quantity = required, actual_amount = used)",
   "public.app_manufacturing_order_line.price_packaging": "purchasing_prices-marked decimal (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.app_pr_line_item.estimated_cost": "purchasing_prices-marked decimal (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
@@ -3581,12 +3326,107 @@
   "public.bulk_formula.sumpriceperbulkandwaste_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.bulk_formula.sumwastecostreq_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.bulk_formula.wastecost_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.bulk_inventory.amtactual_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtadjusted": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtadjusted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtallocated_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtallocatedopen": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtbackordered_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtbackordered_c_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtbackorderedopen": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtcommittedopen": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtfree_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtfree_c_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtfreeopen": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtinventory_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtonhand_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtonhandopen": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtordered_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtordered_c_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtorderedopen": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtreceived_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtrfallocation_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtrfcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amtrfonhand_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amttotal_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amttotal_c_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amttotalallocated_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amttotalallocated_c_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.amttotalcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.checkamtallocated_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.checkamtcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory.checkamtonhand_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_item.amtactual": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_item.amtadjusted": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_item.amtallocated": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_item.amtallocated_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_item.amtcommitted": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_item.amtfree_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_item.amtonhand_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_item.amtonhandcount": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_item.amtreceived": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_item.amtremovefromallocation": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_item.amtremovefromcommitted": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_item.amtremovefromonhand": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_item.amtrequested": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_item.amttotalallocated_ai_assem": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_item.amttotalallocated_ai_batch": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_item.amttotalallocation_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_item.amttotalcommitted_ai_assem": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_item.amttotalcommitted_ai_batch": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_item.amttotalcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtactual": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtactual_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtadjusted": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtadjusted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtallocated": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtallocated_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtbackordered": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtbackordered_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtcommitted": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtfree": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtfree_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtinventory_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtonhand": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtonhand_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtonhand_script": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtonhandbeforedate_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtordered": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtordered_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtreceived_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtrfallocation_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtrfcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amtrfonhand_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amttotal_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amttotal_c_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amttotalallocated_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.bulk_inventory_lab_id.amttotalcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
   "public.document_raw_supplier.amount": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.finished_product.bulkcost_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.finished_product.costexfill": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.finished_product.subtotal_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.finished_product.sumcost_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.finished_product.sumcost_case_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.finished_product_inventory.amtactual_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.finished_product_inventory.amtactualopen": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.finished_product_inventory.amtadjusted": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.finished_product_inventory.amtadjusted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.finished_product_inventory.amtonhand_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.finished_product_inventory.amtonhandopen": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.finished_product_inventory.amtordered_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.finished_product_inventory.amtorderedopen": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.finished_product_inventory.amtproduced_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.finished_product_inventory.amtrfonhand_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.finished_product_inventory.checkamtonhand_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.finished_product_inventory_item.amtactual": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.finished_product_inventory_item.amtadjusted": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.finished_product_inventory_item.amtonhand_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.finished_product_inventory_item.amtonhandcount": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.finished_product_inventory_item.amtproduced": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.finished_product_inventory_item.amtremovefromallocation": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.finished_product_inventory_item.amtremovefromonhand": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
   "public.finished_product_item.costtoapply_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.finished_product_item.itemcost_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.finished_product_item.itemcostbox_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
@@ -3643,6 +3483,32 @@
   "public.generated_purchase_order_item.tempitemcost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.inci_name.amount": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.inci_raw_material.amount": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_item.amtactual": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amtactual_s": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amtadjusted": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amtadjusted_s": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amtallocated": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amtallocated_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amtallocated_text_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amtcommitted": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amtcommitted_text_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amtonhand_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amtonhand_s": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amtonhandcount": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amtordered_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amtorderedfixed_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amtreceived": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amtreceived_s": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amtremovefromallocation": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amtremovefromcommitted": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amtremovefromonhand": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amtrequested": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amttotalallocated_ai": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amttotalallocated_s": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amttotalallocation_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amttotalcommitted_ai": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amttotalcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_item.amttotalcommitted_s": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
   "public.inventory_lab_test.amtactual_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.inventory_lab_test.amtadjusted": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.inventory_lab_test.amtadjusted_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
@@ -3673,7 +3539,109 @@
   "public.inventory_lab_test.amtunavailable_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.inventory_lab_test.costsystem": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.inventory_lab_test.systemcost_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.inventory_raw.amtactual_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amtadjusted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amtallocated_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amtavailable_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amtbackordered_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amtbackordered_c_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amtbackorderedopen": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amtcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amtexpired_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amtfree_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amtfree_c_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amtinventory_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amtonhand_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amtonhand_c_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amtonhandopen": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amtordered_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amtordered_c_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amtorderedopen": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amtreceived_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amtrfallocation_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amtrfcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amtrfonhand_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amttotal_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amttotal_c_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amttotalallocated_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amttotalallocated_c_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amttotalallocatedopen": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amttotalcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amttotalcommitted_c_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.amttotalcommittedopen": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.checkamtallocated_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.checkamtcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_raw.checkamtonhand_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amtactual_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amtadjusted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amtallocated_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amtallocatedopen": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amtbackordered_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amtbackordered_c_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amtcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amtcommittedopen": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amtexpired_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amtfree_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amtfree_c_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amtinventory_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amtonhand_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amtonhand_c_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amtonhandopen": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amtordered_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amtordered_c_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amtreceived_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amtrfallocation_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amtrfcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amtrfonhand_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amttotal_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amttotal_c_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amttotalallocated_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amttotalallocated_c_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amttotalcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.amttotalcommitted_c_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.checkamtallocated_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.checkamtcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.inventory_trade.checkamtonhand_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
   "public.packaging.cost_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.packaging_inventory.amtactual_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory.amtadjusted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory.amtallocated_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory.amtallocatedopen": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory.amtcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory.amtcommittedopen": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory.amtfree_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory.amtonhand_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory.amtonhandopen": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory.amtordered_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory.amtreceived_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory.amtrfallocation_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory.amtrfcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory.amtrfonhand_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory.amttotal_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory.amttotal_c_grams": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory.amttotalallocated_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory.amttotalcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory.checkamtallocated_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory.checkamtcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory.checkamtonhand_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory_item.amtactual": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory_item.amtadjusted": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory_item.amtallocated": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory_item.amtbackordered_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory_item.amtcommitted": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory_item.amtfree_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory_item.amtonhand_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory_item.amtonhandcount": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory_item.amtordered_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory_item.amtreceived": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory_item.amtremovefromallocation": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory_item.amtremovefromcommitted": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory_item.amtremovefromonhand": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory_item.amtrequested": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory_item.amttotalallocated_ai": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory_item.amttotalallocation_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory_item.amttotalcommitted_ai": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
+  "public.packaging_inventory_item.amttotalcommitted_c": "not money: a quantity of material, not money: FileMaker's inventory 'amt' columns are amounts of stock (on hand, allocated, committed, received, used, adjusted, ordered; signed on-hand effect in amtonhand_c), measured 2026-12-05: Received lines carry amtreceived = +amtonhand_c, Used lines amtactual = -amtonhand_c, a *_grams twin is 1000 times its column; check* columns are FileMaker's 0/1 consistency flags",
   "public.packaging_supplier.costcad_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.packaging_supplier.costdelivery": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.packaging_supplier.costentry": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
@@ -3685,6 +3653,7 @@
   "public.packaging_supplier.surcharge": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.packaging_supplier.unused_currencysurcharge": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.production.costoh_c": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.production_people.amount": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.project.amount": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.project.targetprice": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.project.userincharge": "not money: the person in charge of the FileMaker project ('user in charge': values Vince, Test on the 2026-12-05 mirror), not a charge",
@@ -3728,6 +3697,15 @@
   "public.receipt.amount": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.receipt_packaging.costitem": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.receipt_raw_material.costitem": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.sample_item.amount": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.standard_cost.cost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.standard_cost.costfix_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.standard_cost.costvar_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.standard_cost.costvar_c_copy": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.standard_cost_item.costfix_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.standard_cost_item.costvar_c": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "public.standard_cost_item.idstdcost": "not money: the id of the standard cost the step belongs to, not money",
+  "public.standard_cost_item.typecost": "not money: whether the step's cost is Fixed or Variable, not money",
   "public.supplier.costdelivery": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.supplier.minordercost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "public.supplier.surcharge": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
@@ -4820,6 +4798,15 @@
   "sage.gl_pjd.rptamt": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "sage.gl_pjd.scurnamt": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "sage.gl_pjd.transamt": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "sage.ic_item_location.cost1": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "sage.ic_item_location.cost2": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "sage.ic_item_location.costconv": "not money: the conversion factor of the costing unit, not money",
+  "sage.ic_item_location.costoffset": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "sage.ic_item_location.costunit": "not money: the unit costs are stated in (EA, CSE, ...), not money",
+  "sage.ic_item_location.lastcost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "sage.ic_item_location.recentcost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "sage.ic_item_location.stdcost": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "sage.ic_item_location.totalcost": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "sage.oe_invoice_detail.costed": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "sage.oe_invoice_detail.itramount1": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "sage.oe_invoice_detail.itramount2": "finance-marked text: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
@@ -5225,7 +5212,9 @@
   "silver.suppliers.surcharge": "purchasing_prices-marked text (scoped_markings, in place of finance): the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
   "sage.gl_jec.jecomment": "finance+pii-marked (relation_markings)",
   "sage.gl_pjc.comment": "finance+pii-marked (relation_markings)",
-  "sage.gl_pjc.reference": "finance+pii-marked (relation_markings)"
+  "sage.gl_pjc.reference": "finance+pii-marked (relation_markings)",
+  "sage.ic_hist.homeextcst": "finance-marked (relation_markings)",
+  "sage.ic_hist.srcextcst": "finance-marked (relation_markings)"
  },
  "storage": {
   "packed": [
@@ -5252,22 +5241,38 @@
   "method": "Greedy over the source registry's api_route data keys against the pinned catalog: the next relation completes the most routes still incomplete (ties: most routes reading it, then name). credential_columns: the Prisma columns that store a credential (CREDENTIAL_COLUMN); an owner decides their exclusion before the relation is served; null: no Prisma model, columns unknown.",
   "routes": {
    "with_data": 777,
-   "fully_served": 61,
-   "need_unserved": 716
+   "fully_served": 104,
+   "need_unserved": 673
   },
-  "prisma_models_not_served": 244,
+  "prisma_models_not_served": 193,
   "gaps": {
    "gap-c440ac2a2bcd": "registry:portal.api_route:not_served",
    "gap-3a042fa019b4": "registry:portal.prisma_model:not_served"
   },
-  "relations_needed": 271,
+  "relations_needed": 213,
   "ranked": [
    {
     "relation": "public.app_audit_log",
     "object_type": "RelPublicAppAuditLog",
     "routes_reading": 425,
-    "routes_completed": 33,
-    "routes_completed_total": 33,
+    "routes_completed": 83,
+    "routes_completed_total": 83,
+    "credential_columns": []
+   },
+   {
+    "relation": "public.app_pick_list",
+    "object_type": "PickList",
+    "routes_reading": 25,
+    "routes_completed": 10,
+    "routes_completed_total": 93,
+    "credential_columns": []
+   },
+   {
+    "relation": "public.app_ingredient",
+    "object_type": "RelPublicAppIngredient",
+    "routes_reading": 12,
+    "routes_completed": 9,
+    "routes_completed_total": 102,
     "credential_columns": []
    },
    {
@@ -5275,7 +5280,7 @@
     "object_type": "RelPublicAppKnowledgeGap",
     "routes_reading": 52,
     "routes_completed": 8,
-    "routes_completed_total": 41,
+    "routes_completed_total": 110,
     "credential_columns": []
    },
    {
@@ -5283,7 +5288,15 @@
     "object_type": "RelPublicAppFormulaEditLog",
     "routes_reading": 125,
     "routes_completed": 6,
-    "routes_completed_total": 47,
+    "routes_completed_total": 116,
+    "credential_columns": []
+   },
+   {
+    "relation": "public.app_project_subassembly",
+    "object_type": "RelPublicAppProjectSubassembly",
+    "routes_reading": 158,
+    "routes_completed": 6,
+    "routes_completed_total": 122,
     "credential_columns": []
    },
    {
@@ -5291,55 +5304,23 @@
     "object_type": "RelPublicAppActivityEvent",
     "routes_reading": 244,
     "routes_completed": 5,
-    "routes_completed_total": 52,
+    "routes_completed_total": 127,
     "credential_columns": []
    },
    {
-    "relation": "public.app_inventory_lot",
-    "object_type": "InventoryLot",
-    "routes_reading": 93,
+    "relation": "silver.batch_items",
+    "object_type": "RelSilverBatchItems",
+    "routes_reading": 6,
     "routes_completed": 5,
-    "routes_completed_total": 57,
-    "credential_columns": []
-   },
-   {
-    "relation": "public.app_warehouse",
-    "object_type": "Warehouse",
-    "routes_reading": 67,
-    "routes_completed": 6,
-    "routes_completed_total": 63,
-    "credential_columns": []
-   },
-   {
-    "relation": "public.app_ingredient",
-    "object_type": "RelPublicAppIngredient",
-    "routes_reading": 12,
-    "routes_completed": 5,
-    "routes_completed_total": 68,
-    "credential_columns": []
-   },
-   {
-    "relation": "public.app_location",
-    "object_type": "RelPublicAppLocation",
-    "routes_reading": 10,
-    "routes_completed": 6,
-    "routes_completed_total": 74,
-    "credential_columns": []
+    "routes_completed_total": 132,
+    "credential_columns": null
    },
    {
     "relation": "public.app_document",
     "object_type": "RelPublicAppDocument",
     "routes_reading": 237,
     "routes_completed": 4,
-    "routes_completed_total": 78,
-    "credential_columns": []
-   },
-   {
-    "relation": "public.app_equipment",
-    "object_type": "RelPublicAppEquipment",
-    "routes_reading": 113,
-    "routes_completed": 4,
-    "routes_completed_total": 82,
+    "routes_completed_total": 136,
     "credential_columns": []
    },
    {
@@ -5347,7 +5328,7 @@
     "object_type": "RelPublicAppNotification",
     "routes_reading": 66,
     "routes_completed": 4,
-    "routes_completed_total": 86,
+    "routes_completed_total": 140,
     "credential_columns": []
    },
    {
@@ -5355,7 +5336,7 @@
     "object_type": "RelSageIcPricp",
     "routes_reading": 32,
     "routes_completed": 4,
-    "routes_completed_total": 90,
+    "routes_completed_total": 144,
     "credential_columns": null
    },
    {
@@ -5363,7 +5344,7 @@
     "object_type": "RelPublicAppApiKey",
     "routes_reading": 5,
     "routes_completed": 4,
-    "routes_completed_total": 94,
+    "routes_completed_total": 148,
     "credential_columns": [
      "key_hash"
     ]
@@ -5373,7 +5354,7 @@
     "object_type": "RelPublicAppStorageLocation",
     "routes_reading": 232,
     "routes_completed": 3,
-    "routes_completed_total": 97,
+    "routes_completed_total": 151,
     "credential_columns": []
    },
    {
@@ -5381,15 +5362,39 @@
     "object_type": "RelPublicAppProjectLocal",
     "routes_reading": 151,
     "routes_completed": 3,
-    "routes_completed_total": 100,
+    "routes_completed_total": 154,
     "credential_columns": []
+   },
+   {
+    "relation": "public.app_line_diagram",
+    "object_type": "RelPublicAppLineDiagram",
+    "routes_reading": 143,
+    "routes_completed": 3,
+    "routes_completed_total": 157,
+    "credential_columns": null
+   },
+   {
+    "relation": "public.bulk",
+    "object_type": "RelPublicBulk",
+    "routes_reading": 143,
+    "routes_completed": 3,
+    "routes_completed_total": 160,
+    "credential_columns": null
+   },
+   {
+    "relation": "public.fp",
+    "object_type": "RelPublicFp",
+    "routes_reading": 179,
+    "routes_completed": 3,
+    "routes_completed_total": 163,
+    "credential_columns": null
    },
    {
     "relation": "public.app_pinned_communication",
     "object_type": "RelPublicAppPinnedCommunication",
     "routes_reading": 116,
     "routes_completed": 3,
-    "routes_completed_total": 103,
+    "routes_completed_total": 166,
     "credential_columns": []
    },
    {
@@ -5397,23 +5402,7 @@
     "object_type": "RelPublicAppProjectTestFlag",
     "routes_reading": 113,
     "routes_completed": 3,
-    "routes_completed_total": 106,
-    "credential_columns": []
-   },
-   {
-    "relation": "public.app_deviation",
-    "object_type": "RelPublicAppDeviation",
-    "routes_reading": 84,
-    "routes_completed": 3,
-    "routes_completed_total": 109,
-    "credential_columns": []
-   },
-   {
-    "relation": "public.app_maintenance_work_order",
-    "object_type": "RelPublicAppMaintenanceWorkOrder",
-    "routes_reading": 84,
-    "routes_completed": 3,
-    "routes_completed_total": 112,
+    "routes_completed_total": 169,
     "credential_columns": []
    },
    {
@@ -5421,7 +5410,7 @@
     "object_type": "RelPublicAppSupplierContact",
     "routes_reading": 65,
     "routes_completed": 3,
-    "routes_completed_total": 115,
+    "routes_completed_total": 172,
     "credential_columns": []
    },
    {
@@ -5429,39 +5418,39 @@
     "object_type": "RelPublicAppUatAgentRun",
     "routes_reading": 58,
     "routes_completed": 3,
-    "routes_completed_total": 118,
+    "routes_completed_total": 175,
     "credential_columns": []
    },
    {
-    "relation": "public.app_inventory",
-    "object_type": "RelPublicAppInventory",
-    "routes_reading": 56,
+    "relation": "public.app_employee_rate",
+    "object_type": "RelPublicAppEmployeeRate",
+    "routes_reading": 24,
     "routes_completed": 3,
-    "routes_completed_total": 121,
+    "routes_completed_total": 178,
     "credential_columns": []
    },
    {
-    "relation": "public.app_inventory_item_transaction",
-    "object_type": "RelPublicAppInventoryItemTransaction",
+    "relation": "public.app_form_request",
+    "object_type": "RelPublicAppFormRequest",
+    "routes_reading": 11,
+    "routes_completed": 3,
+    "routes_completed_total": 181,
+    "credential_columns": []
+   },
+   {
+    "relation": "public.app_shipment_order",
+    "object_type": "RelPublicAppShipmentOrder",
     "routes_reading": 10,
-    "routes_completed": 6,
-    "routes_completed_total": 127,
-    "credential_columns": []
-   },
-   {
-    "relation": "public.app_stock_movement",
-    "object_type": "RelPublicAppStockMovement",
-    "routes_reading": 5,
-    "routes_completed": 5,
-    "routes_completed_total": 132,
-    "credential_columns": []
-   },
-   {
-    "relation": "public.app_shipment_allocation",
-    "object_type": "RelPublicAppShipmentAllocation",
-    "routes_reading": 25,
     "routes_completed": 3,
-    "routes_completed_total": 135,
+    "routes_completed_total": 184,
+    "credential_columns": []
+   },
+   {
+    "relation": "public.app_order_prepayment",
+    "object_type": "RelPublicAppOrderPrepayment",
+    "routes_reading": 4,
+    "routes_completed": 3,
+    "routes_completed_total": 187,
     "credential_columns": []
    }
   ],

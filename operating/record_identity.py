@@ -58,6 +58,7 @@ class Kind:
     open_status: tuple[str, ...] = ()   # status words under which the record is still open
     status: Optional[str] = "status"
     types: tuple[str, ...] = ()      # the record types a row of the view is read from
+    differs: Optional[str] = None    # boolean column: the header and its lines disagree
 
 
 KINDS: dict[str, Kind] = {
@@ -65,7 +66,8 @@ KINDS: dict[str, Kind] = {
         "purchase_orders", "PO", ("supplier_po_number", "po_number"), "supplier",
         "supplier_handle", ("order_date", "requested_date", "promised_date"), "total",
         "total_basis", ("purchase_order_lines", "po_handle", "line_total"), "line_count",
-        open_status=("open", "draft", "unknown"), types=("PurchaseOrder",)),
+        open_status=("open", "draft", "unknown"), types=("PurchaseOrder",),
+        differs="header_lines_differ"),
     "sales_order": Kind(
         "sales_orders", "order", ("order_number",), "customer", "customer_handle",
         ("order_date", "required_date", "last_activity"), "value", "value_basis",

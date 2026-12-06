@@ -23,6 +23,8 @@ import re
 from typing import Any, Iterable, Mapping, Optional
 from urllib.parse import unquote, urlsplit
 
+from operating.time_window import day_words  # noqa: F401 - the one wording of a day (late lists, trail)
+
 # A sentence that talks about the checking machinery rather than the business: only
 # phrases no business sentence uses ("the gate" alone is a yard gate, "claim" beside
 # "accepted" a freight claim, "null and void" a contract term).
@@ -279,15 +281,34 @@ def internal_field(name: str) -> bool:
     return bool(INTERNAL_FIELD.search(str(name or "").strip()))
 
 
+# A day and a month written as one word of a name, either way round (``19dec``, ``dec07``).
+_DAY_MONTH = re.compile(r"^(?:(?P<d1>\d{1,2})(?P<m1>[a-z]{3,4})|(?P<m2>[a-z]{3,4})(?P<d2>\d{1,2}))$")
+
+
+def _day_month(word: str) -> Optional[str]:
+    """``19dec`` and ``dec07`` as the app writes a day ("19 Dec", "7 Dec": ``ask_dates``'
+    one date style); None for any other word (a month alone, a code, a day past 31)."""
+    m = _DAY_MONTH.match(word)
+    if m is None:
+        return None
+    day, month = (m.group("d1"), m.group("m1")) if m.group("d1") else (m.group("d2"), m.group("m2"))
+    names = [n.lower() for n in _MONTHS]
+    at = names.index(month) if month in names else 8 if month == "sept" else None
+    if at is None or not 1 <= int(day) <= 31:
+        return None
+    return f"{int(day)} {_MONTHS[at]}"
+
+
 def field_label(name: str) -> str:
     """``bc_fully_received`` -> ``Fully received (BC)``; ``po_number`` -> ``PO number``;
-    ``vendorName`` -> ``Vendor name``."""
+    ``vendorName`` -> ``Vendor name``; ``free_days_before_19dec`` -> ``Free days before
+    19 Dec`` (a day and month in a name, either way round, as the app writes a day)."""
     raw = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(name or "").rsplit(".", 1)[-1])
     parts = [p for p in re.split(r"[_\s]+", raw.lower()) if p]
     system = None
     if len(parts) > 1 and parts[0] in SYSTEM_PREFIXES:
         system = SYSTEM_PREFIXES[parts.pop(0)]
-    said = " ".join(ACRONYMS.get(p, p) for p in parts) or "Value"
+    said = " ".join(_day_month(p) or ACRONYMS.get(p, p) for p in parts) or "Value"
     said = said[:1].upper() + said[1:]
     return f"{said} ({system})" if system else said
 
@@ -448,8 +469,8 @@ PHRASES = ((re.compile(r"\bclaim check failed\b", re.I),
            (re.compile(r"\bShare point\b", re.I), "SharePoint"),
            (re.compile(r"\b(Sage|BC|Portal|FileMaker)\s+\1\b", re.I), r"\1"),
            (re.compile(r"\bPortal Customer order\b"), "Portal customer order"),
-           (re.compile(r"\bSage oe order header\b", re.I), "Sage order"),
-           (re.compile(r"\bPortal oe order header\b", re.I), "Sage order"),
+           (re.compile(r"\bSage oe order header\b", re.I), "Sage sales order"),
+           (re.compile(r"\bPortal oe order header\b", re.I), "Sage sales order"),
            (re.compile(r"(?:^|(?<=[\n:;·•]\s)|(?<=^Sources:\s))Bc\b"), "BC"))
 XML_ESCAPE = re.compile(r"(?:_x[0-9A-Fa-f]{4}_)+")   # a run: a pair is one character
 
@@ -795,6 +816,17 @@ def _when_words(at: "datetime", *, time_too: bool) -> str:
         return day
     hour = local.hour % 12 or 12
     return f"{day}, {hour}:{local:%M} {'a.m.' if local.hour < 12 else 'p.m.'}"
+
+
+_ISO_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?")
+
+
+def stamps_in_words(text: str) -> str:
+    """Each ISO timestamp in ``text`` said as a business-zone day and time ("5 Dec, 8:56 p.m. ET")."""
+    def say(found: "re.Match[str]") -> str:
+        at = _moment(found.group(0))
+        return f"{_when_words(at, time_too=True)} ET" if at else found.group(0)
+    return _ISO_STAMP.sub(say, text)
 
 
 def period_notice(question: str, freshness: Any, now: "datetime", *,

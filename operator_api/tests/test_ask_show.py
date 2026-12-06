@@ -190,9 +190,19 @@ class FilteredFigures(unittest.TestCase):
         self.assertEqual(got.text, "2 | 1,280.50 | 40.00 | 2 Nov 2026 | 20 Nov 2026 | "
                                    "260 kg | 1.25")
 
-    def test_currencies_must_agree_and_every_row_must_have_been_shown(self):
+    def test_currencies_never_add_and_every_row_must_have_been_shown(self):
+        # a sum over several currencies is its parts, never one total
         mixed = render("{{sum(sql://a1b2c3[line=1].total)}}")
-        self.assertIn("several currencies (CAD, USD)", mixed.bad[0])
+        self.assertEqual((mixed.text, mixed.bad), ("1,200.50 CAD + 40.00 USD", []))
+        # the whole result's sum by currency (its profile): each part its own figure too
+        whole = render("{{sum(sql://a1b2c3.total)}}")
+        self.assertEqual((whole.text, whole.bad), ("1,280.50 CAD + 40.00 USD", []))
+        # no arithmetic on parts
+        halved = render("{{sum(sql://a1b2c3[line=1].total) / 2}}")
+        self.assertIn("no arithmetic on it", halved.bad[0])
+        # a largest across them has no split: refused, with why
+        biggest = render("{{max(sql://a1b2c3[line=1].total)}}")
+        self.assertIn("several currencies (CAD, USD)", biggest.bad[0])
         part = sql(C, ["po_number", "total"], [["PO1", "5"]], {"rows": 300, "exact": True})
         got = render("{{count(sql://cccccc[po_number=PO1])}}", [part])
         self.assertIn("only 1 of 300 rows", got.bad[0])
@@ -220,7 +230,10 @@ class Units(unittest.TestCase):
                      "{{sum(sql://a1b2c3.ordered_qty)}}")
         self.assertEqual(got.text.split(" | ")[0], "480 kg")
         self.assertIn("cannot combine kg and ea", got.bad[0])
-        self.assertIn("several units", got.bad[1])
+        # a sum over every row, in several units, is one part per unit (the rows with no unit
+        # recorded a part of their own), never one false total
+        self.assertEqual(got.text.split(" | ")[2], "2 ea + 520 kg + 7 with no unit recorded")
+        self.assertEqual(len(got.bad), 1)
 
 
 class EmptyCells(unittest.TestCase):
@@ -328,10 +341,13 @@ class Tables(unittest.TestCase):
         got = render("Lines: {{table(sql://a1b2c3; po_number, customer, ordered_qty, total, "
                      "days_late)}} That is all.", blocks=show.Blocks())
         self.assertEqual(got.bad, [])
-        head, rule, *rows = got.text.split("\n\n")[2].split("\n")
-        self.assertTrue(got.text.startswith(f"Lines:\n\n{show.HOST_MARK} all 4 rows.\n\n"))
+        head, rule, *rows = got.text.split("\n\n")[1].split("\n")
+        # the whole result: no caption line for the reader, its header in words
+        self.assertTrue(got.text.startswith("Lines:\n\n| PO number |"), got.text)
+        self.assertNotIn(show.HOST_MARK, got.text)
         self.assertTrue(got.text.rstrip().endswith("\n\nThat is all."))
-        self.assertEqual(head, "| po_number | customer | ordered_qty | total | days_late |")
+        self.assertEqual(head, "| PO number | Customer | Ordered qty | Total | Days late |")
+        self.assertEqual(rule, "|:--|:--|:--|:--|:--|")
         self.assertEqual(len(rows), 4)
         self.assertEqual(rows[0], "| PO100001 | Acme Corp | 500 kg | 1,200.50 CAD | 4 |")
         self.assertEqual(rows[1], f"| PO100001 | Acme Corp | 20 kg | 80.00 CAD | "
@@ -345,6 +361,66 @@ class Tables(unittest.TestCase):
                                           "40.00 USD", "not late"])
         m.AnswerBlock(**blk)   # the payload's shape
         self.assertIn("all 4 rows", got.working[0])
+
+    def test_a_table_referenced_inside_a_sentence_never_splits_it(self):
+        """Live 12-05: a table referenced in parentheses mid-sentence was printed right
+        there, the paragraph split into "... (", the table and "): 63 are held up ...". The
+        paragraph stays whole, the place reads as a pointer, and each block referenced in it
+        follows it, in order; a single value stays inline."""
+        two = sql(C, ["k", "label"], [["1", "Alpha"], ["2", "Beta"]],
+                  {"rows": 2, "exact": True})
+        got = render("**Four lines** ({{table(sql://a1b2c3; po_number, line)}}): "
+                     "{{count(sql://a1b2c3)}} are held up only by "
+                     "{{table(sql://cccccc; label)}}, see {{sql://cccccc[k=1].label}}.\n"
+                     "Still the same paragraph.\n\nNext paragraph.", [LINES, two],
+                     blocks=show.Blocks())
+        self.assertEqual(got.bad, [])
+        parts = got.text.strip().split("\n\n")
+        self.assertEqual(len(parts), 4, got.text)   # the paragraph, two tables, the next
+        para, first, second, rest = parts
+        self.assertEqual(para, "**Four lines** (the table below): 4 are held up only by the "
+                               "table below, see Alpha.\nStill the same paragraph.")
+        self.assertTrue(first.startswith("| PO number | Line |\n"), first)
+        self.assertEqual(len(first.split("\n")), 2 + 4)
+        self.assertEqual(second, "| Label |\n|:--|\n| Alpha |\n| Beta |")
+        self.assertEqual(rest, "Next paragraph.")
+        self.assertEqual([b["result"] for b in got.blocks], [A, C])
+        self.assertEqual(show.placeholders(got.text), "\n\n".join(
+            [para, f"[{show.HOST_MARK} all 4 rows]", f"[{show.HOST_MARK} all 2 rows]", rest]))
+        # the answer's last paragraph: its block follows it, no dangling punctuation
+        last = render("Lines ({{table(sql://cccccc; label)}}).", [two], blocks=show.Blocks())
+        self.assertEqual(last.text, "Lines (the table below).\n\n" + second + "\n")
+
+    def test_a_whole_result_table_reads_in_words_with_no_caption_line(self):
+        """Live 12-05: a table's headers were the query's names (avg_days_wk, wk_dec07) and
+        "Printed from the records: all 9 rows." stood above a table holding every row. The
+        headers are labels in words, every cell exactly as stored, no caption line for a
+        complete table; what a model is told of it again is the same mark as before."""
+        weeks = sql(C, ["line", "avg_days_wk", "wk_dec07", "booked_days_4w", "verdict"],
+                    [["L-1", "3.50", "4", "14", "full_x"], ["L-2", "1.25", "0", "5", "open"]],
+                    {"rows": 2, "exact": True})
+        got = render("Booked weeks:\n\n{{table(sql://cccccc)}}\n\nThat is all.", [weeks],
+                     blocks=show.Blocks())
+        self.assertEqual(got.bad, [])
+        self.assertNotIn(show.HOST_MARK, got.text)
+        # a day and month in a name read as the app writes a day (12-05: "Wk dec07")
+        self.assertIn("| Line | Avg days wk | Wk 7 Dec | Booked days 4w | Verdict |\n"
+                      "|:--|:--|:--|:--|:--|\n| L-1 | 3.50 | 4 | 14 | full_x |\n"
+                      "| L-2 | 1.25 | 0 | 5 | open |", got.text)
+        self.assertEqual(got.blocks[0]["caption"], "all 2 rows")
+        self.assertEqual(show.placeholders(got.text),
+                         f"Booked weeks:\n\n[{show.HOST_MARK} all 2 rows]\n\nThat is all.")
+        # a name the query gave in words stays as written
+        self.assertEqual(show.label("Share of currency %"), "Share of currency %")
+        # the model's own table, its rule row written as the host's, is never a host block
+        own = render("| a |\n|:--|\n| mine |", [weeks]).text
+        self.assertEqual(own, "| a |\n|---|\n| mine |")
+        self.assertEqual(show.placeholders(own), own)
+        # nor with a carriage return or other whitespace around its rule row (regions strips it)
+        for rule in ("|:--|:--|\r", " |:--|:--| ", "\t|:--|:--|\x0b"):
+            own = render(f"| a | b |\n{rule}\n| 1 | 2 |", [weeks]).text
+            self.assertEqual(show.placeholders(own), own, repr(rule))
+            self.assertNotIn(":--", own)
 
     def test_a_filtered_table_prints_the_rows_its_key_names(self):
         got = render("{{table(sql://a1b2c3[customer=\"acme corp\"]; line, ordered_qty, uom)}}",
@@ -789,7 +865,7 @@ class History(unittest.TestCase):
         self.assertNotIn("I'll remember", told)
         self.assertIn("\n".join(table), told)
         self.assertIn("| PO1 | Noted, saved to your memory. |", told)
-        self.assertIn(f"\n\n{show.HOST_MARK} all 2 rows.\n\n", told)
+        self.assertIn("\n\n| PO number | Note |\n|:--|:--|\n", told)
         self.assertTrue(told.endswith("\n\nBoth are open."), told)
         self.assertEqual(show.placeholders(told).count(f"[{show.HOST_MARK} all 2 rows]"), 1)
 

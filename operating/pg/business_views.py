@@ -1187,7 +1187,8 @@ def customer_row(thing: Thing) -> Row:
 
 AR_OPEN = "RelSageArOpenDocument"
 AR_PROPS = ("idinvc", "idcust", "trxtypetxt", "trxtypeid", "dateinvc", "datedue",
-            "amtduetc", "amtinvctc", "codecurn", "swpaid", "idordernbr", "idorder", "idcustpo")
+            "amtduetc", "amtinvctc", "codecurn", "swpaid", "idordernbr", "idorder", "idcustpo",
+            "amttaxtc", "amtinvchc")
 AR_HISTORY_PROPS = AR_PROPS + ("datepaid",)
 # Sage AR document types (trxtypetxt): 1 invoice, 2 debit note, 3 credit note, 4 interest,
 # 5 unapplied cash, 10 prepayment, 11 receipt
@@ -1489,11 +1490,18 @@ INVOICE_PROPS = ("invoice_number", "bc_number", "order_number", "customer_number
                  "home_currency", "invoice_discount")
 
 
+DOCUMENT_KIND_COL = ("document_kind", "text", "invoice or credit_note (a Sage credit note is a "
+                     "negative invoice): count invoices over invoice only, sums net the credits")
+
+
 @view("sales_invoices", "Every customer invoice once, Sage first; Business Central invoices "
       "carry pilot = true; every row carries its record_class (a test invoice is left out "
-      "of this view at build, so none reads test here). "
+      "of this view at build, so none reads test here). A Sage credit note is a negative "
+      "invoice (its amounts negative, its number CN...), so a sum of subtotal is net of credits; "
+      "document_kind says which, and a COUNT of invoices or customers invoiced is over invoice only. "
       "Each amount in the invoice's own currency; total includes tax, subtotal is before tax.",
       [("invoice_number", "text", "invoice number"),
+       DOCUMENT_KIND_COL,
        ("customer", "text", "customer name (the billed customer)"),
        ("customer_code", "text", "customer code on the invoice (customer_number), else the "
         "billed customer's own code (its Sage account's first)"),
@@ -1505,8 +1513,7 @@ INVOICE_PROPS = ("invoice_number", "bc_number", "order_number", "customer_number
        ("subtotal", "money", "amount before tax (subtotal)"),
        ("tax", "money", "tax amount (total_tax)"),
        ("total", "money", "total including tax (total_amount)"),
-       ("remaining", "money", "still to pay, BC pilot invoices only (what customers owe "
-        "now: customer_balances)"),
+       ("remaining", "money", "still to pay: BC states it; Sage: its receivable (open: due, settled: 0), else empty"),
         ("exchange_rate", "numeric", "Sage: home currency (CAD) per one unit of the invoice's "
          "currency, as the invoice states it (1 for a CAD invoice); BC states none"),
         CHAIN_COL,
@@ -1516,14 +1523,24 @@ INVOICE_PROPS = ("invoice_number", "bc_number", "order_number", "customer_number
          "handle), resolved via SalesInvoice.for_shipment, SalesInvoiceLine.of_shipment, or the "
          "billed order's Shipment.ships link when unambiguous"),
         handle_col("customer", "the invoice's SalesInvoice.billed_to link")],
-      reads=("SalesInvoice", "Customer", "SalesOrder", "Shipment", "SalesInvoiceLine"),
-      memos=("customers", "chains", "invoices"), version=4, classed=True)
+      reads=("SalesInvoice", "Customer", "SalesOrder", "Shipment", "SalesInvoiceLine", AR_OPEN),
+      memos=("customers", "chains", "invoices", "ar_open", "credit_notes"), version=7, classed=True)
 def _sales_invoices(rd: Reader, as_of: dt.date) -> Iterator[Row]:
+    from operating.pg.business_views_credits import credit_notes
     seen: set[int] = set()
     for row in invoice_heads(rd).values():
         if id(row) not in seen:
             seen.add(id(row))
+            row.values["document_kind"] = "invoice"
             yield row
+    for head, _line in credit_notes(rd, _invoice_numbers(rd)):
+        yield head
+
+
+def _invoice_numbers(rd: Reader) -> set[str]:
+    """The invoice numbers the order-entry records hold (a credit note of one is no new row)."""
+    return {n for row in invoice_heads(rd).values()
+            if (n := row.values.get("invoice_number")) is not None}
 
 
 def invoice_heads(rd: Reader) -> dict[str, Row]:
@@ -1631,6 +1648,7 @@ def _invoice_heads(rd: Reader, *, include_test: bool = False) -> dict[str, Row]:
         for column, prop in (("subtotal", "subtotal"), ("tax", "total_tax"),
                              ("total", "total_amount"), ("remaining", "remaining_amount")):
             money_of(row, thing, column, prop)
+        from operating.pg.business_views_credits import remaining_from_receivable; remaining_from_receivable(row, rd)
         order_thing, order_lmarks = _resolve_invoice_order(thing, bills, posted_for, so_by_id)
         if order_thing is not None:
             row.values["order_handle"] = _rep_handle(order_thing.rep)
@@ -1872,8 +1890,8 @@ def line_economics(rec: Rec, fx: Rate | None = None,
     currencies: revenue = the amount before tax (BC amount_excluding_tax; Sage the
     extended amount less its share of the invoice discount); cost = quantity x unit cost
     converted from the selling unit to the costing unit (Sage: quantity x unit_conversion
-    / cost_unit_conversion x unit cost; a stated unit cost of 0 costs 0); margin =
-    revenue - cost in the revenue's currency. When a line's own amount cell carries no
+    / cost_unit_conversion x unit cost; a stated unit cost of 0 or none is an unknown cost,
+    never a free line); margin = revenue - cost in the revenue's currency. When a line's own amount cell carries no
     currency code (e.g. a Sage detail capture whose currency sits on the invoice header),
     revenue falls back to ``header_currency`` and cost falls back to ``home_currency``
     (or ``fx.home``), carrying the header currency cell's citation and marks. Sage states
@@ -1919,10 +1937,10 @@ def line_economics(rec: Rec, fx: Rate | None = None,
         elif fx is not None:
             cost_cur = fx.home
             cost_extra = list(fx.cells)
-    if cost_amount is not None and cost_cur is not None:
-        if cost_amount == 0:
-            out["cost"] = (Decimal(0), cost_cur, [(ucost, rec), *cost_extra])
-        elif q is not None:
+    # a stated unit cost of 0 (or below) is no cost: cost and margin stay unknown
+    # (``cost_unknown``), never 100% margin; the measures say how much revenue it holds
+    if cost_amount is not None and cost_amount > 0 and cost_cur is not None:
+        if q is not None:
             conv, cconv = rec.cell("unit_conversion"), rec.cell("cost_unit_conversion")
             c1, c2 = _amount(conv), _amount(cconv)
             if conv is None and cconv is None:
@@ -1951,15 +1969,19 @@ def line_economics(rec: Rec, fx: Rate | None = None,
       "(before tax, after the invoice discount), cost and margin per line, each in its own "
       "currency. Sage states unit cost in the home currency (CAD): a line sold in another "
       "currency has its cost converted at its own invoice's exchange rate for the margin "
-      "(margin_basis = cost_converted_at_invoice_rate; cost stays as stated, in CAD).",
+      "(margin_basis = cost_converted_at_invoice_rate; cost stays as stated, in CAD). A Sage "
+      "credit note is one negative line (line_type = credit_note, margin_basis = credit_note: "
+      "no cost is stated, so no margin); document_kind says invoice or credit_note.",
       [("invoice_number", "text", "the invoice's number"),
+       DOCUMENT_KIND_COL,
        ("invoice_date", "date", "the invoice's date"),
        ("customer", "text", "the billed customer"), CHAIN_COL,
        ("item_code", "text", "the product's item code"),
        ("item_name", "text", "the product's name"),
        ("category", "text", "the product's category: " + CATEGORY_DOC),
        ("description", "text", "line description"),
-       ("line_type", "text", "item or misc (a miscellaneous charge); BC states its own"),
+       ("line_type", "text", "item or misc (a miscellaneous charge); credit_note (a Sage "
+        "credit note's negative amount before tax); BC states its own"),
        ("quantity", "numeric", "quantity invoiced"),
        ("quantity_unit", "text", "unit of quantity (sums only within one unit)"),
        ("unit_price", "money", "price per unit"),
@@ -1971,7 +1993,8 @@ def line_economics(rec: Rec, fx: Rate | None = None,
         "at the invoice's own exchange rate when sold in another currency)"),
        ("margin_pct", "numeric", "margin / revenue x 100 (2 decimals)"),
        ("margin_basis", "text", "same_currency or cost_converted_at_invoice_rate (margin "
-        "stated); cost_in_other_currency (no usable invoice rate), cost_unknown or "
+        "stated); cost_in_other_currency (no usable invoice rate), cost_unknown (no cost "
+        "stated: a unit cost of 0 or none), credit_note (a credit note states no cost) or "
         "revenue_unknown (margin unstated)"),
        ("invoice_handle", "text", "the sales_invoices row it is a line of (join "
         "sales_invoices on handle), through its SalesInvoiceLine.line_of link"),
@@ -1980,8 +2003,9 @@ def line_economics(rec: Rec, fx: Rate | None = None,
                   "customer_handle)"),
        handle_col("product", "its line's item link: the key to join products on (item_code "
                   "is the code the line states, which the product row may carry differently)")],
-      reads=("SalesInvoiceLine", "SalesInvoice", "Customer", "Product"),
-      memos=("customers", "chains", "invoices", "products"), version=4, classed=True)
+      reads=("SalesInvoiceLine", "SalesInvoice", "Customer", "Product", AR_OPEN),
+      memos=("customers", "chains", "invoices", "products", "ar_open", "credit_notes"),
+      version=6, classed=True)
 def _sales_invoice_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     heads = invoice_heads(rd)
     recs = rd.records("SalesInvoiceLine", INVOICE_LINE_PROPS)
@@ -2061,6 +2085,9 @@ def _sales_invoice_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         reconcile_to_subtotal(head, lines)
         for line in lines:
             yield _line_money(line["row"], line["got"])
+    from operating.pg.business_views_credits import credit_notes
+    for _head, line in credit_notes(rd, _invoice_numbers(rd)):
+        yield line
 
 
 def _line_money(row: Row, got: dict[str, Any]) -> Row:
@@ -2076,6 +2103,7 @@ def _line_money(row: Row, got: dict[str, Any]) -> Row:
     row.values["margin_pct"] = (cents(margin[0] / cents(rev[0]) * 100)
                                 if margin is not None and cents(rev[0]) != 0 else None)
     row.values["margin_basis"] = got["basis"]
+    row.values["document_kind"] = "invoice"
     # what the margin was read from guards its share and basis too (a finance-marked
     # unit cost never shows through margin_pct)
     guard = row.col_marks.get("margin") or row.col_marks.get("cost")
@@ -2897,7 +2925,7 @@ def _register_submodules() -> None:
     """Import every business-view submodule once its prerequisites have finished loading so
     importing any submodule or running ``python3 -m operating.pg.business_views`` in any
     order never fails with a circular-import error."""
-    global _registering, _supply, _ar, _shipments, _chain, _chain_extra, _production, _operations, _work, _staff, _comms, _parties
+    global _registering, _supply, _ar, _shipments, _chain, _chain_extra, _production, _operations, _inventory, _work, _staff, _comms, _parties
     if _registering:
         return
     _registering = True
@@ -2931,6 +2959,10 @@ def _register_submodules() -> None:
         # projects, selling prices, warehouse scans and bin stock (step B2a's relations)
         from operating.pg import business_views_operations as _operations  # noqa: E402,F401
         if "bin_stock" not in VIEWS:
+            return
+        # stock over time: FileMaker's ledgers and monthly counts, Portal lots, Sage IC (step C)
+        from operating.pg import business_views_inventory as _inventory  # noqa: E402,F401
+        if "item_stock_by_location" not in VIEWS:
             return
         # first-class SharePoint list items & Mission Control / Planner work items (Wave 26B)
         from operating.pg import business_views_work as _work  # noqa: E402,F401

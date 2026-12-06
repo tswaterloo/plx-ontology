@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from operating.time_window import business_day
 from operator_api import home_needs as hn
 from operator_api import models as m
 from operator_api.mock import MockBackend
@@ -265,8 +266,9 @@ class Build(unittest.TestCase):
             item("recent-basis", basis_days=5),
         ]
         current, older = hn.split_older(rows, now=NOW)
-        self.assertEqual({r.id for r in current}, {"recent-due", "boundary-90", "recent-basis"})
-        self.assertEqual({r.id for r in older}, {"old-due-91", "old-basis-120", "old-undated-po"})
+        # an open late PO is current however old; only age folds the other kinds
+        self.assertEqual({r.id for r in current}, {"recent-due", "boundary-90", "recent-basis", "old-undated-po"})
+        self.assertEqual({r.id for r in older}, {"old-due-91", "old-basis-120"})
         self.assertEqual(len(current) + len(older), len(rows))
 
     def test_ranking_puts_overdue_then_today_then_quiet_then_newest(self):
@@ -1143,6 +1145,45 @@ class Build(unittest.TestCase):
         self.assertEqual([r.id for r in cur], ["matter:mc-fresh"])
         self.assertEqual({r.id for r in old}, {"alert:old-1", "matter:mc-old"})
 
+    def test_open_late_po_stays_current_whatever_its_age_and_only_unconfirmed_one_is_older(self):
+        def po(key, days, state):
+            due = (NOW - timedelta(days=days)).date().isoformat()
+            return m.HomeNeedItem(
+                id=f"late:{key}", kind="late_po", source="pos", source_label="POs", title=key,
+                line="Late.", basis_at=due, due_at=due, state=state, days_late=days,
+                action="check", action_label="Check", href="/", rank=1,
+            )
+
+        open_old, open_ancient, unconfirmed = po("open-258", 258, "open"), po("open-120", 120, "open"), po("unsure-40", 40, "uncertain")
+        cur, old = hn.split_older([open_old, open_ancient, unconfirmed], now=NOW)
+        self.assertEqual({r.id for r in cur}, {"late:open-258", "late:open-120"})
+        self.assertEqual([r.id for r in old], ["late:unsure-40"])
+
+    def test_day_counts_use_the_business_day_not_the_utc_day(self):
+        # 02:00Z on 6 Dec is still the evening of 5 Dec in New York
+        evening = datetime(2026, 12, 6, 2, 0, tzinfo=timezone.utc)
+        row = m.HomeNeedItem(
+            id="late:p", kind="late_po", source="pos", source_label="POs", title="PO4837",
+            line="Late.", basis_at="2026-03-22", due_at="2026-03-22", state="open", days_late=258,
+            action="check", action_label="Check", href="/", rank=1,
+        )
+        got = hn.rank([row], now=evening)[0]
+        self.assertEqual(got.rank_reasons[0], "overdue by 258 days")
+        self.assertEqual(business_day("2026-12-06T02:00:00Z").isoformat(), "2026-12-05")
+        self.assertEqual(business_day("2026-03-22").isoformat(), "2026-03-22")
+
+    def test_stale_work_reason_is_said_in_words_with_no_raw_timestamp(self):
+        reader = SimpleNamespace(key="r", session=SimpleNamespace(view_as=False))
+        stale = {"items": [], "status": "stale", "as_of": datetime(2026, 12, 6, 1, 56, tzinfo=timezone.utc),
+                 "reason": "the matters were last re-checked 2026-12-06T01:56:45+00:00"}
+        from operator_api import open_work_tool
+        with patch.object(open_work_tool, "store", return_value=stale), \
+                patch.object(hn, "_reader_broadcast_scopes", return_value=set()):
+            rows, part = hn._matters(SimpleNamespace(), reader)
+        self.assertEqual(part.status, "stale")
+        self.assertIn("5 Dec, 8:56 p.m. ET", part.note)
+        self.assertNotIn("2026-12-06T", part.note)
+
     def test_zombie_sales_order_and_po_days_late_suppressed_in_page_sql(self):
         from operator_api import page_sql as ps
 
@@ -1569,3 +1610,32 @@ class LearnedArrangement(unittest.TestCase):
         row = hn._matter_item(it, reader=reader())
         self.assertNotEqual(row.person, "Re")
         self.assertNotIn("Re", row.action_label.split())
+
+
+class StaleReasonWording(unittest.TestCase):
+    def test_alerts_stale_note_has_no_iso_timestamp_and_why_carries_none(self):
+        reader = SimpleNamespace(key="r", session=SimpleNamespace(view_as=False))
+        brief = SimpleNamespace(
+            status="read", items=[], groups=[], refreshing=True, reading=False,
+            checked_on="2026-12-06T01:56:45.692741+00:00", as_of="2026-12-06T01:56:45+00:00", note="")
+        backend = SimpleNamespace(briefing=lambda r, since_visit=False: brief)
+        with patch.object(hn, "_reader_broadcast_scopes", return_value=set()):
+            rows, part = hn._alerts(backend, reader)
+        self.assertEqual(part.status, "stale")
+        self.assertIn("5 Dec, 8:56 p.m. ET", part.note)
+        notes = {
+            "work": hn._part("work", "stale", total=0, note="the matters were last re-checked 2026-12-06T01:56:45+00:00"),
+            "alerts": part,
+            "pos": hn._part("pos", "failed", total=0, note="read at 2026-12-06T01:56:45Z"),
+        }
+        quiet = lambda src: (lambda *a, **k: ([], hn._part(src, "ok", total=0)))
+        with patch.object(hn, "_matters", lambda *a, **k: ([], notes["work"])), \
+                patch.object(hn, "_late", lambda *a, **k: ([], notes["pos"])), \
+                patch.object(hn, "_alerts", lambda *a, **k: ([], notes["alerts"])), \
+                patch.object(hn, "_feedback", quiet("feedback")), patch.object(hn, "_gaps", quiet("gaps")), \
+                patch.object(hn, "_projects", quiet("projects")):
+            got = hn.build(MockBackend(), reader, None)
+        self.assertEqual(got.status, "partial")
+        self.assertNotRegex(got.why, r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}")
+        self.assertIn("Open work: the matters were last re-checked 5 Dec, 8:56 p.m. ET", got.why)
+        self.assertIn("Alerts: ", got.why)

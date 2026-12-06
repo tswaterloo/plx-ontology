@@ -390,7 +390,7 @@ class PoNeededByConsistencyTests(unittest.TestCase):
         self.assertIsNotNone(ev)
         due_steps = [s for s in ev.trails[0].steps if s.kind == "due_date"]
         self.assertEqual(len(due_steps), 1)
-        self.assertIn("2026-06-24", due_steps[0].title)
+        self.assertIn("24 Jun", due_steps[0].title)   # the title says the day in words; the data stays ISO
         self.assertEqual(ev.trails[0].due.date, "2026-06-24")
 
 

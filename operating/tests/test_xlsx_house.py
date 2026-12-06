@@ -74,8 +74,8 @@ class HouseWorkbook(unittest.TestCase):
         self.assertEqual(tabs(p), ["Read Me", "Invoices"])
         readme, sh = p["xl/worksheets/sheet1.xml"], p["xl/worksheets/sheet2.xml"]
         self.assertIn("Robertet AP", readme)
-        self.assertIn("Key figures", readme)          # the checked one
-        self.assertIn("From the answer", readme)      # the one only the answer states
+        self.assertIn("Key figures", readme)          # every key figure in one list
+        self.assertNotIn("From the answer", readme)   # owner 12-05: no meaningless label
         self.assertIn("location=\"'Invoices'!A1\"", readme)   # contents link to the tab
         self.assertIn("3 rows", readme)
         # header row 3 (title, note, header), frozen under it, filter over every row
@@ -334,14 +334,16 @@ class CardsAndFigures(unittest.TestCase):
             {"label": "Paid", "value": "5677.75", "type": "money", "currency": "USD",
              "of": of("sum")},
             {"label": "Guessed", "value": "999.99", "type": "money"}]))["xl/worksheets/sheet1.xml"]
-        self.assertIn("= sum of Amount in Robertet invoices", readme)
-        self.assertIn("From the answer", readme)
-        self.assertLess(readme.index("Key figures"), readme.index("From the answer"))
+        # one list in the house voice: no formula and no "From the answer" on the front page
+        # (where each comes from is the Sources tab); both figures listed, in order
+        self.assertNotIn("= sum of", readme)
+        self.assertNotIn("From the answer", readme)
+        self.assertLess(readme.index("Paid"), readme.index("Guessed"))
         doc = parts(files.make("docx", "# AP\n| Invoice | Amount |\n|---|---|\n| A|B | 1.00 |",
                                figures=[{"label": "Odd | label", "value": 7, "type": "integer"}]))
         body = doc["word/document.xml"]
         self.assertIn("Odd / label", body)          # a | in a label never splits the cover table
-        self.assertIn("From the answer", body)
+        self.assertNotIn("From the answer", body)
 
     def test_withheld_cells_say_the_total_is_partial(self) -> None:
         t = files.table("Lines", ["Ref", "Amount"], [["A", 5], ["B", None]], sql="SELECT 1",

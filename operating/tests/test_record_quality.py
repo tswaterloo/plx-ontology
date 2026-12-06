@@ -46,13 +46,21 @@ class Pg:
     """The purchase_orders view and what each row's page shows (its lines, documents and
     their verdicts, given per handle)."""
 
-    def __init__(self, rows, *, shared=(), lines=None, docs=None, broken=()):
+    def __init__(self, rows, *, shared=(), lines=None, docs=None, broken=(), unbuilt=False):
         self.rows, self.shared, self.lines = rows, set(shared), lines or {}
+        self.unbuilt = unbuilt      # the view has no header_lines_differ column until its rebuild
         self.docs, self.broken = docs or {}, set(broken)
         self.rolled = 0
 
     def execute(self, sql, params=None):
         p = params or {}
+        if sql == rq.HAS_COLUMN_SQL:                    # does the view hold the column yet
+            return Result([] if self.unbuilt else [(1,)])
+        if sql.startswith("SELECT count(*) FILTER"):    # the disagreement count of the view
+            if self.unbuilt:
+                raise AssertionError("the count read a column the view does not have")
+            return Result([(sum(bool(r.get("header_lines_differ")) for r in self.rows),
+                            sum(r.get("header_lines_differ") is not None for r in self.rows))])
         if sql.startswith("SELECT * FROM biz.purchase_orders ORDER BY md5"):
             cols = list(self.rows[0])
             return Result([tuple(r.values()) for r in self.rows][:p["n"]], cols)
@@ -128,6 +136,88 @@ class Score(unittest.TestCase):
         again = self.run_score(pg, docs, sample={"purchase_order": got["handles"]})
         self.assertEqual(again["kinds"]["purchase_order"]["handles"], got["handles"])
 
+    def test_a_partial_sum_of_priced_lines_is_no_check_of_a_missing_header(self):
+        """A header with no value and three lines of which two carry a trusted price: the sum
+        of those two is not the order's value, so the totals rule does not apply (neither a
+        pass as 'computed' nor a failure); with every line priced it is judged as before."""
+        rows = [po(1, total=None, total_basis="lines_unverified"),
+                po(2, total=None, total_basis="lines")]
+        pg = Pg(rows, lines={rows[0]["handle"]: (3, 2, Decimal("30")),
+                             rows[1]["handle"]: (2, 2, Decimal("30"))})
+        got = self.run_score(pg)["kinds"]["purchase_order"]
+        self.assertEqual(got["rules"]["totals"], {"pass": 1, "fail": 0, "na": 1})
+
+    def test_many_disagreeing_orders_are_one_summary_item_not_one_failure_each(self):
+        rows = [po(n, header_lines_differ=n % 4 != 0) for n in range(1, 41)]
+        pg = Pg(rows, lines={r["handle"]: (1, 1, Decimal("9310")) for r in rows})
+        res = self.run_score(pg)
+        kind = res["kinds"]["purchase_order"]
+        self.assertEqual(kind["fails"], [])          # no per-order failure
+        self.assertEqual(res["disagreements"]["purchase_order"],
+                         {"noun": "PO", "count": 30, "of": 40, "share_pct": 75.0})
+        text = rq.line(res)
+        self.assertEqual(text.count("state a total and lines that disagree"), 1)
+        self.assertIn("30 of 40 POs (75.0%)", text)
+
+    def test_the_summary_says_the_change_since_the_last_run(self):
+        import tempfile
+        from datetime import datetime, timezone
+        from pathlib import Path
+        rows = [po(n, header_lines_differ=n <= 3) for n in range(1, 11)]
+        pg = Pg(rows, lines={r["handle"]: (1, 1, Decimal("10")) for r in rows})
+        day1, day2 = (datetime(2026, 12, d, 6, tzinfo=timezone.utc) for d in (1, 2))
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            first = self.run_score(pg)
+            rq.write_status(state, first, now=day1)
+            self.assertIsNone(first["disagreements"]["purchase_order"]["change"])
+            self.assertIsNone(first["disagreements"]["purchase_order"]["share_change"])
+            for r in rows[3:6]:
+                r["header_lines_differ"] = True
+            second = self.run_score(Pg(rows, lines=pg.lines))
+            rq.write_status(state, second, now=day2)
+            shown = second["disagreements"]["purchase_order"]
+            self.assertEqual((shown["change"], shown["share_change"]), (3, 30.0))
+            self.assertIn("(+3 since the last run, its share +30.0 points)",
+                          rq.read_status(state)["line"])
+
+    def test_a_second_run_on_the_same_day_compares_with_the_day_before_not_itself(self):
+        import tempfile
+        from datetime import datetime, timezone
+        from pathlib import Path
+        rows = [po(n, header_lines_differ=n <= 3) for n in range(1, 11)]
+        lines = {r["handle"]: (1, 1, Decimal("10")) for r in rows}
+        at = lambda d, h: datetime(2026, 12, d, h, tzinfo=timezone.utc)  # noqa: E731
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            rq.write_status(state, self.run_score(Pg(rows, lines=lines)), now=at(1, 6))
+            for r in rows[3:6]:
+                r["header_lines_differ"] = True
+            for hour in (6, 9, 12):             # three runs on the one day: each says +3
+                res = self.run_score(Pg(rows, lines=lines))
+                rq.write_status(state, res, now=at(2, hour))
+                self.assertEqual(res["disagreements"]["purchase_order"]["change"], 3, hour)
+                self.assertEqual(res["disagreements"]["purchase_order"]["share_change"], 30.0)
+            # the next day the change is against that day
+            res = self.run_score(Pg(rows, lines=lines))
+            rq.write_status(state, res, now=at(3, 6))
+            self.assertEqual(res["disagreements"]["purchase_order"]["change"], 0)
+
+    def test_a_view_not_yet_rebuilt_leaves_the_check_running_with_no_disagreement_count(self):
+        """A deploy before the rebuild: the column does not exist; the nightly records part
+        neither fails nor reads it, and the line says nothing of it."""
+        import tempfile
+        from pathlib import Path
+        rows = [po(n) for n in range(1, 6)]
+        pg = Pg(rows, unbuilt=True)
+        res = self.run_score(pg)
+        shown = res["disagreements"]["purchase_order"]
+        self.assertEqual((shown["count"], shown["of"], shown["share_pct"]), (None, None, None))
+        self.assertNotIn("disagree", rq.line(res))
+        with tempfile.TemporaryDirectory() as tmp:
+            rq.write_status(Path(tmp), res)          # no count to subtract: no change either
+            self.assertIsNone(res["disagreements"]["purchase_order"]["change"])
+
     def test_a_record_that_cannot_be_read_fails_and_is_said(self):
         rows = [po(1), po(2)]
         pg = Pg(rows, broken={rows[1]["handle"]})
@@ -162,6 +252,60 @@ class Reported(unittest.TestCase):
             check = ops_alarms_numbers.numbers_check(
                 state, datetime(2026, 12, 2, 12, tzinfo=timezone.utc), True)
             self.assertIn("records passing 90.0% of 50", check["detail"])
+
+    def _numbers_check(self, disagreements, **status):
+        from datetime import datetime, timezone
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d)
+            (state / "numbers-check").mkdir()
+            (state / "numbers-check" / "status.json").write_text(json.dumps({
+                "checked_at": "2026-12-02T09:00:00Z", "ok": True, "total": 3, "mismatch": 0,
+                "unreadable": 0, "results": [], **status,
+                "record_quality": {"line": "records passing 90.0% of 50",
+                                   "disagreements": disagreements}}))
+            return ops_alarms_numbers.numbers_check(
+                state, datetime(2026, 12, 2, 12, tzinfo=timezone.utc), True)
+
+    def test_a_higher_share_of_disagreeing_orders_is_a_breach_a_count_rising_with_the_table_is_not(self):
+        def kinds(count, change, share_change):
+            return {"purchase_order": {"noun": "PO", "count": count, "of": 100, "change": change,
+                                       "share_change": share_change, "share_pct": float(count)}}
+        worse = self._numbers_check(kinds(40, 3, 1.5))
+        self.assertEqual((worse["state"], worse["value"]), ("breach", 1))
+        # the count rose (an ordinary new order) at a flat share, a fall, a first run, a view
+        # not yet rebuilt: information in the line, no alarm
+        for change, share in ((1, 0.0), (7, 0.0), (7, -0.2), (-5, -1.0), (None, None)):
+            self.assertEqual(self._numbers_check(kinds(40, change, share))["state"], "ok", change)
+        self.assertEqual(self._numbers_check(
+            {"purchase_order": {"noun": "PO", "count": None, "of": None, "change": None,
+                                "share_change": None}})["state"], "ok")
+        self.assertEqual(self._numbers_check({})["state"], "ok")
+        # a worse share adds to the numbers that differ, it does not hide them
+        both = self._numbers_check(kinds(40, 2, 0.4), mismatch=1)
+        self.assertEqual((both["state"], both["value"]), ("breach", 2))
+
+    def test_the_share_change_is_computed_from_the_orders_not_the_rounded_share(self):
+        import tempfile
+        from datetime import datetime, timezone
+        from pathlib import Path
+        at = lambda d: datetime(2026, 12, d, 6, tzinfo=timezone.utc)  # noqa: E731
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            first = {"disagreements": {"purchase_order": {"noun": "PO", "count": 50, "of": 100,
+                                                          "share_pct": 50.0}}}
+            rq.write_status(state, first, now=at(1))
+            # twice the orders, twice the disagreeing: the count rose by 50, the share did not
+            flat = {"disagreements": {"purchase_order": {"noun": "PO", "count": 100, "of": 200,
+                                                         "share_pct": 50.0}}}
+            rq.write_status(state, flat, now=at(2))
+            d = flat["disagreements"]["purchase_order"]
+            self.assertEqual((d["change"], d["share_change"]), (50, 0.0))
+            self.assertEqual(self._numbers_check(flat["disagreements"])["state"], "ok")
+            worse = {"disagreements": {"purchase_order": {"noun": "PO", "count": 101, "of": 200,
+                                                          "share_pct": 50.5}}}
+            rq.write_status(state, worse, now=at(3))
+            self.assertEqual(worse["disagreements"]["purchase_order"]["share_change"], 0.5)
+            self.assertEqual(self._numbers_check(worse["disagreements"])["state"], "breach")
 
     def test_the_watch_alarms_a_fall_and_says_a_failed_run(self):
         from evals.watch import core, nightly

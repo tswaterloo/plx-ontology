@@ -94,12 +94,18 @@ PARTIAL_TURN = ("This answer was too large to keep in full: its drafts and the q
 
 
 def _trimmed_full_detail(detail: Mapping[str, Any]) -> Optional[str]:
-    """Try keeping the complete AnswerPayload by stripping internal ``_review`` traces and
-    capping oversized ``cited`` tables before falling back to partial truncation."""
+    """Try keeping the complete AnswerPayload by stripping internal ``_review`` traces, then
+    the re-render source ``_raw`` (it repeats the cited rows; without it the answer reopens
+    as first printed), and only then capping oversized ``cited`` tables before falling back
+    to partial truncation."""
     slim = {k: v for k, v in detail.items() if k != "_review"}
     text = json.dumps(slim, ensure_ascii=False, default=str)
     if len(text) <= MAX_DETAIL:
         return text
+    if slim.pop("_raw", None) is not None:
+        text = json.dumps(slim, ensure_ascii=False, default=str)
+        if len(text) <= MAX_DETAIL:
+            return text
     if isinstance(slim.get("cited"), list) and slim["cited"]:
         trimmed_cited = []
         for tbl in slim["cited"][:10]:
@@ -1525,15 +1531,20 @@ class Notes:
             return None
 
     def ask(self, reader: Any, answer: Any, review: Optional[Mapping[str, Any]] = None,
-            *, door_mark: Optional[str] = None) -> None:
+            *, door_mark: Optional[str] = None, raw: Optional[str] = None) -> None:
         """An answer as its reader saw it.
         ``door_mark``: the reader's permission door digest at answer time so reopening a
-        saved turn that cites ephemeral ``sql://`` results can re-verify permissions fail-closed."""
+        saved turn that cites ephemeral ``sql://`` results can re-verify permissions fail-closed.
+        ``raw``: what the answer's text was printed from (``ask_rerender.checked``), kept
+        beside it (``_raw``) so a reopen prints it with the host's code of the day it is
+        reopened; never in memory."""
         data = _dump(answer)
         if review:
             data = {**data, "_review": dict(review)}
         if door_mark:
             data = {**data, "_door_mark": str(door_mark)}
+        if raw:
+            data = {**data, "_raw": str(raw)}
         thread = f"ask:{data['conversation_id']}"
         seq = self._put(reader, kind="ask", verb="asked", title=data.get("question") or "",
                         thread=thread, source="ask",
@@ -1541,7 +1552,7 @@ class Notes:
                         records=linked_records(data), detail=data,
                         once=f"ask:{data.get('answer_id')}")
         self._remember("answer", reader, {k: v for k, v in data.items()
-                                          if k not in ("_review", "_door_mark")})
+                                          if k not in ("_review", "_door_mark", "_raw")})
         service = data.get("service") or getattr(getattr(reader, "session", None), "service", None)
         if seq is not None and not MACHINE_ASK.get() and not service:
             raw_preview = str(data.get("direct_answer") or data.get("summary")

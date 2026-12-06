@@ -148,7 +148,7 @@ describe("Home Assist card, round 2", () => {
     expect(rows).toHaveLength(2);
     expect(rows[0]).toHaveTextContent(/^Teams reply to Mara on requestsReview$/);
     expect(rows[0].getAttribute("title")).toContain("shorten her requests");
-    expect(rows[1]).toHaveTextContent("4 to approve");
+    expect(rows[1]).toHaveTextContent("4 pieces to approve");
     for (const r of rows) {
       expect(r).not.toHaveTextContent("ready to approve");
       expect(within(r).getAllByText(/^Review$/)).toHaveLength(1);

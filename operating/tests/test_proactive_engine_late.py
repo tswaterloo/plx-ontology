@@ -49,8 +49,11 @@ class PoLatenessTest(_pe.Engine):
         summary = self.run_engine(w)
         found = {(g["kind"], g["object_id"]): g for g in self.read()["gaps"]}
         self.assertEqual(set(found), {("late_po", late), ("late_po", at_risk)})
-        self.assertIn("past its need date 2026-10-10", found[("late_po", late)]["summary"])
-        self.assertIn("2026-11-02", found[("late_po", at_risk)]["summary"])
+        # a day is said in words (the people read it), never as an ISO date
+        self.assertEqual(found[("late_po", late)]["summary"],
+                         "An open purchase order is past its need date 10 Oct")
+        self.assertIn("2 Nov", found[("late_po", at_risk)]["summary"])
+        self.assertNotIn("2026-", found[("late_po", at_risk)]["summary"])
         self.assertEqual(summary["po_lateness"], {
             "pos": 4, "classes": {"open": 3, "closed": 1, "draft": 0, "unknown": 0},
             "evaluated": 3, "late": 1, "at_risk": 1, "unconfirmed": 0, "undated": 0,
@@ -190,8 +193,9 @@ class PoLatenessTest(_pe.Engine):
         gaps = {g["object_id"]: g for g in self.read()["gaps"]}
         self.assertEqual({(g["kind"], oid) for oid, g in gaps.items()},
                          {("late_po", dated), ("late_po", bare)})
-        self.assertIn("past its need date 2026-10-02", gaps[dated]["summary"])
-        self.assertIn("past the supplier's confirmed date 2026-10-03", gaps[bare]["summary"])
+        self.assertEqual(gaps[dated]["summary"], "An open purchase order is past its need date 2 Oct")
+        self.assertIn("past the supplier's confirmed date 3 Oct", gaps[bare]["summary"])
+        self.assertNotIn("2026-", gaps[bare]["summary"])
         self.assertEqual(gaps[bare]["follow_up"]["due_basis"], "vendor_eta")
         self.assertNotIn("late_or_unconfirmed_po", summary["not_evaluated"])
         self.assertEqual(summary["po_lateness"]["evaluated"], 2)
@@ -623,7 +627,8 @@ class HomeLateRecallTest(_pe.Engine):
         self.run_engine(w)
         gaps = {g["object_id"]: g for g in self.read()["gaps"]}
         self.assertEqual(gaps[portal]["days_late"], 10)
-        self.assertIn("2026-10-09", gaps[portal]["summary"])
+        self.assertEqual(gaps[portal]["summary"],
+                         "An open purchase order needed by 9 Oct has no supplier confirmation")
         line_handle = handle(int(bc.rsplit(":", 1)[1]) + 1)   # the twin's own line
         self.assertIn(line_handle, gaps[portal]["citations"])   # cited as the twin's
         # one item per order: the twin's lateness is this order's,

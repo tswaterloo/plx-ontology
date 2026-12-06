@@ -9568,6 +9568,41 @@
    ]
   },
   {
+   "id": "RelPublicAppBatchRecord.equipment",
+   "from": "RelPublicAppBatchRecord",
+   "to": "RelPublicAppEquipment",
+   "name": "equipment",
+   "reverse_name": "inverse_equipment",
+   "cardinality": "N:1",
+   "description": "Prisma foreign key BatchRecord.equipment (public.app_batch_record.equipment_id -> public.app_equipment.id).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.app_batch_record",
+     "to_binding": "gen.public.app_equipment",
+     "pairs": [
+      {
+       "from": "equipment_id",
+       "to": "id",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "portal/prisma/schema.prisma",
+       "commit": "52c9116f77ab",
+       "symbol": "BatchRecord",
+       "lines": "2942",
+       "note": "@relation(fields: [equipment_id], references: [id])"
+      }
+     ]
+    }
+   ]
+  },
+  {
    "id": "RelPublicAppBatchRecord.manufacturing_job",
    "from": "RelPublicAppBatchRecord",
    "to": "RelPublicAppManufacturingJob",
@@ -9918,6 +9953,41 @@
    ]
   },
   {
+   "id": "RelPublicAppManufacturingOrder.assigned_equipment",
+   "from": "RelPublicAppManufacturingOrder",
+   "to": "RelPublicAppEquipment",
+   "name": "assigned_equipment",
+   "reverse_name": "inverse_assigned_equipment",
+   "cardinality": "N:1",
+   "description": "Prisma foreign key ManufacturingOrder.assignedEquipment (public.app_manufacturing_order.assigned_equipment_id -> public.app_equipment.id).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.app_manufacturing_order",
+     "to_binding": "gen.public.app_equipment",
+     "pairs": [
+      {
+       "from": "assigned_equipment_id",
+       "to": "id",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "portal/prisma/schema.prisma",
+       "commit": "52c9116f77ab",
+       "symbol": "ManufacturingOrder",
+       "lines": "2724",
+       "note": "@relation(fields: [assigned_equipment_id], references: [id])"
+      }
+     ]
+    }
+   ]
+  },
+  {
    "id": "RelPublicAppManufacturingOrder.created_by_user",
    "from": "RelPublicAppManufacturingOrder",
    "to": "RelPublicAppUser",
@@ -10095,6 +10165,41 @@
       }
      ],
      "link_contract": "portal-mo-to-sales-order-line"
+    }
+   ]
+  },
+  {
+   "id": "RelPublicAppManufacturingOrder.vessel",
+   "from": "RelPublicAppManufacturingOrder",
+   "to": "RelPublicAppProductionVessel",
+   "name": "vessel",
+   "reverse_name": "inverse_vessel",
+   "cardinality": "N:1",
+   "description": "Prisma foreign key ManufacturingOrder.vessel (public.app_manufacturing_order.vessel_id -> public.app_production_vessel.id).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.app_manufacturing_order",
+     "to_binding": "gen.public.app_production_vessel",
+     "pairs": [
+      {
+       "from": "vessel_id",
+       "to": "id",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "portal/prisma/schema.prisma",
+       "commit": "52c9116f77ab",
+       "symbol": "ManufacturingOrder",
+       "lines": "2726",
+       "note": "@relation(fields: [vessel_id], references: [id])"
+      }
+     ]
     }
    ]
   },

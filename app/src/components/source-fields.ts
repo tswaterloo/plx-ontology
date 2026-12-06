@@ -2,9 +2,14 @@
 // one rule per kind of value, never per record (12-05 walk of the record pages: SharePoint
 // people and columns printed as JSON, an e-tag shown, Planner's priority a bare number, an empty
 // template description shown, an all-day event shifted into the evening).
-import { formatDate, isRawGuid } from "@/lib/format";
+import { formatDate, isPlumbingValue, isRawGuid } from "@/lib/format";
 
 type Fields = Record<string, string>;
+
+/** JSON's own opening (an object's first key, a list of objects, lists or strings): text that
+ *  opens so and does not parse is JSON the server cut short (a long value is cut when read). */
+const JSON_START = /^\s*(?:\{\s*"|\[\s*[{["])/;
+export const CUT_JSON = "Cut short when read; open the full record to see it";
 
 const bare = (k: string) => k.replace(/^(?:row|fields|record|values)\./, "");
 
@@ -98,20 +103,34 @@ export function allDayWhen(start: string, end: string | null | undefined): strin
  * left out, and the source's own scales (Planner priority, an all-day event's days) in words.
  * Messages (mail, Teams) are not records: their fields are left as they are.
  */
-export function readableFields(system: string | null | undefined, fields: Fields | null | undefined): Fields | null {
-  if (!fields || typeof fields !== "object") return fields ?? null;
+export function readableFields(system: string | null | undefined, fields: Record<string, unknown> | null | undefined): Fields | null {
+  if (!fields || typeof fields !== "object" || Array.isArray(fields)) return null;
   const out: Fields = {};
   const put = (k: string, v: string) => {
     if (!(k in out) && v.trim()) out[k] = v;
   };
-  const allDay = /^(?:true|yes)$/i.test(fields.all_day ?? fields["row.all_day"] ?? "");
-  for (const [k, raw] of Object.entries(fields)) {
-    if (typeof raw !== "string") continue;
+  const str = (k: string) => (typeof fields[k] === "string" ? (fields[k] as string) : undefined);
+  const allDay = /^(?:true|yes)$/i.test(str("all_day") ?? str("row.all_day") ?? "");
+  for (const [k, value] of Object.entries(fields)) {
+    // a value already read as an object (an Ask source's fields) goes by the same rule as its text
+    const isObj = !!value && typeof value === "object";
+    const raw = typeof value === "string" ? value : typeof value === "number" || typeof value === "boolean" ? String(value) : isObj ? "" : null;
+    if (raw === null) continue;
     const key = bare(k);
     if (/^(?:e_?tag|@odata\.etag)$/i.test(key)) continue;
-    // a bare id is no value a person reads (a person's id the server could not name included)
-    if (isRawGuid(raw)) continue;
-    const obj = parsed(raw);
+    // a bare id, a tag or a digest is no value a person reads (a person's id the server could
+    // not name included)
+    if (raw && (isRawGuid(raw) || isPlumbingValue(raw))) continue;
+    const obj = isObj ? value : parsed(raw);
+    if (obj === null && JSON_START.test(raw)) {
+      put(k, CUT_JSON);   // never dumped raw, never dropped without a word
+      continue;
+    }
+    if (Array.isArray(obj) && obj.length > 0 && obj.every((x) => scalar(x) !== null)) {
+      const items = obj.map((x) => scalar(x) as string).filter((x) => x.trim() && !isRawGuid(x) && !isPlumbingValue(x));
+      if (items.length) put(k, items.join(", "));   // a list of plain values, said as a list
+      continue;
+    }
     if (obj && !Array.isArray(obj)) {
       if (/^fields$/i.test(key)) {
         for (const [ck, cv] of Object.entries(obj as Record<string, unknown>)) {
@@ -144,8 +163,8 @@ export function readableFields(system: string | null | undefined, fields: Fields
     if (text) put(k, text);
   }
   if (allDay) {
-    const start = fields.start_date ?? fields["row.start_date"];
-    if (start) out.when = allDayWhen(start, fields.end_date ?? fields["row.end_date"]);
+    const start = str("start_date") ?? str("row.start_date");
+    if (start) out.when = allDayWhen(start, str("end_date") ?? str("row.end_date"));
   }
   return out;
 }

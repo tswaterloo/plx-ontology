@@ -276,7 +276,9 @@ class Finder(unittest.TestCase):
         expected_judged = sorted(r[1] for r in (self.rows[0], self.rows[2], self.rows[3]))
         self.assertEqual(judged[0], ("api://public.app_purchase_order/x", expected_judged))
         sql, params = self.asked[-1]
-        self.assertIn("a.records && ", sql)
+        # by record at any data version (a reload moves every version; the links keep theirs)
+        self.assertIn("plx_ops.record_keys(a.records) && ", sql)
+        self.assertIn("plx_ops.record_keys(s.records) && ", sql)
         self.assertEqual(params["record"], "api://public.app_purchase_order/x")
         # no verdict (unread): nothing listed as the record's
         self.backend.file_evidence = lambda record, handles: {}

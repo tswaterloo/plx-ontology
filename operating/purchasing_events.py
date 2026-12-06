@@ -98,6 +98,27 @@ FEATURE = "po_events"
 MIN_DIGITS = 4               # a number shorter than this names too many things to be a PO's
 
 Read = Callable[[str], Optional[str]]
+
+
+# --------------------------------------------------------------------------- the PO an event names
+# An event names its PO by the business row's handle when the message was read
+# (``<scheme>://<record>@<version>``). The version moves whenever the source is read again (a
+# Portal handle carries its read generation: one Portal load moved every Portal PO's handle
+# on 12-05, and 626 of 626 stored Portal PO handles then matched no record), so an event is
+# matched to a PO by its record, the handle without its version: the one rule for every
+# reader of these events, in Python (``record_key``) and in SQL (``record_key_sql``).
+from operating.record_handles import record_key, record_key_sql  # noqa: E402  (the one rule)
+
+
+def asked_join(rows: str) -> str:
+    """``FROM`` text: ``rows`` (aliased ``ev``, its ``po_handle`` the handle an event was read
+    against) joined by record (``record_key``) to the POs ``%(po)s`` (their current handles,
+    aliased ``want.h``): select ``want.h AS po_handle``, as the callers group events by the
+    handle they asked with."""
+    return (f"{rows} ev JOIN (SELECT DISTINCT h FROM unnest(%(po)s::text[]) h) want ON "
+            f"{record_key_sql('ev.po_handle')} = {record_key_sql('want.h')}")
+
+
 COLUMNS = ("source", "message_key", "handles", "said_at", "mailboxes", "candidates",
            "events", "dropped", "text_basis", "read_ver", "model", "status", "reason",
            "attempts", "read_at")
@@ -125,6 +146,13 @@ def ddl(s: str = SCHEMA) -> list[str]:
         "NOT NULL, reason text NOT NULL DEFAULT '', counts jsonb NOT NULL DEFAULT '{}', "
         "seconds double precision)",
     ]
+
+
+# ``_events_select``'s columns, in its order
+EVENT_COLUMNS = ("message_key", "n", "po_handle", "kind", "event_date", "eta_means",
+                 "supplier_ref", "carrier", "tracking", "bol", "invoice_number", "amount",
+                 "currency", "quote", "cited_in", "attachment", "attachment_handle",
+                 "confidence", "said_at", "handle", "mailbox", "sender", "subject", "withheld")
 
 
 def _events_select(emails: str) -> str:
@@ -170,10 +198,12 @@ def events_all_sql() -> str:
     never a reader's; a matter made from it is shown to a reader only through the door on
     every handle it cites."""
     from operating.crypto.comms import relation
-    return (f"SELECT x.*, f.read_ver FROM ({_events_select(relation('emails'))}) x JOIN "
-            f"{SCHEMA}.{TABLE} f ON f.source = 'emails' AND f.message_key = x.message_key "
-            "WHERE x.po_handle = ANY(%(po)s::text[]) ORDER BY x.said_at, x.message_key, x.n, "
-            "x.handle")
+    cols = ", ".join("want.h AS po_handle" if c == "po_handle" else f"ev.{c}"
+                     for c in EVENT_COLUMNS)
+    return (f"SELECT {cols}, f.read_ver FROM "
+            f"{asked_join('(' + _events_select(relation('emails')) + ')')} JOIN "
+            f"{SCHEMA}.{TABLE} f ON f.source = 'emails' AND f.message_key = ev.message_key "
+            "ORDER BY ev.said_at, ev.message_key, ev.n, ev.handle")
 
 
 def ensure(conn: Any, s: str = SCHEMA) -> str:
@@ -254,20 +284,38 @@ def candidates(pg: Any, *, since: dt.datetime, until: dt.datetime, covered: int,
     from operating import assist_readings as ar
     by_number = numbers_of(pos)
     handles = sorted({p["handle"] for p in pos})
+    # a record link names the PO by the handle it had when the mail was linked, whose
+    # version has since moved (a Portal load moves every Portal handle): by record
+    current: dict[str, set[str]] = {}
+    for h in handles:
+        current.setdefault(record_key(h), set()).add(h)
+    keys = sorted(current)
+
+    def ours(recs: Any) -> set[str]:
+        return {h for r in recs or () for h in current.get(record_key(r), ())}
+
+    has_key = (f"EXISTS (SELECT 1 FROM unnest({{col}}) r WHERE {record_key_sql('r')} = "
+               "ANY(%(k)s::text[]))")
     linked: dict[str, set[str]] = {}
     # 1. the linker's own record links on the mail
     for key, recs in pg.execute(
             "SELECT coalesce(e.message_id, e.handle), e.records FROM biz.emails e WHERE "
-            "e.records && %(h)s::text[] AND e.received_at >= %(since)s AND e.received_at < "
-            "%(until)s", {"h": handles, "since": since, "until": until}).fetchall():
-        linked.setdefault(key, set()).update(r for r in recs or () if r in set(handles))
+            "cardinality(e.records) > 0 AND e.received_at >= %(since)s AND e.received_at < "
+            f"%(until)s AND {has_key.format(col='e.records')}",
+            {"k": keys, "since": since, "until": until}).fetchall():
+        found = ours(recs)
+        if found:
+            linked.setdefault(key, set()).update(found)
     # 2. the linker's record links on an attachment: its message
-    held = set(handles)
     want: dict[str, set[str]] = {}
     for h, recs, oid in pg.execute(
             "SELECT a.handle, a.records, a.object_ids[1] FROM biz.attachments a WHERE "
-            "a.records && %(h)s::text[] AND a.seen_at >= %(since)s AND a.seen_at < %(until)s",
-            {"h": handles, "since": since - dt.timedelta(days=2), "until": until}).fetchall():
+            "cardinality(a.records) > 0 AND a.seen_at >= %(since)s AND a.seen_at < %(until)s "
+            f"AND {has_key.format(col='a.records')}",
+            {"k": keys, "since": since - dt.timedelta(days=2), "until": until}).fetchall():
+        found = ours(recs)
+        if not found:
+            continue
         try:
             meta = json.loads(str(oid).split(":", 2)[2])
         except (ValueError, IndexError):
@@ -275,7 +323,7 @@ def candidates(pg: Any, *, since: dt.datetime, until: dt.datetime, covered: int,
         email_oid = ("Email:graph_mail.messages:" + json.dumps(
             {"id": meta.get("message_id"), "mailbox": meta.get("mailbox")},
             separators=(",", ":")))
-        want.setdefault(email_oid, set()).update(r for r in recs or () if r in held)
+        want.setdefault(email_oid, set()).update(found)
     if want:
         for key, oid in pg.execute(
                 "SELECT coalesce(e.message_id, e.handle), e.object_ids[1] FROM biz.emails e "
@@ -887,11 +935,11 @@ def events_sql(schema: str) -> str:
     # pushed into the view). Pushed in, a few POs made the planner join the reader's guarded
     # mail view row by row (12-02, one PO: 7.4-11.7 s on a standby, ~15 s live per
     # plx.po_lifecycle call); the whole view, every PO's events, reads in ~50 ms.
-    return (f"SELECT message_key, n, po_handle, kind, event_date, eta_means, supplier_ref, "
-            "carrier, tracking, bol, invoice_number, amount, currency, quote, cited_in, "
-            "attachment, attachment_handle, confidence, said_at, handle, mailbox, sender, "
-            f"subject FROM (SELECT * FROM {schema}.{VIEW} OFFSET 0) ev "
-            "WHERE po_handle = ANY(%(po)s::text[]) ORDER BY said_at, message_key, n, handle")
+    return (f"SELECT message_key, n, want.h AS po_handle, kind, event_date, eta_means, "
+            "supplier_ref, carrier, tracking, bol, invoice_number, amount, currency, quote, "
+            "cited_in, attachment, attachment_handle, confidence, said_at, handle, mailbox, "
+            f"sender, subject FROM {asked_join(f'(SELECT * FROM {schema}.{VIEW} OFFSET 0)')} "
+            "ORDER BY said_at, message_key, n, handle")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

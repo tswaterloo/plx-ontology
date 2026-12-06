@@ -43,8 +43,10 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 from urllib.parse import quote
+
+from operating import record_handles
 
 from . import models as m
 
@@ -151,14 +153,19 @@ def candidates_sql_for(words: Sequence[str], *, scoped_mail: bool = False) -> st
     return _union(mail_where, sp_where)
 
 
-# A file names the record VERSION it was read against (``records``: versioned handles), so a
-# record's files are those naming any version of any record it stands for, by the ``records``
-# GIN index. ``record`` is a business row's handle (every record its row was read from,
-# ``biz.lineage``), a record version's handle, or a record's object id.
+# A file names the record VERSION it was read against (``records``: versioned handles), and a
+# load that re-reads a source moves every version (12-05 Portal load: the PO pages lost their
+# linked files), so a record's files are those naming the record at ANY version: by record key
+# (``operating.record_handles``) over the ``plx_ops.record_keys(records)`` GIN indexes
+# (migrations 0111/0112). A store without them matches the versions the ontology still holds
+# (``_VERSIONS``; logged by ``keys_function_ready``). ``record`` is a business row's handle
+# (every record its row was read from, ``biz.lineage``), a record version's handle, or a
+# record's object id.
 _VERSIONS = (
     "(SELECT array_agg(DISTINCT v.l1_handle) FROM ontology.object_versions v WHERE v.object_id "
     "IN (SELECT unnest(l.object_ids) FROM biz.lineage l WHERE l.view = ANY(%(views)s) AND "
-    "l.handle = %(record)s UNION SELECT v2.object_id FROM ontology.object_versions v2 WHERE "
+    + record_handles.same_record_sql("l.handle", record_handles.record_key_sql("%(record)s::text"))
+    + " UNION SELECT v2.object_id FROM ontology.object_versions v2 WHERE "
     "v2.l1_handle = %(record)s UNION SELECT %(record)s::text))")
 _VERSIONS_OID = (
     "(SELECT array_agg(DISTINCT v.l1_handle) FROM ontology.object_versions v WHERE v.object_id "
@@ -166,10 +173,28 @@ _VERSIONS_OID = (
     "l.object_ids @> ARRAY[%(record)s]::text[] UNION SELECT %(record)s::text))")
 
 
-def record_sql(by_object_id: bool = False) -> str:
-    """Both kinds of file linked to one record (any version of it, see ``_VERSIONS``)."""
+def _keys(versions: str) -> str:
+    """The record keys of ``versions`` (one per record) plus the asked handle's own: a row
+    handle the lineage no longer holds at that version still names its record."""
+    return (f"(SELECT array_agg(DISTINCT {record_handles.record_key_sql('x')}) FROM "
+            f"(SELECT unnest({versions}) UNION SELECT %(record)s::text) AS u(x))")
+
+
+def record_sql(by_object_id: bool = False, keys: bool = True) -> str:
+    """Both kinds of file linked to one record (any version of it, see above). ``keys``:
+    the store has 0111's ``plx_ops.record_keys`` (else exact versions)."""
     vers = _VERSIONS_OID if by_object_id else _VERSIONS
+    if keys:
+        want = _keys(vers)
+        return _union(f"{record_handles.record_keys_sql('a.records')} && {want}",
+                      f"{record_handles.record_keys_sql('s.records')} && {want}", dated=True)
     return _union(f"a.records && {vers}", f"s.records && {vers}", dated=True)
+
+
+def _record_sql_for(by_object_id: bool, store: Any) -> Callable[[Any], str]:
+    """``record_sql`` as the connection it runs on can read it (None: a test's reader)."""
+    return lambda pg: record_sql(by_object_id, keys=pg is None or
+                                 record_handles.keys_function_ready(pg, store))
 
 
 def _union(mail_where: str, sp_where: str, dated: bool = False) -> str:
@@ -300,17 +325,19 @@ _KEPT: "dict[tuple, tuple[float, list[Candidate], Any]]" = {}
 _KEPT_LOCK = threading.Lock()
 
 
-def _read_candidates(backend: Any, reader: Any, sql: str, params: dict[str, Any]
-                     ) -> list[Candidate]:
+def _read_candidates(backend: Any, reader: Any, sql: "str | Callable[[Any], str]",
+                     params: dict[str, Any]) -> list[Candidate]:
     return [_row(r) for r in _read_candidates_raw(backend, reader, sql, params)]
 
 
-def _read_candidates_raw(backend: Any, reader: Any, sql: str, params: dict[str, Any]) -> list:
+def _read_candidates_raw(backend: Any, reader: Any, sql: "str | Callable[[Any], str]",
+                         params: dict[str, Any]) -> list:
     """Rows of ``sql`` (``backend.file_candidates`` when a test gives one), read in one READ
-    ONLY transaction on the page pool of the reader's store; never shown as they are."""
+    ONLY transaction on the page pool of the reader's store; never shown as they are.
+    ``sql`` may be made for the connection it runs on (``_record_sql_for``)."""
     given = getattr(backend, "file_candidates", None)
     if callable(given):
-        return list(given(sql, params))
+        return list(given(sql(None) if callable(sql) else sql, params))
     from operating.page_reads import pool_for
     from operating.pg.pool import PoolTimeout
     from . import served, standby_reads
@@ -326,7 +353,8 @@ def _read_candidates_raw(backend: Any, reader: Any, sql: str, params: dict[str, 
         with pool_for(conn_dsn).connection() as pg:
             with pg.transaction():
                 pg.execute("SET TRANSACTION READ ONLY")
-                return list(pg.execute(sql, params).fetchall())
+                text = sql(pg) if callable(sql) else sql
+                return list(pg.execute(text, params).fetchall())
 
     try:
         if target != dsn:
@@ -342,8 +370,8 @@ def _read_candidates_raw(backend: Any, reader: Any, sql: str, params: dict[str, 
         raise FinderUnavailable("unavailable") from None
 
 
-def _candidates(backend: Any, reader: Any, key: tuple, sql: str, params: dict[str, Any]
-                ) -> list[Candidate]:
+def _candidates(backend: Any, reader: Any, key: tuple, sql: "str | Callable[[Any], str]",
+                params: dict[str, Any]) -> list[Candidate]:
     now = time.monotonic()
     with _KEPT_LOCK:
         hit = _KEPT.get(key)
@@ -695,7 +723,8 @@ def for_record(backend: Any, reader: Any, record: str, cursor: str = "", limit: 
     limit = max(1, min(PAGE_MOST, int(limit)))
     from operating.page_reads import RESOLVABLE
     by_oid = "://" not in (record or "")
-    raw_cands = _candidates(backend, reader, ("record", record), record_sql(by_object_id=by_oid),
+    raw_cands = _candidates(backend, reader, ("record", record),
+                            _record_sql_for(by_oid, getattr(backend, "dsn", None) or id(backend)),
                             {"record": record, "views": sorted(RESOLVABLE)})
     cands = [c for c in raw_cands if not _is_internal_mirror_log(c)]
     verdicts = _evidence(backend, reader, record, cands)

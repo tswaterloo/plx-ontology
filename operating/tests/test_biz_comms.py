@@ -168,7 +168,7 @@ class EmailsThroughTheDoor(unittest.TestCase):
         cls.env.start()
         with psycopg.connect(cls.dsn, autocommit=True) as pg:
             for name in ("0027_item_audiences.sql", "0038_own_issued_documents.sql", "0040_people_excluded_objects.sql",
-                         "0041_business_views.sql"):
+                         "0041_business_views.sql", "0111_record_keys.sql"):
                 pg.execute((MIGRATIONS_DIR / name).read_text(encoding="utf-8"))
         with psycopg.connect(cls.dsn) as pg:
             people_excluded.build(pg, cls.state, environ=tmp.EXCLUDED_B, workers=2)

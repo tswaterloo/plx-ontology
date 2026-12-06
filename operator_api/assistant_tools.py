@@ -27,6 +27,10 @@ Evidence: isolated-fixture (``operator_api/tests/test_assistant_tools.py``).
 """
 from __future__ import annotations
 
+import json
+
+import os
+
 import re
 from typing import Any, Mapping, Optional, Sequence
 
@@ -127,7 +131,79 @@ TEMPLATE_SPEC = {
 DOCUMENT_SPEC = {
     "name": DOCUMENT,
     "description": (
-        "Make a file the person can download, laid out and formatted for them (headings, "
+        "Make a file the person can download. Anything a person reads (a report, a "
+        "quote, a letter, a memo, a deck, a one-pager) is a page you design: give page "
+        "(and slides when they asked for a deck or PowerPoint), with kind pdf, docx or "
+        "pptx; content, sheets and tables are for data files (xlsx, csv). "
+        "page: one self-contained HTML document with its own <style> and inline SVG, "
+        "designed by you for this content and this reader, the way you would make an "
+        "artifact: there is no house template, layout or block set; you choose the "
+        "structure, type, grid, colour and the visual forms (charts, timelines, process "
+        "diagrams, comparisons, annotated tables, a letter, a quotation form) that say this "
+        "best, and how much of each. Make it look professional: a printed piece a careful "
+        "designer made, with a clear hierarchy and deliberate type and spacing; nothing "
+        "that reads as machine-made (no rounded cards, icon grids, gradient blobs, emoji, "
+        "badges or pills, no filler or marketing words, no headings that only label). Give "
+        "it light and dark: colours as CSS variables on :root and again under "
+        ":root[data-theme=dark]; a drawn chart takes --plx-s0..--plx-s9, --plx-ink, "
+        "--plx-ink2, --plx-muted, --plx-rule, --plx-paper when you set them. Fonts: "
+        "\"Report Sans\" (embedded) or system fonts. It prints on A4 (@media print; nothing "
+        "wider than the page; let tables longer than a few rows break across pages, their "
+        "header repeats, so no page is left half empty). A quantity prints with its "
+        "result's unit column (select uom with it), else it says the result holds none. Every "
+        "money figure in your words carries its currency: {{sum(sql://<id>.amount, USD)}} "
+        "says it; beside a row's amount give its currency too ({{sql://<id>#row=0.currency}} "
+        "or the code the result holds), never a bare amount. No script, image, iframe, form, "
+        "meta, base or link element, outside link, url(), @import or image-set(); one <style> "
+        "outside any <svg>; links only #fragments; no figure in CSS content. "
+        "FIGURES: never type a quantity (an amount, price, count, measure, share or total): "
+        "write each as a reference in double braces, as in your answer "
+        "({{sum(sql://<id>.amount, USD)}}, {{sql://<id>#row=0.total}}, {{count(sql://<id>)}}, "
+        "{{a / b * 100 | 1}}), or an element data-plx-ref=\"<ref>\" "
+        "data-plx-format=\"exact|compact\" (compact: 7.23M); the host fills each from the "
+        "result and refuses the page for a typed one. TEXT FIELDS: an identifier or text "
+        "that only holds digits (an address with its street number and postal code, a phone "
+        "or fax number, an item, quote, invoice or PO number, a date of record) is no "
+        "quantity: write it in full, never leave a part of it out; bind it to the cell that "
+        "holds it, {{sql://<id>#row=0.<column>}} (a text column prints exactly as stored), "
+        "or type it exactly as a record you read in this answer holds it (an address the "
+        "results do not hold as a column: from the record, document or message you read "
+        "it in; read it again in this answer if an earlier one read it). The date the "
+        "document is issued: {{today}} (the host prints today's date, Eastern time). Mark "
+        "a field the document cannot go without data-plx-required=\"<its label>\" (a quote's "
+        "date and Sold To): printed empty, the page is refused, never made with a blank. "
+        "Rows of a result: <table data-plx-table='{\"from\": \"sql://<id>\", "
+        "\"columns\": [{\"column\": \"amount\", \"name\": \"Amount\", \"type\": \"money\"}], "
+        "\"where\": {...}, \"rename\": {...}}' data-plx-rows=\"10\"></table> (every row "
+        "is filled in; give a column type id for a year, code or number that is not a "
+        "quantity, so it is never grouped as 2,025; say an amount's currency in its column "
+        "or its words; style it with your CSS: the host writes thead/tbody, th, td, td.n "
+        "for numbers, tr.total). A chart of a result: <figure data-plx-chart='{\"type\": "
+        "\"bar|line|area|waterfall\", \"from\": \"sql://<id>\", \"x\": ..., \"y\": [...], "
+        "\"split\", \"stacked\", \"horizontal\", \"order\", \"rename\"}' or '{\"type\", "
+        "\"points\": [{\"label\", \"ref\"}]}' data-plx-width=\"<px of its column>\">"
+        "<figcaption>the finding</figcaption></figure>, drawn from the rows. Your own SVG "
+        "(a timeline, a flow, a small multiple, a bar you draw yourself) may size and place "
+        "shapes by reference (width=\"{{sql://<id>#row=0.share * 3}}\") and label them by "
+        "reference, never with typed figures. An empty element marked data-plx-sources "
+        "(a <p>, a <footer>) is filled, in words, with what its part read; one marked "
+        "data-plx-asof with when the data was read (a block: \"Data as of <time>\"; an "
+        "inline <span> or <time>: the time alone) (a report without them gets both, at "
+        "its end and top). purpose: report, quote, "
+        "letter, memo or other. A quote or letter to a customer is the company's own "
+        "document: <div data-plx-letterhead></div> is filled with its letterhead (name, "
+        "address, phone, as on its own sent quotations); a quote follows the company's own "
+        "quotation as it sends them (Quotation, date of issue {{today}}, page, quote number; "
+        "Sold To and Ship To, the customer's whole address as their records hold it; Reference, PO Number, Customer No., Salesperson, Order Date, Ship Via, Terms; "
+        "lines of Qty Ord., Item Number, Description, Unit Price, UOM, Extended Price; "
+        "Comments, tax summary, Subtotal, Total sales tax, Total order), every price, "
+        "quantity, rate and total a reference to the records you read, and nothing on it "
+        "the records do not hold (a value not on record is left blank and said in your "
+        "answer). slides: only for a deck: the same language, one <section "
+        "data-plx-slide> per slide, each 1280 x 720 px (it shares the page's <style>; a "
+        "few large elements a slide, nothing past its edges). A page that breaks a rule is "
+        "refused with each problem named: fix those and call again. "
+        "Otherwise: laid out and formatted for them (headings, "
         "tables, numbers aligned, dates and amounts typed in Excel). content is Markdown, one "
         "paragraph per line: '# '/'## ' headings, '- ' bullets, **bold**, *italic*, tables as "
         "'| a | b |' rows with a '|---|---|' row under the header, '---' a divider, and for "
@@ -232,6 +308,10 @@ DOCUMENT_SPEC = {
                                        "column": {"type": "string"},
                                        "how": {"type": "string", "enum": [
                                            "sum", "count", "smallest", "largest"]}}}}}},
+                       "page": {"type": "string"},
+                       "purpose": {"type": "string", "enum": [
+                           "report", "quote", "letter", "memo", "other"]},
+                       "slides": {"type": "string"},
                        "citations": {
                            "type": "array",
                            "items": {
@@ -253,6 +333,13 @@ DOCUMENT_SPEC = {
                                            "period": {"type": "string"}}}}}}}},
     "annotations": {"readOnlyHint": False, "destructiveHint": False},
 }
+
+
+def ask_refs_session(args: Mapping[str, Any]) -> bool:
+    """Whether the call came from an Ask session (its results handed over by
+    ``ask_refs.rendering``): only there can a page be filled, so only there is it required."""
+    from . import ask_refs
+    return isinstance(args.get(ask_refs.SESSION_RESULTS), list)
 
 
 def _words(text: Any) -> str:
@@ -1337,6 +1424,25 @@ class AssistantToolsMixin:
             if bad:
                 return {"refused": f"Citation {n}: {', '.join(bad)} must be text: send it "
                         "again with each as text."}
+        if isinstance(args.get("page"), str) and args.get("page").strip():
+            try:
+                return self._page_document_call(reader, args, kind, guard)
+            except Exception as err:  # noqa: BLE001 - said to the model and logged, never silent
+                import logging
+                logging.getLogger("operator_api.assistant_tools").exception(
+                    "designed page failed")
+                return {"refused": f"The page could not be made here ({type(err).__name__}); "
+                        "this is the host's fault, not your page's: say so in the answer "
+                        "and nothing was made.", "status": "failed"}
+        if args.get("layout") is not None:
+            return {"refused": "layout is not taken: design the page yourself and give it "
+                    "as page (HTML and CSS, figures as references)."}
+        if kind in ("docx", "pdf", "pptx") and str(args.get("content") or "").strip() \
+                and ask_refs_session(args):
+            # owner 12-05: a document a person reads is designed by you, never our template
+            return {"refused": "A document a person reads (a report, quote, letter, memo or "
+                    "deck) is a page you design: give page (and slides for a deck) "
+                    "instead of content. Only a data file (xlsx, csv) is made from content."}
         if kind == "csv" and args.get("charts"):
             return {"refused": "A CSV file holds rows only, never a chart: make an xlsx "
                     "(Excel) for the chart, or the CSV without it."}
@@ -1376,6 +1482,116 @@ class AssistantToolsMixin:
         if held:
             out["tables"] = held
         return out
+
+
+    def _page_document_call(self, reader: Any, args: Mapping[str, Any], kind: str,
+                            guard: Any) -> Any:
+        """A report page the model designed (``report_page``): checked against the
+        allowlist, every figure, table and chart filled from this answer's own results (the
+        session's), typed figures refused as an answer's are, printed to A4 and its slides
+        to 1280 x 720 without anything running past the page. A page that breaks a rule is
+        refused with every problem named (the model fixes them and calls again)."""
+        import datetime as _dt
+        from operator_api import report_files, report_layout as rl, report_page as rp
+        from operating import report_pdf
+        from operating.doc_house import _clean_words
+        from . import ask_refs, doc_tables
+        from .errors import UserFacing
+        from .feedback import clean
+        from .insights import Refused, read_sql
+        seen = args.get(ask_refs.SESSION_RESULTS)
+        if not isinstance(seen, list):
+            return {"refused": "A designed report page is filled from this answer's own "
+                    "results; none are here. Make the file with content, tables and charts."}
+        if kind == "csv":
+            return {"refused": "A page is a report: make it as pptx, pdf, docx or xlsx."}
+        slides_raw = args.get("slides") if isinstance(args.get("slides"), str) else ""
+        purpose = str(args.get("purpose") or "report").lower()
+        if not slides_raw.strip() and kind == "pptx":
+            return {"refused": "A PowerPoint file is a deck: give slides too, the same page "
+                    "language with one <section data-plx-slide> per slide (1280 x 720 px), "
+                    "designed as slides; or make the page as pdf or docx."}
+        name = _words(args.get("name")) or "Report"
+
+        def read_all(statement: str) -> Mapping[str, Any]:
+            try:
+                return doc_tables.read_all(lambda q: read_sql(self, reader, q), statement)
+            except doc_tables.TableRefused as why:
+                raise rl.LayoutRefused([f"its rows can't be read whole: {why}"]) from None
+            except Refused as why:
+                raise rl.LayoutRefused([f"its rows can't be read: {why.message}"]) from None
+
+        def cleaned(text: str) -> str:
+            return clean(_clean_words(text), guard, max(len(text), 1)) or ""
+        today = _dt.datetime.now(ask_refs.TZ).date()
+        typed = rp.typed_check(seen, today)
+        found = ask_refs.results(seen)
+        problems: list[str] = []
+        keep_dir = os.environ.get("PLX_REPORT_KEEP_CALLS")
+        if keep_dir:   # a developer's own replay of page calls (off unless set; private dir)
+            import hashlib
+            body = json.dumps({"args": {k: v for k, v in args.items()
+                                        if k != ask_refs.SESSION_RESULTS},
+                               "seen": seen, "kind": kind}, default=str)
+            path = os.path.join(keep_dir, hashlib.sha256(body.encode()).hexdigest()[:16] + ".json")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(body)
+        try:
+            sources = rl.sources_from_events(seen, read_all)
+            root, out = rp.fill(args["page"], sources, found=found, clean=cleaned, today=today,
+                                typed=typed,
+                                letterhead=rp.letterhead_lines(getattr(self, "state_dir", None)),
+                                internal=purpose not in ("quote", "letter"),
+                                dated=purpose in ("quote", "letter"))
+            problems += out.problems
+            slides_root = None
+            if slides_raw.strip():
+                styles = "".join(re.findall(r"<style[^>]*>.*?</style>", args["page"], re.S | re.I))
+                slides_root, s_out = rp.fill(styles + slides_raw, sources, found=found,
+                                             clean=cleaned, today=today,
+                                             typed=typed, extras=False)
+                problems += [f"slides: {p}" for p in s_out.problems]
+                if not rp.slides(slides_root):
+                    problems.append("slides: no <section data-plx-slide>")
+        except rl.LayoutRefused as why:
+            problems += why.problems
+            root = slides_root = None  # type: ignore[assignment]
+        kept = None
+        if not problems and root is not None:
+            kept = rp.kept(root, out, slides_root, sources, cleaned(name))
+            # the page as written (its references, never values): drawn again from fresh
+            # results when the report is made again
+            kept["written"] = {"page": args["page"], "slides": slides_raw}
+            if report_pdf._weasy() is not None:
+                problems += [f"in print, {p}" for p in report_pdf.overflow(
+                    rp.concrete(kept["page"]))]
+                if kept.get("deck"):
+                    problems += [f"slides, {p}" for p in report_pdf.overflow(
+                        kept["deck"]["doc"], height=True)]
+        if problems:
+            import logging
+            logging.getLogger("operator_api.assistant_tools").warning(
+                "designed page refused (%d problems): %s", len(problems),
+                "; ".join(problems[:12])[:2000])
+            return {"refused": f"The page can't be made ({len(problems)} problems): "
+                    + "; ".join(problems) + " Fix each and call again."}
+        try:
+            from . import report_pages
+            doc = report_pages.prepare(self, reader, {"kind": kind, "content": "", "name": name},
+                                       guard, kept)
+        except UserFacing as refused:
+            return {"refused": refused.message}
+        file_id = doc.download_url.rsplit("/", 1)[-1]
+        out_d = {"file_id": file_id, "name": doc.name, "kind": doc.kind, "size": doc.size,
+                 "download_url": doc.download_url, "report": True,
+                 "note": "Made and kept for them only, with its report page. The app shows "
+                         "the file and its report under your answer: say what it holds, "
+                         "never its file name or link."}
+        if doc.kind != kind:
+            out_d["made_as"] = (f"The {kind} could not be made on this server, so it was made "
+                                f"as {doc.kind}: say so.")
+        return out_d
 
     def _document_tables(self, reader: Any, raw: Any, kind: str
                          ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:

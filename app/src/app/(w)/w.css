@@ -2633,7 +2633,7 @@
 :root[data-shell] [data-dir="w"] .side.lg-glass.lg-glass--host {
   --lg-glass-shadow: 0 0 0 1px rgb(20 20 30 / 0.09);
   --lg-rim-opacity: 0;
-  background: var(--w-side) !important;
+  background: var(--w-canvas) !important;
   box-shadow: 0 0 0 1px rgb(20 20 30 / 0.09) !important;
   border-radius: var(--s-radius) !important;
 }
@@ -2667,19 +2667,22 @@
    Ink: #0b0f17 / #1f2933 / meta #4b5563 / accent #0b5bd3. No wash, no glass tint, no blur on content. */
 :root[data-w] body, .w-app { background: var(--w-gutter); }
 [data-dir="w"] .w-app, .w-app { background-image: none !important; }
-[data-dir="w"] .side, [data-dir="w"] .side.lg-glass { background: var(--w-side) !important; }
 [data-dir="w"] #wmain, [data-dir="w"] #wmain *:not(.home-keep, .home-keep *), [data-dir="w"] .side, [data-dir="w"] .side *, [data-dir="w"] .composer, [data-dir="w"] .ask-dock, [data-dir="w"] .ask-dock * {
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
 }
-[data-dir="w"] :is(.glass, .glass-clear, .composer, .rl-foot, .rw-sticky, header[data-toolbar] > *, aside[aria-label="Details"]):not(.home-keep *) { background: var(--w-page) !important; }
+/* panels are white cards on the page; sticky bars are the page itself */
+[data-dir="w"] :is(.glass, .glass-clear, .composer, header[data-toolbar] > *, aside[aria-label="Details"]:not([data-testid="email-details"])):not(.home-keep *) { background: var(--w-canvas) !important; }
+[data-dir="w"] :is(.rl-foot, .rw-sticky, [data-testid="email-details"]):not(.home-keep *) { background: var(--w-page) !important; }
+/* a page whose root paints the card colour (Team, Admin: bg-bg) sits on the page colour like every other page */
+[data-dir="w"] #wmain .w-route-stage > .bg-bg { background: var(--w-page); }
 [data-dir="w"] .edge-top { display: none; }
 /* a record page's sticky bar is solid: the page scrolls under it, never shows through it */
 [data-dir="w"] [data-solid-bar] > header[data-toolbar]:not(.home-keep *),
 :root[data-shell][data-scrolled] [data-dir="w"] #wmain [data-solid-bar] > header[data-toolbar]:not(.ask-bar) { background: var(--w-page) !important; }
 [data-dir="w"] .ask-dock:not(.home-keep *) { background: var(--w-page) !important; }
 /* type */
-[data-dir="w"] :is(.text-\[12px\], .text-\[12\.5px\], .text-\[13px\], .text-\[13\.5px\]):not(th, thead *, .pill, .status-pill, .chip, kbd, .avatar, .home-keep *) { font-size: 14px; }
+[data-dir="w"] :is(.text-\[12px\], .text-\[12\.5px\], .text-\[13px\], .text-\[13\.5px\]):not(th, thead *, .pill, .status-pill, .chip, kbd, .avatar, .home-keep *, .side *) { font-size: 14px; }
 [data-dir="w"] #wmain :is(td, .answer-table td):not(.home-keep *) { font-size: 15px; font-variant-numeric: tabular-nums; }
 [data-dir="w"] #wmain th:not(.home-keep *) { font-size: 13.5px; font-weight: 600; color: var(--w-ink-2); text-transform: none; letter-spacing: 0; }
 [data-dir="w"] #wmain table tbody tr:not(.home-keep *) { background: transparent; }
@@ -2691,8 +2694,57 @@
 [data-dir="w"] .ask-main .answer-table tbody tr:nth-child(even) { background: transparent; }
 [data-dir="w"] .ask-main [role="tablist"] button[role="tab"] { font-size: 15px; }
 
-/* Home keeps its own skin (owner, round 2): the live pre-v2 values of every colour token, read from the live page, scoped to the Home page root. */
-.home-keep {
+/* Every page sits on the warm page colour (owner 12-06, "the old color was better, do A"): the pre-v2 page,
+   panel, well, line and card-shadow tokens, defined once here for all page content and the sheet behind it
+   (Home included). Ink, accent, type sizes and the no-blur, no-wash rules stay v2. */
+[data-dir="w"] #wmain, :root[data-shell] .w-app::before, [data-dir="w"] .side {
+  --answer-page: var(--w-page);
+  --background: #fbfbfa;
+  --bg: #fff;
+  --bg-subtle: #f5fafb;
+  --border: #0f172a12;
+  --border-strong: #28241e2b;
+  --canvas: #f2f8fa;
+  --card: #fff;
+  --chrome: #eaf3f5;
+  --hover: #0c34440c;
+  --input: #d6d6d1;
+  --lift: 0 1px 2px #1113180a, 0 0 0 1px #11131814;
+  --list: #f2f8fa;
+  --nav-on: #28241e0f;
+  --raised: #fff;
+  --row-on: #e4f1f5;
+  --rule-ink: #1113181f;
+  --secondary: #f3f3f1;
+  --shadow: 0 0 0 1px #11131814, 0 8px 24px -6px #1113181f;
+  --shadow-card-val: 0 1px 2px #1113180a, 0 2px 6px -2px #11131808;
+  --shadow-sm: 0 1px 2px #1113180d, 0 0 0 1px #1113180f;
+  --sidebar: #eaf3f5;
+  --surface: #f5f3ee;
+  --surface-2: #e2eff3;
+  --w-canvas: #fff;
+  --w-hairline: #28241e12;
+  --w-hairline-strong: #0000001a;
+  --w-hover: #f6f4ef;
+  --w-lift: 0 0 0 1px #14141e17;
+  --w-line: #00000012;
+  --w-line-2: #d5d2ca;
+  --w-page: #f8f7f4;
+  --w-pill-shade: #28241e1f;
+  --w-select: #ecebe6;
+  --w-shadow-1: 0 0 0 1px #14141e17;
+  --w-shadow-2: 0 2px 6px #1414280f, 0 12px 32px #1414281a, 0 0 0 1px #1414280f;
+  --w-shadow-card: 0 0 0 1px #14141e17;
+  --w-shadow-sheet: -12px 0 48px #14142824, 0 0 0 1px #1414280f;
+  --w-side: #eceae4;
+  --w-stone: #efece6;
+  --w-well: #f5f3ee;
+}
+/* Home and the sidebar keep their own skin (owner, round 2; sidebar 12-06 "exactly as before theme v2"): the live
+   pre-v2 ink, accent, state and glass tokens, read from the live page, scoped to the Home page root and the sidebar
+   (their surfaces come from the warm page block above; the sidebar panel itself stays white). */
+.home-keep, [data-dir="w"] .side {
+  --answer-page: #f6f5f2;
   --accent: #3a4bd4;
   --accent-fg: #fff;
   --accent-fill: #0a62c9;
@@ -2700,20 +2752,11 @@
   --accent-foreground: #17489f;
   --accent-soft: #0a62c914;
   --accent-text: #0a62c9;
-  --answer-page: #f6f5f2;
   --aur-a: #7cc4fa38;
   --aur-b: #a5b4fc33;
   --aur-c: #96cdfa1f;
-  --background: #fbfbfa;
-  --bg: #fff;
-  --bg-subtle: #f5fafb;
-  --border: #0f172a12;
-  --border-strong: #28241e2b;
   --brand-slash: #0a62c9;
-  --canvas: #f2f8fa;
-  --card: #fff;
   --card-foreground: #1e1f24;
-  --chrome: #eaf3f5;
   --control-border: #1113182e;
   --cube-right: #0a62c9;
   --destructive: #b42318;
@@ -2729,9 +2772,7 @@
   --fs-display: 22px;
   --fs-stat: 17px;
   --fs-title: 15px;
-  --hover: #0c34440c;
   --ink-2: #4a4c54;
-  --input: #d6d6d1;
   --late: #c83a31;
   --late-line: #c83a312e;
   --late-soft: #c83a310b;
@@ -2739,13 +2780,10 @@
   --lh-display: 28px;
   --lh-stat: 22px;
   --lh-title: 20px;
-  --lift: 0 1px 2px #1113180a, 0 0 0 1px #11131814;
-  --list: #f2f8fa;
   --live: #0d9488;
   --material-thick: #ffffffd1;
   --muted: #3c3f47;
   --muted-foreground: #696b73;
-  --nav-on: #28241e0f;
   --neutral: #3f4652;
   --neutral-line: #1113181f;
   --neutral-soft: #1113180a;
@@ -2761,27 +2799,17 @@
   --primary-foreground: #fff;
   --primary-hover: #174bb4;
   --primary-press: #133e95;
-  --raised: #fff;
   --ring: #0a62c9;
   --risk: #a66516;
   --risk-line: #a665162e;
   --risk-soft: #a665160d;
-  --row-on: #e4f1f5;
-  --rule-ink: #1113181f;
   --scrim: #1e1f2429;
-  --secondary: #f3f3f1;
   --secondary-foreground: #1e1f24;
   --selected: #0a62c914;
   --selected-strong: #0a62c9;
-  --shadow: 0 0 0 1px #11131814, 0 8px 24px -6px #1113181f;
-  --shadow-card-val: 0 1px 2px #1113180a, 0 2px 6px -2px #11131808;
   --shadow-float: 0 0 0 .5px #1e1f2414, 0 8px 24px -8px #1e1f242e;
   --shadow-overlay: 0 0 0 .5px #1e1f241a, 0 24px 64px -16px #1e1f2452;
-  --shadow-sm: 0 1px 2px #1113180d, 0 0 0 1px #1113180f;
-  --sidebar: #eaf3f5;
   --spring: linear(0, .009, .035 2.1%, .141 4.4%, .723 12.9%, .938 16.7%, 1.017 20.6%, 1.043 24.4%, 1.035 28.4%, 1.007 38.3%, .998 51.8%, 1);
-  --surface: #f5f3ee;
-  --surface-2: #e2eff3;
   --suspect: #b45622;
   --suspect-line: #b456222e;
   --suspect-soft: #b456220b;
@@ -2809,7 +2837,6 @@
   --w-amber-tint: #fbf0dc;
   --w-blue: #0a62c9;
   --w-blue-tint: #e8f0fc;
-  --w-canvas: #fff;
   --w-chart: #0a62c9;
   --w-chart-fill-bottom: #0a62c900;
   --w-chart-fill-top: #0a62c929;
@@ -2821,9 +2848,6 @@
   --w-glass-shadow: 0 0 0 1px #28241e12, 0 2px 6px #28241e0d, 0 24px 56px -16px #28241e3d;
   --w-green: #1b7340;
   --w-green-tint: #e5f4ea;
-  --w-hairline: #28241e12;
-  --w-hairline-strong: #0000001a;
-  --w-hover: #f6f4ef;
   --w-ink: #0b0d14;
   --w-ink-2: #2c3340;
   --w-ink-3: #526072;
@@ -2834,35 +2858,22 @@
   --w-lg-tint: #ffffff52;
   --w-lg-tint-clear: #fff3;
   --w-lg-tint-strong: #ffffff75;
-  --w-lift: 0 0 0 1px #14141e17;
-  --w-line: #00000012;
-  --w-line-2: #d5d2ca;
   --w-mask: #000;
   --w-on-accent: #fff;
-  --w-page: #f8f7f4;
-  --w-pill-shade: #28241e1f;
   --w-plum: #7a3e61;
   --w-plum-tint: #f6e9f0;
   --w-red: #b42318;
   --w-red-tint: #fdecea;
   --w-scrim: #0f172a47;
-  --w-select: #ecebe6;
-  --w-shadow-1: 0 0 0 1px #14141e17;
-  --w-shadow-2: 0 2px 6px #1414280f, 0 12px 32px #1414281a, 0 0 0 1px #1414280f;
-  --w-shadow-card: 0 0 0 1px #14141e17;
-  --w-shadow-sheet: -12px 0 48px #14142824, 0 0 0 1px #1414280f;
-  --w-side: #eceae4;
   --w-side-glass: #ffffff38;
   --w-side-shadow: 0 0 0 1px #28241e0f, 0 1px 2px #28241e0a, 0 12px 36px -10px #28241e29;
   --w-slate: #46536a;
   --w-slate-tint: #eceff4;
-  --w-stone: #efece6;
   --w-teal: #0f6b74;
   --w-teal-tint: #e1f3f4;
   --w-wash-1: #1d6ce029;
   --w-wash-2: #ec8c4026;
   --w-wash-3: #9a4fd01a;
-  --w-well: #f5f3ee;
   --wash-a: #ffb0706b;
   --wash-b: #ffd69666;
   --wash-c: #ff967833;
@@ -2874,8 +2885,18 @@
 .home-keep .card .t-sec, .home-keep .mod .t-sec { font-size: 16px; line-height: 22px; font-weight: 600; letter-spacing: -0.01em; }
 .home-keep .t-page { font-size: 26px; line-height: 32px; font-weight: 650; letter-spacing: -0.02em; }
 .home-keep .hello { font-weight: 560 !important; letter-spacing: -0.025em; }
-[data-dir="w"] .home-keep :is(.text-\[9px\], .text-\[9\.5px\], .text-\[10px\], .text-\[10\.5px\]) { font-size: 11px !important; }
-[data-dir="w"] .home-keep .text-\[11px\] { font-size: 11px !important; }
-[data-dir="w"] .home-keep .text-\[11\.5px\] { font-size: 11.5px !important; }
-/* Home sits on the old canvas, so the content card behind it keeps the old colour */
-:root:has(.home-keep) .w-app::before { background: #f8f7f4 !important; }
+[data-dir="w"] .side .t-meta { font-size: 13px; line-height: 18px; }
+[data-dir="w"] :is(.home-keep, .side) :is(.text-\[9px\], .text-\[9\.5px\], .text-\[10px\], .text-\[10\.5px\]) { font-size: 11px !important; }
+[data-dir="w"] :is(.home-keep, .side) .text-\[11px\] { font-size: 11px !important; }
+[data-dir="w"] :is(.home-keep, .side) .text-\[11\.5px\] { font-size: 11.5px !important; }
+
+/* Ask thread: one column. The question, prose, tables, sources panel and follow-up box share the
+   frame's left edge and width; a table wider than the column scrolls inside it (its edge shadow
+   says there is more), so no 28px gutter or fade cuts the column short on its right edge. */
+[data-dir="w"] .ask-main .ask-column .overflow-x-auto:has(> table):not([data-testid="display-table-scroll"]) {
+  padding-right: 0;
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+/* the question spans the column; its lines fill the box rather than balance to half of it */
+[data-dir="w"] .ask-main .ask-column [data-testid="user-question"] { align-self: stretch; text-wrap-style: pretty; }

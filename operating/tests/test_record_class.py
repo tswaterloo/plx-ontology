@@ -139,16 +139,15 @@ class MeasuresCountByClass(unittest.TestCase):
             self.assertIn("record_class", test["excludes_where"], m["id"])
             self.assertIn("'test'", test["excludes_where"], m["id"])
             if "bc_pilot" in params:
-                # a pilot record is real: counted and flagged, except that revenue and
-                # invoice totals show BC-only invoices beside the headline (conventions.json)
-                invoiced = m["view"] in ("sales_invoices", "sales_invoice_lines")
-                self.assertIs(params["bc_pilot"].get("default"), not invoiced, m["id"])
+                # one default for every measure: a pilot record is left out and said
+                self.assertIs(params["bc_pilot"].get("default"), False, m["id"])
                 self.assertTrue(params["bc_pilot"].get("says"), m["id"])
             # is_test is read only as the old layout's fallback inside the one class text
             self.assertNotIn("is_test", ms.effective_where(m).replace(
+                ms.record_class_sql(m["view"]), "record_class").replace(
                 ms.record_class_sql(m["view"], "test"), "record_class"), m["id"])
 
-    def test_counts_leave_test_out_and_count_pilot_and_unknown_flagged(self):
+    def test_counts_leave_test_and_pilot_out_and_count_unknown_flagged(self):
         try:
             import psycopg
             from operating.tests import pg_testdb
@@ -171,16 +170,21 @@ class MeasuresCountByClass(unittest.TestCase):
             return sorted(r[0] for r in c.execute(
                 f"SELECT handle FROM sales_orders WHERE {where}").fetchall())
 
-        self.assertEqual(handles(ms.where_sql("open_orders")), ["pilot", "real", "unknown"])
-        self.assertEqual(handles(ms.where_sql("late_orders")), ["pilot", "real", "unknown"])
+        # one default for every measure: real records (and the unclassifiable, flagged); test
+        # and pilot records are left out and said
+        self.assertEqual(handles(ms.where_sql("open_orders")), ["real", "unknown"])
+        self.assertEqual(handles(ms.where_sql("late_orders")), ["real", "unknown"])
         left = {p["id"]: handles(w) for p, w in ms.left_out_sql("open_orders")}
         self.assertEqual(left["test_records"], ["test"])
-        # counted in when the reader asks for test records, and the alias form reads the same
+        self.assertEqual(left["bc_pilot"], ["pilot"])
+        # counted in when the reader asks for them, and the alias form reads the same
         self.assertEqual(handles(ms.counted_where("open_orders", {"test_records": True})),
-                         ["pilot", "real", "test", "unknown"])
+                         ["real", "test", "unknown"])
+        self.assertEqual(handles(ms.counted_where("open_orders", {"bc_pilot": True})),
+                         ["pilot", "real", "unknown"])
         self.assertEqual(sorted(r[0] for r in c.execute(
             "SELECT o.handle FROM sales_orders o WHERE "
-            + ms.where_sql("open_orders", alias="o")).fetchall()), ["pilot", "real", "unknown"])
+            + ms.where_sql("open_orders", alias="o")).fetchall()), ["real", "unknown"])
 
 
     def test_a_table_built_before_the_class_leaves_out_the_same_test_rows(self):

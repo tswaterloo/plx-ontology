@@ -2,9 +2,9 @@
 
 import { ArrowUpRight, ChevronLeft } from "@/lib/icons";
 import Link from "next/link";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import { Suspense, useState } from "react";
-import { AskBox } from "@/components/ask-box";
+import { RecordAsk } from "@/components/record/record-ask";
 import { AddToProject } from "@/components/projects/add-to-project";
 import { citedLine, SourceRecordsPanel, useSourceRecords } from "@/components/source-records";
 import { SourceLoader, sourceKind } from "@/components/source-view";
@@ -25,7 +25,6 @@ function SourceReader() {
   const cited = params.getAll("field");
   const quote = params.get("quote");
   const [view, setView] = useState<SourceView | null>(null);
-  const router = useRouter();
   const records = useSourceRecords(handle);
   const onRecords = records && records !== "failed" ? records : null;
   const listedAttachmentsCount = (onRecords?.records ?? []).filter(
@@ -53,10 +52,6 @@ function SourceReader() {
     });
   // Ask about this document: the question goes with its citation (AskRequest.source); the
   // server reads it as this reader may, and answers about it.
-  const askAbout = (question: string) => {
-    portToAsk({ ...sourcePort(), autoSubmit: true, matchQuery: question });
-    router.push(`/ask?${new URLSearchParams({ q: question, source: handle }).toString()}`);
-  };
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-solid-bar="">
       <Toolbar
@@ -108,12 +103,14 @@ function SourceReader() {
         ) : (
           <>
             {isFileHandle(handle) ? (
-              <div className="mx-auto w-full max-w-[1100px] px-5 pt-6 sm:px-10">
+              // the file's preview starts at the document column's left edge (never centred on the page)
+              <div className="w-full px-5 pt-6 sm:px-10" data-testid="source-file-frame">
                 <FileViewer
                   handle={handle}
                   name={view?.title ?? view?.label}
                   original={originalParam ?? view?.fields?.original ?? null}
                   canOpen={view?.fields?.can_open === "false" ? false : undefined}
+                  textBelow={!!view}
                 />
               </div>
             ) : null}
@@ -128,15 +125,16 @@ function SourceReader() {
               listedAttachmentsCount={listedAttachmentsCount}
               aside={<SourceRecordsPanel got={records} />}
               recordsGot={records}
+              below={
+                // asking about a document is offered once it opened (never under "couldn't find
+                // that"), at the foot of the document's own column
+                <RecordAsk
+                  placeholder="Ask about this document"
+                  port={(question) => ({ ...sourcePort(), autoSubmit: true, matchQuery: question })}
+                  href={(question) => `/ask?${new URLSearchParams({ q: question, source: handle }).toString()}`}
+                />
+              }
             />
-            {/* asking about a document is offered once it opened, never under "couldn't find that" */}
-            {view ? (
-              <section aria-label="Ask about this" className="mx-auto w-full max-w-[760px] px-5 pb-12 sm:px-10">
-                <div className="border-t border-border/70 pt-6">
-                  <AskBox size="md" onSubmit={(question) => askAbout(question)} placeholder="Ask about this document" />
-                </div>
-              </section>
-            ) : null}
           </>
         )}
       </div>

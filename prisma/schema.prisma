@@ -2,7 +2,7 @@
 // Source: the production structure (a structure-only dump restored into a
 // throwaway cluster), which equals operating/pg/migrations plus
 // PRODUCTION_ONLY_INDEXES in tools/gen_prisma.py.
-// Migrations: sha256 54c08e2f8f3d980ec0f6dc801ed51569071444633754daee298287a7159e3392 (operating/pg/migrations).
+// Migrations: sha256 c4e84841b100b427fe9a55b83ef29d224f33f636feb39fe99983345f1a88bddf (operating/pg/migrations).
 // The Workbench does not use Prisma Client: this file describes the database for
 // readers who know Prisma. Reads go through operating/ (docs/data-model.md).
 //

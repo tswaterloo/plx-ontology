@@ -344,18 +344,17 @@ class Wave28BRealPGTests(unittest.TestCase):
         ships = brief["customers"][0]["recent_shipments"]
         self.assertEqual({(s["shipment_number"], s["pilot"]) for s in ships}, {("SH-1", False), ("SH-P1", True)})
         open_pos = brief["suppliers"][0]["open_purchase_orders"]
-        # counted as open_purchase_orders counts them: 12-04 a BC pilot order is a real open
-        # order, counted in and flagged beside the count, and listed with its pilot flag
-        self.assertEqual(open_pos["count"], 2)
+        # counted as open_purchase_orders counts them: a BC pilot order is left out of the
+        # count and the list like every other measure's default, and said with its count
+        self.assertEqual(open_pos["count"], 1)
         said = open_pos["counted_as"]["count"]
-        # test records are the one bucket left out (none here), said with their count
         self.assertEqual([(x["parameter"], x["count"]) for x in said["left_out"]],
-                         [("test_records", 0)])
-        self.assertEqual([(x["parameter"], x["count"]) for x in said["flagged"]], [("bc_pilot", 1)])
+                         [("bc_pilot", 1), ("test_records", 0)])
+        self.assertEqual(said["flagged"], [])
         orders = {o["po_number"]: o for o in open_pos["orders"]}
         self.assertEqual(orders["PO5148"]["portal_po_number"], "PO100453")
         self.assertFalse(orders["PO5148"]["pilot"])
-        self.assertTrue(orders["PO100888"]["pilot"])
+        self.assertNotIn("PO100888", orders)
 
         sc = tool.call(pkg.SHIPMENT_COST, {"po": "PO100453", "include_documents": False}, actor=None)
         self.assertTrue(sc.get("ok"), sc)

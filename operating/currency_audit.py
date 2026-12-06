@@ -24,6 +24,8 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import re
 from typing import Any, Mapping, Optional, Union
 
+from operating import fx_rate as _fx
+
 CENT = Decimal("0.01")
 UNIT_PRECISION = Decimal("0.0001")
 PCT_PRECISION = Decimal("0.01")
@@ -211,22 +213,12 @@ class DualAmount:
         source_clean = str(fx_source).strip() if fx_source and str(fx_source).strip() else None
         date_clean = normalize_iso_date(fx_date)
 
-        flags: list[str] = []
-        valid_rate = rate is not None and rate > Decimal("0")
-        if rate is not None and rate <= Decimal("0"):
-            flags.append("invalid_fx_rate")
-            rate = None
-        if not valid_rate:
-            flags.append("missing_fx_rate")
-        else:
-            if not source_clean:
-                flags.append("missing_fx_source")
-            if not date_clean:
-                flags.append("missing_fx_date")
-
-        fx_attributed = bool(valid_rate and source_clean and date_clean)
-        if valid_rate and not fx_attributed:
-            flags.append("unattributed_fx_rate")
+        # the one meaning of a stated rate (operating.fx_rate: usable, attributed or missing)
+        stated = _fx.read(rate, source_clean, date_clean)
+        flags: list[str] = list(stated.flags)
+        rate = stated.rate
+        valid_rate = rate is not None
+        fx_attributed = stated.attributed
         if curr != func_curr:
             flags.append("currency_differs_from_functional")
 
@@ -613,7 +605,7 @@ def audit_quote_margin(
     dec_rate = u_dual.fx_rate or price_dual.fx_rate
     clean_source = u_dual.fx_source or price_dual.fx_source
     clean_date = u_dual.fx_date or price_dual.fx_date
-    fx_attributed = bool(dec_rate is not None and dec_rate > 0 and clean_source and clean_date)
+    fx_attributed = _fx.read(dec_rate, clean_source, clean_date).attributed
 
     # Compute exact CAD and USD totals where available.
     cad_parts = (u_dual.cad_exact, p_dual.cad_exact, o_dual.cad_exact)
@@ -824,19 +816,6 @@ def validate_guarded_schema(schema: str) -> str:
     return s
 
 
-def _rate_source_label(sources: set[str], has_converted_usd: bool, has_any_usd: bool) -> str:
-    if not has_any_usd:
-        return "not_applicable"
-    if not has_converted_usd:
-        return "missing"
-    lowered = {s.strip().lower() for s in sources if s and str(s).strip()}
-    if lowered and all("sage" in s for s in lowered):
-        return "sage_invoice_exchange_rate"
-    if lowered and any("sage" in s for s in lowered):
-        return "erp_invoice_exchange_rate"
-    return "invoice_exchange_rate"
-
-
 @dataclass
 class CurrencyAuditBucket:
     """Exact USD, CAD, and Sage Functional CAD totals for one period (month or YTD)."""
@@ -859,6 +838,10 @@ class CurrencyAuditBucket:
     margin_cad: float = 0.0
     margin_functional_cad: float = 0.0
     margin_missing_rate_usd: float = 0.0
+    # revenue on lines that state no cost (a cost of 0 or none), in its own currency: left
+    # out of the margin above, never read as 100% margin (the revenue_without_cost measure)
+    margin_unknown_cost_cad: float = 0.0
+    margin_unknown_cost_usd: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -878,6 +861,8 @@ class CurrencyAuditBucket:
             "margin_cad": self.margin_cad,
             "margin_functional_cad": self.margin_functional_cad,
             "margin_missing_rate_usd": self.margin_missing_rate_usd,
+            "margin_unknown_cost_cad": self.margin_unknown_cost_cad,
+            "margin_unknown_cost_usd": self.margin_unknown_cost_usd,
         }
 
 
@@ -924,6 +909,8 @@ def _new_audit_acc() -> dict[str, Any]:
         "margin_cad": Decimal("0"),
         "margin_usd_converted_cad": Decimal("0"),
         "margin_missing_rate_usd": Decimal("0"),
+        "margin_unknown_cost_cad": Decimal("0"),
+        "margin_unknown_cost_usd": Decimal("0"),
     }
 
 
@@ -938,7 +925,7 @@ def _finalize_audit_acc(period: str, acc: Mapping[str, Any]) -> CurrencyAuditBuc
     weighted_rate: Optional[float] = (
         _round_rate(usd_converted / usd_with_rate) if has_converted else None
     )
-    rate_source = _rate_source_label(acc["rate_sources"], has_converted, has_any_usd)
+    rate_source = _fx.source_label(acc["rate_sources"], has_converted, has_any_usd)
     other = {
         cur: _round_money(amt)
         for cur, amt in sorted(acc["other"].items())
@@ -961,6 +948,8 @@ def _finalize_audit_acc(period: str, acc: Mapping[str, Any]) -> CurrencyAuditBuc
         margin_cad=_round_money(acc["margin_cad"]),
         margin_functional_cad=_round_money(acc["margin_cad"] + acc["margin_usd_converted_cad"]),
         margin_missing_rate_usd=_round_money(acc["margin_missing_rate_usd"]),
+        margin_unknown_cost_cad=_round_money(acc["margin_unknown_cost_cad"]),
+        margin_unknown_cost_usd=_round_money(acc["margin_unknown_cost_usd"]),
     )
 
 
@@ -1004,8 +993,10 @@ def compute_currency_audit(
         inv_handle = str(row.get("invoice_handle") or "").strip()
         rev = _audit_to_decimal(row.get("revenue"))
         cur = str(row.get("revenue_currency") or "").strip().upper()
-        rate = _audit_to_decimal(row.get("exchange_rate"))
         src = str(row.get("source_systems") or "").strip()
+        stated = _fx.read(_audit_to_decimal(row.get("exchange_rate")), src or None,
+                        normalize_iso_date(row.get("invoice_date")))
+        rate = stated.rate if stated.attributed else None   # an unattributed rate is never applied
 
         for acc in (ytd_acc, m_acc):
             acc["line_count"] += 1
@@ -1016,7 +1007,7 @@ def compute_currency_audit(
                 continue
             if cur == "USD":
                 acc["usd"] += rev
-                if rate is not None and rate > 0:
+                if rate is not None:
                     acc["usd_with_rate"] += rev
                     acc["usd_converted_cad"] += rev * rate
                     if src:
@@ -1069,39 +1060,40 @@ def resolve_audit_window(
     return resolved_year, f"{resolved_year:04d}-01-01", f"{resolved_year + 1:04d}-01-01"
 
 
+# the rate's one meaning in SQL (operating.fx_rate): converted rows and the missing count share it
+_FX_SQL = {"applied": _fx.applied_sql(), "not_applied": _fx.not_applied_sql(),
+           "rate_source": _fx.INVOICE_RATE_SOURCE}
+
 _MONTHLY_AUDIT_SQL = """
 SELECT
     to_char(date_trunc('month', l.invoice_date), 'YYYY-MM') AS month_key,
-    COALESCE(i.source_systems, l.source_systems, '') AS source_systems,
+    {rate_source} AS source_systems,
     COUNT(*) AS line_count,
     COUNT(*) FILTER (WHERE l.revenue IS NULL) AS hidden_line_count,
-    COUNT(DISTINCT l.invoice_handle) AS invoice_count,
+    COUNT(DISTINCT l.invoice_handle) FILTER (WHERE l.document_kind = 'invoice') AS invoice_count,   -- a credit note is no invoice issued
     COALESCE(SUM(l.revenue) FILTER (WHERE UPPER(l.revenue_currency) = 'USD'), 0) AS usd_amount,
     COALESCE(SUM(l.revenue) FILTER (WHERE UPPER(l.revenue_currency) = 'CAD'), 0) AS cad_amount,
     COALESCE(SUM(l.revenue) FILTER (
         WHERE UPPER(l.revenue_currency) = 'USD'
-          AND i.exchange_rate IS NOT NULL
-          AND i.exchange_rate > 0
+          AND {applied}
     ), 0) AS usd_with_rate,
     COALESCE(SUM(l.revenue * i.exchange_rate) FILTER (
         WHERE UPPER(l.revenue_currency) = 'USD'
-          AND i.exchange_rate IS NOT NULL
-          AND i.exchange_rate > 0
+          AND {applied}
     ), 0) AS usd_converted_cad,
     COUNT(*) FILTER (
         WHERE UPPER(l.revenue_currency) = 'USD'
           AND l.revenue IS NOT NULL
-          AND (i.exchange_rate IS NULL OR i.exchange_rate <= 0)
+          AND {not_applied}
     ) AS missing_rate_count,
     COALESCE(SUM(l.revenue) FILTER (
         WHERE UPPER(l.revenue_currency) = 'USD'
-          AND (i.exchange_rate IS NULL OR i.exchange_rate <= 0)
+          AND {not_applied}
     ), 0) AS missing_rate_usd
 FROM {schema}.sales_invoice_lines l
 LEFT JOIN {schema}.sales_invoices i
   ON i.handle = l.invoice_handle
- AND NOT COALESCE(i.pilot, false)
-WHERE NOT COALESCE(l.pilot, false)
+WHERE {revenue_where}
   AND l.invoice_date >= %(since)s::date
   AND l.invoice_date < %(until)s::date
   AND (%(customer_handle)s = '' OR l.customer_handle = %(customer_handle)s)
@@ -1120,24 +1112,37 @@ SELECT
     COALESCE(SUM(l.margin) FILTER (WHERE UPPER(l.margin_currency) = 'CAD'), 0) AS margin_cad,
     COALESCE(SUM(l.margin * i.exchange_rate) FILTER (
         WHERE UPPER(l.margin_currency) = 'USD'
-          AND i.exchange_rate IS NOT NULL
-          AND i.exchange_rate > 0
+          AND {applied}
     ), 0) AS margin_usd_converted_cad,
     COALESCE(SUM(l.margin) FILTER (
         WHERE UPPER(l.margin_currency) = 'USD'
-          AND (i.exchange_rate IS NULL OR i.exchange_rate <= 0)
+          AND {not_applied}
     ), 0) AS margin_missing_rate_usd
 FROM (
     SELECT * FROM {schema}.sales_invoice_lines l
     WHERE {margin_where}
-      AND NOT COALESCE(l.pilot, false)
       AND l.invoice_date >= %(since)s::date
       AND l.invoice_date < %(until)s::date
       AND (%(customer_handle)s = '' OR l.customer_handle = %(customer_handle)s)
 ) l
 LEFT JOIN {schema}.sales_invoices i
   ON i.handle = l.invoice_handle
- AND NOT COALESCE(i.pilot, false)
+GROUP BY 1
+ORDER BY 1 ASC
+"""
+
+# The revenue the margin leaves out because its lines state no cost (the revenue_without_cost
+# measure's own rows), per month and currency: said beside the margin, never counted in it.
+_UNKNOWN_COST_SQL = """
+SELECT
+    to_char(date_trunc('month', l.invoice_date), 'YYYY-MM') AS month_key,
+    COALESCE(SUM(l.revenue) FILTER (WHERE UPPER(l.revenue_currency) = 'CAD'), 0) AS unknown_cost_cad,
+    COALESCE(SUM(l.revenue) FILTER (WHERE UPPER(l.revenue_currency) = 'USD'), 0) AS unknown_cost_usd
+FROM {schema}.sales_invoice_lines l
+WHERE {unknown_where}
+  AND l.invoice_date >= %(since)s::date
+  AND l.invoice_date < %(until)s::date
+  AND (%(customer_handle)s = '' OR l.customer_handle = %(customer_handle)s)
 GROUP BY 1
 ORDER BY 1 ASC
 """
@@ -1148,7 +1153,7 @@ SELECT
     UPPER(COALESCE(NULLIF(TRIM(l.revenue_currency), ''), 'UNKNOWN')) AS cur,
     COALESCE(SUM(l.revenue), 0) AS amount
 FROM {schema}.sales_invoice_lines l
-WHERE NOT COALESCE(l.pilot, false)
+WHERE {revenue_where}
   AND l.revenue IS NOT NULL
   AND (l.revenue_currency IS NULL OR UPPER(l.revenue_currency) NOT IN ('USD', 'CAD'))
   AND l.invoice_date >= %(since)s::date
@@ -1159,9 +1164,9 @@ ORDER BY 1 ASC, 2 ASC
 """
 
 _YTD_INVOICE_COUNT_SQL = """
-SELECT COUNT(DISTINCT l.invoice_handle) AS invoice_count
+SELECT COUNT(DISTINCT l.invoice_handle) FILTER (WHERE l.document_kind = 'invoice') AS invoice_count
 FROM {schema}.sales_invoice_lines l
-WHERE NOT COALESCE(l.pilot, false)
+WHERE {revenue_where}
   AND l.invoice_date >= %(since)s::date
   AND l.invoice_date < %(until)s::date
   AND (%(customer_handle)s = '' OR l.customer_handle = %(customer_handle)s)
@@ -1172,6 +1177,7 @@ def _build_report_from_aggregates(
     monthly_rows: _Sequence[Mapping[str, Any]],
     other_rows: _Sequence[Mapping[str, Any]],
     margin_rows: _Sequence[Mapping[str, Any]] = (),
+    unknown_cost_rows: _Sequence[Mapping[str, Any]] = (),
     *,
     ytd_invoice_count: int,
     year: int,
@@ -1232,6 +1238,16 @@ def _build_report_from_aggregates(
             acc["margin_missing_rate_usd"] += (
                 _audit_to_decimal(r.get("margin_missing_rate_usd")) or Decimal("0"))
 
+    for r in unknown_cost_rows:
+        mkey = str(r.get("month_key") or "").strip()
+        if not mkey:
+            continue
+        for acc in (ytd_acc, by_month[mkey]):
+            acc["margin_unknown_cost_cad"] += (
+                _audit_to_decimal(r.get("unknown_cost_cad")) or Decimal("0"))
+            acc["margin_unknown_cost_usd"] += (
+                _audit_to_decimal(r.get("unknown_cost_usd")) or Decimal("0"))
+
     months: list[CurrencyAuditBucket] = []
     for mk in sorted(by_month.keys()):
         bucket = _finalize_audit_acc(mk, by_month[mk])
@@ -1286,23 +1302,40 @@ def load_currency_audit_from_pg(
         "until": until_iso,
         "customer_handle": str(customer_handle or "").strip(),
     }
-    monthly_rows = _fetch_audit_dicts(pg, _MONTHLY_AUDIT_SQL.format(schema=schema), params)
-    other_rows = _fetch_audit_dicts(pg, _OTHER_CURRENCY_SQL.format(schema=schema), params)
     from operating import governed_truth as _governed_truth
+    # one definition of which lines count: the revenue measure's own rows (a pilot or test
+    # record is left out as the measure leaves it out), the margin's and the unknown-cost
+    # revenue's by their measures; a line's own columns only, so none is ambiguous with the
+    # invoice's in the join
+    revenue_where = _governed_truth.governed_where("revenue", alias="l")
+    monthly_rows = _fetch_audit_dicts(
+        pg, _MONTHLY_AUDIT_SQL.format(schema=schema, revenue_where=revenue_where, **_FX_SQL), params)
+    other_rows = _fetch_audit_dicts(
+        pg, _OTHER_CURRENCY_SQL.format(schema=schema, revenue_where=revenue_where), params)
     margin_rows = _fetch_audit_dicts(
         pg,
         _MARGIN_AUDIT_SQL.format(
-            schema=schema,
+            schema=schema, **_FX_SQL,
             margin_where=_governed_truth.governed_where("gross_margin", alias="l"),
         ),
         params,
     )
-    inv_rows = _fetch_audit_dicts(pg, _YTD_INVOICE_COUNT_SQL.format(schema=schema), params)
+    unknown_rows = _fetch_audit_dicts(
+        pg,
+        _UNKNOWN_COST_SQL.format(
+            schema=schema,
+            unknown_where=_governed_truth.governed_where("revenue_without_cost", alias="l"),
+        ),
+        params,
+    )
+    inv_rows = _fetch_audit_dicts(
+        pg, _YTD_INVOICE_COUNT_SQL.format(schema=schema, revenue_where=revenue_where), params)
     ytd_inv = int(inv_rows[0].get("invoice_count") or 0) if inv_rows else 0
     return _build_report_from_aggregates(
         monthly_rows,
         other_rows,
         margin_rows,
+        unknown_rows,
         ytd_invoice_count=ytd_inv,
         year=resolved_year,
         since=since_iso,

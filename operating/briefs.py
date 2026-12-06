@@ -1998,7 +1998,7 @@ def _on_time_sql(reads: Reads, start: date, end: date) -> dict[str, Any] | None:
     out = reads.call("plx.sql", {
         "sql": (f"SELECT ship_date, required_date, on_time, handle FROM shipments "
                 f"WHERE ship_date >= '{start.isoformat()}' AND ship_date < '{end.isoformat()}' "
-                "AND NOT COALESCE(pilot, false)")
+                f"AND NOT {_measures.pilot_or_test_sql('shipments')}")
     })
     if not isinstance(out, Mapping) or out.get("error"):
         return None
@@ -2145,8 +2145,8 @@ _COUNT_SQL_VIEW: dict[tuple[str, str], tuple[str, str]] = {
     # orders booked as the catalogue counts them (``measures`` orders_booked: quotes and
     # FileMaker order-entry forms are no orders)
     ("SalesOrder", "order_date"): ("sales_orders", "measure:orders_booked"),
-    ("Shipment", "ship_date"): ("shipments", "NOT COALESCE(pilot, false)"),
-    ("SalesInvoice", "invoice_date"): ("sales_invoices", "NOT COALESCE(pilot, false)"),
+    ("Shipment", "ship_date"): ("shipments", f"NOT {_measures.pilot_or_test_sql('shipments')}"),
+    ("SalesInvoice", "invoice_date"): ("sales_invoices", f"NOT {_measures.pilot_or_test_sql('sales_invoices')} AND document_kind = 'invoice'"),   # a credit note is no invoice
 }
 
 
@@ -2212,7 +2212,7 @@ def _sums_sql(reads: Reads, before: date, start: date, end: date
             "count(*) FILTER (WHERE subtotal IS NULL) AS hidden_cnt, "
             f"(array_agg(handle ORDER BY invoice_date DESC, handle))[1:{MAX_SOURCES}] AS handles "
             f"FROM sales_invoices WHERE invoice_date >= '{s0}' AND invoice_date < '{s2}' "
-            "AND NOT COALESCE(pilot, false) GROUP BY 1, 2"
+            f"AND NOT {_measures.pilot_or_test_sql('sales_invoices')} GROUP BY 1, 2"
         )
     })
     if not isinstance(out, Mapping) or out.get("error"):

@@ -80,6 +80,12 @@ export function combinedMonth(
   const g = before ? figures(before, field) : null;
   const leftOut: string[] = [];
   if (f.missing !== 0) leftOut.push(`${say(f.missing, "USD")} has no exchange rate on its invoice and is not in the total`);
+  if (field === "margin") {
+    leftOut.push("Margin is on invoiced lines, before credit notes (a credit note states no cost)");
+    const cad = num(now.margin_unknown_cost_cad), usd = num(now.margin_unknown_cost_usd);
+    const said = [cad !== 0 ? say(cad, "CAD") : null, usd !== 0 ? say(usd, "USD") : null].filter(Boolean).join(" + ");
+    if (said) leftOut.push(`${said} of sales on lines with no recorded cost is not in the margin`);
+  }
   if (field === "revenue") {
     for (const [cur, v] of Object.entries(now.other_currency_totals ?? {})) {
       if (v) leftOut.push(`${say(v, cur)} in ${cur} is not converted and is not in the total`);
@@ -113,6 +119,14 @@ const signed = (p: number) => {
   const r = Math.round(p);
   return `${r > 0 ? "+" : r < 0 ? "−" : ""}${Math.abs(r)}%`;
 };
+
+/** Where the converted total's rate comes from, said on the card itself: "US$ at 1.25, the Sage invoice rate";
+ *  null when nothing was converted or no rate is stated (the total then names no rate it does not have). */
+export function rateStatement(c: CombinedMonth, caption: (source: string) => string): string | null {
+  const rate = rateText(c.rate);
+  if (!rate || !c.parts.some((p) => p.currency === "USD")) return null;
+  return `US$ at ${rate}, the ${caption(c.rateSource).replace(/^Invoice/, "invoice")}`;
+}
 
 /** "CA$821,661 (+29%) + US$490,965 (−29%) (at 1.25, the Sage invoice rate)": what the total is made of. */
 export function combinedParts(c: CombinedMonth, say: (v: number, currency: string) => string, caption: (source: string) => string): string {

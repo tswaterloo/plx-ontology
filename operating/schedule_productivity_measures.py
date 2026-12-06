@@ -14,6 +14,8 @@ import logging
 import re
 from typing import Any
 
+from operating.po_pilot import bc_pilot_po_sql
+
 # the Schedule page's log: a failed late_orders read is logged where the page logs
 LOG = logging.getLogger("operating.schedule_productivity")
 
@@ -70,10 +72,11 @@ def po_blockers_sql(schema: str) -> str:
     schema = validate_guarded_schema(schema)
     late_w = _governed(ms.where_sql("late_purchase_orders"))
     open_w = _governed(ms.where_sql("open_purchase_orders"))
+    pilot = bc_pilot_po_sql()
     return f"""
         SELECT po_number, supplier, order_date, requested_date, promised_date,
                status, verdict, verdict_reason, days_late, total, total_currency,
-               purchaser, pilot, source_systems, handle,
+               purchaser, {pilot} AS pilot, source_systems, handle,
                coalesce({late_w}, false) AS counted_late
         FROM {schema}.purchase_orders
         WHERE {late_w}
@@ -90,9 +93,10 @@ def inbound_pos_sql(schema: str) -> str:
     ``late_purchase_orders`` counts it (``counted_late``)."""
     from operating import measures as ms
     schema = validate_guarded_schema(schema)
+    pilot = bc_pilot_po_sql()
     return f"""
         SELECT po_number, supplier, order_date, requested_date, promised_date, status,
-               verdict, total, total_currency, purchaser, pilot, handle,
+               verdict, total, total_currency, purchaser, {pilot} AS pilot, handle,
                coalesce({_governed(ms.where_sql("late_purchase_orders"))}, false) AS counted_late
         FROM {schema}.purchase_orders
         WHERE {_governed(ms.where_sql("open_purchase_orders"))}

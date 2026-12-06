@@ -322,6 +322,9 @@ def _shown(col: str, value: Optional[str], row: Mapping[str, Any], money: set[st
         return _day(value)
     if value.lower() in ("true", "false", "t", "f"):
         return "Yes" if value.lower() in ("true", "t") else "No"
+    if (col == "status" or col.endswith("_status")) and re.fullmatch(r"[a-z]+(?:[ _][a-z]+)*", value):
+        # a state as the view stores it ("open", "in_transit"), as people write it
+        return value.replace("_", " ").capitalize()
     if col == "days_late":
         # the view's own count: past the date it is late; on or before it, not late (said by
         # the date itself, never "-49 days late")

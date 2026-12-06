@@ -1,9 +1,9 @@
-"""Which purchase orders are BC pilot orders: one rule, the purchase order view's ``pilot``
-column (``business_views_supply.pilot_po``: held in Business Central and issued by no other
-system), read by every late-PO check (the ``po_late``/``po_due``/``po_undated`` alerts through
-the late_purchase_orders measure or this fragment, the late list, the sidebar's late by
-supplier), the supplier page and the supplier lead-time tile, so none carries a second
-filter of its own."""
+"""Which purchase orders are BC pilot orders: one rule, the record class the measures leave out
+(``measures.bc_pilot_sql``: BC-held and issued by no other system), read by every late-PO check
+(the ``po_late``/``po_due``/``po_undated`` alerts through the late_purchase_orders measure or
+this fragment, the late list, the sidebar's late by supplier), the supplier page and the
+supplier lead-time tile, so none carries a second filter of its own. Every other record kind
+(invoices, lines, receipts, shipments) asks the same ``bc_pilot_sql``."""
 
 from __future__ import annotations
 
@@ -15,13 +15,18 @@ PILOT_WORDS = ("Business Central pilot order: BC issued it and no other system d
 
 
 def bc_pilot_po_sql(alias: str = "purchase_orders") -> str:
-    """SQL true for a BC pilot purchase order: the view's ``pilot`` (an order another system
-    issued counts as an order and is left out of nothing); unknown: not a pilot order.
-    ``alias``: the row's alias in the FROM (the bare view name when it has none). Read
-    through the row's JSON, as the page reads read a column a table built before it lacks,
-    so a table from before the column (migration 0095 adds it on deploy) reads no pilot
-    rather than failing the page."""
-    return f"coalesce((to_jsonb({alias}) ->> 'pilot')::boolean, false)"
+    """SQL true for a BC pilot purchase order: ``measures.bc_pilot_sql`` of the row's alias in
+    the FROM (the bare view name when it has none), so a count, a list and a flag read the same
+    rows as ``open_purchase_orders``' bc_pilot parameter."""
+    from operating import measures
+    return measures.bc_pilot_sql(alias)
+
+
+def pilot_column_sql(table: str) -> str:
+    """A listed row's ``pilot`` column of any record kind, said by the record class
+    (``measures.bc_pilot_sql``) as every other reader of a BC pilot record, never the raw flag."""
+    from operating import measures
+    return f"{measures.bc_pilot_sql(table)} AS pilot"
 
 
 def bc_pilot_record_sql(system_col: str) -> str:

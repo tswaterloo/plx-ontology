@@ -18,14 +18,23 @@ So with each answer the door's parts are kept beside its mark (``remember``, in 
 store's ``door_parts``), and on reopening ``widened`` compares them with the parts now:
 the mark is as good as unchanged only when nothing that can narrow access moved:
 
-* equal: the reader's door key (tenant, principals, clearance, the full-read grant,
-  service, mode, view-as), the people-exclusion rule stamp, ``door_state`` (revocation
-  epoch, exclusion tag: any narrowing of a class bumps the epoch, ``door.access_mark``),
-  the document-hidden handles, the communications people tag and hidden documents;
+* equal: who the reader is (tenant, principals, clearance, the full-read grant, view-as:
+  the door key without the session's service and sign-in mode, which name how the same
+  person signed in, never what they may read: 12-05, the owner's walk, page-measure and
+  link sessions are one reader whose doors differ only in what the parts below compare),
+  the people-exclusion rule stamp, ``door_state`` (revocation epoch, exclusion tag: any
+  narrowing of a class bumps the epoch, ``door.access_mark``), the document-hidden
+  handles, the communications people tag and hidden documents;
 * only grown: the held and document-resolved classes (int4 multiranges), each masked
   column's allow-list (no column newly masked), the communications audience and marks,
-  each Teams chat's window (no chat lost, none starting later), the transcript rule;
-* only shrunk: the refused views.
+  each Teams chat's window (no chat lost, none starting later), the transcript rule.
+
+The refused views are not compared: a view is refused to EVERY reader while its rows carry
+a mark its masks do not cover yet (``door.reader_scope``: a rebuild state, decided from no
+reader's access), so it says nothing about this reader's access. A kept result whose
+statement names a view refused now is said to be updating (``ask_reopen.UPDATING``), never
+opened and never called closed to the reader (12-05: ``measure_values`` refused during the
+6:50 PM views rebuild).
 
 Anything unreadable, missing or of another shape is not widened (re-checked instead).
 
@@ -36,8 +45,8 @@ class with rows held, owner-only classes included, so the partner exclusion and 
 markings, which keep classes from every other reader, make it False for anyone else), hides
 no document-resolved row, masks no cell, and whose transcript rule is full. Such a reader
 opens every kept result without a re-read, except one whose statement names a view refused
-to everyone now (marks outrunning masks during a rebuild: ``measure_values`` on 12-03),
-which is decided as anyone's.
+to everyone now (marks outrunning masks during a rebuild: ``measure_values`` on 12-03 and
+12-05), which is said to be updating (``ask_reopen.UPDATING``) until the rebuild is done.
 """
 from __future__ import annotations
 
@@ -114,7 +123,7 @@ def full_reader(backend: Any, reader: Any) -> Optional[frozenset[str]]:
     """The views refused to everyone now (a view whose rows carry a mark it does not mask:
     a rebuild state, ``door.reader_scope``) when ``reader`` reads every other business
     record now with nothing kept out (module docstring); None when not (any doubt). A
-    statement naming a refused view is re-checked as anyone's (``ask_reopen.check``)."""
+    statement naming a refused view is said to be updating (``ask_reopen.check``)."""
     from .feedback import owner_open
     session = getattr(reader, "session", None)
     if not owner_open(session):      # full read over every source and every mailbox
@@ -274,9 +283,12 @@ def widened(then: Any, now: Any) -> bool:
         return False
     if then.get("v") != PARTS_V or now.get("v") != PARTS_V:
         return False
-    for key in ("who", "rule", "state", "revoked", "hidden"):
+    for key in ("rule", "state", "revoked", "hidden"):
         if then.get(key) != now.get(key) or then.get(key) is None:
             return False
+    if _identity(then.get("who")) is None or _identity(then.get("who")) != _identity(
+            now.get("who")):
+        return False
     if not (_covers(now.get("held"), then.get("held"))
             and _covers(now.get("dheld"), then.get("dheld"))):
         return False
@@ -284,9 +296,21 @@ def widened(then: Any, now: Any) -> bool:
     if set(n_cols) - set(t_cols) or any(not _covers(n_cols.get(c), r)
                                         for c, r in t_cols.items()):
         return False
-    if not set(now.get("refused") or ()) <= set(then.get("refused") or ()):
-        return False
     return _comms_widened(then.get("comms"), now.get("comms"))
+
+
+# ``doors.reader_key``'s fields: (tenant, principals, clearance, access, service, mode,
+# view_as); the service (4) and sign-in mode (5) are how the reader signed in, not who
+WHO_FIELDS = 7
+SIGN_IN_FIELDS = (4, 5)
+
+
+def _identity(who: Any) -> Optional[tuple[str, ...]]:
+    """Who the reader of a door key is (``widened``): the key without its service and
+    sign-in mode; None for anything not a whole key (never equal)."""
+    if not isinstance(who, (list, tuple)) or len(who) != WHO_FIELDS:
+        return None
+    return tuple(str(x) for i, x in enumerate(who) if i not in SIGN_IN_FIELDS)
 
 
 def moved(then: Any, now: Any) -> list[str]:

@@ -436,6 +436,218 @@
    ]
   },
   {
+   "id": "RelPublicAppBinLocation",
+   "description": "Portal bin: a Portal warehouse bin (code, aisle, rack, level) in a zone. Generated raw type: one record of the Portal reporting-API relation public.app_bin_location. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
+   "availability": {
+    "state": "served"
+   },
+   "bindings": [
+    {
+     "id": "gen.public.app_bin_location",
+     "source": "portal_api",
+     "relation": "public.app_bin_location",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "gold_native_staging"
+     },
+     "evidence": [
+      {
+       "kind": "live_trace",
+       "ref": "live GET /v1/relations@2026-12-04",
+       "note": "public.app_bin_location is listed by GET /v1/relations (domain products); it is not in the pinned manifest."
+      },
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ],
+     "note": "Lineage is the unconfirmed per-schema default; curated bindings add row-level lineage rules."
+    }
+   ],
+   "properties": [
+    {
+     "name": "aisle",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_bin_location",
+       "path": "aisle",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "barcode",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_bin_location",
+       "path": "barcode",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "bin",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_bin_location",
+       "path": "bin",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "code",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_bin_location",
+       "path": "code",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "created_at",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_bin_location",
+       "path": "created_at",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_bin_location",
+       "path": "id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "is_active",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_bin_location",
+       "path": "is_active",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "level",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_bin_location",
+       "path": "level",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "max_weight",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_bin_location",
+       "path": "max_weight",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "rack",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_bin_location",
+       "path": "rack",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "status",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_bin_location",
+       "path": "status",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "updated_at",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_bin_location",
+       "path": "updated_at",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "zone_id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_bin_location",
+       "path": "zone_id",
+       "parser": "as_is"
+      }
+     ]
+    }
+   ],
+   "identity_keys": [
+    {
+     "name": "source_key",
+     "properties": [
+      "id"
+     ],
+     "tier": "lead",
+     "unique": false,
+     "scope": "within_binding",
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ]
+    }
+   ],
+   "evidence": [
+    {
+     "kind": "live_trace",
+     "ref": "live GET /v1/relations@2026-12-04",
+     "note": "public.app_bin_location is listed by GET /v1/relations (domain products); it is not in the pinned manifest."
+    }
+   ],
+   "display": [
+    "code"
+   ]
+  },
+  {
    "id": "RelPublicAppFgItem",
    "description": "Generated raw type: one record of the Portal reporting-API relation public.app_fg_item (Prisma model FgItem). Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
    "availability": {
@@ -795,6 +1007,295 @@
      "lines": "7197-7253",
      "note": "model FgItem @@map(\"app_fg_item\")"
     }
+   ]
+  },
+  {
+   "id": "RelPublicAppInventoryLot",
+   "description": "Portal inventory lot: a Portal inventory lot (the Portal's warehouse module, filled from Sage and FileMaker since 2026-07): its lot number, product, bin, quantity on hand, available and reserved in its unit, status (RELEASED, QUARANTINE, ...), supplier lot, batch and expiry. Generated raw type: one record of the Portal reporting-API relation public.app_inventory_lot. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
+   "availability": {
+    "state": "served"
+   },
+   "bindings": [
+    {
+     "id": "gen.public.app_inventory_lot",
+     "source": "portal_api",
+     "relation": "public.app_inventory_lot",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "gold_native_staging"
+     },
+     "evidence": [
+      {
+       "kind": "live_trace",
+       "ref": "live GET /v1/relations@2026-12-04",
+       "note": "public.app_inventory_lot is listed by GET /v1/relations (domain products); it is not in the pinned manifest."
+      },
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ],
+     "note": "Lineage is the unconfirmed per-schema default; curated bindings add row-level lineage rules."
+    }
+   ],
+   "properties": [
+    {
+     "name": "batch_number",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_inventory_lot",
+       "path": "batch_number",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "bin_id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_inventory_lot",
+       "path": "bin_id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "created_at",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_inventory_lot",
+       "path": "created_at",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "expiry_date",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_inventory_lot",
+       "path": "expiry_date",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_inventory_lot",
+       "path": "id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "lot_number",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_inventory_lot",
+       "path": "lot_number",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "manufacturing_date",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_inventory_lot",
+       "path": "manufacturing_date",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "owner_customer_id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_inventory_lot",
+       "path": "owner_customer_id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "ownership",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_inventory_lot",
+       "path": "ownership",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "product_id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_inventory_lot",
+       "path": "product_id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "quantity_available",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_inventory_lot",
+       "path": "quantity_available",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "quantity_on_hand",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_inventory_lot",
+       "path": "quantity_on_hand",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "quantity_reserved",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_inventory_lot",
+       "path": "quantity_reserved",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "receipt_id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_inventory_lot",
+       "path": "receipt_id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "received_date",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_inventory_lot",
+       "path": "received_date",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "status",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_inventory_lot",
+       "path": "status",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "supplier_lot_number",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_inventory_lot",
+       "path": "supplier_lot_number",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "supply_source",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_inventory_lot",
+       "path": "supply_source",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "uom",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_inventory_lot",
+       "path": "uom",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "updated_at",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_inventory_lot",
+       "path": "updated_at",
+       "parser": "as_is"
+      }
+     ]
+    }
+   ],
+   "identity_keys": [
+    {
+     "name": "source_key",
+     "properties": [
+      "id"
+     ],
+     "tier": "lead",
+     "unique": false,
+     "scope": "within_binding",
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ]
+    }
+   ],
+   "evidence": [
+    {
+     "kind": "live_trace",
+     "ref": "live GET /v1/relations@2026-12-04",
+     "note": "public.app_inventory_lot is listed by GET /v1/relations (domain products); it is not in the pinned manifest."
+    }
+   ],
+   "display": [
+    "lot_number"
    ]
   },
   {

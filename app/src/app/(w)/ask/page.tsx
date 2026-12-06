@@ -62,9 +62,12 @@ import type { InstructAsk } from "@/components/instruction-part";
 import type { RunSpaceOptions } from "@/lib/thread";
 import type { Answer, AskChat } from "@/lib/types";
 
-/** Clean centered reading measure for simple Ask conversations and composer; full-rail cards expand only when needed. */
-const READING_FRAME = "ask-frame mx-auto w-full max-w-[960px] px-4 sm:px-6";
-const FULL_FRAME = "mx-auto w-full max-w-[1048px] px-4 sm:px-8";
+/** One column for the whole thread: the question, the answer's prose, its tables, the sources
+ * panel and the follow-up box all share this frame's left edge and width (12-05 owner: a centred
+ * column whose parts each had their own width looked off-centre). Full-rail cards keep their
+ * wider frame with the rail inside it. */
+const READING_FRAME = "ask-frame ask-column mx-auto w-full max-w-[848px] px-4 sm:px-6";
+const FULL_FRAME = "ask-column mx-auto w-full max-w-[1048px] px-4 sm:px-8";
 const FULL_COLUMN = "xl:pr-[296px]";
 
 const FORMAT_ID_SET = new Set<string>(DISPLAY_FORMATS.map((f) => f.id));
@@ -1083,7 +1086,7 @@ function Ask() {
           >
             {resuming ? (
               <div className={cn(READING_FRAME, "space-y-4 pt-8 pb-8")} aria-busy="true" aria-label="Opening conversation" data-testid="ask-resuming">
-                <div className="ml-auto h-9 w-2/3 max-w-[360px] rounded-2xl bg-surface-2/80 skeleton-shimmer" />
+                <div className="h-11 w-full rounded-2xl bg-surface-2/80 skeleton-shimmer" />
                 <div className="space-y-2.5 pt-2">
                   <div className="h-4 w-5/6 rounded bg-surface-2/80 skeleton-shimmer" />
                   <div className="h-4 w-3/4 rounded bg-surface-2/70 skeleton-shimmer" />
@@ -1163,10 +1166,10 @@ function Ask() {
                       i === turns.length - 1 && turns.length > 1 && queued.length === 0 && "min-h-[calc(100dvh-320px)]",
                     )}
                   >
-                    <div className={cn("flex flex-col items-end", streamColumn)}>
+                    <div className={cn("flex flex-col items-stretch", streamColumn)}>
                       {spaceBadge && (
                         <span
-                          className="mb-1.5 inline-flex items-center rounded-md border border-border bg-surface px-2 py-0.5 text-[11px] font-medium text-muted"
+                          className="mb-1.5 inline-flex self-start items-center rounded-md border border-border bg-surface px-2 py-0.5 text-[11px] font-medium text-muted"
                           data-testid="turn-space-label"
                         >
                           {spaceBadge}
@@ -1175,14 +1178,14 @@ function Ask() {
                       {turnFiles.length > 0 && (
                         <AttachmentTiles
                           items={turnFiles}
-                          align="end"
+                          align="start"
                           testId="turn-attachments"
                           className={showQuestionHeading ? "mb-2" : undefined}
                         />
                       )}
                       {showQuestionHeading && (
                         <h2
-                          className="ask-q max-w-[85%] break-words"
+                          className="ask-q break-words"
                           data-testid="user-question"
                         >
                           {displayQ}
@@ -1272,7 +1275,7 @@ function Ask() {
               <div className={streamFrame}>
                 <div className={cn("space-y-2.5", streamColumn)}>
                   {busy && latestTurn && (latestTurn.phase === "thinking" || latestTurn.phase === "streaming") && (
-                    <div className="flex justify-center">
+                    <div className="flex justify-start">
                       <div
                         role="status"
                         aria-live="polite"

@@ -41,6 +41,8 @@ import { LoadProblem, StaleNote } from "./ui/notice";
 import { BizArticle, Section as DoorSection } from "./biz-page";
 import { Situation } from "./record/situation";
 import { AskNext } from "./record/ask-next";
+import { RecordAsk } from "./record/record-ask";
+
 import { OnRecord } from "./record/on-record";
 import { KindSections } from "./record/kind-sections";
 import { ShowMore } from "./ui/show-more";
@@ -143,12 +145,21 @@ function linesVsHeaderOf(door: BizPage | null | undefined) {
   return lines && header ? { lines, header } : null;
 }
 
-function Frame({ crumb, actions, pin, main, inspector }: { crumb: ReactNode; actions?: ReactNode; pin?: string | false; main: ReactNode; inspector?: ReactNode }) {
+/** Ask, scoped to this record, with the question run (the record page's "Ask about this"). */
+function askAboutRecordHref(question: string, objectId: string): string {
+  return `/ask?${new URLSearchParams({ q: question, object: objectId }).toString()}`;
+}
+
+function Frame({ crumb, actions, pin, main, inspector, ask }: { crumb: ReactNode; actions?: ReactNode; pin?: string | false; main: ReactNode; inspector?: ReactNode; ask?: ReactNode }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="record-page" data-solid-bar="">
       <Toolbar title={crumb} actions={actions} pin={pin} />
       <div className={cn("grid flex-1", inspector && "xl:grid-cols-[minmax(0,1fr)_308px]")}>
-        <div className="min-w-0 max-w-full overflow-x-clip px-5 pt-5 pb-12 sm:px-6 sm:pt-6">{main}</div>
+        {/* the record's own column; its "Ask about this" sits at its foot, same edge and width */}
+        <div className="min-w-0 max-w-full overflow-x-clip px-5 pt-5 pb-12 sm:px-6 sm:pt-6">
+          {main}
+          {ask}
+        </div>
         {inspector && (
           <aside
             className={cn("grid min-w-0 max-w-full content-start gap-5 overflow-x-clip border-t border-border px-5 py-5 sm:grid-cols-2 sm:px-6 xl:grid-cols-1 xl:border-t-0 xl:border-l xl:px-5 xl:pt-6", INSPECTOR)}
@@ -2481,6 +2492,13 @@ export function ObjectView({
         crumb={<Crumb type={type} title={doorTitle} />}
         actions={doorActions}
         pin={doorAskLabel}
+        ask={
+          <RecordAsk
+            placeholder="Ask about this record"
+            port={(q) => recordPortPayload({ type, objectId: id, label: doorAskLabel, backHref: objectHref(type, id), metadata: doorMeta, autoSubmit: true, matchQuery: q })}
+            href={(q) => askAboutRecordHref(q, id)}
+          />
+        }
         main={
           <>
             {type === "PurchaseOrder" && door.kind === "purchase_order" ? (
@@ -2727,6 +2745,13 @@ export function ObjectView({
       linkedRecords: (obj.related ?? []).slice(0, 8).map((r) => ({ object_id: r.object_id, type: r.type, label: r.label })),
       ...extra,
     });
+  const recordAsk = (
+    <RecordAsk
+      placeholder="Ask about this record"
+      port={(q) => buildRecordPort({ autoSubmit: true, matchQuery: q })}
+      href={(q) => askAboutRecordHref(q, obj.object_id)}
+    />
+  );
   const actions = (
     <>
       <ToolbarButton aria-pressed={isSaved} onClick={() => toggleSaved({ key, kind: "object", label: head.askLabel, href: objectHref(type, id) })} className={cn(isSaved && "text-fg")} title={isSaved ? "Saved" : "Save"}>
@@ -3029,7 +3054,7 @@ export function ObjectView({
     return (
       <div className="flex min-h-0 flex-1 flex-col" data-testid="record-page" data-solid-bar="">
         <Toolbar title={<Crumb type={obj.type} typeName={resolvedTypeLabel} title={head.title} />} actions={actions} pin={head.askLabel || head.title} />
-        <SourceLoader key={emailHandle} handle={emailHandle} wide recordsGot={emailRecords} />
+        <SourceLoader key={emailHandle} handle={emailHandle} wide recordsGot={emailRecords} below={recordAsk} />
       </div>
     );
 
@@ -3039,6 +3064,7 @@ export function ObjectView({
         crumb={<Crumb type={obj.type} typeName={resolvedTypeLabel} title={head.title} />}
         actions={actions}
         pin={head.askLabel || head.title}
+        ask={recordAsk}
         main={
           <>
             <div className="space-y-4 pb-5">
@@ -3540,7 +3566,7 @@ export function ObjectView({
     </>
   );
 
-  return <Frame crumb={<Crumb type={obj.type} typeName={resolvedTypeLabel} title={head.title} />} actions={actions} pin={head.askLabel || head.title} main={main} inspector={inspector} />;
+  return <Frame crumb={<Crumb type={obj.type} typeName={resolvedTypeLabel} title={head.title} />} actions={actions} pin={head.askLabel || head.title} main={main} inspector={inspector} ask={recordAsk} />;
 }
 
 /** "2505" -> "2,505"; anything that is not a bare number as given. */

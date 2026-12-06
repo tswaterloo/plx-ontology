@@ -50,7 +50,7 @@ from . import doc_fill_api as dfa
 from . import doc_style_api as dsa
 from . import entry_create_api as ec
 from . import instruct_assist as ia
-from . import models as m
+from . import models as m, report_pages
 from .ask_drafts import CARD_PREFIX, draft_card
 from .auth import Reader
 from .errors import UserFacing
@@ -1223,7 +1223,7 @@ class InstructMixin(ia.InstructAssistMixin):
             raise UserFacing("no_report", "This file was made before report pages were "
                              "kept: open the file itself.", 404)
         return {"file_id": file_id, "name": name, "kind": kind,
-                "download_url": f"/api/instruct/files/{file_id}", **report}
+                "download_url": f"/api/instruct/files/{file_id}", **report_pages.shown(file_id, report)}
 
     # ---- SharePoint folder discovery & artifact upload -----------------------------------
 

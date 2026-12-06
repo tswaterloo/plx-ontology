@@ -432,8 +432,22 @@ export function fieldLabel(key: string): string {
 const INTERNAL_KEY =
   /(?:^|\.)(?:@odata\.\w+|id|uuid|guid|etag|e_tag|digest|lineage|kind|source|id_type|change_key|content_sha256|body_sha256|sha256|conversation_id|internet_message_id|parent_folder_id|mailbox|mailbox_upn|authentication_results|body_preview|body_truncated|body_status|original_url|last_seen\w*|lastModifiedDateTime|last_modified|lastModified|systemModifiedAt|systemCreatedAt|recorded_at|superseded_at|native_key|binding|external_id|line_count)$|(?:Id|_id|_ids|Ids|Guid|_sha256|_hash)$|^(?:row\.)?custom_fields\.(?:fmId|fmGeneratedPoId|source)$/;
 
+/** Plumbing a capture keeps beside a record's fields (sync tags, content hashes, schema
+ * versions, the API it was read from) and the record's own address (``web_url``: the page
+ * shows it as its "Open in …" link, read from the raw fields): a short deny list of the keys
+ * the captures write. */
+const PLUMBING_KEY = /(?:^|[._])(?:c?tag|etag|ctag|hashes|quick_?xor_?hash|columns_version|field_names|source_api|source_hashes|odata\w*|web_?url|web_?link)$/i;
+
 export function isInternalField(key: string): boolean {
-  return INTERNAL_KEY.test(key);
+  return INTERNAL_KEY.test(key) || PLUMBING_KEY.test(key);
+}
+
+/** A value that is machinery, whatever its field is called: a GUID or GUID-shaped tag
+ * ("{F78…},2"), a long hex or base64 digest. Never a business value a person reads. */
+const PLUMBING_VALUE = /^(?:"?\{?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}?(?:,\d+)?"?|[0-9a-f]{32,}|[A-Za-z0-9+/]{27}=|"?c:\{[0-9A-F-]{36}\},\d+"?)$/i;
+
+export function isPlumbingValue(value: string): boolean {
+  return PLUMBING_VALUE.test(value.trim());
 }
 
 const ISO_STAMP = /\b(\d{4}-\d{2}-\d{2})(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?\b/g;

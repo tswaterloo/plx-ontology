@@ -1363,6 +1363,10 @@ class ScreensMixin:
             if honest["opens_copy"] and honest["no_link"]:
                 update["copy_note"] = honest["no_link"]
             sv = sv.model_copy(update=update)
+        if text_offset == 0 and h.startswith(("api://", "bc://", "graph-mail://")):
+            # its chain of custody, from what is on record (the reader opened it: their door)
+            from . import ask_custody
+            sv = sv.model_copy(update={"custody": ask_custody.trail(self, h, sv.system, sv.fields)})
         sv = self._with_summary(reader, sv, text_offset)
         return self._labelled(reader, sv, "/api/source")
 

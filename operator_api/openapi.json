@@ -1373,6 +1373,11 @@
         "additionalProperties": false,
         "description": "The answer's figures read again with no model call (``ask_inspect``, as Genie's\nInspect): each named measure re-derived a second way from another view of the same facts\nand compared to the cent, its rows, period and currencies, and the printed figures tied\nto the rows read. ``plain`` is the one \"Checked: ...\" line every reader sees; ``detail``\neach check with its figures (for an Advanced reader).",
         "properties": {
+          "coverage": {
+            "description": "The answer against its own ledger of what the question asks (``ask_ledger``), in one line: how many facts found for its parts are not stated, or that coverage was not recorded (no ledger, or one that could not be read). Empty: an answer from before the ledger.",
+            "title": "Coverage",
+            "type": "string"
+          },
           "detail": {
             "items": {
               "type": "string"
@@ -1386,6 +1391,14 @@
               "type": "string"
             },
             "title": "Not Found",
+            "type": "array"
+          },
+          "not_stated": {
+            "description": "Each fact the ledger lists that the answer, its tables and the files it made do not state (\"Found but not stated: ...\"), and each form the ledger recorded that the answer does not keep.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Not Stated",
             "type": "array"
           },
           "plain": {
@@ -1759,6 +1772,17 @@
           "question": {
             "title": "Question",
             "type": "string"
+          },
+          "sources_left_out": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SourcesLeftOut"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Files read that a system keeps for itself, counted and not listed as sources (none when there were none)."
           },
           "state_cards": {
             "description": "The purchase orders' lifecycles and production sections the answer read (plx.po_lifecycle, plx.production), shown as their own cards in the Cards view.",
@@ -8109,7 +8133,7 @@
             ]
           },
           "prepared_documents": {
-            "description": "Proactively prepared reports, spreadsheets, or draft documents (file_id, name, kind, download_url, summary).",
+            "description": "Proactively prepared reports, spreadsheets, or draft documents (file_id, name, kind, download_url, summary; ask and made_on_open for a document designed when its person opens it).",
             "items": {
               "additionalProperties": true,
               "type": "object"
@@ -12624,6 +12648,16 @@
             "title": "Margin Missing Rate Usd",
             "type": "number"
           },
+          "margin_unknown_cost_cad": {
+            "default": 0.0,
+            "title": "Margin Unknown Cost Cad",
+            "type": "number"
+          },
+          "margin_unknown_cost_usd": {
+            "default": 0.0,
+            "title": "Margin Unknown Cost Usd",
+            "type": "number"
+          },
           "margin_usd": {
             "default": 0.0,
             "title": "Margin Usd",
@@ -13734,11 +13768,12 @@
         "description": "The order's due date as the one PO reader decides it, with where it comes from.",
         "properties": {
           "basis": {
-            "description": "requested: a requested-by date a record states; vendor_eta: the supplier's confirmed date (no record states one); lead_time: the order date plus the order's lead time. A default date is never a due date.",
+            "description": "requested: a requested-by date a record states; vendor_eta: the supplier's confirmed date (no record states one); lead_time: the order date plus the order's lead time; supplier_lead_time: expected from the supplier's lead time (the order date plus the lead time the supplier's item record states), the lowest trust. A default date is never a due date.",
             "enum": [
               "requested",
               "vendor_eta",
-              "lead_time"
+              "lead_time",
+              "supplier_lead_time"
             ],
             "title": "Basis",
             "type": "string"
@@ -14310,10 +14345,100 @@
         "title": "EtaCheck",
         "type": "object"
       },
+      "EvidenceBack": {
+        "additionalProperties": false,
+        "description": "One sentence of an answer a source backs (``ask_backs``).",
+        "properties": {
+          "figures": {
+            "description": "Its figures and record numbers the source holds, as the answer writes them.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Figures",
+            "type": "array"
+          },
+          "sentence": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The sentence (or table row) as the answer's text writes it, so the app can mark it with the source's number.",
+            "title": "Sentence"
+          },
+          "text": {
+            "description": "The sentence as the answer reads.",
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "title": "EvidenceBack",
+        "type": "object"
+      },
+      "EvidenceFact": {
+        "additionalProperties": false,
+        "description": "One cell of a source the answer uses (``ask_backs._facts``).",
+        "properties": {
+          "column": {
+            "description": "The column it is in, as the result names it.",
+            "title": "Column",
+            "type": "string"
+          },
+          "figure": {
+            "default": false,
+            "description": "True when the answer quotes it as a figure.",
+            "title": "Figure",
+            "type": "boolean"
+          },
+          "label": {
+            "default": "",
+            "description": "The row's first cell, for a result's rows that differ only by it (a grouped count); else empty.",
+            "title": "Label",
+            "type": "string"
+          },
+          "phrase": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a column the query named itself (an alias): the answer's own clause naming the figure, shown instead of the column's name.",
+            "title": "Phrase"
+          },
+          "value": {
+            "description": "Its value as the answer writes it (a figure), or as read.",
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "column",
+          "value"
+        ],
+        "title": "EvidenceFact",
+        "type": "object"
+      },
       "EvidenceItem": {
         "additionalProperties": false,
         "description": "One exact original item (email, Teams message, SharePoint file, calendar event,\nERP record, or web page) read during an Ask session, with both an in-app viewer link\nand a direct link to open the original in its source system when available.",
         "properties": {
+          "backs": {
+            "description": "The answer's sentences this source backs, each with the figures and record numbers in it the source holds (``ask_backs``); empty when the answer takes nothing from it.",
+            "items": {
+              "$ref": "#/components/schemas/EvidenceBack"
+            },
+            "title": "Backs",
+            "type": "array"
+          },
           "copy_label": {
             "anyOf": [
               {
@@ -14362,6 +14487,14 @@
             "description": "Direct https URL to open the original in Outlook, SharePoint, Teams, or Business Central.",
             "title": "External Url"
           },
+          "facts": {
+            "description": "The source's own cells the answer uses, figures first (``ask_backs``): the app's one-line why.",
+            "items": {
+              "$ref": "#/components/schemas/EvidenceFact"
+            },
+            "title": "Facts",
+            "type": "array"
+          },
           "handle": {
             "description": "Exact citation handle or URL of the original source.",
             "title": "Handle",
@@ -14406,6 +14539,14 @@
             "title": "Opens Copy",
             "type": "boolean"
           },
+          "read_in": {
+            "description": "Positions in the answer's ``cited`` results whose rows are this source (where it was read, by which statement, as of when).",
+            "items": {
+              "type": "integer"
+            },
+            "title": "Read In",
+            "type": "array"
+          },
           "system": {
             "enum": [
               "BC",
@@ -14422,6 +14563,18 @@
             ],
             "title": "System",
             "type": "string"
+          },
+          "thread": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "An email's conversation (``emails.thread``, else its message id): the sources list says one thread once (``ask_backs.threads``).",
+            "title": "Thread"
           },
           "title": {
             "description": "Exact original subject, file name, record number/title, or page title.",
@@ -19867,6 +20020,17 @@
             "title": "Charts",
             "type": "array"
           },
+          "deck_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deck Url"
+          },
           "download_url": {
             "title": "Download Url",
             "type": "string"
@@ -19904,6 +20068,29 @@
             "title": "Notes",
             "type": "array"
           },
+          "page_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the designed report page is (``report.html``: no script, its own content policy), when the file was made from a layout; ``pdf_url`` and ``workbook_url`` are its PDF and its workbook with every table whole.",
+            "title": "Page Url"
+          },
+          "pdf_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pdf Url"
+          },
           "sections": {
             "items": {
               "$ref": "#/components/schemas/ReportSection"
@@ -19939,6 +20126,28 @@
             "default": 1,
             "title": "Version",
             "type": "integer"
+          },
+          "word_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Word Url"
+          },
+          "workbook_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workbook Url"
           }
         },
         "required": [
@@ -21194,7 +21403,7 @@
                 "type": "null"
               }
             ],
-            "description": "The order's total in its own currency, when this reader may open it."
+            "description": "What is still to receive on the order (its open lines' own totals, prorated by the unreceived share), in their one currency, when this reader may open it. When amount_suspect is set it is the whole order's total instead, not what is still to receive."
           },
           "amount_suspect": {
             "anyOf": [
@@ -21205,7 +21414,7 @@
                 "type": "null"
               }
             ],
-            "description": "Why the total is suspect (shown as a check, never as fact).",
+            "description": "Why the amount is not the open value (shown as a check, never as fact).",
             "title": "Amount Suspect"
           },
           "confirmation": {
@@ -21225,6 +21434,18 @@
             ],
             "description": "none_found: no supplier confirmation is linked to any copy of the order. found_unverified: one is linked, only as an unverified lead. needs_check: a lead names a number another order also holds, so it cannot be tied to this order. confirmed: a settled confirmation is linked. Null: the list's entry does not say (the order's page decides it).",
             "title": "Confirmation"
+          },
+          "date_basis": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What due_date is: a stated date (requested, line expected, supplier promised) or an estimate (lead_time, supplier_lead_time: order date plus a lead time). An estimate is lower trust and is said so.",
+            "title": "Date Basis"
           },
           "days_late": {
             "anyOf": [
@@ -33794,6 +34015,14 @@
             "title": "Records Columns",
             "type": "array"
           },
+          "records_for": {
+            "description": "The result's rows (their first cell) the records are of: the groups the answer's figures came from; empty when they are the whole result's.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Records For",
+            "type": "array"
+          },
           "records_group": {
             "anyOf": [
               {
@@ -34181,6 +34410,14 @@
             "description": "Plain explanation when this source opens as a captured Workbench copy with no direct external original link.",
             "title": "Copy Note"
           },
+          "custody": {
+            "description": "Its chain of custody in plain lines, oldest first (``ask_custody``): created and last changed in its system, sent and received (a mail), copied into Workbench and changed since; only what is on record.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Custody",
+            "type": "array"
+          },
           "external_label": {
             "anyOf": [
               {
@@ -34362,6 +34599,39 @@
           "sources"
         ],
         "title": "SourcesEvent",
+        "type": "object"
+      },
+      "SourcesLeftOut": {
+        "additionalProperties": false,
+        "description": "The files an answer read that a system keeps for itself (a cache or hidden folder, a\ndatabase, a log or temp file: ``record_evidence.machine_file``, judged by file name and\nfolder): never listed as sources, always counted so the panel says so.",
+        "properties": {
+          "count": {
+            "description": "How many such files were read.",
+            "minimum": 1,
+            "title": "Count",
+            "type": "integer"
+          },
+          "kinds": {
+            "description": "What they were, each once.",
+            "items": {
+              "enum": [
+                "cache",
+                "hidden",
+                "database",
+                "log",
+                "temp"
+              ],
+              "type": "string"
+            },
+            "title": "Kinds",
+            "type": "array"
+          }
+        },
+        "required": [
+          "count",
+          "kinds"
+        ],
+        "title": "SourcesLeftOut",
         "type": "object"
       },
       "SpreadsheetDocumentBlock": {
@@ -49717,6 +49987,161 @@
           }
         },
         "summary": "Instruct File Report",
+        "tags": [
+          "actions"
+        ]
+      }
+    },
+    "/api/instruct/files/{file_id}/report.html": {
+      "get": {
+        "description": "A page the model designed (filled and checked when made, ``report_page``), read\nthrough the file's own door, under its own content policy (``report_pages.CSP``).",
+        "operationId": "instruct_file_report_page_api_instruct_files__file_id__report_html_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file_id",
+            "required": true,
+            "schema": {
+              "title": "File Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "theme",
+            "required": false,
+            "schema": {
+              "default": "light",
+              "pattern": "^(light|dark)$",
+              "title": "Theme",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "text/html": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "text/html": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Instruct File Report Page",
+        "tags": [
+          "actions"
+        ]
+      }
+    },
+    "/api/instruct/files/{file_id}/report.{fmt}": {
+      "get": {
+        "description": "The designed page as a file of any kind: the A4 PDF of the page, the deck of its\nslides, the Word file, or the workbook with every table whole.",
+        "operationId": "instruct_file_report_as_api_instruct_files__file_id__report__fmt__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file_id",
+            "required": true,
+            "schema": {
+              "title": "File Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "fmt",
+            "required": true,
+            "schema": {
+              "pattern": "^(pdf|pptx|docx|xlsx)$",
+              "title": "Fmt",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Instruct File Report As",
         "tags": [
           "actions"
         ]

@@ -505,3 +505,20 @@ class ReceiptAndLeadPoLinkGuardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MachineFoldersAreNotBusinessFiles(unittest.TestCase):
+    """12-05: a SharePoint ``WebPartCache`` file (JSON a page keeps for itself) was an Ask
+    source and a record's file. A file in a folder a system keeps for itself (hidden, or
+    named as a cache) is a system artifact, whatever its own name; a business folder whose
+    name only contains the letters is not."""
+
+    def test_cache_and_hidden_folders(self):
+        from operating import record_evidence as rev
+        for path in ("/WebPartCache/2516a1ec.txt", "/Lists/PersonalCacheLibrary/x/a.pdf",
+                     "/cache/a.pdf", "/.sync/a.xlsx"):
+            self.assertTrue(rev.is_system_artifact(path.rsplit("/", 1)[1], path), path)
+        # a business folder whose name holds the word among others (12-05 review)
+        for path in ("/Cachet Products/PO 5563.pdf", "/Shared Documents/QC/COA 14780.pdf",
+                     "/Suppliers/Cache Creek Supplies/quote.pdf"):
+            self.assertFalse(rev.is_system_artifact(path.rsplit("/", 1)[1], path), path)

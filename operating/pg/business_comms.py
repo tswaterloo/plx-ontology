@@ -1408,6 +1408,10 @@ def fill(spec: Spec, write: Any, table: str, *, connect: Any = None) -> dict[str
         if "gin_trgm_ops" in key and not _trgm(write):
             got.setdefault("indexes_skipped", []).append(f"{spec.view} ({key}): pg_trgm absent")
             continue
+        lacking = comms_indexes.missing_function(write, key)
+        if lacking:
+            got.setdefault("indexes_skipped", []).append(f"{spec.view} ({key}): {lacking} absent")
+            continue
         write.execute(f"CREATE INDEX ON {t} USING {method} ({key})")
     write.execute(f"ANALYZE {t}")
     return got

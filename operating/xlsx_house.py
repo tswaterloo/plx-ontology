@@ -645,10 +645,9 @@ def _readme(book: Mapping[str, Any], tabs: Sequence[tuple[str, str, Optional[int
         sh.heights[r] = 16.0 * _lines(line, 105) + 5
         r += 1
     figures = list(book.get("figures") or ())
-    # figures this workbook's own tables hold (checked: where they come from beside them),
-    # then those only the answer states, under their own heading
-    for heading, group in (("Key figures", [f for f in figures if f.get("basis")]),
-                           ("From the answer", [f for f in figures if not f.get("basis")])):
+    # the key figures in one list, each with its plain note (where each comes from is on
+    # the Sources tab: no formula on the front page)
+    for heading, group in (("Key figures", figures),):
         if not group:
             continue
         r += 1
@@ -671,8 +670,7 @@ def _readme(book: Mapping[str, Any], tabs: Sequence[tuple[str, str, Optional[int
                 sh.text(r, 1, rm.text_of(v.get("text") if isinstance(v, Mapping) else v),
                         st.get("figure", border="row", h="right", indent=1))
             unit = f.get("currency") or ""
-            basis = f"= {f['basis']}" if f.get("basis") else ""
-            note = " ".join(x for x in (unit, basis or f.get("note") or "") if x)
+            note = " ".join(x for x in (unit, f.get("note") or "") if x)
             sh.text(r, 2, note, st.get("label", border="row", wrap=True, h="left", indent=1))
             sh.heights[r] = max(19.0, 14.0 * _lines(note, 62) + 5,
                                 14.0 * _lines(f["label"], 30) + 5)
@@ -722,8 +720,8 @@ def _readme(book: Mapping[str, Any], tabs: Sequence[tuple[str, str, Optional[int
             r += 1
     if has_sources:
         r += 1
-        sh.text(r, 0, "Where the numbers come from: the Sources tab lists each table and chart "
-                "with its row count, its as-of date and the statement it was read with.",
+        sh.text(r, 0, "Every figure and table here was read for you when this workbook was "
+                "made. The Sources tab says which records each one comes from and when.",
                 st.get("note", wrap=True))
         sh.merges.append(f"A{r}:C{r}")
         sh.heights[r] = 30.0

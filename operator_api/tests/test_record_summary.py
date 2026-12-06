@@ -169,3 +169,12 @@ class RecordSummary(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StatusWords(unittest.TestCase):
+    def test_a_stored_state_reads_as_people_write_it(self):
+        from operator_api.record_summary import _shown
+        self.assertEqual(_shown("status", "open", {}, set()), "Open")
+        self.assertEqual(_shown("qc_status", "in_transit", {}, set()), "In transit")
+        self.assertEqual(_shown("status", "Pending", {}, set()), "Pending")
+        self.assertEqual(_shown("unit", "kg", {}, set()), "kg")

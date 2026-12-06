@@ -355,8 +355,8 @@ def _mock_schedule_overview() -> ScheduleProductivityOverview:
             {"name": "Taylor Brooks", "department": "Customer Service", "email": "tbrooks@example.com", "person_id": "p-cs-1"},
         ],
         fx_rates=[
-            {"currency": "USD", "exchange_rate": "1.250000", "invoice_date": "2026-12-01", "pilot": False},
-            {"currency": "CAD", "exchange_rate": "1.000000", "invoice_date": "2026-12-01", "pilot": False},
+            {"currency": "USD", "exchange_rate": "1.250000", "invoice_date": "2026-12-01", "source_systems": "sage", "pilot": False},
+            {"currency": "CAD", "exchange_rate": "1.000000", "invoice_date": "2026-12-01", "source_systems": "sage", "pilot": False},
         ],
         sales_orders=[
             {

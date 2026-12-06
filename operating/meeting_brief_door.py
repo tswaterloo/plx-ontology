@@ -34,8 +34,43 @@ from typing import Any, Collection, Mapping, Sequence
 from urllib.parse import quote, unquote
 
 from operating import briefs as br
+from operating import record_lists as rl
 
 LOG = logging.getLogger(__name__)
+
+
+
+def _counted(measure: str) -> str:
+    """The rows the measure counts as open (its one definition: status open, live, not a copy
+    of an order of record, no test or pilot record), escaped for a parameterised statement."""
+    from operating import measures
+    return measures.where_sql(measure).replace("%", "%%")
+
+
+def _selected_open(pg: Any, view: str, measure: str, noun: str, parts: Sequence[str],
+                   named_part: str, params: Mapping[str, Any]) -> tuple[str, list[tuple[str, int]]]:
+    """(the WHERE of the orders a meeting is about, what the measure leaves out of them):
+    ``parts`` select the counterparties' or the staff member's orders and only the rows the
+    measure counts are listed; an order the reader names (``named_part``) is listed whatever
+    its state. The rows each stated exclusion leaves out of the selection come back as
+    ``(label, count)``, for the section to say (``record_lists.left_out_note``): a filter that
+    narrows a list is never hidden from the reader."""
+    from operating import measures
+    selection = f"({' OR '.join(parts)})" if parts else ""
+    counted = f"({_counted(measure)} AND {selection})" if selection else ""
+    named = f"({named_part})" if named_part else ""
+    where = " OR ".join(x for x in (counted, named) if x)
+    if not selection:
+        return where, []
+    buckets = measures.left_out_sql(measure)
+    if not buckets:
+        return where, []
+    sums = ", ".join(f"count(*) FILTER (WHERE {sql.replace('%', '%%')})" for _, sql in buckets)
+    outside = f" AND NOT {named}" if named else ""
+    row = pg.execute(f"SELECT {sums} FROM {view} WHERE {selection}{outside}", params).fetchone()
+    return where, [(f"{noun} ({str(p['id']).replace('_', ' ')})", int(n or 0))
+                   for (p, _), n in zip(buckets, row or ())]
+
 
 NO_TRANSCRIPT_NOTE = (
     "No transcript captured yet; brief built from mail, Teams, and open records."
@@ -736,6 +771,7 @@ def _read_business_phase(
                 staff_person_ids.append(r[2].strip().lower())
 
     # 3. Open & Late Purchase Orders
+    left_out: list[tuple[str, int]] = []   # what the measures leave out of the orders selected
     pos: list[dict[str, Any]] = []
     pos_total = 0
     if "purchase_orders" in built:
@@ -743,18 +779,23 @@ def _read_business_phase(
         if supp_handles:
             po_parts.append("supplier_handle = ANY(%(sh)s::text[])")
             po_params["sh"] = supp_handles
-        if records_in:
-            po_parts.append("handle = ANY(%(recs)s::text[])")
-            po_params["recs"] = records_in
         if staff_names_lower and not supp_handles and not cust_handles:
             po_parts.append("lower(purchaser) = ANY(%(staff)s::text[])")
             po_params["staff"] = staff_names_lower
-        if po_parts:
+        po_named = ""
+        if records_in:
+            po_named = "handle = ANY(%(recs)s::text[])"
+            po_params["recs"] = records_in
+        if po_parts or po_named:
+            po_where, po_left_out = _selected_open(
+                pg, "purchase_orders", "open_purchase_orders", "purchase orders", po_parts,
+                po_named, po_params)
+            left_out.extend(po_left_out)
             for r in pg.execute(
                 "SELECT po_number, supplier, requested_date, promised_date, verdict, days_late, "
                 "  total, total_currency, status, handle, withheld, count(*) OVER () AS total_rows "
                 "FROM purchase_orders "
-                f"WHERE status = 'open' AND ({' OR '.join(po_parts)}) "
+                f"WHERE {po_where} "
                 "ORDER BY (verdict = 'late') DESC NULLS LAST, days_late DESC NULLS LAST, "
                 "  requested_date ASC NULLS LAST, po_number, handle LIMIT %(lim)s",
                 po_params,
@@ -782,18 +823,22 @@ def _read_business_phase(
         if cust_handles:
             so_parts.append("customer_handle = ANY(%(ch)s::text[])")
             so_params["ch"] = cust_handles
-        if records_in:
-            so_parts.append("handle = ANY(%(recs)s::text[])")
-            so_params["recs"] = records_in
         if staff_names_lower and not supp_handles and not cust_handles:
             so_parts.append("lower(salesperson) = ANY(%(staff)s::text[])")
             so_params["staff"] = staff_names_lower
-        if so_parts:
+        so_named = ""
+        if records_in:
+            so_named = "handle = ANY(%(recs)s::text[])"
+            so_params["recs"] = records_in
+        if so_parts or so_named:
+            so_where, so_left_out = _selected_open(
+                pg, "sales_orders", "open_orders", "sales orders", so_parts, so_named, so_params)
+            left_out.extend(so_left_out)
             for r in pg.execute(
                 "SELECT order_number, customer, customer_po, required_date, days_late, "
                 "  value, value_currency, status, handle, withheld, count(*) OVER () AS total_rows "
                 "FROM sales_orders "
-                f"WHERE status = 'open' AND ({' OR '.join(so_parts)}) "
+                f"WHERE {so_where} "
                 "ORDER BY days_late DESC NULLS LAST, required_date ASC NULLS LAST, "
                 "  order_number, handle LIMIT %(lim)s",
                 so_params,
@@ -900,6 +945,7 @@ def _read_business_phase(
         "pos_total": pos_total,
         "sos": sos,
         "sos_total": sos_total,
+        "orders_left_out": [(k, n) for k, n in left_out if n],
         "alerts": alerts_rows,
         "alerts_total": alerts_total,
         "balances": balances,
@@ -1047,9 +1093,11 @@ def _assemble(
         "key": "orders",
         "title": "Open orders and purchase orders",
         "state": "shown" if orders_shown else "empty",
-        "note": None if (orders_shown or party_refs) else (
-            "No open purchase orders or sales orders matched this meeting's counterparties or attendees."
-        ),
+        "note": " ".join(filter(None, (
+            None if (orders_shown or party_refs) else
+            "No open purchase orders or sales orders matched this meeting's counterparties or attendees.",
+            rl.left_out_note(len(orders_shown), biz_data["orders_left_out"], True,
+                             "left out (name an order to list it)")))) or None,
         "rows": orders_shown,
         "more": orders_more,
         "figures": [],

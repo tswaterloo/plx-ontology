@@ -431,7 +431,9 @@ class TestRecordsRevenueAndColumnsTests(unittest.TestCase):
             self.assertEqual(m["version"], mmod.version(m), mid)
         sql_rev, entry_rev = mmod.statement("revenue")
         self.assertIn(f"({test.format('sales_invoice_lines')}) IS NOT TRUE", sql_rev)
-        self.assertIn("(pilot) IS NOT TRUE", sql_rev)
+        # the pilot exclusion is the record class too (``measures.bc_pilot_sql``), never the raw flag
+        self.assertIn(f"{mmod.bc_pilot_sql('sales_invoice_lines')} IS NOT TRUE", sql_rev)
+        self.assertNotIn("(pilot) IS NOT TRUE", sql_rev)
         self.assertIn("default_filters", entry_rev)
         self.assertTrue(any(e["parameter"] == "bc_pilot"
                             for e in entry_rev["default_filters"]["active_exclusions"]))
@@ -909,7 +911,8 @@ class NeonReviewRegressionTests(unittest.TestCase):
     def test_p1_5_currency_audit_margin_sql_uses_aliased_to_jsonb(self) -> None:
         from operating import currency_audit, governed_truth
         margin_where = governed_truth.governed_where("gross_margin", alias="l")
-        rendered = currency_audit._MARGIN_AUDIT_SQL.format(schema="biz_sql", margin_where=margin_where)
+        rendered = currency_audit._MARGIN_AUDIT_SQL.format(schema="biz_sql", margin_where=margin_where,
+                                                      **currency_audit._FX_SQL)
         self.assertIn("to_jsonb(l)", rendered)
         self.assertNotIn("to_jsonb(sales_invoice_lines)", rendered)
 

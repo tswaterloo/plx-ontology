@@ -1829,6 +1829,7 @@ class AnswerCache:
             "working": list(ran.working),
             "coverage": copy.deepcopy(list(ran.coverage)),
             "blocks": copy.deepcopy(list(getattr(ran, "blocks", None) or ())),
+            "raw": copy.deepcopy(getattr(ran, "raw", None)),
         }
         entry = CachedEntry(
             key=key,
@@ -1885,6 +1886,7 @@ def to_simple_run(entry: CachedEntry, *, seconds: float) -> Any:
         working=list(d["working"]),
         coverage=copy.deepcopy(d["coverage"]),
         blocks=copy.deepcopy(d.get("blocks") or []),
+        raw=copy.deepcopy(d.get("raw")),
         cached=True,
     )
 

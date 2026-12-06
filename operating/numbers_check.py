@@ -401,7 +401,8 @@ def run(state: Optional[Path], *, api: Optional[Api] = None, db: Any = None,
         # scored by the quality watch on the standby): what share of records' pages hold
         quality = record_quality.read_status(Path(state))
         if quality is not None:
-            status["record_quality"] = {k: quality.get(k) for k in ("checked_at", "line", "all")}
+            status["record_quality"] = {k: quality.get(k) for k in (
+                "checked_at", "line", "all", "disagreements")}
         home = Path(state) / HOME
         home.mkdir(mode=0o700, parents=True, exist_ok=True)
         history: list[Any] = []

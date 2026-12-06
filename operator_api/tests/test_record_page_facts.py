@@ -23,7 +23,7 @@ class RecordPageFacts(unittest.TestCase):
     def test_a_sage_table_through_the_portal_api_is_sage(self):
         handle = "api://sage.oe_shipment_header/%7B%22shiuniq%22%3A%22513%22%7D@5a1c-424"
         self.assertEqual(system_of(handle), "Sage")
-        self.assertEqual(record_words(handle), "Sage oe shipment header")
+        self.assertEqual(record_words(handle), "Sage sales shipment")
         self.assertEqual(system_of("api://public.app_purchase_order/1@x"), "Portal")
         self.assertEqual(system_of("bc://purchase_orders/1"), "BC")
         # a BC record is named by its table, never by the environment ("BC production")

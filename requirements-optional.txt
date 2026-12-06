@@ -3,3 +3,4 @@
 # (operating/ops_alarms.py drift_findings) does not report them missing.
 -r requirements.txt
 azure-eventhub==5.15.1    # integrations/graph_notifications.py (Event Hubs receiver; deploy/systemd/plx-graph-notify.service)
+weasyprint==70.0          # operating/report_pdf.py (designed pages as PDF and Word; full pin set: deploy/requirements-report-pdf.txt; without it Chromium prints, unchecked)

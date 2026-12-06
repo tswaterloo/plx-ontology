@@ -39,7 +39,7 @@ WITH l AS (SELECT invoice_handle, count(*) AS n, count(revenue) AS priced,
                   min(revenue_currency) AS currency
            FROM biz.sales_invoice_lines GROUP BY invoice_handle)
 SELECT (SELECT count(*) FROM biz.sales_invoices) AS invoices,
-       s.handle, s.invoice_number, s.pilot, s.subtotal, s.subtotal_currency,
+       s.handle, s.invoice_number, {pilot:s} AS pilot, s.subtotal, s.subtotal_currency,
        coalesce(l.n, 0) AS n, l.priced, l.revenue, l.currencies, l.currency
 FROM biz.sales_invoices s LEFT JOIN l ON l.invoice_handle = s.handle
 WHERE l.n IS NULL OR l.priced < l.n OR l.currencies > 1
@@ -56,7 +56,8 @@ def read(dsn: Optional[str]) -> tuple[int, list[dict[str, Any]]]:
     import psycopg  # optional
     with psycopg.connect(dsn or "postgresql:///plx", connect_timeout=5) as conn:
         conn.execute("SET statement_timeout = '120s'")
-        rows = conn.execute(SQL).fetchall()
+        from .measures import fill
+        rows = conn.execute(fill(SQL)).fetchall()
     total = int(rows[-1][0]) if rows else 0
     names = ("handle", "invoice_number", "pilot", "subtotal", "currency", "lines", "priced",
              "revenue", "currencies", "lines_currency")

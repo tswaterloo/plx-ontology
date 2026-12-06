@@ -25,6 +25,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 from operating import evidence_trail as et
 
 from . import models as m
+from .presentation import day_words
 
 MAX_PO_SUBJECTS = 2
 PO_SECONDS = 20.0          # one PO trail's budget inside an answer
@@ -331,7 +332,7 @@ def late_list_due_step(mapper: Mapper, po: Any) -> Optional[tuple[m.TrailStep, m
     if source is None:
         return None
     step_model = m.TrailStep(
-        kind="due_date", at=None, title=f"Needed by {due} (from lines)",
+        kind="due_date", at=None, title=f"Needed by {day_words(due)} (from lines)",
         detail="The needed-by date from the order's lines, consistent with your late list.",
         source=source, check="read_from_record")
     due_model = m.DueDate(date=due, basis="requested", source=source)

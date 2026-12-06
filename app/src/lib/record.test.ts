@@ -243,8 +243,8 @@ describe("a supplier's last message", () => {
     expect(last?.source?.handle).toBe("graph-mail://b/new@c");
     const pos = h.stats.find((x) => x.label === "POs on record");
     expect(pos?.value).toBe("326");
-    // pilot orders are inside the 326 (said, never added to it); drafts are apart
-    expect(pos?.caption).toBe("including 12 BC pilot, plus 12 drafts");
+    // pilot orders are left out of the 326 (said beside it, never added); drafts are apart
+    expect(pos?.caption).toBe("12 BC pilot left out, plus 12 drafts");
     expect(h.lead).toContain("326 orders on record");
   });
 

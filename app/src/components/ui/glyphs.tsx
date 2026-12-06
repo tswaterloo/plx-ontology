@@ -77,6 +77,7 @@ const SYSTEM_CODE: Record<string, [string, string, LucideIcon]> = {
   FileMaker: ["FM", "fm", Database],
   Calendar: ["Calendar", "mail", CalendarClock],
   Planner: ["Planner", "mc", ClipboardCheck],
+  Query: ["Calculation", "file", Calculator],
 };
 
 /** ``bare``: the system's icon only, for a line that names the system in full beside it. */

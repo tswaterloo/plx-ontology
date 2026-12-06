@@ -137,15 +137,42 @@ class PoFindings(unittest.TestCase):
         class Pg:
             def execute(self, sql, params=None):
                 seen.append(sql)
-                rows = [("k1", ["po-h"])] if "e.records &&" in sql else []
+                rows = [("k1", ["po://h@0000000000000001-1"])] if "FROM biz.emails e WHERE " \
+                    "cardinality(e.records)" in sql else []
                 return SimpleNamespace(fetchall=lambda: rows, fetchone=lambda: (False,))
         from datetime import datetime, timezone
         pe.candidates(Pg(), since=datetime(2026, 9, 1, tzinfo=timezone.utc),
                       until=datetime(2026, 12, 3, tzinfo=timezone.utc), covered=1,
-                      pos=[{"handle": "po-h", "po_number": "PO100568"}])
+                      pos=[{"handle": "po://h@0000000000000001-2", "po_number": "PO100568"}])
         due = seen[-1]
         self.assertIn(f"r.read_ver >= {pe.READ_VER}", due)
         self.assertIn("r.read_ver = 2 AND NOT (r.events @> '[{\"kind\": \"invoiced\"}]'", due)
+
+    def test_a_mail_linked_to_an_earlier_version_of_the_po_is_still_its_candidate(self):
+        """12-05: a Portal load moved every Portal PO handle's version while the mail's
+        record links kept the old one: 2,457 candidate links over 102 days, 6,098 by record.
+        A link is the PO's by record (its current handle given), another record's never."""
+        from operating import purchasing_events as pe
+
+        class Pg:
+            def execute(self, sql, params=None):
+                if "FROM biz.emails e WHERE cardinality(e.records)" in sql:
+                    rows = [("k1", ["po://a@00000000000000a1-1"]), ("k2", ["po://ab@00000000000000a1-1", "x://y"]),
+                            ("k3", ["po://a@00000000000000a2-9", "po://b"])]
+                elif "GROUP BY 1 ORDER BY 3 DESC" in sql:
+                    rows = [(k, [f"m/{k}"], datetime(2026, 11, 1, tzinfo=timezone.utc), "", "",
+                             "", [], False, True, f"m/{k}", "") for k in sorted(params["k"])]
+                else:
+                    rows = []
+                return SimpleNamespace(fetchall=lambda: rows, fetchone=lambda: (False,))
+        from datetime import datetime, timezone
+        got = pe.candidates(Pg(), since=datetime(2026, 9, 1, tzinfo=timezone.utc),
+                            until=datetime(2026, 12, 3, tzinfo=timezone.utc), covered=1,
+                            pos=[{"handle": "po://a@00000000000000a3-2", "po_number": "PO100568"},
+                                 {"handle": "po://b@00000000000000a3-2", "po_number": "PO100569"}],
+                            stored=False)
+        self.assertEqual({m["key"]: m["candidates"] for m in got},
+                         {"k1": ["po://a@00000000000000a3-2"], "k3": ["po://a@00000000000000a3-2", "po://b@00000000000000a3-2"]})
 
     def test_chase_only_when_the_supplier_date_passed_with_no_update_since(self):
         eta = _ev(PORTAL, "eta", "2026-11-10", "ships Nov 20", date_="2026-11-20")

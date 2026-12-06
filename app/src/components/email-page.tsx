@@ -160,8 +160,11 @@ export function EmailPage({
   actions,
   context,
   cited = [],
+  below,
 }: {
   cited?: string[];
+  /** the foot of the message column (the page's "Ask about this"): its left edge and width */
+  below?: React.ReactNode;
   view: SourceView;
   body: React.ReactNode;
   recordsGot: SourceRecords | null | "failed" | undefined;
@@ -264,6 +267,7 @@ export function EmailPage({
                 </ul>
               </section>
             )}
+            {below}
           </div>
         </article>
 
@@ -286,7 +290,7 @@ export function EmailPage({
             </div>
           </Section>
 
-          {recordsGot === null && <p className="text-[14px] text-muted" aria-busy="true">Reading what it links to…</p>}
+          {recordsGot === null && <p className="text-[14px] text-muted" aria-busy="true">Reading what it links to</p>}
           {recordsGot === "failed" && <p className="text-[14px] text-muted">What it links to couldn&apos;t be read just now.</p>}
 
           {people.length > 0 && (

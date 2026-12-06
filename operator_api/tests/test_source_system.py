@@ -24,7 +24,7 @@ class SourceSystem(unittest.TestCase):
             self.assertEqual(doc_fill_api.system_of(handle), system, handle)
 
     def test_record_words_say_the_system(self):
-        self.assertEqual(serving.record_words(SAGE), "Sage oe shipment header")
+        self.assertEqual(serving.record_words(SAGE), "Sage sales shipment")
         self.assertEqual(serving.record_words(PORTAL), "Portal sales order")
 
 

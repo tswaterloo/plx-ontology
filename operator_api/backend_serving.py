@@ -311,7 +311,6 @@ class ServingMixin:
                                 "  FROM search.entities e WHERE " + scope_sql + non_msg +
                                 "  AND e.type = ANY(%(types)s::text[]) "
                                 "  AND e.name ~ '[A-Za-z0-9]{2}' "
-                                "  AND e.name !~* '(INVOICETEST|[-_ ]UAT\\y|\\yUAT[-_ ]|TEST#)' "
                                 "  LIMIT 200"
                                 ") e "
                                 "ORDER BY " + type_order + ", e.name DESC LIMIT %(n)s",

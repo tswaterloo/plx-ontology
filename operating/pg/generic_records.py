@@ -941,6 +941,8 @@ def ensure_indexes(dsn: str, schema: str | None = None, *, free: Any = None,
                 continue
             if pg.execute("SELECT to_regclass(%s)", (f"{s}.{table}",)).fetchone()[0] is None:
                 continue
+            if comms_indexes.missing_function(pg, key):
+                continue   # its migration (0111) first; business_comms says it skipped
             want = _index_shape(method, key)
             have = [(name, valid) for name, valid, ddl in pg.execute(
                 "SELECT c.relname, i.indisvalid, pg_get_indexdef(i.indexrelid) FROM pg_index i "

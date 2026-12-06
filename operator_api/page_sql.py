@@ -22,7 +22,9 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Collection, Mapping, Optional, Sequence
 
+from operating import record_lists
 from . import models as m
+from .late_po_rows import NO_VERIFIED_TOTAL, late_reason, late_value, unverified_lines_note
 from .page_core import (
     clean_alert_label,
     clean_enum,
@@ -203,29 +205,19 @@ def late_po(row: Mapping[str, Any], ids: Mapping[str, Mapping[str, str]], *, sta
     # supplier_po_number); the Portal's own number beside it when it differs
     ours = row.get("supplier_po_number")
     portal = row.get("po_number")
-    if due and promised == due:
-        reason = f"Supplier's delivery date {due}, still open"
-    else:
-        reason = f"Needed by {due}, still open" if due else "Past its needed-by date"
-        if promised and promised != due:
-            reason += f"; supplier promised {promised}"
+    reason = late_reason(row, due, promised)
     if ours and portal and po_digits(ours) != po_digits(portal):
         reason += f" (Portal {portal})"
     supplier = clean_text(row.get("supplier")) if isinstance(row.get("supplier"), str) else None
-    amount = _money(row.get("total"), row.get("total_currency"))
-    if not _hidden(row, "total"):
-        lines_amt = _money(row.get("lines_total"), row.get("lines_total_currency"))
-        is_zero = amount is not None and Decimal(str(amount.amount)) == 0
-        if amount is None or (is_zero and lines_amt is not None and Decimal(str(lines_amt.amount)) > 0):
-            if row.get("total") is not None and not is_zero and row.get("lines_total_currency"):
-                amount = _money(row.get("total"), row.get("lines_total_currency")) or lines_amt
-            elif lines_amt is not None:
-                amount = lines_amt
+    amount, suspect, open_lines, issues = late_value(row)
+    if issues:
+        reason += "; data check: " + "; ".join(issues)
     return m.LatePo(
         object_id=oid, label=_numbered("PO", ours or portal) or "PO ?",
         supplier=supplier or None,
         due_date=due, days_late=int(days) if isinstance(days, int) else None, stale=stale,
-        amount=amount, reason=clean_text(reason),
+        date_basis=(str(row["date_basis"]) if row.get("date_basis") else None),
+        amount=amount, amount_suspect=suspect, open_lines=open_lines, reason=clean_text(reason),
         open_url=url, sources=[m.Source(system=system_of(handle), handle=handle,
                                         label=record_words(handle), open_url=open_url(handle))]
         if isinstance(handle, str) else [])
@@ -1881,11 +1873,13 @@ def _owed(rows: list[Mapping[str, Any]], title: str) -> m.BizTable:
 
 
 def _years(rows: list[Mapping[str, Any]], title: str, as_of: str) -> m.BizTable:
-    out, hidden = [], 0
+    out, hidden, unpriced = [], 0, 0
     for r in rows:
         cur = r.get("currency")
         hidden += sum(int(r.get(f"{k}_hidden") or 0)
                       for k in ("this_year", "last_year_to_date", "last_year"))
+        unpriced += sum(int(r.get(f"{k}_unpriced") or 0)
+                        for k in ("this_year", "last_year_to_date", "last_year"))
         if cur is None:
             continue
         out.append([m.BizCell(text=cur),
@@ -1895,8 +1889,9 @@ def _years(rows: list[Mapping[str, Any]], title: str, as_of: str) -> m.BizTable:
     year = int(as_of[:4])
     return m.BizTable(key="years", title=title, columns=[
         "Currency", f"{year} to {as_of[5:]}", f"{year - 1} to {as_of[5:]}", f"All of {year - 1}"],
-        rows=out, note=_hidden_note(hidden, "amount" if hidden == 1 else "amounts")
-        or (None if out else f"Nothing since 1 January {year - 1}."))
+        rows=out, note=" ".join(n for n in (
+            _hidden_note(hidden, "amount" if hidden == 1 else "amounts"),
+            unpriced and f"{unpriced} unpriced (no price on record), counted as nothing.") if n) or (None if out else f"Nothing since 1 January {year - 1}."))
 
 
 def _open_totals(rows: list[Mapping[str, Any]]) -> tuple[int, int, list[str], int]:
@@ -1911,11 +1906,11 @@ def _open_totals(rows: list[Mapping[str, Any]]) -> tuple[int, int, list[str], in
 
 def _orders_note(n: int, late: int, totals: list[str], unvalued: int, shown: int,
                  pilot: int = 0) -> str:
-    """``pilot``: the BC pilot orders counted inside ``n`` (real orders, said, never added)."""
+    """``pilot``: the BC pilot orders the count leaves out (said beside it, never added)."""
     if not n:
         return "None open."
     parts = [f"{n} open" + (f", {late} late" if late else "")
-             + (f", including {pilot} BC pilot" if pilot else "")]
+             + (f", {pilot} BC pilot left out" if pilot else "")]
     if totals:
         parts.append("worth " + " and ".join(totals))
     if unvalued:
@@ -2093,10 +2088,7 @@ def account(backend: Any, reader: Any, kind: str, *, handle: str = "", chain: st
            _m(o, "value")] for o in listed], total=n,
         note=_orders_note(n, late, totals, unvalued, len(listed))))
     sections.append(_owed(rows["customer_owed"], "What they owe"))
-    inv = [
-        i for i in rows["customer_invoices"]
-        if not re.match(r"^SH\d", str(i.get("invoice_number") or "").strip(), re.IGNORECASE)
-    ]
+    inv = list(rows["customer_invoices"])
     open_order_handles = {
         str(o.get("order_number") or "").strip(): str(o.get("handle") or "")
         for o in listed
@@ -2120,7 +2112,7 @@ def account(backend: Any, reader: Any, kind: str, *, handle: str = "", chain: st
             _t(i, "invoice_number", _row_url(i, ids)), _d(i, "invoice_date"), _d(i, "due_date"),
             _t(i, "order_number", _inv_order_href(i)), _m(i, "total"),
             _m(i, "remaining")] for i in inv],
-        note=None if inv else "No invoices."))
+        note=record_lists.invoices_note(inv)))
     sections.append(_years(rows["customer_sales_years"], "Sales this year and last (before tax)",
                            day))
     built = _built(rows["views_as_of"])
@@ -2490,13 +2482,12 @@ def order(backend: Any, reader: Any, kind: str, handle: str,
         # out (live 11-23: 102 of 111 open POs carry no needed-by or promised date)
         facts.append(m.BizFact(label="Needed by", value=m.BizCell(
             text="No date on record")))
-    zero = h.get("total")
-    if money == "total" and zero is not None and Decimal(str(zero)) == 0 and (
-            h.get("lines_total") is None or Decimal(str(h["lines_total"])) == 0) \
-            and h.get("total_basis") != "lines":
-        # the source states 0.00 and no line is priced: no amount is known, never "$0.00"
+    if money == "total" and h.get("total") is None and not _hidden(h, "total"):
+        # the view stores NULL where the source states no price (a total of 0 and no priced
+        # line): no amount is known, never "$0.00"
         facts.append(m.BizFact(label="Total", value=m.BizCell(
-            text="No price on record")))
+            text=NO_VERIFIED_TOTAL if h.get("total_basis") == "lines_unverified"
+            else "No price on record")))
     elif money == "total" and h.get("total_basis") == "lines":
         # no copy states a total above 0: the order is worth its priced lines, said so
         facts.append(m.BizFact(label="Total (sum of lines)", value=_m(h, "total")))
@@ -2513,11 +2504,8 @@ def order(backend: Any, reader: Any, kind: str, handle: str,
             facts.append(m.BizFact(label="Value", value=_m(h, money)))
     else:
         facts.append(m.BizFact(label="Total", value=_m(h, money)))
-        lt, total = h.get("lines_total"), h.get("total")
-        if lt is not None and (
-                total is None or Decimal(str(lt)) != Decimal(str(total))
-                or h.get("lines_total_currency") != h.get("total_currency")):
-            # the header and its lines disagree (tax, freight, a header not updated): both
+        if h.get("header_lines_differ"):
+            # the header and its lines disagree: both shown, the order's value is the header
             facts.append(m.BizFact(label="Lines total", value=_m(h, "lines_total")))
     if kind == "sales_order" and lines and all(
             r.get("shipped_quantity") is None and not _hidden(r, "shipped_quantity")
@@ -2526,6 +2514,12 @@ def order(backend: Any, reader: Any, kind: str, handle: str,
     expected = h.get("line_count")
     if isinstance(expected, int) and expected > len(lines):
         note = f"{len(lines)} of {expected} lines shown."
+    if kind == "purchase_order":
+        # the lines and any sum of them say how many carry no price the view trusts
+        unpriced = sum(1 for r in lines if r.get("unit_price") is None and r.get("line_total") is None
+                       and not _hidden(r, "unit_price") and not _hidden(r, "line_total"))
+        if unpriced:
+            note = " ".join(n for n in (note, unverified_lines_note(unpriced, len(lines))) if n)
     built = _built(rows["views_as_of"])
     table = "purchase_orders" if kind == "purchase_order" else "sales_orders"
     return m.BizPage(kind=kind, title=title, subtitle=(
@@ -2617,24 +2611,30 @@ def record_list(backend: Any, reader: Any, view: str, *, filters: Optional[Mappi
     for name, value in (filters or {}).items():
         f = spec.filter(name)
         if f is None or len(value) > rl.MAX_FILTER_VALUE or (
-                f.kind == "boolean" and value not in ("", "yes", "no")):
+                f.kind == "boolean" and value not in ("", "yes", "no")) or (
+                f.kind == "scope" and value not in {v for v, _ in rl.SCOPE_OPTIONS}):
             raise NotFound(view)
         bound[rl.param(name)] = value
     for f in spec.filters:
         bound.setdefault(rl.param(f.name), "")
     if spec.search:
         bound["q"] = q.strip()
-    late_sort = view in ("sales_orders", "purchase_orders") and sort == "days_late" and offset + limit <= 400
+    # the SQL sorts on the live-judged days (``record_lists._LIVE_DAYS``): the sales orders'
+    # window is exact; a purchase order's days are aged to today after the read, so it reads a window
+    late_sort = view == "purchase_orders" and sort == "days_late" and offset + limit <= 400
     fetch_limit = min(500, max(offset + limit + 120, 200)) if late_sort else limit
     fetch_offset = 0 if late_sort else offset
     reads: list[dict[str, Any]] = [
         {"name": rl.list_name(view, sort, direction),
          "params": {**bound, "limit": fetch_limit, "offset": fetch_offset}},
         {"name": f"list__{view}__count", "params": bound}, {"name": "views_as_of"}]
+    if spec.scoped:
+        reads.append({"name": f"list__{view}__left_out", "params": bound})
     choices = with_filters and any(f.kind == "choice" for f in spec.filters)
     dmark = _door_mark_of(backend, reader) if choices else None
     choices_key = (
-        (id(backend), getattr(reader, "key", None), dmark, view)
+        (id(backend), getattr(reader, "key", None), dmark, view,
+         tuple(bound.get(k, "") for k in rl.scope_params(spec)))
         if choices and isinstance(dmark, str) and dmark
         else None
     )
@@ -2646,7 +2646,8 @@ def record_list(backend: Any, reader: Any, view: str, *, filters: Optional[Mappi
             if hit_c is not None and now_c - hit_c[0] < _CHOICES_TTL_S:
                 cached_choices = [dict(r) for r in hit_c[1]]
     if choices and cached_choices is None:
-        reads.append({"name": f"list__{view}__choices"})
+        reads.append({"name": f"list__{view}__choices",
+                      "params": {k: bound.get(k, "") for k in rl.scope_params(spec)}})
     rows, ids = read(backend, reader, reads, ids=True)
     if cached_choices is not None:
         rows[f"list__{view}__choices"] = cached_choices
@@ -2659,6 +2660,7 @@ def record_list(backend: Any, reader: Any, view: str, *, filters: Optional[Mappi
             if len(_CHOICES_CACHE) > 256:
                 _CHOICES_CACHE.pop(next(iter(_CHOICES_CACHE)))
     total = int(rows[f"list__{view}__count"][0]["n"])
+    left_out = [(str(r["kind"]), int(r["n"])) for r in rows.get(f"list__{view}__left_out") or ()]
     first = spec.columns[0].name
     raw_list = list(rows[rl.list_name(view, sort, direction)])
     non_live = (
@@ -2741,7 +2743,9 @@ def record_list(backend: Any, reader: Any, view: str, *, filters: Optional[Mappi
             by_col.setdefault(col_name, []).append(m.RecordFilterOption(
                 value=raw_val, label=opt_label, count=int(r["n"])))
         for f in spec.filters:
-            options = ([m.RecordFilterOption(value="", label="All")] + by_col.get(f.name, [])
+            options = ([m.RecordFilterOption(value=v, label=lab) for v, lab in rl.SCOPE_OPTIONS]
+                       if f.kind == "scope" else
+                       [m.RecordFilterOption(value="", label="All")] + by_col.get(f.name, [])
                        if f.kind == "choice" else [
                 m.RecordFilterOption(value="", label="All"),
                 m.RecordFilterOption(value="yes", label="Yes"),
@@ -2753,7 +2757,7 @@ def record_list(backend: Any, reader: Any, view: str, *, filters: Optional[Mappi
         view=view, title=spec.title,
         table=m.BizTable(key=view, title=spec.title, columns=[c.label for c in spec.columns],
                          rows=body, total=total,
-                         note=None if body else "Nothing on record matches these filters."),
+                         note=rl.left_out_note(total, left_out, bool(body))),
         column_keys=[c.name for c in spec.columns], sort=sort, direction=direction,
         searchable=bool(spec.search), filters=offered, total=total, offset=offset,
         more=after < total, next_offset=after, as_of=_iso(built))

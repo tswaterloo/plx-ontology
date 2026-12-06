@@ -73,29 +73,31 @@ class MeasuresNullArTrendAndCategoryTests(unittest.TestCase):
         self.assertIn("date_trunc('day', snapshot_date)::date AS day", sql_day)
         sql_check.check(sql_day)
 
-    def test_purchases_by_category_excludes_drafts_and_counts_pilot_pos(self) -> None:
-        # 12-04: a BC pilot purchase order is a real order, its lines counted (flagged by the
-        # bc_pilot parameter, on by default); switched off, they are left out
+    def test_purchases_by_category_excludes_drafts_and_leaves_out_pilot_pos(self) -> None:
+        # a BC pilot purchase order's lines are left out like every measure's pilot records
+        # (the bc_pilot parameter, off by default); switched on, they are counted in
         m = ms.measures()["purchases_by_category"]
         self.assertEqual(m["version"], ms.version(m))
         self.assertIn("po_status IS DISTINCT FROM 'draft'", m["where"])
         params = {p["id"]: p for p in ms.parameters_of(m)}
         self.assertIn("bc_pilot", params)
-        self.assertTrue(params["bc_pilot"]["default"])
+        self.assertFalse(params["bc_pilot"]["default"])
 
         sql_default, _ = ms.statement("purchases_by_category", unchecked=True)
         sql_check.check(sql_default)
         self.assertIn("PurchaseOrderLine.line_of", sql_default)
-        self.assertIn("bool_or(t.pilot)", sql_default)
+        # the order's record class through the line's link, never its raw pilot flag
+        self.assertIn("min(t.record_class) AS record_class", sql_default)
+        self.assertNotIn("t.pilot", sql_default)
         self.assertIn("po_status IS DISTINCT FROM 'draft'", sql_default)
-        self.assertNotIn("IS NOT TRUE", sql_default)
+        self.assertIn("(coalesce(record_class, '') = 'pilot') IS NOT TRUE", sql_default)
 
-        sql_without_pilot, _ = ms.statement(
-            "purchases_by_category", parameters={"bc_pilot": False}, unchecked=True
+        sql_with_pilot, _ = ms.statement(
+            "purchases_by_category", parameters={"bc_pilot": True}, unchecked=True
         )
-        sql_check.check(sql_without_pilot)
-        self.assertIn("po_status IS DISTINCT FROM 'draft'", sql_without_pilot)
-        self.assertIn("(coalesce(pilot, false)) IS NOT TRUE", sql_without_pilot)
+        sql_check.check(sql_with_pilot)
+        self.assertIn("po_status IS DISTINCT FROM 'draft'", sql_with_pilot)
+        self.assertNotIn("IS NOT TRUE", sql_with_pilot)
 
 
 class SqlValidatorTests(unittest.TestCase):

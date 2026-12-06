@@ -5,13 +5,13 @@ daily per-surface truth check so every surface enforces the exact same business 
 
 1. **One governed definition per business fact** (delegated directly to ``operating.measures``
    so there is never a second copy of a predicate or ``measure_exclusions`` rule):
-   - ``late_po`` (``late_purchase_orders``: ``verdict = 'late'``; a BC pilot order counts,
-     flagged, as its ``bc_pilot`` parameter says),
+   - ``late_po`` (``late_purchase_orders``: ``verdict = 'late'``; a BC pilot order is left
+     out, as its ``bc_pilot`` parameter says),
    - ``open_order`` (``open_orders``: open, live, not quote, not copy_of_record, not FileMaker
      order-entry form),
    - ``late_order`` (``late_orders``: open, ``days_late > 0``, live, not quote, not FileMaker
      order-entry form),
-   - ``overdue_invoice`` (``receivables_overdue_net`` / ``receivables_overdue_gross`` for AR,
+   - ``overdue_invoice`` (``receivables_overdue_net``, each customer's overdue open invoices, for AR,
      ``payables_overdue`` for AP),
    - ``received`` (deterministic purchase-order receipt / delivery predicate),
    - ``waiting_on_someone`` (non-automated, non-bulk, unreplied, addressed message/thread).
@@ -43,10 +43,10 @@ FACT_TO_MEASURE: dict[str, str] = {
     "late_orders": "late_orders",
     "overdue_invoice": "receivables_overdue_net",
     "overdue_invoice_ar": "receivables_overdue_net",
-    "overdue_invoice_ar_gross": "receivables_overdue_gross",
+    "overdue_invoice_ar_gross": "receivables_overdue_net",
     "overdue_invoice_ap": "payables_overdue",
     "receivables_overdue_net": "receivables_overdue_net",
-    "receivables_overdue_gross": "receivables_overdue_gross",
+    "receivables_overdue_gross": "receivables_overdue_net",
     "payables_overdue": "payables_overdue",
     "revenue": "revenue",
 }
@@ -57,8 +57,8 @@ _ALIAS_COLS: dict[str, tuple[str, ...]] = {
     "sales_orders": ("status", "days_late", "order_type", "of_record", "source_systems"),
     "customer_balances": ("days_overdue", "document_type", "amount_due"),
     "supplier_balances": ("days_overdue", "document_type", "amount_due"),
-    "sales_invoices": ("pilot", "status", "invoice_date"),
-    "sales_invoice_lines": ("pilot", "line_type", "margin_basis", "revenue", "margin"),
+    "sales_invoices": ("pilot", "status", "invoice_date", "document_kind"),
+    "sales_invoice_lines": ("pilot", "line_type", "margin_basis", "revenue", "margin", "document_kind"),
 }
 
 _ALIAS_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
@@ -102,10 +102,10 @@ def late_order_where(alias: str = "") -> str:
     return governed_where("late_orders", alias=alias)
 
 
-def overdue_receivable_where(alias: str = "", *, gross: bool = False) -> str:
-    """Governed SQL predicate for overdue customer receivables (net or gross invoices)."""
-    mid = "receivables_overdue_gross" if gross else "receivables_overdue_net"
-    return governed_where(mid, alias=alias)
+def overdue_receivable_where(alias: str = "") -> str:
+    """Governed SQL predicate for overdue customer receivables: one definition, each
+    customer's overdue open invoices, gross (``receivables_overdue_net``)."""
+    return governed_where("receivables_overdue_net", alias=alias)
 
 
 def overdue_payable_where(alias: str = "") -> str:
@@ -172,7 +172,7 @@ def _class_counted(row: Mapping[str, Any], measure: str) -> bool:
 def is_po_governed_late(row: Mapping[str, Any]) -> bool:
     """True when a purchase-order row satisfies the governed ``late_purchase_orders`` definition
     (``verdict = 'late'``, not received/closed), its record class counted as the measure says
-    (12-04: a BC pilot order counts, flagged; a test order is left out)."""
+    (a BC pilot order and a test order are both left out)."""
     if not _class_counted(row, "late_purchase_orders"):
         return False
     if is_po_received(row):
@@ -206,16 +206,15 @@ def is_order_governed_late(row: Mapping[str, Any]) -> bool:
     return days is not None and days > 0
 
 
-def is_invoice_governed_overdue(row: Mapping[str, Any], *, payable: bool = False,
-                                gross: bool = False) -> bool:
-    """True when a balance row satisfies the governed overdue-invoice definition."""
+def is_invoice_governed_overdue(row: Mapping[str, Any], *, payable: bool = False) -> bool:
+    """True when a balance row satisfies the governed overdue-invoice definition: an open
+    invoice past its due date, receivable or payable alike (a credit, receipt or prepayment
+    is never overdue debt)."""
     days = _dec(row.get("days_overdue"))
     if days is None or days <= 0:
         return False
     doc_type = str(row.get("document_type") or "").strip().lower()
-    if payable or gross:
-        return doc_type == "invoice"
-    return True
+    return doc_type == "invoice"
 
 
 def is_waiting_on_someone_mail(

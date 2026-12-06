@@ -905,7 +905,7 @@ class Wave29BRealPGTests(unittest.TestCase):
         self.assertEqual(said["measure"], "open_orders")
         self.assertEqual({x["parameter"]: x["count"] for x in said["left_out"]},
                          {"copy_of_record": 2, "order_entry_forms": 0, "not_live": 2,
-                          "test_records": 0})
+                          "test_records": 0, "bc_pilot": 0})
         self.assertEqual(oso["total_by_currency"], {"CAD": "900.00"})
         self.assertEqual(len(oso["orders"]), 9)
 

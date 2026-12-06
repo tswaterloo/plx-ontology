@@ -118,6 +118,16 @@ class FactText(unittest.TestCase):
         self.assertEqual(p.field_label("qc_status"), "QC status")
         self.assertEqual(p.field_label("bc_gst_amount"), "GST amount (BC)")
         self.assertEqual(p.field_label("lotText"), "Lot text")
+        # a day and month in a name read as the app writes a day, either way round
+        self.assertEqual(p.field_label("free_days_before_19dec"), "Free days before 19 Dec")
+        self.assertEqual(p.field_label("booked_dec07"), "Booked 7 Dec")
+        self.assertEqual(p.field_label("wk_dec14"), "Wk 14 Dec")
+        self.assertEqual(p.field_label("from_21sept"), "From 21 Sep")
+        # a month alone, a code, a day that is no day and a week count stay as they were
+        for name, said in (("dec_total", "Dec total"), ("hist_4wk", "Hist 4wk"),
+                           ("mar40_code", "Mar40 code"), ("q1_sales", "Q1 sales"),
+                           ("may_orders", "May orders"), ("item_sku", "Item SKU")):
+            self.assertEqual(p.field_label(name), said, name)
 
     def claim(self, label, phrase, field, citation, role=None):
         value = {"citation": citation, "field": field, "value": phrase}

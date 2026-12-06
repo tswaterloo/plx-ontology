@@ -453,6 +453,9 @@ class Shipper:
         self.wake = threading.Event()   # a switched segment ships at once, not next interval
         self.received = self.shipped = self.applied = 0
         self.totals = {"batches": 0, "raw_bytes": 0, "sent_bytes": 0, "switches": 0}
+        # the egress meter charges this unit by ``sent_bytes`` (its ledger): a restart
+        # starts the count again, told by ``started_at``
+        self.started_at = time.time()
         self.last_error: str | None = None
         self.last_ship_at: float | None = None
         self.held = False
@@ -559,7 +562,7 @@ class Shipper:
                  "last_ship_at": self.last_ship_at, "last_error": self.last_error,
                  "switch_after_s": self.a.switch_after,
                  "level": self.a.level, "burst_level": self.a.burst_level, "interval_s": self.a.interval, **self.totals,
-                 "at": time.time()}
+                 "started_at": self.started_at, "at": time.time()}
         tmp = self.status_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(s, indent=1))
         os.replace(tmp, self.status_file)

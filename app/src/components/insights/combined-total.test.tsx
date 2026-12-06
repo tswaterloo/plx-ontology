@@ -37,6 +37,7 @@ describe("Insights combined total", () => {
     expect(screen.getByTestId("combined-total-delta")).toHaveTextContent("Down 4% on October");
     // what the total is made of in one short line; each currency's change and the rate on hover
     expect(screen.getByTestId("combined-total-parts")).toHaveTextContent(/^CA\$821,661 \+ US\$490,965$/);
+    expect(screen.getByTestId("combined-total-rate")).toHaveTextContent("US$ at 1.25, the Sage invoice rate");
     expect(screen.getByTestId("combined-total-parts")).toHaveAttribute("title", "CA$821,661 (+29%) + US$490,965 (−29%) (at 1.25, the Sage invoice rate)");
   });
 

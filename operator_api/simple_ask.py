@@ -13,8 +13,11 @@ figure, date, code or record fact it takes from a ``plx.sql`` result as a refere
 over them) and the host prints the value; a whole list as ``{{table(...)}}`` and a record as
 ``{{record(...)}}``, which the host prints whole at the final render (``ask_show``). A
 reference that does not resolve, or a figure typed outside one that no result and none of
-the person's own words hold, is said in one line under the answer, never tagged in it. The
-answer the session writes is the answer: no turn is sent back into it afterwards.
+the person's own words hold, is said in one line under the answer, never tagged in it.
+Before its prose the session writes its ledger (``ask_ledger``): each part the question asks
+for and the facts its reads found for it. The host takes it out of the answer and says in
+the answer's check what was found but not stated. The answer the session writes is the
+answer: no turn is sent back into it afterwards.
 
 The hard limits stay where they are: the views' own row and cell scoping (``plx.sql``),
 the documents' gates (``plx.search``), the people exclusion, and no write the person has
@@ -37,8 +40,8 @@ from zoneinfo import ZoneInfo
 from operating import call_phases
 from .ask_dates import dated
 from . import answer_cost as cost
-from . import (ask_answer_cache, ask_legs, ask_plan, ask_preread, ask_refs, ask_show,
-               brief_context, presentation)
+from . import (ask_answer_cache, ask_ledger, ask_legs, ask_plan, ask_preread, ask_refs,
+               ask_rerender, ask_show, brief_context, presentation)
 from .ask_refs import EVIDENCE_TOOLS, _parsed
 
 # The Ask's read tools: plx.sql (the business views and governed measures) and plx.search
@@ -230,8 +233,9 @@ def system_prompt(blocks: bool = True) -> str:
     with ``describe``), the governed measures (``operating.measures``), the query rules
     (``ontology_tools_sql``) and the definitions (``definition_lines``); then the principles
     (``METHOD``), the host's block formats, the untrusted-text rule and the write rule.
-    ``blocks``: offer the tables and record cards the Ask's answer prints (``BLOCKS_LINE``);
-    a draft, job or assistant session prints none (``autopilot_context``), so it is never
+    ``blocks``: offer the tables and record cards the Ask's answer prints (``BLOCKS_LINE``)
+    and ask for the answer's ledger (``ask_ledger``), which only the Ask's answer reads; a
+    draft, job or assistant session prints none (``autopilot_context``), so it is never
     offered them."""
     from operating import ontology_tools_sql as sql
     from operating import measures
@@ -265,7 +269,8 @@ def system_prompt(blocks: bool = True) -> str:
     lines += [_measure_prompt_line(m) for m in measures.measures().values()]
     lines += ["", "Query rules: " + sql.RULES_BASE + sql.RULES_TAIL,
               "", *definition_lines(),
-              "", METHOD, search_line(), REFERENCES_LINE, *([BLOCKS_LINE] if blocks else []),
+              "", METHOD, search_line(), REFERENCES_LINE,
+              *([BLOCKS_LINE, ask_ledger.PROMPT_LINE] if blocks else []),
               _CHART_LINE, asked_back, ITEMS_LINE, DIAGRAM_LINE,
               "", UNTRUSTED_RULE, WRITE_RULE]
     return "\n".join(lines)
@@ -1079,7 +1084,7 @@ class Streamed:
         has found so far) as one ``("note", {"text"})`` progress step, once per message:
         only when every reference in it resolves and every typed figure is backed, so a
         step never shows a figure no result holds."""
-        text = " ".join(self.text.split())
+        text = " ".join(ask_ledger.unshown(self.text).split())   # never the ledger
         if not text or text == self.noted:
             return
         self.noted = text
@@ -1099,8 +1104,8 @@ class Streamed:
         """Show the words so far, gated. ``whole_words`` (a flush on time, mid-sentence):
         only up to the last space, so a figure still being written ("348,2") is never
         shown half-way; the same while the words end in a figure (``_OPEN_FIGURE``) unless
-        the block has ``ended``."""
-        text = self.text
+        the block has ``ended``. The answer's ledger is never shown (``ask_ledger.unshown``)."""
+        text = ask_ledger.unshown(self.text, ended=ended)
         # "was 1." may still become "was 1.5 M": a figure is shown once a word follows it
         whole_words = whole_words or (not ended and bool(_OPEN_FIGURE.search(text)))
         if whole_words:
@@ -1173,6 +1178,12 @@ class Streamed:
 _VIEW_WORDS = re.compile(r"_")
 
 
+def _column_names(columns: Sequence[Any]) -> list[str]:
+    """A result's column names as words: a name that came wrapped as untrusted text (a
+    quoted alias) is its inner text, never the wrapper's Python form."""
+    return [_cell_text(c) or "" for c in columns]
+
+
 def _cell_text(value: Any) -> Optional[str]:
     if value is None:
         return None
@@ -1220,7 +1231,7 @@ def _cited(events: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], i
         if key in seen:
             # another page of a result already listed: its new rows join that table
             table, held = seen[key]
-            if isinstance(result.get("columns"), list) and [str(c) for c in result["columns"]] \
+            if isinstance(result.get("columns"), list) and _column_names(result["columns"]) \
                     == table["columns"]:
                 for r in [r for r in result.get("rows") or [] if isinstance(r, Mapping)]:
                     cite = str(r.get("cite") or "")
@@ -1236,7 +1247,7 @@ def _cited(events: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], i
             continue
         if event.get("name") == "plx.sql" and isinstance(
                 result.get("columns"), list):
-            columns = [str(c) for c in result["columns"]]
+            columns = _column_names(result["columns"])
             got = [r for r in result.get("rows") or [] if isinstance(r, Mapping)]
             rows = [[_cell_text(c) for c in r.get("cells", [])] for r in got]
             cites = [str(r.get("cite") or "") for r in got]
@@ -1358,14 +1369,17 @@ from .charts import chart_blocks, refused as refused_charts, why_code  # noqa: E
 
 
 def inspected(working: Sequence[str], untraced: Sequence[str], back: Any = None,
-              text: str = "") -> Optional[dict[str, Any]]:
+              text: str = "", coverage: Optional["ask_ledger.Coverage"] = None
+              ) -> Optional[dict[str, Any]]:
     """The figure check the app shows under an answer ("Needs review"; ``ask_inspect``, no
     model call): how many printed figures were tied to the rows read (``working``) and which
     were not (``untraced``), sorted against the rows read (``back``, ``ask_refs.backing``)
-    and the answer as shown (``text``)."""
+    and the answer as shown (``text``); with the answer's ``coverage`` against its own
+    ledger (``ask_ledger.check``: its line and what was found but not stated)."""
     from . import ask_inspect
     got = ask_inspect.Inspection("not_checked", why="the answer was not checked")
-    return ask_inspect.with_trace(got, len(working), list(untraced), back, text).payload()
+    out = ask_inspect.with_trace(got, len(working), list(untraced), back, text).payload()
+    return {**out, **coverage.payload()} if coverage is not None else out
 
 
 def _tools_unattached() -> type:
@@ -1398,6 +1412,8 @@ class SimpleRun:
     coverage: list[dict[str, Any]] = field(default_factory=list)   # the parts (A3b-4)
     cached: bool = False   # True when served from ask_answer_cache (unchanged watermarks)
     inspect: Optional[dict[str, Any]] = None   # the figure check the app shows (``inspected``)
+    # what ``text`` was printed from, kept with the answer to print it again (``ask_rerender``)
+    raw: Optional[dict[str, Any]] = None
 
     @property
     def calls(self) -> int:
@@ -1859,6 +1875,9 @@ def run(asker: Any, session: Any, question: str, history: Sequence[Any] = (),
         # Recover already-gated streamed prose when synthesis timed out before emitting
         # the final result frame, rather than dropping everything for TIMEOUT_WORDS.
         agent_text = stream.shown.strip()
+    # the answer's ledger out first: never in its text, the stream, the answer's sources or
+    # the conversation read back; checked against the answer once it is printed
+    agent_text, ledger = ask_ledger.take(agent_text)
     shown, drawn = charts(agent_text, ran.events)
     # the text passes, in this order: chart blocks out (above), the clarify and gap blocks
     # out, references printed (in the blocks' own text too), the tail lines
@@ -1871,10 +1890,12 @@ def run(asker: Any, session: Any, question: str, history: Sequence[Any] = (),
     # the tables and record cards are printed here only (never on a stream flush), read as
     # the reader the session read as (``ask_show.reader_refusal``)
     shower = ask_show.Blocks(backend=backend, reader=reader, session=session)
-    got = ask_refs.render(shown, ran.events, asked, files=file_text, blocks=shower)
+    # the day the answer is printed on, kept with what it is printed from (``ask_rerender``)
+    today = datetime.now(ask_refs.TZ).date()
+    got = ask_refs.render(shown, ran.events, asked, files=file_text, blocks=shower, today=today)
     if item_words:
         both = ask_refs.render(shown + "\n\n" + item_words, ran.events, asked, files=file_text,
-                               blocks=shower)
+                               blocks=shower, today=today)
         got.untraced, got.bad, got.working = both.untraced, both.bad, both.working
 
     def printed(value: Any) -> Any:
@@ -1899,6 +1920,9 @@ def run(asker: Any, session: Any, question: str, history: Sequence[Any] = (),
         if isinstance(chart, dict):
             # the model's own words (its chart's title), dated and polished as the text's are
             chart["title"] = presentation.shown_words(dated(str(chart.get("title") or "")))
+    # what the ledger listed against what the answer states (no model call, nothing sent back)
+    covered = ask_ledger.check(ledger, answer=got.text, said=agent_text, events=ran.events,
+                               blocks=got.blocks, charts=drawn)
     stopped = ran.usage.get("subtype") == "timeout"
     if drawn and not stopped and not (cancel is not None and cancel.is_set()):
         emit("charts", {"charts": drawn})
@@ -1923,16 +1947,17 @@ def run(asker: Any, session: Any, question: str, history: Sequence[Any] = (),
         "charts_refused": [why_code(why) for _title, why in
                            refused_charts(agent_text, ran.events)],
         "spare_miss": ran.usage.get("spare_miss"),
-        "asked_back": asked_back is not None, "gaps": len(gaps)}))
+        "asked_back": asked_back is not None, "gaps": len(gaps), **covered.log()}))
     out = SimpleRun(text=text, agent_text=agent_text, unverified=unverified,
                     events=list(ran.events), seconds=seconds, stopped=stopped,
                     failure=failure, usage=dict(ran.usage), as_of=_as_of(ran.events),
                     charts=drawn, clarify=asked_back, gaps=gaps, work_items=work_items,
                     coverage=coverage, working=list(got.working), blocks=list(got.blocks),
+                    raw=ask_rerender.raw(shown, today, shower, got.blocks),
                     inspect=inspected(
                         got.working, unverified,
                         ask_refs.backing(ran.events, asked, file_text) if unverified else None,
-                        got.text))
+                        got.text, covered))
     if can_cache and cache_key is not None and rkey is not None and dmark is not None:
         cache_store.put(cache_key, reader_key=rkey, door_mark=dmark, ran=out,
                         asker=asker, backend=backend, reader=reader,
@@ -2906,7 +2931,8 @@ def answer_payload(ran: SimpleRun, question: str, conversation: str, latency_ms:
                    state_dir: Optional[Any] = None, link_reader: Optional[Any] = None,
                    find_rows: Optional[Any] = None,
                    record_systems: Optional[Any] = None,
-                   portal_ids: Optional[Any] = None) -> Any:
+                   portal_ids: Optional[Any] = None,
+                   file_places: Optional[Any] = None) -> Any:
     """The app's answer from one simple run: the gated reply as the direct answer, never
     blank (a stopped or failed session says so in words)."""
     from . import ask_evidence
@@ -2947,6 +2973,9 @@ def answer_payload(ran: SimpleRun, question: str, conversation: str, latency_ms:
         outcome = "abstained"
     elif gaps:
         outcome = "not_found"
+    if spoke and getattr(ran, "raw", None):
+        # what the text was printed from, to the route that keeps the answer (``ask_rerender``)
+        ask_rerender.note(answer_id, ask_rerender.record(ran.raw, ran.events))
     tables, more = _cited(ran.events)
     resolved_state_dir = state_dir
     if resolved_state_dir is None:
@@ -2955,6 +2984,7 @@ def answer_payload(ran: SimpleRun, question: str, conversation: str, latency_ms:
             resolved_state_dir = Path(env_state)
     # the chain of custody: what the answer stands on (opened, or named / referenced by
     # the answer), never every row or hit it read on the way
+    machine: dict[str, str] = {}
     ev_items = ask_evidence.evidence_items(
         ran.events,
         state_dir=resolved_state_dir,
@@ -2966,7 +2996,10 @@ def answer_payload(ran: SimpleRun, question: str, conversation: str, latency_ms:
         find_rows=find_rows,
         record_systems=record_systems,
         portal_ids=portal_ids,
+        file_places=file_places,
+        left_out=machine,
     )
+    left_out = ask_evidence.sources_left_out(machine)
     measure_defs = definitions(ran.events)
     cost.note(answer_id, ran.usage)
     fresh = freshness if freshness is not None else m.Freshness(
@@ -2980,6 +3013,7 @@ def answer_payload(ran: SimpleRun, question: str, conversation: str, latency_ms:
         cited=[m.CitedTable(**t) for t in tables],
         cited_more=more,
         evidence=[m.EvidenceItem(**e) for e in ev_items],
+        sources_left_out=m.SourcesLeftOut(**left_out) if left_out else None,
         definitions=[m.MeasureCited(**d) for d in measure_defs],
         follow_ups=[],
         prepared=prepared_ids(ran.events),
@@ -3313,6 +3347,7 @@ def ask(backend: Any, reader: Any, request: Any, conversation: str,
             find_rows=ask_evidence_links.row_finder(backend),
             record_systems=ask_evidence_links.record_systems_finder(backend),
             portal_ids=portal_ids_finder(backend),
+            file_places=ask_evidence_links.file_places_finder(backend),
         )
     try:
         answer = payload(ran)

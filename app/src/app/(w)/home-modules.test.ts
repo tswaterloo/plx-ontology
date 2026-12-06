@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { clean, FILLING_MAX_RETRIES, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiCompareText, kpiCompareTone, kpiDeltas, latePoBadgeState, totalsPerCurrency, monthFigure, NEEDS_ORDER, orderInsightListRows, pickInsightListColumns, pickKpiFallbackId, presetFor, presetLayout, viewAsHomeMods } from "./home-modules";
+import { clean, DATA_CHECK, shownOfTotal, FILLING_MAX_RETRIES, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiCompareText, kpiCompareTone, kpiDeltas, latePoBadgeState, totalsPerCurrency, monthFigure, NEEDS_ORDER, needsOrder, SECTIONS, orderInsightListRows, replyUnknownNote, pickInsightListColumns, pickKpiFallbackId, presetFor, presetLayout, viewAsHomeMods } from "./home-modules";
 import { isPercentageMetric } from "@/components/insights/bento-layout";
 import { leftOutLines } from "@/lib/left-out";
 import { isDecision, isPricingAlert } from "../_core/data";
@@ -434,20 +434,29 @@ describe("Home KPI layout safety and percent formatting (P1-1, P2-3)", () => {
     expect(wCss).toMatch(/\.assist-head \.queues\s*\{[^}]*flex-wrap:\s*wrap/);
   });
 
-  it("renders calm neutral review pills for stale or >180d anomaly POs like PO 4837 and pairs exec bottom lists 6+6", () => {
-    // PO 4837: 257 days late, not marked stale by backend -> calm neutral Review badge, never red
-    const po4837 = latePoBadgeState({ days_late: 257, stale: false, reason: "Expected 2026-03-22" });
-    expect(po4837).toMatchObject({ tone: "stale", label: "257 days · check dates" });
-    expect(po4837?.title).toMatch(/180 days/i);
+  it("says N of M whenever a list shows fewer rows than it has", () => {
+    expect(shownOfTotal(8, 9)).toBe("8 of 9");
+    expect(shownOfTotal(5, 9)).toBe("5 of 9");
+    expect(shownOfTotal(9, 9)).toBeNull();
+    expect(shownOfTotal(0, 9)).toBeNull();
+  });
 
-    // Backend-stale PO -> calm neutral Stale badge
+  it("flags a late PO only for what its data says, never for its age", () => {
+    // 257 days late from a real header date is late, red, with its date basis in the title
+    const old = latePoBadgeState({ days_late: 257, stale: false, reason: "Needed by 2026-03-22, still open" });
+    expect(old).toEqual({ tone: "bad", label: "257 days", title: "Needed by 2026-03-22, still open" });
+
+    // Backend-stale PO -> calm neutral badge
     const stalePo = latePoBadgeState({ days_late: 310, stale: true, reason: "No activity" });
     expect(stalePo).toMatchObject({ tone: "stale", label: "310 days · may be closed" });
-    expect(stalePo?.title).toMatch(/flagged for review/i);
 
-    // Active late POs retain urgent / warn tones
-    expect(latePoBadgeState({ days_late: 21, stale: false, reason: "Late" })).toEqual({ tone: "bad", label: "21 days" });
-    expect(latePoBadgeState({ days_late: 7, stale: false, reason: "Late" })).toEqual({ tone: "warn", label: "7 days" });
+    // A data issue the server names is said beside the days, with its words
+    const issue = latePoBadgeState({ days_late: 9, stale: false, reason: `Needed by 2026-03-22, still open; ${DATA_CHECK} the header total 19662 USD differs from its lines' 17400 USD` });
+    expect(issue).toMatchObject({ tone: "warn", label: "9 days · check data" });
+    expect(issue?.title).toMatch(/^data check: the header total/);
+
+    expect(latePoBadgeState({ days_late: 21, stale: false, reason: "Late" })).toMatchObject({ tone: "bad", label: "21 days" });
+    expect(latePoBadgeState({ days_late: 7, stale: false })).toEqual({ tone: "warn", label: "7 days" });
     expect(latePoBadgeState({ days_late: null, stale: false })).toBeNull();
     expect(latePoBadgeState({ days_late: 0, stale: false })).toBeNull();
     expect(latePoBadgeState({ days_late: -3, stale: false })).toBeNull();
@@ -517,5 +526,30 @@ describe("a Home list in more than one currency shows a total per currency (12-0
         { currency: "USD", rows: usd, sums: { overdue: Number((usd * 0.1).toFixed(2)), overdue_over_60: Number((usd * 0.2).toFixed(2)) } },
       ]);
     }
+  });
+});
+
+describe("needs-you sections never hide a current item", () => {
+  it("lists the chosen sections first, then every other section", () => {
+    expect(needsOrder(NEEDS_ORDER.exec)).toEqual(["decisions", "waiting", "holds", "customers", "other"]);
+    expect(needsOrder(undefined)).toEqual(SECTIONS);
+  });
+  it("lists only its own section for a card made for one section", () => {
+    expect(needsOrder(["holds"])).toEqual(["holds"]);
+  });
+});
+
+describe("replyUnknownNote (Customers waiting on us: conversations whose answer cannot be seen)", () => {
+  const cols = ["customer", "threads_reply_unknown", "oldest_days", "latest_ask", "reason"];
+  const why = "no mail we sent is captured in the mailbox it came to";
+  it("totals the conversations over every customer and states the reason", () => {
+    const note = replyUnknownNote(cols, [["A", 14, 3, "x", why], ["B", "2", 1, "y", why]]);
+    expect(note?.count).toBe(16);
+    expect(note?.text).toBe(`16 more conversations not counted: reply unknown (${why})`);
+  });
+  it("uses the singular and says nothing when there are none or the column is absent", () => {
+    expect(replyUnknownNote(cols, [["A", 1, 3, "x", why]])?.text).toContain("1 more conversation not");
+    expect(replyUnknownNote(cols, [])).toBeNull();
+    expect(replyUnknownNote(["customer"], [["A"]])).toBeNull();
   });
 });

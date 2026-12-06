@@ -1,6 +1,8 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import type { AskChats } from "@/lib/types";
 
 let currentSearch = "";
@@ -400,5 +402,29 @@ describe("Ask sidebar chat-open deterministic switching (Wave 17A)", () => {
     await waitFor(() => expect(window.location.search).toBe(""));
     expect(screen.queryByText("Unique answer body for chat-2.")).toBeNull();
   });
-});
 
+  it("the question, the answer and the follow-up box sit in one column of one width (12-05 owner: off-centre thread)", async () => {
+    getWorkThreadMock.mockImplementation(async (thread: string) => makeWorkThreadResponse(thread.replace(/^ask:/, "")));
+    setUrl("/ask?c=chat-1");
+    render(<AskPage />);
+    expect(await screen.findByText("Unique answer body for chat-1.")).toBeInTheDocument();
+    const question = screen.getAllByTestId("user-question")[0];
+    const thread = question.closest(".ask-column") as HTMLElement;
+    const dockFrame = screen.getByTestId("composer-dock").querySelector(".ask-column") as HTMLElement;
+    expect(thread).not.toBeNull();
+    expect(dockFrame).not.toBeNull();
+    // one frame: same left edge and width for the thread and the follow-up box
+    const place = (el: HTMLElement) => el.className.split(/\s+/).filter((c) => /^(?:[a-z]+:)?(?:m[lrx]?-|w-|max-w-|p[lrx]-)/.test(c)).sort();
+    expect(place(thread)).toContain("max-w-[848px]");
+    expect(place(dockFrame)).toEqual(place(thread));
+    // the question is not a right-floating bubble of its own width
+    expect(question.className).not.toMatch(/max-w-/);
+    expect(question.parentElement!.className).not.toMatch(/items-end/);
+    // no narrower cap on the answer's prose or on its sources panel than the column itself
+    const css = ["src/app/(w)/legacy.css", "src/app/(w)/w.css"].map((f) => readFileSync(path.join(process.cwd(), f), "utf8")).join("\n");
+    expect(css).not.toMatch(/simple-answer"\][^{]*\{[^}]*max-width:\s*\d+ch/);
+    const answerSrc = readFileSync(path.join(process.cwd(), "src/components/simple-answer.tsx"), "utf8");
+    const panel = answerSrc.slice(answerSrc.lastIndexOf("<div", answerSrc.indexOf('data-testid="simple-verification"')), answerSrc.indexOf('data-testid="simple-verification"'));
+    expect(panel).not.toMatch(/max-w-\[/);
+  });
+});

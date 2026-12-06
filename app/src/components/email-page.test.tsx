@@ -52,4 +52,13 @@ describe("email page", () => {
     expect(screen.getByTestId("source-copy-of-mailbox")).toHaveTextContent("Copy from giulia@petrasoap.com's mailbox");
     expect(screen.getByTestId("email-cited")).toHaveTextContent("Cited: Subject, Sent at");
   });
+
+  it("puts the page's Ask box at the foot of the message column, never in the details panel or across the page", () => {
+    render(<EmailPage view={view} body={<p>Hey Team</p>} recordsGot={got} thread={[]} extUrl={null} extLabel="" below={<section data-testid="record-ask">ask</section>} />);
+    const ask = screen.getByTestId("record-ask");
+    const column = screen.getByTestId("email-body").parentElement!;
+    expect(ask.parentElement).toBe(column);
+    expect(ask.closest("article")).not.toBeNull();
+    expect(screen.getByTestId("email-details").contains(ask)).toBe(false);
+  });
 });

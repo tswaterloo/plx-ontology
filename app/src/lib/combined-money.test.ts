@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { rateSourceCaption } from "@/components/ui/currency-audit-strip";
-import { combinedFieldOf, combinedMonth, combinedParts } from "@/lib/combined-money";
+import { combinedFieldOf, combinedMonth, combinedParts, rateStatement } from "@/lib/combined-money";
 import type { CurrencyAuditBucketModel } from "@/lib/types";
 
 const say = (v: number, cur: string) => {
@@ -13,7 +13,7 @@ const say = (v: number, cur: string) => {
 const bucket = (o: Partial<CurrencyAuditBucketModel>): CurrencyAuditBucketModel => ({
   period: "2026-11", usd_amount: 0, cad_amount: 0, functional_cad: 0, exchange_rate_applied: 1.25, rate_source: "sage_invoice_exchange_rate",
   missing_rate_count: 0, missing_rate_usd: 0, invoice_count: 0, line_count: 0, hidden_line_count: 0, other_currency_totals: {},
-  margin_usd: 0, margin_cad: 0, margin_functional_cad: 0, margin_missing_rate_usd: 0, ...o,
+  margin_usd: 0, margin_cad: 0, margin_functional_cad: 0, margin_missing_rate_usd: 0, margin_unknown_cost_cad: 0, margin_unknown_cost_usd: 0, ...o,
 });
 const OCT = bucket({ period: "2026-10", usd_amount: 688513.34, cad_amount: 637051.47, functional_cad: 1497693.15, margin_usd: 214793.08, margin_cad: 243068.49, margin_functional_cad: 511559.84 });
 const NOV = bucket({ period: "2026-11", usd_amount: 490964.95, cad_amount: 821661.03, functional_cad: 1435367.22, margin_usd: 78205.21, margin_cad: 280225.51, margin_functional_cad: 377982.02 });
@@ -40,6 +40,21 @@ describe("combined money per month", () => {
     const c = combinedMonth("revenue", [odd], "2026-11-01", null, say)!;
     expect(c.leftOut.join(" | ")).toContain("US$1,000 has no exchange rate");
     expect(c.leftOut.join(" | ")).toContain("250 in EUR is not converted");
+  });
+
+  it("names the rate and where it comes from, only when a USD part was converted", () => {
+    const c = combinedMonth("revenue", [OCT, NOV], "2026-11-01", "2026-10-01", say)!;
+    expect(rateStatement(c, rateSourceCaption)).toBe("US$ at 1.25, the Sage invoice rate");
+    const cadOnly = combinedMonth("revenue", [bucket({ cad_amount: 100, functional_cad: 100 })], "2026-11-01", null, say)!;
+    expect(rateStatement(cadOnly, rateSourceCaption)).toBeNull();
+  });
+
+  it("says how much of the margin month's sales has no cost stated, and leaves it out of the margin", () => {
+    const b = bucket({ margin_cad: 100, margin_functional_cad: 100, margin_unknown_cost_cad: 44000, margin_unknown_cost_usd: 500 });
+    const c = combinedMonth("margin", [b], "2026-11-01", null, say)!;
+    expect(c.leftOut.join(" | ")).toContain("Margin is on invoiced lines, before credit notes");
+    expect(c.leftOut.join(" | ")).toContain("CA$44,000 + US$500 of sales on lines with no recorded cost is not in the margin");
+    expect(combinedMonth("revenue", [b], "2026-11-01", null, say)!.leftOut).toEqual([]);   // revenue nets the credits: nothing left out
   });
 
   it("has no margin total when the server did not state it, never a 0 in its place", () => {

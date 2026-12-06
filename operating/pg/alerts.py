@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from operating.governed_truth import governed_where, late_po_where
+from operating.record_handles import record_key_sql, record_keys_sql
 from operating.measures import where_sql as measure_where
 from operating.pg import business_views as bv
 from operating.pg.order_state import legacy_late_sql, rebuilt_sql, stale_sql
@@ -446,7 +447,7 @@ LATE_PO = Rule(
     " AND NOT (r.days_late > {p[stale]} AND COALESCE(r.requested_date, r.order_date) < {p[day]}::date - {p[stale]})",
     "the PO is received, closed or cancelled, or its date moves (its verdict is no longer late)",
     "measure late_purchase_orders (operating/measures.json; Business Central pilot orders "
-    "count, flagged, as its bc_pilot parameter says)",
+    "are left out, as its bc_pilot parameter says)",
     shows=("po_number", "supplier", "days_late", "requested_date"),
     params={"grace": LATE_GRACE_DAYS, "stale": LEGACY_STALE_DAYS},
     measure="late_purchase_orders",
@@ -510,7 +511,7 @@ UNDATED_PO = Rule(
 # misc lines are not in it; zero-price lines cost their items but lose no sale, so they are
 # left out; an order with nothing priced is a no-charge order, no loss). Every priced line
 # must carry a decided margin (cost known) in one currency, else the order is not judged
-# (counted in ``skips``). Credit memos are not in the business tables yet.
+# (counted in ``skips``). Only invoices (document_kind) date the order and its window; a credit note states no cost and has no item line.
 NEGATIVE_MARGIN = Rule(
     "negative_margin", "margin_loss",
     "A customer order invoiced in the last 30 days (before its system's newest invoice) whose "
@@ -518,10 +519,10 @@ NEGATIVE_MARGIN = Rule(
     "item cost is below zero, in one currency.",
     "sales_orders", ("sales_orders", "sales_invoices", "sales_invoice_lines"),
     "WITH newest AS (SELECT source_systems AS sys, max(invoice_date) AS d "
-    "FROM {s}.sales_invoices WHERE invoice_date <= {p[day]}::date GROUP BY 1), "
+    "FROM {s}.sales_invoices WHERE document_kind = 'invoice' AND invoice_date <= {p[day]}::date GROUP BY 1), "
     "roots AS (SELECT i.order_number, max(i.invoice_date) AS last_invoice "
     "FROM {s}.sales_invoices i JOIN newest n ON n.sys = i.source_systems "
-    "WHERE i.order_number IS NOT NULL AND i.pilot IS NOT TRUE "
+    "WHERE i.order_number IS NOT NULL AND NOT {pilot_or_test:i} AND i.document_kind = 'invoice' "
     "AND i.invoice_date <= {p[day]}::date GROUP BY i.order_number "
     "HAVING bool_or(i.invoice_date > n.d - {p[days]})), "
     "m AS (SELECT o.order_number, max(o.last_invoice) AS last_invoice, "
@@ -531,9 +532,9 @@ NEGATIVE_MARGIN = Rule(
     "array_agg(DISTINCT l.access_class) || array_agg(DISTINCT i.access_class) AS classes, "
     "bool_and(l.ai_ok AND i.ai_ok) AS ai_ok, array_agg(DISTINCT l.col_class) AS cols, "
     "array_agg(DISTINCT l.handle) AS srcs FROM roots o "
-    "JOIN {s}.sales_invoices i ON i.order_number = o.order_number AND i.pilot IS NOT TRUE "
+    "JOIN {s}.sales_invoices i ON i.order_number = o.order_number AND NOT {pilot_or_test:i} "
     "AND i.invoice_date <= {p[day]}::date "
-    "JOIN {s}.sales_invoice_lines l ON l.invoice_handle = i.handle AND l.pilot IS NOT TRUE "
+    "JOIN {s}.sales_invoice_lines l ON l.invoice_handle = i.handle AND NOT {pilot_or_test:l} "
     "AND l.line_type = 'item' AND l.revenue > 0 GROUP BY o.order_number), "
     "so AS (SELECT DISTINCT ON (r.order_number) r.* FROM {s}.sales_orders r "
     "WHERE r.of_record IS NOT FALSE ORDER BY r.order_number, r.handle) "
@@ -552,10 +553,10 @@ NEGATIVE_MARGIN = Rule(
     cols_of="sales_invoice_lines", record_shows=("order_number", "customer", "salesperson"),
     params={"days": MARGIN_DAYS, "bases": list(MARGIN_BASES)},
     skips="WITH newest AS (SELECT source_systems AS sys, max(invoice_date) AS d "
-    "FROM {s}.sales_invoices WHERE invoice_date <= {p[day]}::date GROUP BY 1), "
+    "FROM {s}.sales_invoices WHERE document_kind = 'invoice' AND invoice_date <= {p[day]}::date GROUP BY 1), "
     "roots AS (SELECT i.order_number FROM {s}.sales_invoices i JOIN newest n "
-    "ON n.sys = i.source_systems WHERE i.order_number IS NOT NULL AND i.pilot IS NOT TRUE "
-    "AND i.invoice_date <= {p[day]}::date GROUP BY i.order_number "
+    "ON n.sys = i.source_systems WHERE i.order_number IS NOT NULL AND NOT {pilot_or_test:i} "
+    "AND i.document_kind = 'invoice' AND i.invoice_date <= {p[day]}::date GROUP BY i.order_number "
     "HAVING bool_or(i.invoice_date > n.d - {p[days]})) "
     "SELECT 'margin_not_decided', count(*) FROM roots o WHERE EXISTS (SELECT 1 FROM "
     "{s}.sales_invoices i JOIN {s}.sales_invoice_lines l ON l.invoice_handle = i.handle "
@@ -638,10 +639,12 @@ VENDOR_NO_REPLY = Rule(
     "in that thread or on a sibling thread for the same PO and vendor domain.",
     "purchase_orders", ("purchase_orders", "emails"),
     "WITH named AS (SELECT DISTINCT p.handle AS po, e.thread FROM {s}.emails e "
-    "JOIN {s}.purchase_orders p ON p.handle = ANY(e.records) "
+    # a mail names the PO at whatever data version it linked (``record_handles``; migration
+    # 0111's function and its GIN index on emails)
+    "JOIN {s}.purchase_orders p ON " + record_keys_sql("e.records") + " @> ARRAY["
+    + record_key_sql("p.handle") + "] "
     "WHERE " + governed_where("open_purchase_orders", "p") + " AND e.thread IS NOT NULL "
     "AND e.excluded IS NOT TRUE "
-    "AND coalesce(p.po_number, '') !~* '^(?:draft|tmp|temp)\\b' "
     "AND NOT EXISTS (SELECT 1 FROM {s}.purchase_orders d WHERE d.status = 'draft' "
     "AND d.po_number IS NOT NULL AND d.po_number <> '' "
     "AND lower(d.po_number) = lower(p.po_number) AND d.handle <> p.handle)), "
@@ -813,7 +816,7 @@ def _order_judged(which: str) -> str:
         "inv AS (SELECT i.order_number, max(i.invoice_date) AS last_invoice, "
         "array_agg(DISTINCT i.access_class) AS classes, bool_and(i.ai_ok) AS ai_ok "
         "FROM {s}.sales_invoices i WHERE i.order_number IN (SELECT order_number FROM o) "
-        "AND i.invoice_date <= {p[day]}::date GROUP BY 1), "
+        "AND i.document_kind = 'invoice' AND i.invoice_date <= {p[day]}::date GROUP BY 1), "
         "ln AS (SELECT l.order_handle, count(*) FILTER (WHERE l.outstanding_quantity > 0) AS owed, "
         "count(*) FILTER (WHERE l.outstanding_quantity = 0) AS done, "
         "array_agg(DISTINCT l.access_class) AS classes, bool_and(l.ai_ok) AS ai_ok "
@@ -847,7 +850,7 @@ _SLACK = (
     ", slip AS (SELECT g.customer_handle AS cust, g.access_class AS gc, "
     "min(i.invoice_date) - g.required_date AS d, array_agg(DISTINCT i.access_class) AS ic "
     "FROM {s}.sales_orders g JOIN {s}.sales_invoices i ON i.order_number = g.order_number "
-    "AND i.pilot IS NOT TRUE WHERE g.status = 'closed' AND g.of_record IS NOT FALSE "
+    "AND NOT {pilot_or_test:i} AND i.document_kind = 'invoice' WHERE g.status = 'closed' AND g.of_record IS NOT FALSE "
     "AND g.required_date > {p[day]}::date - {p[history]} AND g.required_date <= {p[day]}::date "
     "GROUP BY g.handle, g.customer_handle, g.access_class, g.required_date), "
     "cu AS (SELECT cust, count(*) AS n, percentile_disc({p[share]}::float8) WITHIN GROUP "
@@ -921,7 +924,7 @@ LATE_ORDER = Rule(
     # invoice when the order carries no value) mean it is not waiting on us (12-02: 5 of 12 sampled
     # "late" orders were already invoiced in full, still open in Sage)
     " AND NOT EXISTS (SELECT 1 FROM {s}.sales_invoices i WHERE i.order_number = r.order_number "
-    "AND i.pilot IS NOT TRUE AND i.invoice_date <= {p[day]}::date "
+    "AND NOT {pilot_or_test:i} AND i.document_kind = 'invoice' AND i.invoice_date <= {p[day]}::date "
     "AND (r.value IS NULL OR i.total_currency IS NOT DISTINCT FROM r.value_currency) "
     "GROUP BY i.order_number HAVING r.value IS NULL OR sum(i.total) >= r.value * {p[billed]}::numeric)",
     "the order ships, closes or is cancelled, its required date moves, or it stops being live "
@@ -942,7 +945,7 @@ _USUAL = (
     ", ship AS (SELECT g.customer_handle AS cust, g.access_class AS gc, "
     "min(i.invoice_date) - g.order_date AS d, array_agg(DISTINCT i.access_class) AS ic "
     "FROM {s}.sales_orders g JOIN {s}.sales_invoices i ON i.order_number = g.order_number "
-    "AND i.pilot IS NOT TRUE WHERE g.status = 'closed' AND g.of_record IS NOT FALSE "
+    "AND NOT {pilot_or_test:i} AND i.document_kind = 'invoice' WHERE g.status = 'closed' AND g.of_record IS NOT FALSE "
     "AND g.order_date > {p[day]}::date - {p[history]} AND g.order_date <= {p[day]}::date "
     "GROUP BY g.handle, g.customer_handle, g.access_class, g.order_date), "
     "cu AS (SELECT cust, count(*) AS n, percentile_disc({p[share]}::float8) WITHIN GROUP "
@@ -1044,7 +1047,7 @@ _LINES = (
     "CASE WHEN l.margin_basis IN ('same_currency', 'cost_converted_at_invoice_rate') "
     "AND NOT " + COST_LOOKS_WRONG_SQL + " THEN l.revenue - l.margin END AS floor, "
     "l.access_class, l.ai_ok, l.col_class, l.handle FROM {s}.sales_invoice_lines l "
-    "WHERE l.pilot IS NOT TRUE AND l.customer_handle IS NOT NULL AND l.item_code IS NOT NULL "
+    "WHERE NOT {pilot_or_test:l} AND l.customer_handle IS NOT NULL AND l.item_code IS NOT NULL "
     "AND l.quantity > 0 AND l.quantity_unit IS NOT NULL AND l.revenue > 0 "
     "AND l.revenue_currency IS NOT NULL AND l.invoice_date > {p[day]}::date - {p[days]} "
     "AND l.invoice_date <= {p[day]}::date), "
@@ -1184,7 +1187,7 @@ _DEMAND_JUDGED = (
     "WITH a AS (SELECT r.customer_handle AS cust, r.value_currency AS cur, r.value, r.status, "
     "r.order_date AS day, r.access_class, r.ai_ok, r.col_class, r.handle, r.status = 'open' AND "
     + stale_sql("r", "(SELECT max(i.invoice_date) FROM {s}.sales_invoices i WHERE i.order_number = "
-                "r.order_number AND i.invoice_date <= {p[day]}::date)") + " AS stale FROM {s}.sales_orders r "
+                "r.order_number AND i.document_kind = 'invoice' AND i.invoice_date <= {p[day]}::date)") + " AS stale FROM {s}.sales_orders r "
     "WHERE r.customer_handle IS NOT NULL AND r.status IN ('open', 'closed', 'unknown') "
     "AND r.of_record IS NOT FALSE AND coalesce(r.order_type, 'order') <> 'quote' "
     "AND r.order_date > {p[day]}::date - {p[recent]} - {p[base]} "
@@ -1595,7 +1598,8 @@ def rule_sql(rule: Rule, schema: str, day: str, select: str | None = None) -> st
     # a rule's mail read opens the comms columns it names (comms switch not off)
     sql = (select or rule.select).replace("{s}.emails ", comms.relation("emails", schema=schema)
                                           + " ")
-    return sql.replace("{s}", schema).format(p=params)
+    from operating.measures import fill
+    return fill(sql.replace("{s}", schema)).format(p=params)
 
 
 def _missing(conn: Any, s: str, tables: Sequence[str], side: Sequence[str] = ()) -> list[str]:
@@ -1662,6 +1666,22 @@ def run_rule(conn: Any, rule: Rule, s: str, day: str) -> dict[str, Any]:
                 f"{s}.col_classes cc WHERE cc.id = ANY(n.col_classes) AND (cc.marks ?| "
                 "%s::text[] OR cc.needs ?| %s::text[]))",
                 (list(rule.shown_cols) or [""], list(rule.shown_cols) or [""]))
+            # an alert on a record whose data version moved (a reload re-reads every record
+            # of a source) is the same alert: carried to the handle it is read at now, so its
+            # since, first seen and state stay, never resolved and opened again as new
+            # (``operating.record_handles``; 12-05 Portal load: 2,909 of 3,586 alerts kept an
+            # old version)
+            # (one old alert per alert now: the open one, else the last seen)
+            conn.execute(
+                f"UPDATE {s}.alerts a SET handle = m.cur FROM (SELECT DISTINCT ON (n.handle, "
+                "n.topic, n.concerns) o.ctid AS id, n.handle AS cur FROM al_now n JOIN "
+                f"{s}.alerts o ON o.rule = %s AND o.handle <> n.handle AND "
+                + record_key_sql("o.handle") + " = " + record_key_sql("n.handle")
+                + " AND o.topic = n.topic AND o.concerns = n.concerns WHERE NOT EXISTS ("
+                f"SELECT 1 FROM {s}.alerts x WHERE x.rule = o.rule AND x.handle = n.handle "
+                "AND x.topic = n.topic AND x.concerns = n.concerns) ORDER BY n.handle, "
+                "n.topic, n.concerns, (o.state = 'open') DESC, o.last_seen DESC) m "
+                "WHERE a.ctid = m.id", (rule.name,))
             opened = conn.execute(
                 f"INSERT INTO {s}.alerts AS a (rule, kind, record_table, handle, topic, concerns, "
                 "private, mailbox, why, since, first_seen, last_seen, state, resolved_at, "

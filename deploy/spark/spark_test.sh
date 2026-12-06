@@ -4,7 +4,7 @@
 #   spark_test.sh --status        the slot queue: held/free slots, what runs, who waits (no wait)
 #   --affected <base>: also the modules tools/affected_tests.py selects for <sha> against <base>, computed
 #     once per (tree, base) for every caller (tools/run_cache.py affected; "ALL" runs every test module).
-#   --app [typecheck|test]: run the app's `npm run typecheck` and vitest for <sha> on one Spark (SPARK_HOST, default
+#   --app [typecheck|test|both]: run the app's `npm run typecheck` and vitest for <sha> on one Spark (SPARK_HOST, default
 #     sb4ec), node_modules cached per package-lock.json (spark_app_remote.sh); exit 0 green, 1 a failure, 96-98 setup.
 #   --ids <file>: ready-made job ids (one per line) run verbatim (the lander's list, smoke included).
 #   --no-wait (or SPARK_NO_WAIT=1): no slot free -> print the queue and exit 75 instead of waiting.
@@ -30,7 +30,7 @@ cache_py="$here/../../tools/run_cache.py"
 slot_dir=${SPARK_SLOT_DIR:-/data/scratch}
 sha="" extra=() ids="" affected="" nowait=${SPARK_NO_WAIT:-0} app="" appwhat=both
 while [ $# -gt 0 ]; do case "$1" in
-  --app) app=1; if [ "${2:-}" = typecheck ] || [ "${2:-}" = test ]; then appwhat=$2; shift; fi; shift ;;
+  --app) app=1; if [ "${2:-}" = typecheck ] || [ "${2:-}" = test ] || [ "${2:-}" = both ]; then appwhat=$2; shift; fi; shift ;;
   -t) extra+=("$2"); shift 2 ;; --ids) ids=$2; shift 2 ;; --affected) affected=$2; shift 2 ;; --no-wait) nowait=1; shift ;;
   --status) exec python3 "$cache_py" slots ;;
   -h|--help) sed -n 2,21p "$0"; exit 2 ;; *) if [ -z "$sha" ]; then sha=$1; else extra+=("$1"); fi; shift ;; esac; done  # 11-14: bare names after <sha> = -t

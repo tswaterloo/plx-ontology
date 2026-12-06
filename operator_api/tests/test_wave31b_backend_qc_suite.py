@@ -11,8 +11,8 @@
    - ``_pg_suggest`` never promotes a cross-referenced secondary alias on an unrelated PO
      (``PO-4673`` matching ``PO4648``) to ``match="exact"``, and ranks prefix searches like
      ``OR1000`` newest/open-first.
-   - ``receivables_to_chase`` guarantees ``0 <= overdue_over_60 <= overdue`` (netting credit
-     memos in >60d while never letting old unapplied receipts produce negative figures).
+   - ``receivables_to_chase`` guarantees ``0 <= overdue_over_60 <= overdue`` (overdue open
+     invoices only, a customer's unapplied receipts and credits on a line of their own).
    - Customer ``Last invoices`` links ``order_number`` directly to ``/order?kind=sales_order&h=...``
      via ``order_handle`` even for closed invoiced orders.
 4. Auto-naming Ask sidebar chats (``operator_api.work_log``):
@@ -420,9 +420,10 @@ class Pillar3SuggestOverdueAndLinksTests(unittest.TestCase):
                        "document_type text, due_date date)")
             pg.execute("CREATE TABLE customers (customer_code text, contact_person text, "
                        "email text, phone text, salesperson text, name text, handle text)")
-            # Case 1: +227,061.29 (>60d) and -60.00 credit memo (>60d) -> both 227,001.29
-            # Case 2: +500 (10d) and -157 unapplied receipt (989d) -> overdue 343, over_60 0.00
-            # Case 3: +1000 (75d) and -200 credit memo (10d) -> overdue 800, over_60 800 (capped)
+            # Case 1: +227,061.29 (>60d) and -60.00 credit memo (>60d) -> overdue 227,061.29
+            # Case 2: +500 (10d) and -157 unapplied receipt (989d) -> overdue 500, over_60 0.00
+            # Case 3: +1000 (75d) and -200 credit memo (10d) -> overdue 1000, over_60 1000
+            # (a customer's credit is its own line, never taken off its overdue invoices)
             for row in (
                 ("CustOne", "C1", "USD", Decimal("227061.29"), 90),
                 ("CustOne", "C1", "USD", Decimal("-60.00"), 90),
@@ -431,18 +432,21 @@ class Pillar3SuggestOverdueAndLinksTests(unittest.TestCase):
                 ("CustThree", "C3", "CAD", Decimal("1000.00"), 75),
                 ("CustThree", "C3", "CAD", Decimal("-200.00"), 10),
             ):
-                pg.execute("INSERT INTO customer_balances VALUES (%s, %s, %s, %s, %s, 'inv', %s)",
-                           (*row, today - dt.timedelta(days=row[4])))
+                pg.execute("INSERT INTO customer_balances VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                           (*row[:4], row[4], "invoice" if row[3] > 0 else "credit note",
+                            today - dt.timedelta(days=row[4])))
             cur = pg.execute(sql)
             cols = [c.name for c in cur.description]
             by_cust = {r["customer"]: r for r in (dict(zip(cols, x)) for x in cur.fetchall())}
 
-        self.assertEqual(by_cust["CustOne"]["overdue"], Decimal("227001.29"))
-        self.assertEqual(by_cust["CustOne"]["overdue_over_60"], Decimal("227001.29"))
-        self.assertEqual(by_cust["CustTwo"]["overdue"], Decimal("343.00"))
+        self.assertEqual(by_cust["CustOne"]["overdue"], Decimal("227061.29"))
+        self.assertEqual(by_cust["CustOne"]["overdue_over_60"], Decimal("227061.29"))
+        self.assertEqual(by_cust["CustOne"]["unapplied_credits"], Decimal("-60.00"))
+        self.assertEqual(by_cust["CustTwo"]["overdue"], Decimal("500.00"))
         self.assertEqual(by_cust["CustTwo"]["overdue_over_60"], Decimal("0.00"))
-        self.assertEqual(by_cust["CustThree"]["overdue"], Decimal("800.00"))
-        self.assertEqual(by_cust["CustThree"]["overdue_over_60"], Decimal("800.00"))
+        self.assertEqual(by_cust["CustTwo"]["unapplied_credits"], Decimal("-157.00"))
+        self.assertEqual(by_cust["CustThree"]["overdue"], Decimal("1000.00"))
+        self.assertEqual(by_cust["CustThree"]["overdue_over_60"], Decimal("1000.00"))
         for r in by_cust.values():
             self.assertGreaterEqual(r["overdue_over_60"], Decimal("0"))
             self.assertLessEqual(r["overdue_over_60"], r["overdue"])

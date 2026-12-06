@@ -26,9 +26,20 @@ COLUMNS = ["customer", "owed"]
 ROWS = [["Univar", "1200.50"], ["Croda", "800.00"]]
 
 
+# ``doors.reader_key`` as kept (``parts_now``): tenant, principals, clearance, access,
+# service, sign-in mode, view-as
+WHO = ("plx", "('employee:o',)", "internal", "full_read:finance+mail+sharepoint+teams:mail_all",
+       "None", "entra", "False")
+
+
+def who(**changed) -> list:
+    names = ("tenant", "principals", "clearance", "access", "service", "mode", "view_as")
+    return [changed.get(n, v) for n, v in zip(names, WHO)]
+
+
 def parts(**changed) -> dict:
     """A door's parts (``ask_reopen_door.parts_now``) with ``changed`` set."""
-    base = {"v": 1, "who": ["plx", "o", "c"], "rule": "r1", "state": [131, "tag"],
+    base = {"v": 1, "who": list(WHO), "rule": "r1", "state": [131, "tag"],
             "revoked": 131, "held": "{[1,10)}", "dheld": "{}", "hidden": "{}",
             "cols": {"plx.r_total": "{[1,5)}"}, "refused": [],
             "comms": {"plx.reader_people": "p1", "plx.reader_hidden": "[]",
@@ -57,12 +68,21 @@ class DoorParts(unittest.TestCase):
                       {"plx.reader_audience": '["a", "b", "c"]'},
                       {"plx.reader_teams": '{"teams:chat:1": "-infinity", "teams:chat:2": '
                                            '"-infinity", "teams:chat:3": "-infinity"}'},
-                      {"plx.reader_self": '{"full": true, "ids": []}'}):
+                      {"plx.reader_self": '{"full": true, "ids": []}'},
+                      # the same person signed in another way (12-05: the owner's walk,
+                      # page-measure and link sessions): only how they signed in moved
+                      dict(who=who(service="ops_walk")), dict(who=who(mode="dev")),
+                      dict(who=who(service="ops_measure", mode="dev")),
+                      # a views rebuild refuses a view to everyone: not this reader's access
+                      dict(refused=["sales_invoices"])):
             self.assertTrue(ard.widened(then, parts(**grown)), grown)
         for narrowed in (dict(held="{[1,5),[6,12)}"), dict(revoked=132),
                          dict(state=[132, "tag"]), dict(state=[131, "tag2"]),
-                         dict(who=["plx", "o", "other"]), dict(rule="r2"),
-                         dict(hidden='{"h1"}'), dict(refused=["sales_invoices"]),
+                         dict(who=who(principals="('employee:other',)")),
+                         dict(who=who(clearance="staff")), dict(who=who(access="None")),
+                         dict(who=who(view_as="True")), dict(who=who(tenant="other")),
+                         dict(who=["plx", "o", "c"]), dict(who=None), dict(rule="r2"),
+                         dict(hidden='{"h1"}'),
                          dict(cols={"plx.r_total": "{[1,3)}"}),
                          dict(cols={"plx.r_total": "{[1,5)}", "plx.r_price": "{[1,2)}"}),
                          {"plx.reader_audience": '["a"]'}, {"plx.reader_people": "p2"},
@@ -74,6 +94,7 @@ class DoorParts(unittest.TestCase):
                          dict(comms=None), dict(v=2), dict(held="not a range")):
             self.assertFalse(ard.widened(then, parts(**narrowed)), narrowed)
         self.assertFalse(ard.widened(None, then))
+        self.assertFalse(ard.widened(parts(who=["plx", "o", "c"]), parts(who=["plx", "o", "c"])))
 
     def test_parts_are_kept_only_when_the_mark_held_still_around_them(self) -> None:
         from operator_api import ask_reopen_door as ard
@@ -283,10 +304,11 @@ class SqlResultsReopen(_Fixture):
         self.now = {"columns": COLUMNS, "rows": []}     # it would not come back
         self.assertEqual(self.withheld(answer), (None, []))
         self.assertEqual(self.sql_reads, [])
-        # a statement over a view refused to everyone is decided as anyone's
+        # a statement over a view refused to everyone now (a rebuild) is said to be
+        # updating, never opened and never read (nobody can read it now)
         self.full = frozenset({"customer_balances"})
-        self.assertEqual(self.withheld(answer)[0], ar.MOVED)
-        self.assertEqual(self.sql_reads, [STATEMENT])
+        self.assertEqual(self.withheld(answer)[0], ar.UPDATING)
+        self.assertEqual(self.sql_reads, [])
 
     def test_a_door_that_only_widened_since_opens_unread_and_a_narrowed_one_rechecks(self):
         from operator_api import ask_reopen_door as ard
@@ -371,6 +393,26 @@ class SqlResultsReopen(_Fixture):
         self.assertIsNone(self.backend.ask_withheld(self.ana, [RID], answer=answer,
                                                     budget=spent))
 
+    def test_a_record_read_at_a_newer_data_version_is_the_same_row(self) -> None:
+        # 12-05: the Portal load moved the version of every Portal handle; a re-read row
+        # naming the same record at the new version is the kept row, another record is not
+        po = "api://public.app_purchase_order/%7B%22id%22%3A%22c1%22%7D@5a1c29f59e06162d-21992"
+        cols = ["po_number", "handle"]
+        answer = {"answer_id": "v", "cited": [{"result": RID, "query": "SELECT po_number, "
+                                               "handle FROM purchase_orders", "columns": cols,
+                                               "rows": [["PO1", po]], "records": 1}]}
+        aq.keep(self.backend, self.ana, answer, "door-then")
+        self.sql_reads.clear()
+        self.keeps = True
+        moved = po.rsplit("-", 1)[0] + "-157421"
+        self.now = {"columns": cols, "rows": [{"cells": ["PO1", moved]}]}
+        self.assertEqual(self.withheld(answer), (None, [RID]))
+        other = moved.replace("c1", "c2")
+        self.now = {"columns": cols, "rows": [{"cells": ["PO1", other]}]}
+        self.assertEqual(self.withheld(answer)[0], ar.MOVED)
+        self.now = {"columns": cols, "rows": [{"cells": ["PO2", moved]}]}
+        self.assertEqual(self.withheld(answer)[0], ar.MOVED)
+
     def test_cardinality_every_result_is_checked(self) -> None:
         for n in (1, 10, 60):
             self.sql_reads.clear()
@@ -429,6 +471,146 @@ class HostSourcesReopen(_Fixture):
         self.refused_handles = set()
         self.assertEqual(self.withheld(answer, handles=[RID, "graph-mail://box/m2@1"]),
                          (None, [RID]))
+
+
+ROW_VIEW = "customer_balances"
+ROW = "record://customer_balances/Univar?party=Univar"
+
+
+class RowsReadWithoutTheirHandle(_Fixture):
+    """A row an answer read without its record's handle (``record://<view>/<number>``) is a
+    row of one of its query results and is decided as that result, never by the record read
+    policy, which knows no such handle (12-05 live: every one of the 33 owner turns and the
+    staff turn citing one said "A source of this answer is no longer open to you"; here the
+    policy refuses it as the live one did, so reaching it fails the test)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.refused_handles = {ROW, ROW + "#x"}
+
+    def answer_with_rows(self, *, mark="door-then", reader=None) -> dict:
+        answer = self.keep(reader, mark=mark)
+        answer["evidence"] = [{"handle": ROW, "excerpt": "customer: Univar · owed: 1200.50"}]
+        return answer
+
+    def test_a_row_of_a_result_still_theirs_opens(self) -> None:
+        # evidence lists only the row (the 12-05 "records" turns): its result is checked
+        answer = self.answer_with_rows(mark="door-now")
+        self.assertEqual(self.withheld(answer, handles=(ROW,)), (None, []))
+        self.assertEqual(self.sql_reads, [])
+        self.mark = "door-later"                          # the door moved: read again
+        self.assertEqual(self.withheld(answer, handles=(ROW,)), (None, [RID]))
+        self.assertEqual(self.sql_reads, [STATEMENT])
+        self.assertEqual(self.withheld(answer, handles=(ROW, RID)), (None, [RID]))
+
+    def test_a_row_whose_result_narrowed_is_still_withheld(self) -> None:
+        answer = self.answer_with_rows()
+        self.now = {"columns": COLUMNS, "rows": [{"cells": ["Croda", "800.00"]}]}
+        self.keeps = True
+        self.assertEqual(self.withheld(answer, handles=(ROW,))[0], ar.MOVED)
+        self.refuse = "not_permitted"
+        self.assertEqual(self.withheld(answer, handles=(ROW,))[0], ar.REFUSED)
+
+    def test_a_row_no_kept_result_stands_for_is_withheld(self) -> None:
+        answer = self.answer_with_rows(mark="door-now")
+        # no cited statement reads the row's view
+        other = "record://sales_invoices/INV1"
+        self.assertEqual(self.withheld(answer, handles=(other,))[0], ar.NOT_KEPT)
+        # a view named only as a column ("customer") is not read by the statement
+        self.assertEqual(self.withheld(answer, handles=("record://customer/Univar",))[0],
+                         ar.NOT_KEPT)
+        self.assertTrue(ar.reads_view('SELECT 1 FROM biz."customer_balances" b', ROW_VIEW))
+        self.assertTrue(ar.reads_view("select * from a JOIN customer_balances c", ROW_VIEW))
+        self.assertFalse(ar.reads_view("SELECT customer_balances FROM t", ROW_VIEW))
+        self.assertFalse(ar.reads_view("SELECT 1 FROM customer_balances_x", ROW_VIEW))
+        # not a row handle of the known form
+        for bad in ("record://", "record://Customer-Balances/x", "record://v/a/b"):
+            self.assertEqual(self.withheld(answer, handles=(bad,))[0], ar.NOT_KEPT, bad)
+        # only the answer's own tables stand for it: none, or a table without a statement
+        self.assertEqual(self.withheld({"cited": []}, handles=(ROW,))[0], ar.NOT_KEPT)
+        self.assertEqual(self.withheld({"cited": [{"columns": COLUMNS, "rows": ROWS}]},
+                                       handles=(ROW,))[0], ar.NOT_KEPT)
+        # a table naming no result stands for it only when every result is listed
+        loose = {"cited": [{"query": STATEMENT, "columns": COLUMNS, "rows": ROWS}]}
+        self.assertEqual(self.withheld(loose, handles=(ROW,)), (None, ["cited:0"]))
+        self.assertEqual(self.withheld({**loose, "cited_more": 2}, handles=(ROW,))[0],
+                         ar.NOT_KEPT)
+
+    def test_another_readers_result_never_stands_for_a_row(self) -> None:
+        answer = self.answer_with_rows(reader=self.ross, mark="door-now")
+        self.assertEqual(self.withheld(answer, reader=self.ana, handles=(ROW,))[0],
+                         ar.NOT_KEPT)
+        self.assertEqual(self.sql_reads, [])
+
+    def test_cardinality_rows_of_one_result(self) -> None:
+        answer = self.answer_with_rows()
+        for n in (1, 10, 60):
+            rows = [f"record://{ROW_VIEW}/C{i}?party=P{i}" for i in range(n)]
+            self.sql_reads.clear()
+            self.assertEqual(self.withheld(answer, handles=rows), (None, [RID]))
+            self.assertEqual(self.sql_reads, [STATEMENT])    # one result, read once
+
+
+class ViewsBeingRebuilt(_Fixture):
+    """A view refused to every reader during a views rebuild (its rows carry a mark its masks
+    do not cover yet) is not this reader's access: a kept answer reading it says it is
+    updating, is never opened and never called closed to them, and is asked again later."""
+
+    def door(self, refused) -> None:
+        decided = {"refused": list(refused), "settings": {}}
+        self.backend.doors = NS(get=lambda reader: (decided, "dsn", None),
+                                decide_now=lambda reader: None)
+
+    def test_a_reader_whose_door_refuses_the_view_now_is_told_it_is_updating(self) -> None:
+        answer = self.keep()
+        self.door([ROW_VIEW])
+        held, _ = self.withheld(answer)
+        self.assertEqual(held, ar.UPDATING)
+        self.assertEqual(ar.reason(held), ar.UPDATING)
+        self.assertEqual(self.sql_reads, [])
+        # another view being rebuilt does not touch it
+        self.door(["measure_values"])
+        self.assertEqual(self.withheld(answer), (None, [RID]))
+        # asked again once the while passes (the rebuild done)
+        ar._DECIDED.clear()
+        self.door([ROW_VIEW])
+        self.assertEqual(self.withheld(answer, remembered=True)[0], ar.UPDATING)
+        self.door([])
+        real = ar.time.monotonic
+        with mock.patch.object(ar.time, "monotonic",
+                               lambda: real() + ar.FAILED_KEPT_SECONDS + 1):
+            self.assertEqual(self.withheld(answer, remembered=True), (None, [RID]))
+
+    def test_access_that_only_widened_during_a_rebuild_opens_unless_it_reads_the_view(self):
+        from operator_api import ask_reopen_door as ard
+        answer = self.keep()
+        aq.store_for(self.backend).put_door_parts("door-then", self.ana.key,
+                                                  ard._pack(parts()))
+        self.now = {"columns": COLUMNS, "rows": []}       # never read: it would not open
+        rebuilding = parts(held="{[1,12)}", refused=["measure_values"])
+        with mock.patch.object(ar, "parts_now", lambda b, r: rebuilding):
+            self.assertEqual(self.withheld(answer), (None, []))
+            self.assertEqual(self.sql_reads, [])
+        with mock.patch.object(ar, "parts_now",
+                               lambda b, r: parts(held="{[1,12)}", refused=[ROW_VIEW])):
+            self.assertEqual(self.withheld(answer)[0], ar.UPDATING)
+        self.assertEqual(self.sql_reads, [])
+
+    def test_the_same_person_signed_in_another_way_opens_unread(self) -> None:
+        # 12-05: answers kept under the owner's link session reopened in a walk session
+        from operator_api import ask_reopen_door as ard
+        answer = self.keep()
+        then = parts(who=who(service="None", mode="dev"))
+        aq.store_for(self.backend).put_door_parts("door-then", self.ana.key, ard._pack(then))
+        self.now = {"columns": COLUMNS, "rows": []}
+        with mock.patch.object(ar, "parts_now",
+                               lambda b, r: parts(who=who(service="ops_walk", mode="entra"))):
+            self.assertEqual(self.withheld(answer), (None, []))
+        self.assertEqual(self.sql_reads, [])
+        # another person's door, or a narrowed one, is still re-checked and withheld
+        with mock.patch.object(ar, "parts_now",
+                               lambda b, r: parts(who=who(principals="('employee:x',)"))):
+            self.assertEqual(self.withheld(answer)[0], ar.MOVED)
 
 
 class KeepsOutReadsTheDoor(unittest.TestCase):

@@ -243,7 +243,8 @@ def session(owner: str, prompt: str) -> tuple[str, list[str]] | None:
     host = agent_session.ReaderHost(look.state, look.config, claims, look.secret,
                                     tenant=str(config.get("tenant") or "plx"),
                                     extra_env=extra, agent=simple_ask.AGENT)
-    said = simple_ask.system_prompt().replace(
+    # the grader's reply is its JSON: never the Ask answer's tables, cards or ledger
+    said = simple_ask.system_prompt(blocks=False).replace(
         "You answer PLX employees' questions about PLX's own business records.", SYSTEM_LEAD, 1)
     run = agent_session.ClaudeCodeAgent(
         binary=look.binary, model=look.model, timeout=SESSION_SECONDS, max_turns=SESSION_TURNS,

@@ -13,6 +13,7 @@ from unittest import mock
 
 from operating import measures
 from operating import page_reads as pr
+from operating.po_pilot import bc_pilot_po_sql
 from operating.pg import alerts
 from operator_api import assist_routes as ar
 from operator_api import backend_screens as bs
@@ -24,19 +25,29 @@ from operator_api import trust
 
 
 class Bug1LateBcOnlyPoTests(unittest.TestCase):
-    def test_late_purchase_orders_count_bc_pilot_orders_flagged(self) -> None:
+    def test_late_purchase_orders_leave_bc_pilot_orders_out_and_say_them(self) -> None:
         # 12-02 left PO100109 (BC only, its BC purchase invoice INVOICETEST2) out as test data;
-        # 12-04 the first measured run settled it the other way: a BC pilot purchase order is
-        # a real order, counted late and flagged as pilot (a PO 142 days late is never "not
-        # counted"). The measure decides; switched off, the pilot orders are left out.
+        # 12-04 the first measured run counted a BC pilot purchase order late and flagged it;
+        # 12-05 (988c024dc9) one default for every measure's BC pilot records: ``bc_pilot`` is
+        # off, so the late measure leaves a pilot order out by the record class and says how
+        # many it left out; switched on, it counts them in and flags them. The measure decides.
+        pilot_out = f"{bc_pilot_po_sql()} IS NOT TRUE"
         where = measures.where_sql("late_purchase_orders")
         self.assertIn("verdict = 'late'", where)
-        self.assertNotIn("pilot", where)
-        self.assertEqual([(x["parameter"], x["count"]) for x in
-                          measures.counted_as("late_purchase_orders", {"n__bc_pilot": 1}, "n")["flagged"]],
+        self.assertIn(pilot_out, where)
+        said = measures.counted_as("late_purchase_orders", {"n__bc_pilot": 1}, "n")
+        self.assertEqual([(x["parameter"], x["count"]) for x in said["left_out"]],
+                         [("bc_pilot", 1), ("test_records", None)])
+        self.assertEqual(said["flagged"], [])
+        counted_in = measures.counted_as("late_purchase_orders", {"n__bc_pilot": 1}, "n",
+                                         {"bc_pilot": True})
+        self.assertEqual([(x["parameter"], x["count"]) for x in counted_in["flagged"]],
                          [("bc_pilot", 1)])
-        opt_out_sql, _ = measures.statement("late_purchase_orders", parameters={"bc_pilot": False})
-        self.assertIn("(pilot) IS NOT TRUE", opt_out_sql)
+        self.assertNotIn("bc_pilot", [x["parameter"] for x in counted_in["left_out"]])
+        default_sql, _ = measures.statement("late_purchase_orders")
+        self.assertIn(pilot_out, default_sql)
+        counted_sql, _ = measures.statement("late_purchase_orders", parameters={"bc_pilot": True})
+        self.assertNotIn(pilot_out, counted_sql)
         # the rule and the page reads name the view by an alias: the same where, read for it
         self.assertIn(measures.where_sql("late_purchase_orders", alias="r"),
                       alerts.RULES["po_late"].select)

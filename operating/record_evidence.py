@@ -46,6 +46,7 @@ import posixpath
 import re
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
+from operating.record_handles import record_key_sql, same_record_sql
 from ontology.po_mention_resolve import END_SLACK_DAYS, START_SLACK_DAYS
 
 from . import record_identity as ri
@@ -157,11 +158,61 @@ def file_kind(name: Optional[str]) -> str:
     return KIND_OF.get(ext, "other")
 
 
+# a folder a system keeps for itself: hidden (".x"), or one whole folder name that is a cache,
+# its words split at case changes and marks ("WebPartCache", "PersonalCacheLibrary", "_cache");
+# never a business folder whose name only holds the word or the letters ("Cache Creek
+# Supplies", "Cachet")
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+def _machine_folder(part: str) -> Optional[str]:
+    """``"hidden"`` or ``"cache"`` when the folder name ``part`` is one a system keeps for
+    itself, else None."""
+    if part.startswith("."):
+        return "hidden"
+    if any(c.isspace() for c in part):
+        return None
+    words = re.split(r"[^a-z]+", _CAMEL.sub(" ", part).lower())
+    return "cache" if "cache" in words else None
+
+
+# The formats only a program reads (a database, a log, a temp file): never an answer's source.
+# Business data formats (xml, json, yaml, csv, numbered extensions) are not here: a supplier's
+# shipment notice is xml, a price list may be "Price list 2026.11".
+MACHINE_FORMATS: dict[str, str] = {
+    "sqlite": "database", "sqlite3": "database", "db": "database",
+    "log": "log", "tmp": "temp", "temp": "temp",
+}
+
+
+def machine_file(name: Optional[str], folder: Optional[str] = None) -> Optional[str]:
+    """Why the file named ``name`` (its file name, never a display title) in the folder path
+    ``folder`` is one a system keeps for itself: ``"cache"`` or ``"hidden"`` (a folder),
+    ``"database"``, ``"log"`` or ``"temp"`` (its format); None for any other file. A folder
+    path that ends in the file's own name is read as its folder."""
+    base = posixpath.basename(str(name or "").replace("\\", "/"))
+    if folder:
+        parts = [p for p in str(folder).replace("\\", "/").split("/") if p]
+        if parts and base and parts[-1] == base:
+            parts = parts[:-1]
+        for part in parts:
+            why = _machine_folder(part)
+            if why:
+                return why
+    ext = base.rsplit(".", 1)[-1].lower() if "." in base.strip(".") else ""
+    return MACHINE_FORMATS.get(ext)
+
+
 def is_system_artifact(name: Optional[str], path: Optional[str] = None) -> bool:
-    """True when ``name``/``path`` is a code, config, log, temp, build or instrument artifact."""
+    """True when ``name``/``path`` is a code, config, log, temp, build or instrument artifact,
+    or a file in a folder a system keeps for itself (hidden, or a cache: SharePoint's
+    ``WebPartCache``)."""
     if file_kind(name) in SYSTEM_KINDS:
         return True
     if path:
+        raw_parts = [p for p in str(path).replace("\\", "/").split("/") if p]
+        if any(_machine_folder(p) for p in raw_parts[:-1]):
+            return True
         low = str(path).replace("\\", "/").lower()
         parts = [p for p in low.split("/") if p]
         if any(p in _SYSTEM_PATH_SEGMENTS for p in parts[:-1]):
@@ -747,9 +798,12 @@ _OTHER_ROW_VIEWS: tuple[str, ...] = (
     "staff",
     "stock",
 )
+# a row handle names its row at any data version (``record_handles``: a saved link or a link
+# read before a reload still finds the row), by the (view, handle) key's range
 ROW_ROOT_SQL = (
     "SELECT view, object_ids FROM biz.lineage "
-    "WHERE view = ANY(%(views)s) AND handle = %(h)s ORDER BY view"
+    "WHERE view = ANY(%(views)s) AND "
+    + same_record_sql("handle", record_key_sql("%(h)s::text")) + " ORDER BY view"
 )
 ROW_ROOT_OID_SQL = (
     "SELECT view, object_ids FROM biz.lineage "

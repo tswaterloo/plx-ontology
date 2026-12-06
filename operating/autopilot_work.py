@@ -45,10 +45,10 @@ from . import autopilot_events
 from . import autopilot_handlers
 from . import autopilot_queue
 from . import autopilot_records
+from . import document_tables
 from . import document_lines as dl
 
 ITEM_KINDS = ("item_code", "erp_item_code")
-DONT_USE = re.compile(r"\b(?:do ?n[o']?t use|inactive|obsolete|closed|duplicate)\b", re.I)
 MAX_ATTACHMENTS = 4
 PRICE_INVOICES = 60
 FIRST_NAME = re.compile(r"^[A-Za-z][a-z]{1,15}$")
@@ -480,7 +480,8 @@ def resolve_customer(ctx: Any, event: Mapping[str, Any], text: str) -> dict[str,
              if o.startswith("Customer:")]
     rows = _customer_rows(ctx, sorted(set(cands) | set(twins)))
     live = {o: r for o, r in rows.items()
-            if autopilot_records._v(r, "erp_code") and not DONT_USE.search(autopilot_records._v(r, "name"))
+            if autopilot_records._v(r, "erp_code")
+            and not document_tables.is_retired(autopilot_records._v(r, "name"))
             and not autopilot_records._v(r, "deleted_at") and autopilot_records._v(r, "bc_blocked").lower() not in
             ("all", "true", "1", "invoice", "ship")}
     if not live:
@@ -573,13 +574,14 @@ def customers_stated(ctx: Any, text: str) -> dict[str, list[str]]:
 
 def customer_numbers(ctx: Any, cands: Sequence[str]) -> dict[str, list[str]]:
     """customer number -> its live records among ``cands`` and their twins (no number,
-    deleted, blocked or marked do-not-use: left out); the ship-tos of one bill-to that
+    retired by its name, deleted or blocked: left out); the ship-tos of one bill-to that
     is itself a candidate fold into it."""
     twins = [o for o in ctx.linked_many(cands, ("Customer.same_record_as",))
              if o.startswith("Customer:")]
     rows = _customer_rows(ctx, sorted(set(cands) | set(twins)))
     live = {o: r for o, r in rows.items()
-            if autopilot_records._v(r, "erp_code") and not DONT_USE.search(autopilot_records._v(r, "name"))
+            if autopilot_records._v(r, "erp_code")
+            and not document_tables.is_retired(autopilot_records._v(r, "name"))
             and not autopilot_records._v(r, "deleted_at") and autopilot_records._v(r, "bc_blocked").lower() not in
             ("all", "true", "1", "invoice", "ship")}
     by_number: dict[str, list[str]] = defaultdict(list)

@@ -22,6 +22,18 @@ fi
 ln -sfn "$nm/node_modules" node_modules
 rc=0; t0=$(date +%s)
 if [ "$what" = typecheck ] || [ "$what" = both ]; then npm run -s typecheck && echo "typecheck: ok" || { echo "typecheck: FAIL"; rc=1; }; fi
-if [ "$what" = test ] || [ "$what" = both ]; then npm test --silent 2>&1 | tail -25; [ "${PIPESTATUS[0]}" = 0 ] && echo "vitest: ok" || { echo "vitest: FAIL"; rc=1; }; fi
+if [ "$what" = test ] || [ "$what" = both ]; then
+  # the whole run is kept; the tail shows how it ended and every failing test is named (the lander logs these names)
+  vout=$(mktemp); npm test --silent > "$vout" 2>&1; vrc=$?
+  tail -25 "$vout"
+  if [ "$vrc" = 0 ]; then echo "vitest: ok"
+  else
+    echo "vitest: FAIL"; rc=1
+    # vitest's "FAIL  file > suite > test" lines (de-duplicated, ANSI colours removed); a run that died without one says so
+    names=$(sed -E 's/\x1b\[[0-9;]*m//g' "$vout" | grep -aE '^ *(FAIL|×) ' | sed -E 's/^ +//; s/ +$//' | awk '!seen[$0]++' | head -40)
+    if [ -n "$names" ]; then echo "vitest failing tests:"; echo "$names" | sed 's/^/  /'; else echo "vitest failing tests: none named (exit $vrc; see the tail above)"; fi
+  fi
+  rm -f "$vout"
+fi
 echo "app ${sha:0:10} $what exit $rc ($(( $(date +%s) - t0 )) s)"
 exit $rc

@@ -4,8 +4,10 @@ plain words in ``docs/ops-alarms.md``).
 Every check reads a number the way the app serves it (``ctx.api``, the owner reader's API) and
 asks the database the same question in its own SQL over ``biz.*`` (``ctx.db``). The SQL is
 written here from the figure's definition in words and imports nothing of the app's code path,
-the measure catalogue included: a figure that the app and this file both get wrong the same way
-is impossible only if they were written apart.
+the measure catalogue included, but two definitions the app states once: which records are left
+out (a BC pilot or a test record, ``measures.pilot_or_test_sql``) and which exchange rate is
+applied (``fx_rate.applied_sql``). Those are read from the one place, so a check never judges a
+figure by a second definition of them.
 
 Subjects (suppliers, customers, people, invoices) are chosen from the database by activity,
 never named. A subject the page leaves out is a mismatch (the page is wrong to hide it), not a
@@ -26,6 +28,9 @@ from typing import Any, Callable, Iterable, Mapping, Optional
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
+from . import purchasing_events as _pe
+from .fx_rate import applied_sql as _rate_applied
+from .measures import pilot_or_test_sql as _pilot_or_test
 from .numbers_check import Api, ApiError, Ctx, Result, Unreadable, excerpt
 
 ET = "America/New_York"
@@ -33,6 +38,14 @@ SUBJECTS = 5            # suppliers, customers, invoices per run
 PEOPLE = 3
 PERSON_REL = 0.05       # the one declared tolerance: see ``people_mail``
 OWNER_PAGE_SECONDS = 240
+
+# the app's own definitions of a record left out (pilot or test) and of an applied rate, the
+# only two this file reads from it: a check that wrote them apart drifted from the figure it checks
+OUT_INVOICES = "NOT " + _pilot_or_test("sales_invoices")
+OUT_LINES = "NOT " + _pilot_or_test("sales_invoice_lines")
+PILOT_I = _pilot_or_test("i")
+PILOT_L = _pilot_or_test("l")
+APPLIED_RATE = _rate_applied()   # i.exchange_rate usable and its source stated (alias i: invoice, l: line)
 
 REGISTRY: list[tuple[str, Callable[[Ctx], Iterable[Result]]]] = []
 LABELS: dict[str, str] = {}
@@ -118,8 +131,12 @@ def po_test_sql(ctx: Ctx) -> str:
 
 # A supplier's mail saying the goods arrived (``assist.po_events``, the model's reading of each
 # message, kept only with the exact words): the order is not late, its receipt is not posted.
+# The message names the order by the handle it was read against: matched by record, whatever
+# version the order's handle is now (``purchasing_events.record_key_sql``).
 MAIL_DELIVERED = ("EXISTS (SELECT 1 FROM assist.po_events ev, jsonb_array_elements(ev.events) e "
-                  "WHERE ev.status = 'ok' AND e->>'kind' = 'delivered' AND e->>'po' = po.handle)")
+                  "WHERE ev.status = 'ok' AND e->>'kind' = 'delivered' AND "
+                  + _pe.record_key_sql("e->>'po'") + " = " + _pe.record_key_sql("po.handle")
+                  + ")")
 
 
 def late_pos_truth(ctx: Ctx) -> dict[str, str]:
@@ -275,14 +292,14 @@ def _by_month(ctx: Ctx, sql: str, months: list[date], keys: int) -> dict[str, An
 
 def sql_revenue(ctx, months):
     return _by_month(ctx, "/* numbers_check:revenue */ SELECT date_trunc('month', invoice_date)::date, "
-                     "revenue_currency, sum(revenue) FROM biz.sales_invoice_lines WHERE NOT pilot "
+                     "revenue_currency, sum(revenue) FROM biz.sales_invoice_lines WHERE " + OUT_LINES + " "
                      "AND date_trunc('month', invoice_date)::date = ANY(%(months)s) GROUP BY 1, 2",
                      months, 2)
 
 
 def sql_gross_margin(ctx, months):
     return _by_month(ctx, "/* numbers_check:gross_margin */ SELECT date_trunc('month', invoice_date)::date, "
-                     "margin_currency, sum(margin) FROM biz.sales_invoice_lines WHERE NOT pilot "
+                     "margin_currency, sum(margin) FROM biz.sales_invoice_lines WHERE " + OUT_LINES + " "
                      "AND margin_basis IS DISTINCT FROM 'cost_unknown' "
                      "AND NOT (revenue > 0 AND margin < -4 * revenue) "
                      "AND date_trunc('month', invoice_date)::date = ANY(%(months)s) GROUP BY 1, 2",
@@ -298,14 +315,14 @@ def sql_orders_booked(ctx, months):
 
 def sql_invoices_issued(ctx, months):
     return _by_month(ctx, "/* numbers_check:invoices_issued */ SELECT date_trunc('month', invoice_date)::date, "
-                     "count(DISTINCT handle) FROM biz.sales_invoices WHERE NOT pilot "
+                     "count(DISTINCT handle) FROM biz.sales_invoices WHERE " + OUT_INVOICES + " AND document_kind = 'invoice' "
                      "AND date_trunc('month', invoice_date)::date = ANY(%(months)s) GROUP BY 1",
                      months, 1)
 
 
 def sql_customers_invoiced(ctx, months):
     return _by_month(ctx, "/* numbers_check:customers_invoiced */ SELECT date_trunc('month', invoice_date)::date, "
-                     "count(DISTINCT customer_handle) FROM biz.sales_invoices WHERE NOT pilot "
+                     "count(DISTINCT customer_handle) FROM biz.sales_invoices WHERE " + OUT_INVOICES + " AND document_kind = 'invoice' "
                      "AND date_trunc('month', invoice_date)::date = ANY(%(months)s) GROUP BY 1",
                      months, 1)
 
@@ -329,7 +346,8 @@ def sql_late_purchase_orders(ctx, _m):
 def sql_overdue_receivables(ctx, _m):
     return keyed(ctx.db.q(
         "/* numbers_check:overdue_receivables */ SELECT amount_due_currency, sum(amount_due) "
-        "FROM biz.customer_balances WHERE days_overdue > 0 GROUP BY 1"), 1)
+        "FROM biz.customer_balances WHERE days_overdue > 0 AND document_type = 'invoice' "
+        "GROUP BY 1"), 1)
 
 
 def sql_batches_on_hold(ctx, _m):
@@ -462,9 +480,10 @@ def schedule_late_orders(ctx: Ctx):
 
 
 # Home's "Overdue receivables by customer" (the receivables_to_chase tile): what each customer
-# owes past due in each currency and how much of it is over 60 days, owing documents only for
-# the 60-day column (a receipt left unapplied for 989 days is no debt: it made PHILLIP ADAM's
-# read -CA$157, 12-02 audit). Every customer with something overdue, net, as the tile lists.
+# owes past due in each currency and how much of it is over 60 days: its overdue open invoices,
+# gross, the one definition Pulse and the Ask use (a customer's unapplied cash is its own line,
+# never taken off: a receipt left unapplied for 989 days made PHILLIP ADAM's overdue read
+# -CA$157, 12-02 audit; 12-05 Pulse netted one customer's cash against another's debt).
 @check("tile.receivables_to_chase", "Home and Insights: overdue receivables by customer")
 def receivables_to_chase(ctx: Ctx):
     def rows() -> list[dict[str, Any]]:
@@ -479,16 +498,15 @@ def receivables_to_chase(ctx: Ctx):
     def truth(col: str) -> dict[str, Any]:
         got = ctx.db.q(
             "/* numbers_check:receivables_by_customer */ SELECT customer, amount_due_currency, "
-            "sum(amount_due) FILTER (WHERE days_overdue > 0), "
-            "LEAST(sum(amount_due) FILTER (WHERE days_overdue > 0), "
-            "GREATEST(0, coalesce(sum(amount_due) FILTER (WHERE days_overdue > 60), 0))) "
-            "FROM biz.customer_balances WHERE "
-            "amount_due IS NOT NULL AND coalesce(customer, '') !~* "
-            "'\\m(do\\s+not\\s+use|don''?t\\s+use)\\M' GROUP BY 1, 2 "
-            "HAVING sum(amount_due) FILTER (WHERE days_overdue > 0) > 0")
+            "sum(amount_due) FILTER (WHERE days_overdue > 0 AND document_type = 'invoice'), "
+            "coalesce(sum(amount_due) FILTER (WHERE days_overdue > 60 AND "
+            "document_type = 'invoice'), 0) "
+            "FROM biz.customer_balances WHERE amount_due IS NOT NULL GROUP BY 1, 2 "
+            "HAVING sum(amount_due) FILTER (WHERE days_overdue > 0 AND "
+            "document_type = 'invoice') > 0")
         i = 2 if col == "overdue" else 3
         return {f"{r[0]}|{r[1]}": r[i] for r in got}
-    for col, label in (("overdue", "overdue, net"), ("overdue_over_60", "over 60 days, owed")):
+    for col, label in (("overdue", "overdue invoices"), ("overdue_over_60", "over 60 days")):
         yield ctx.compare(f"tile.receivables_to_chase.{col}", f"Overdue receivables by customer: {label}",
                           "insights/receivables_to_chase", "money",
                           lambda col=col: page(col), lambda col=col: truth(col))
@@ -572,9 +590,9 @@ def _combined_card(name: str, label: str, fields: tuple[str, str, str], sql_for)
 
 _COMBINED_SQL = (
     "SELECT date_trunc('month', l.invoice_date)::date, l.{cur}, sum(l.{amt}), "
-    "sum(l.{amt} * CASE WHEN l.{cur} = 'CAD' THEN 1 WHEN i.exchange_rate > 0 THEN i.exchange_rate "
+    "sum(l.{amt} * CASE WHEN l.{cur} = 'CAD' THEN 1 WHEN {applied} THEN i.exchange_rate "
     "ELSE 0 END) FROM biz.sales_invoice_lines l LEFT JOIN biz.sales_invoices i "
-    "ON i.handle = l.invoice_handle AND NOT i.pilot WHERE NOT l.pilot {extra} "
+    "ON i.handle = l.invoice_handle AND NOT {pilot_i} WHERE NOT {pilot_l} {extra} "
     "AND l.{cur} IN ('CAD', 'USD') AND date_trunc('month', l.invoice_date)::date = ANY(%(months)s) "
     "GROUP BY 1, 2")
 
@@ -584,7 +602,8 @@ check("home_card.revenue_combined",
         "revenue_combined",
         "Home and Insights card: Revenue invoiced, CAD and USD, and the total in CAD at each invoice's rate (latest)",
         ("cad_amount", "usd_amount", "functional_cad"),
-        "/* numbers_check:revenue_combined */ " + _COMBINED_SQL.format(cur="revenue_currency", amt="revenue", extra="")))
+        "/* numbers_check:revenue_combined */ " + _COMBINED_SQL.format(cur="revenue_currency", amt="revenue", extra="",
+                                                   pilot_i=PILOT_I, pilot_l=PILOT_L, applied=APPLIED_RATE)))
 
 check("home_card.margin_combined",
       "Home and Insights card: Gross margin, CAD and USD, and the total in CAD at each invoice's rate (latest)")(
@@ -593,7 +612,7 @@ check("home_card.margin_combined",
         "Home and Insights card: Gross margin, CAD and USD, and the total in CAD at each invoice's rate (latest)",
         ("margin_cad", "margin_usd", "margin_functional_cad"),
         "/* numbers_check:margin_combined */ " + _COMBINED_SQL.format(
-            cur="margin_currency", amt="margin",
+            cur="margin_currency", amt="margin", pilot_i=PILOT_I, pilot_l=PILOT_L, applied=APPLIED_RATE,
             extra="AND l.margin_basis IS DISTINCT FROM 'cost_unknown' "
                   "AND NOT (l.revenue > 0 AND l.margin < -4 * l.revenue)")))
 
@@ -626,7 +645,7 @@ def weekly(ctx: Ctx):
     yield ctx.compare("weekly.invoices_issued", "Weekly review: invoices issued", route, "count",
                       lambda: weekly_figure(body, "Invoices issued"),
                       lambda: ctx.db.q("/* numbers_check:weekly_invoices */ SELECT count(DISTINCT handle) "
-                                       "FROM biz.sales_invoices WHERE NOT pilot AND invoice_date "
+                                       "FROM biz.sales_invoices WHERE " + OUT_INVOICES + " AND document_kind = 'invoice' AND invoice_date "
                                        "BETWEEN %(a)s AND %(b)s", p)[0][0])
     for cur in ("CAD", "USD"):
         # "Invoiced" is net of tax, as revenue is everywhere (the Home card, the Insights tile
@@ -635,7 +654,7 @@ def weekly(ctx: Ctx):
                           route, "money", lambda cur=cur: weekly_figure(body, f"Invoiced ({cur})"),
                           lambda cur=cur: ctx.db.q(
                               "/* numbers_check:weekly_invoiced */ SELECT coalesce(sum(subtotal), 0) "
-                              "FROM biz.sales_invoices WHERE NOT pilot AND subtotal_currency = %(c)s "
+                              "FROM biz.sales_invoices WHERE " + OUT_INVOICES + " AND subtotal_currency = %(c)s "
                               "AND invoice_date BETWEEN %(a)s AND %(b)s", {**p, "c": cur})[0][0])
     yield ctx.compare("weekly.late_pos", "Weekly review: late purchase orders", route, "count",
                       lambda: weekly_figure(body, "Late purchase orders"),
@@ -799,7 +818,7 @@ def customers(ctx: Ctx):
     rows = ctx.db.q(
         "/* numbers_check:top_customers */ SELECT c.handle, c.name, count(DISTINCT o.handle) "
         f"FILTER (WHERE {order_booked('o')}) n, "
-        "(SELECT i.invoice_number FROM biz.sales_invoices i WHERE i.customer_handle = c.handle "
+        "(SELECT i.invoice_number FROM biz.sales_invoices i WHERE i.customer_handle = c.handle AND i.document_kind = 'invoice' "
         "ORDER BY i.invoice_date DESC NULLS LAST, i.handle LIMIT 1), "
         "(SELECT o2.order_number FROM biz.sales_orders o2 WHERE o2.customer_handle = c.handle "
         "ORDER BY o2.order_date DESC NULLS LAST, o2.handle LIMIT 1) "
@@ -858,7 +877,7 @@ def _sales_year_check(ctx: Ctx, id: str, label: str, handle: str) -> Result:
 
     def truth() -> dict[str, Any]:
         rows = ctx.db.q("/* numbers_check:sales_ytd */ SELECT subtotal_currency, sum(subtotal) "
-                        "FROM biz.sales_invoices WHERE customer_handle = %(h)s AND NOT pilot "
+                        "FROM biz.sales_invoices WHERE customer_handle = %(h)s AND " + OUT_INVOICES + " "
                         "AND invoice_date BETWEEN %(a)s AND %(b)s GROUP BY 1",
                         {"h": handle, "a": span["a"], "b": span["b"]})
         return {str(c): v for c, v in rows}
@@ -952,9 +971,9 @@ def invoices(ctx: Ctx):
     newest, none a pilot (test) invoice."""
     rows = ctx.db.q(
         "/* numbers_check:invoice_subjects */ (SELECT handle, invoice_number, total, total_currency, subtotal "
-        f"FROM biz.sales_invoices WHERE NOT pilot AND invoice_date >= (now() AT TIME ZONE '{ET}')::date - 90 "
+        "FROM biz.sales_invoices WHERE " + OUT_INVOICES + f" AND document_kind = 'invoice' AND invoice_date >= (now() AT TIME ZONE '{ET}')::date - 90 "
         "ORDER BY total DESC NULLS LAST, handle LIMIT 3) UNION (SELECT handle, invoice_number, total, "
-        "total_currency, subtotal FROM biz.sales_invoices WHERE NOT pilot ORDER BY invoice_date DESC, "
+        "total_currency, subtotal FROM biz.sales_invoices WHERE " + OUT_INVOICES + " AND document_kind = 'invoice' ORDER BY invoice_date DESC, "
         "handle LIMIT 2)")
     if not rows:
         raise Unreadable("no invoice in biz.sales_invoices")

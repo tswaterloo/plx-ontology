@@ -7,6 +7,9 @@ import { tableToMarkdown } from "@/lib/ask-port";
 import { CopyMarkdownButton, PortToChartsButton, PortToSwitchButton, ReadAloudButton, ShareAnswerButton } from "./ask-answer-actions";
 import { AskDisplaySwitcher, extractAllTables } from "./ask-display-switcher";
 import { deduplicateEvidence, summarizeEvidenceGroups } from "./evidence-list";
+import { TableScrollCue } from "./table-scroll-cue";
+import { AnswerSources, citationMarks, orderSources, StatusLine, statusOf, type Source } from "./answer-sources";
+import { CiteScope, splitCites, CiteMarks } from "@/lib/citations";
 import { parseStructuredOptions, StructuredOptionsCards } from "./answer-parts";
 import type { AskDisplayFormatId } from "@/lib/ask-commands";
 import { amountColumns, groupAmountCell, colLabel, formatCellValue, groupWorking, isIdColumn, isMonthStartColumn, isRecordNumber, Proof, RecordCell } from "@/components/answer-format";
@@ -91,7 +94,10 @@ function Table({ head: rawHead, rows: rawRows, caption, written = false, exportT
     [head, rows, written],
   );
   const amountCols = useMemo(() => (written ? amountColumns(head, rows) : head.map(() => false)), [head, rows, written]);
-  const cell = (text: string, j: number) => {
+  const cell = (raw: string, j: number): ReactNode => {
+    const cites = splitCites(raw);
+    if (cites.marks.length > 0) return <>{cell(cites.text, j)}<CiteMarks marks={cites.marks} /></>;
+    const text = raw;
     const cleanVal = text.replace(/\*\*/g, "").trim();
     const canLinkCell =
       ids[j] &&
@@ -111,6 +117,10 @@ function Table({ head: rawHead, rows: rawRows, caption, written = false, exportT
   // a long table shows its first rows and "Show all N rows" opens the rest
   const [all, setAll] = useState(false);
   const [copiedTable, setCopiedTable] = useState(false);
+  // the "Copied" reset timer is cleared on unmount: a state update after the table is gone
+  // is a React error (and fails the app test run once the test environment is torn down)
+  const copiedTimer = useRef<number | null>(null);
+  useEffect(() => () => { if (copiedTimer.current !== null) window.clearTimeout(copiedTimer.current); }, []);
   // record numbers read left like names; amounts and counts line up on the right
   const right = head.map((_, j) => !ids[j] && numericColumn(rows, j));
   const shown = all ? rows : rows.slice(0, FIRST_ROWS); // guard-ok: the first rows; the control below shows all
@@ -121,7 +131,8 @@ function Table({ head: rawHead, rows: rawRows, caption, written = false, exportT
     try {
       await navigator.clipboard?.writeText(md);
       setCopiedTable(true);
-      window.setTimeout(() => setCopiedTable(false), 1800);
+      if (copiedTimer.current !== null) window.clearTimeout(copiedTimer.current);
+      copiedTimer.current = window.setTimeout(() => { copiedTimer.current = null; setCopiedTable(false); }, 1800);
     } catch {
       // ignore clipboard errors
     }
@@ -151,7 +162,7 @@ function Table({ head: rawHead, rows: rawRows, caption, written = false, exportT
           <span className="sr-only sm:not-sr-only">{copiedTable ? "Copied" : "Copy"}</span>
         </button>
       )}
-      <div className="table-scroll max-w-full overflow-x-auto">
+      <TableScrollCue className="table-scroll max-w-full overflow-x-auto">
         <table
           data-dense={compact ? "true" : undefined}
           className={`answer-table w-full border-collapse [overflow-wrap:normal] text-[15px] leading-[1.5]`}
@@ -193,7 +204,7 @@ function Table({ head: rawHead, rows: rawRows, caption, written = false, exportT
             ))}
           </tbody>
         </table>
-      </div>
+      </TableScrollCue>
       {rows.length > 0 && hasFooterRow && (
         <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1">
           {rows.length > FIRST_ROWS && (
@@ -476,12 +487,12 @@ export function InspectLine({ inspect }: { inspect: NonNullable<Answer["inspect"
     return !(list && inspect.plain.includes(list));
   });
   return (
-    <div className="space-y-1 text-[12.5px] leading-5" data-testid="simple-inspect" data-status={inspect.status}>
-      <p className={cn("flex items-start gap-1.5", bad ? "text-risk" : "text-muted")}>
+    <div className="space-y-1 text-body" data-testid="simple-inspect" data-status={inspect.status}>
+      <p className={cn("flex items-start gap-1.5", bad ? "text-risk" : "text-fg")}>
         {ok ? (
-          <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-ok" strokeWidth={2} aria-hidden />
+          <ShieldCheck className="mt-1 size-3.5 shrink-0 text-ok" strokeWidth={2} aria-hidden />
         ) : (
-          <ShieldAlert className={cn("mt-0.5 size-3.5 shrink-0", bad ? "text-late" : "text-risk")} strokeWidth={2} aria-hidden data-testid="simple-inspect-warning" />
+          <ShieldAlert className={cn("mt-1 size-3.5 shrink-0", bad ? "text-late" : "text-risk")} strokeWidth={2} aria-hidden data-testid="simple-inspect-warning" />
         )}
         <span>{inspect.plain}</span>
       </p>
@@ -496,7 +507,7 @@ export function InspectLine({ inspect }: { inspect: NonNullable<Answer["inspect"
         </p>
       )}
       {advanced && detail.length > 0 && (
-        <ul className="space-y-0.5 pl-5 text-[12px] text-muted tabular-nums" data-testid="simple-inspect-detail">
+        <ul className="space-y-0.5 pl-5 text-meta text-muted tabular-nums" data-testid="simple-inspect-detail">
           {detail.map((d, i) => <li key={i}>{d}</li>)}
         </ul>
       )}
@@ -510,78 +521,114 @@ type VerificationMeta = {
   working: string[];
   chk: Answer["check"];
   showUntracedLine: boolean;
+  /** the answer against its own ledger of what was asked (server ``ask_ledger``): its one
+   * line, and each fact found but not stated or form not kept */
+  coverageLine: string | null;
+  notStated: string[];
 };
+
+/** The answer's coverage of what was asked, as the server says it: the line (a warning when
+ * something found is not stated) and every finding, each once. */
+function CoverageLines({ line, notStated }: { line: string | null; notStated: string[] }) {
+  if (!line && notStated.length === 0) return null;
+  return (
+    <div className="space-y-1 text-[15px]" data-testid="answer-coverage">
+      {line && <p className={notStated.length > 0 ? "text-risk" : "text-muted"}>{line}</p>}
+      {notStated.length > 0 && (
+        <ul className="list-disc space-y-0.5 pl-5 text-fg" data-testid="answer-not-stated">
+          {notStated.map((s, i) => <li key={i}>{s}</li>)}
+        </ul>
+      )}
+    </div>
+  );
+}
 
 /** The "Sources & verification" / "Needs review" panel under an answer: the check, the
  * steps, the figures' working, the queries (``sqlSources``: none when the same panel's
  * data tables already show each query), what was read and any figure not traced. One body
  * for both places the panel opens. */
-function VerificationBody({ meta, inspect, steps, sqlSources }: {
+function VerificationBody({ meta, inspect, steps, sqlSources, sources }: {
   meta: VerificationMeta;
   inspect: NonNullable<Answer["inspect"]> | null;
   steps: string[];
   sqlSources: Cited[];
+  sources?: { ordered: Source[]; cited: Cited[]; stepOf: ReadonlyMap<number, number>; scope: string; leftOut?: Answer["sources_left_out"] };
 }) {
   const shownSteps = steps.filter((st) => !meta.working.includes(st));
   const proofSql = new Set(groupWorking(meta.working).groups.map((g) => g.sql));
+  // what was read that no step says: a part of the question not read, a search, or one that
+  // read only some of what matched ("40 read; at least 54 match"); a part whose every view a
+  // step reads is that step's, with its own count
+  const stepViews = new Set((sources?.cited ?? []).filter((t) => !!t.query).flatMap((t) => (t.work?.views ?? []).map((v) => v.toLowerCase())));
+  const readNotes = meta.cov
+    .filter((p) => {
+      const views = (p.sources ?? []).length > 0 ? p.sources ?? [] : [p.part.replace(/^read:\s*/i, "")];
+      return !p.reads || p.more || !views.every((v) => stepViews.has(v.trim().toLowerCase()));
+    })
+    .map((p) => {
+      const period = cleanCoveragePeriod(p.period);
+      return `${p.reads ? "Also read" : "Not read:"} ${midName(partName(p))}${period ? ` (${period})` : ""}${p.reads ? `: ${partLine(p)}` : ""}.`;
+    });
+  const viewNames = (t: Cited) => {
+    const views = (t.work?.views ?? []).length > 0 ? t.work!.views : (t.profile?.views ?? []);
+    return listed([...new Set(views.map((v) => humanizeSourceName(v)).filter(Boolean))].map(midName));
+  };
+  const status = statusOf(meta.chk, inspect, checkLine);
+  const showSql = sqlSources.some((src) => !proofSql.has((src.query ?? "").trim()));
+  const howCount = shownSteps.length + readNotes.length;
   return (
     <>
-      {meta.chk && (
-        <p className="text-fg" data-testid="simple-check">
-          {meta.chk.status === "repaired" ? "Verified · figures reconciled against the rows read." : checkLine(meta.chk)}
-        </p>
+      <StatusLine {...status} />
+      <CoverageLines line={meta.coverageLine} notStated={meta.notStated} />
+      {sources && (sources.ordered.length > 0 || !!sources.leftOut) && (
+        <AnswerSources sources={sources.ordered} cited={sources.cited} stepOf={sources.stepOf} steps={steps} viewNames={viewNames} scope={sources.scope} leftOut={sources.leftOut} />
       )}
-      {inspect && inspect.status !== "disagrees" && <InspectLine inspect={inspect} />}
-      {shownSteps.length > 0 && (
-        <div className="space-y-1" data-testid="how-calculated-steps">
-          <p className="proof-label">How this was calculated</p>
-          <ol className="list-decimal space-y-1 pl-5 text-fg">
-            {shownSteps.map((step, i) => <li key={i}>{step}</li>)}
-          </ol>
-        </div>
-      )}
-      {meta.working.length > 0 && (
-        <div className="space-y-1.5">
-          <p className="proof-label">Figures checked against the rows read</p>
-          <Proof lines={meta.working} testId="simple-working" />
-        </div>
-      )}
-      {sqlSources.some((src) => !proofSql.has((src.query ?? "").trim())) && (
-        <details className="text-[13px]" data-testid="how-calculated-sql">
-          <summary className="cursor-pointer font-medium text-muted hover:text-fg">
-            Inspect SQL ({sqlSources.length})
+      {(howCount > 0 || meta.working.length > 0 || showSql) && (
+        <details className="group border-t border-border pt-3" data-testid="how-calculated">
+          <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 text-[14px] font-medium text-muted hover:text-fg [&::-webkit-details-marker]:hidden">
+            <ChevronRight className="size-3.5 shrink-0 text-faint transition-transform duration-150 group-open:rotate-90" strokeWidth={2} aria-hidden />
+            <span>How it was read{shownSteps.length > 0 ? ` (${plural(shownSteps.length, "step")})` : ""}</span>
           </summary>
-          <div className="mt-1.5 space-y-2">
-            {sqlSources.map((s, i) => (
-              <div key={i} className="space-y-0.5">
-                <p className="text-[11px] text-muted">{humanizeSourceName(s.about)}</p>
-                <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg bg-surface-2 p-3 font-mono text-[12px] leading-5">{s.query}</pre>
+          <div className="mt-2 space-y-3 text-[15px] leading-[1.55] text-muted">
+            {/* the steps in words; the statements themselves only under "Inspect SQL" */}
+            <div className="space-y-3" data-testid="how-calculated-steps">
+            {shownSteps.length > 0 && (
+              <ol className="list-decimal space-y-1 pl-5">
+                {shownSteps.map((step, i) => <li key={i}>{step}</li>)}
+              </ol>
+            )}
+            {readNotes.length > 0 && (
+              <ul className="space-y-1" data-testid="simple-coverage">
+                {readNotes.map((n, i) => <li key={i}>{n}</li>)}
+              </ul>
+            )}
+            {meta.working.length > 0 && (
+              <div className="space-y-1.5">
+                <p className="text-meta font-semibold text-fg">Figures checked against the rows read</p>
+                <Proof lines={meta.working} testId="simple-working" />
               </div>
-            ))}
+            )}
+            </div>
+            {showSql && (
+              <details data-testid="how-calculated-sql">
+                <summary className="cursor-pointer font-medium text-muted hover:text-fg">
+                  Inspect SQL ({sqlSources.length})
+                </summary>
+                <div className="mt-1.5 space-y-2">
+                  {sqlSources.map((s, i) => (
+                    <div key={i} className="space-y-0.5">
+                      <p className="text-meta text-muted">{humanizeSourceName(s.about)}</p>
+                      <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg bg-surface-2 p-3 font-mono text-[12px] leading-5">{s.query}</pre>
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
           </div>
         </details>
       )}
-      {meta.cov.length > 0 && (
-        <div className="space-y-1" data-testid="simple-coverage">
-          <p className="proof-label">What was read</p>
-          <ul className="space-y-1 text-fg">
-            {meta.cov.map((p, i) => {
-              const period = cleanCoveragePeriod(p.period);
-              return (
-                <li key={i} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 border-t border-border/60 pt-1 first:border-0 first:pt-0">
-                  <span className="min-w-0">
-                    {partName(p)}
-                    {period ? <span className="text-muted"> ({period})</span> : ""}
-                  </span>
-                  <span className="shrink-0 text-[12px] text-muted tabular-nums">{partLine(p)}</span>
-                </li>
-              );
-            })}
-          </ul>
-        </div>
-      )}
       {meta.showUntracedLine && (
-        <p className="text-[12px] text-risk" data-testid="simple-untraced">
+        <p className="text-risk" data-testid="simple-untraced">
           Not traced to a record: {meta.rawUntraced.join(", ")}.
         </p>
       )}
@@ -887,21 +934,32 @@ function ownedBy(owner: string | null | undefined): string {
  * 1 Jan 2025 and supplier contains “stork” (92 rows)."), each once. Never a statement's
  * text, a table name or a quoted list of values: the SQL is behind "Inspect SQL". */
 export function calculationSteps(answer: Answer): string[] {
+  return stepsOf(answer).steps;
+}
+
+/** The steps, and for each cited result (by its position in ``answer.cited``) the number of
+ * the step that read it: a source's chain of custody names that step. */
+export function stepsOf(answer: Answer): { steps: string[]; stepOf: Map<number, number> } {
   const steps: string[] = [];
-  const seen = new Set<string>();
+  const stepOf = new Map<number, number>();
+  const seen = new Map<string, number>();
+  let citedAt = -1;
   const add = (line: string) => {
     const clean = line.trim();
-    if (clean && !seen.has(clean)) {
-      seen.add(clean);
+    if (!clean) return;
+    if (!seen.has(clean)) {
       steps.push(clean);
+      seen.set(clean, steps.length);
     }
+    if (citedAt >= 0) stepOf.set(citedAt, seen.get(clean)!);
   };
   const viaMeasure = new Set<string>();
   for (const t of answer.cited ?? []) if (t.query && t.measure?.id) viaMeasure.add(t.measure.id);
   for (const d of answer.definitions ?? []) {
     if (!viaMeasure.has(d.id)) add(`Used ${ownedBy(d.owner)} definition of ${d.name}.`);
   }
-  for (const t of answer.cited ?? []) {
+  for (const [ci, t] of (answer.cited ?? []).entries()) {
+    citedAt = ci;
     if (!t.query) continue;
     const views = (t.work?.views ?? []).length > 0 ? t.work!.views : (t.profile?.views ?? []);
     const names = [...new Set((views.length > 0 ? views : [t.about]).map((v) => humanizeSourceName(v)).filter(Boolean))];
@@ -938,13 +996,14 @@ export function calculationSteps(answer: Answer): string[] {
     const count = t.records > 0 ? ` (${plural(t.records, grouped.length > 0 ? "group" : "row")})` : "";
     add(parts.length > 1 ? `Read ${label}${by}: ${parts.join("; ")}${count}.` : `Read ${label}${by}${conditionsClause(said)}${count}.`);
   }
+  citedAt = -1;
   for (const w of answer.working ?? []) {
     if (/from the statement\b/i.test(w)) continue;
     if (/^not in any result read\s*:/i.test(w.trim())) continue;
     if (RAW_SQL_FRAGMENT_RE.test(w)) continue;
     add(w);
   }
-  return steps;
+  return { steps, stepOf };
 }
 
 const UTIL_BTN =
@@ -1316,6 +1375,9 @@ function ArtifactStreamCard({
   onOpen: (artifact: CanvasArtifact) => void;
 }) {
   const Icon = ARTIFACT_ICON[artifact.kind];
+  // a made document has its report page: one click from the card, not only from the panel
+  const first = artifact.kind === "document" ? artifact.documents?.[0] : undefined;
+  const report = first ? reportHref(first.download_url) : null;
   return (
     <div
       data-testid="artifact-card"
@@ -1330,6 +1392,11 @@ function ArtifactStreamCard({
         <p className="truncate whitespace-nowrap text-[15px] leading-5 font-semibold text-fg" title={artifact.title}>{artifact.title ? artifact.title[0].toUpperCase() + artifact.title.slice(1) : artifact.title}</p>
         <p className="truncate whitespace-nowrap text-[13px] leading-5 text-muted">{artifact.subtitle}</p>
       </div>
+      {report ? (
+        <a href={report} target="_blank" rel="noreferrer" className="btn shrink-0" data-testid="artifact-report-link">
+          <span>Open report</span>
+        </a>
+      ) : null}
       <button
         type="button"
         onClick={() => onOpen(artifact)}
@@ -1477,7 +1544,8 @@ export function SimpleAnswer({
   const chartQuestion = answer?.question ?? question;
   const pinnableChart = activeCharts.find((c) => !!c.sql);
   const followUps = (answer?.follow_ups ?? []).filter((q) => typeof q === "string" && q.trim().length > 0);
-  const steps = answer ? calculationSteps(answer) : [];
+  const stepRead = answer ? stepsOf(answer) : { steps: [] as string[], stepOf: new Map<number, number>() };
+  const steps = stepRead.steps;
   const sqlSources = cited.filter((t) => !!t.query);
   const answerQuestion = (answer?.question || question || "").trim();
   const artifacts = (!busy || activeCharts.length > 0) && !answer?.clarify && !answer?.assistant_unavailable
@@ -1604,6 +1672,20 @@ export function SimpleAnswer({
   };
 
   const [provenanceOpen, setProvenanceOpen] = useState(false);
+  // the sources numbered as the list shows them; the answer's text carries their numbers
+  const orderedSources = useMemo(() => orderSources(dedupedEvidence), [dedupedEvidence]);
+  const sourceGroups = useMemo(() => summarizeEvidenceGroups(orderedSources), [orderedSources]);
+  const citeScope = answer?.answer_id ?? "";
+  const markedText = useMemo(() => (text && !busy ? citationMarks(text, orderedSources) : text), [text, busy, orderedSources]);
+  useEffect(() => {
+    // a number in the answer was clicked: open this answer's sources
+    const on = (e: Event) => {
+      const d = (e as CustomEvent<{ scope: string }>).detail;
+      if (d && citeScope && d.scope === citeScope) setProvenanceOpen(true);
+    };
+    window.addEventListener("workbench:show-source", on);
+    return () => window.removeEventListener("workbench:show-source", on);
+  }, [citeScope]);
 
   const canExport = !!answer && !answer.clarify && Boolean(answer.direct_answer || cited.length > 0 || (answer.charts ?? []).length > 0);
 
@@ -1614,6 +1696,8 @@ export function SimpleAnswer({
         (answer.working ?? []).length > 0 ||
         steps.length > 0 ||
         !!answer.check ||
+        !!answer.sources_left_out ||
+        !!answer.inspect?.coverage ||
         !!cleanInspect),
   );
   const hasSourcesDisclosure = Boolean(
@@ -1645,7 +1729,11 @@ export function SimpleAnswer({
       cleanInspect?.status === "disagrees";
     const checkPassed =
       chk?.status === "checked" || chk?.status === "repaired" || cleanInspect?.status === "agrees";
-    const flagged = hasConflict || (!checkPassed && significantUntraced.length > 0);
+    // read from the answer's own inspect (shown whatever its figure status): a fact found
+    // but not stated always needs review
+    const notStated = answer.inspect?.not_stated ?? [];
+    const coverageLine = answer.inspect?.coverage || null;
+    const flagged = hasConflict || notStated.length > 0 || (!checkPassed && significantUntraced.length > 0);
     const showUntracedLine =
       rawUntraced.length > 0 && !inspectMentionsUntraced && (flagged || significantUntraced.length > 0);
     const foundCount =
@@ -1670,6 +1758,8 @@ export function SimpleAnswer({
       showUntracedLine,
       foundCount,
       label,
+      coverageLine,
+      notStated,
     };
   }, [answer, cleanInspect, dedupedEvidence.length, n, steps.length]);
 
@@ -1682,8 +1772,9 @@ export function SimpleAnswer({
   ) : (
     <>
       {text ? (
+        <CiteScope.Provider value={citeScope}>
         <AnswerText
-          text={text}
+          text={markedText}
           charts={activeCharts}
           chartQuestion={chartQuestion}
           onOpenChartPanel={openChartPanel}
@@ -1691,6 +1782,7 @@ export function SimpleAnswer({
           onChooseOption={onAsk}
           knownRecords={knownRecords}
         />
+        </CiteScope.Provider>
       ) : (
         <>
           {activeCharts.length > 0 && (
@@ -1738,20 +1830,23 @@ export function SimpleAnswer({
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-muted">
-              {verificationMeta?.flagged ? (
+              {verificationMeta?.flagged && (
                 <ShieldAlert className="size-3.5 shrink-0 text-risk" strokeWidth={2} aria-hidden />
-              ) : (
-                <ShieldCheck className="size-3.5 shrink-0 text-ok" strokeWidth={2} aria-hidden />
               )}
-              <span className="font-medium text-fg tabular-nums">{plural(dedupedEvidence.length, "source")}</span>
-              {evidenceGroups.length > 0 && (
-                <span className="truncate text-muted tabular-nums">
-                  · {evidenceGroups.slice(0, 4).map((g) => `${g.label} ${g.count}`).join(", ")}
-                  {evidenceGroups.length > 4 ? ` +${evidenceGroups.length - 4} more` : ""}
+              {/* the sources as the list counts them (one per thread, one per set of like records), every system named */}
+              <span className="font-medium text-fg tabular-nums">{plural(orderedSources.length, "source")}</span>
+              {sourceGroups.length > 0 && (
+                <span className="text-muted tabular-nums">
+                  · {sourceGroups.map((g) => `${g.label} ${g.count}`).join(", ")}
                 </span>
               )}
+              {/* a thread's messages and like records are one source each: the records behind them said too */}
+              {dedupedEvidence.length > orderedSources.length && (
+                <span className="text-muted tabular-nums">· {dedupedEvidence.length.toLocaleString("en-US")} records and messages read</span>
+              )}
             </div>
-            <div className="flex shrink-0 items-center gap-1.5">
+            {/* -mx-2: the buttons' own padding never moves their words off the column's edges */}
+            <div className="-mx-2 flex shrink-0 items-center gap-1.5">
               {(hasVerificationDetails || hasSourcesDisclosure) && (
                 <button
                   type="button"
@@ -1783,7 +1878,7 @@ export function SimpleAnswer({
           </div>
           {provenanceOpen && verificationMeta && (
             <div
-              className="space-y-3.5 rounded-xl border border-border bg-surface/55 px-4 py-3.5 text-[13px] leading-5"
+              className="w-full space-y-4 rounded-[10px] border border-border bg-raised px-6 py-5 text-[15px] text-fg [&_:is(p,ol,ul)]:!max-w-none"
               data-testid="simple-verification"
             >
               {/* the panel's data tables show each query: no second list of the same SQL */}
@@ -1792,10 +1887,11 @@ export function SimpleAnswer({
                 inspect={cleanInspect}
                 steps={steps}
                 sqlSources={hasSourcesDisclosure && nonSearchCited.length > 0 ? [] : sqlSources}
+                sources={{ ordered: orderedSources, cited: answer.cited ?? [], stepOf: stepRead.stepOf, scope: citeScope, leftOut: answer.sources_left_out }}
               />
               {hasSourcesDisclosure && nonSearchCited.length > 0 && (
-                <details className="group border-t border-border/60 pt-2.5" data-testid="simple-sources">
-                  <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 text-[12px] font-medium text-muted hover:text-fg [&::-webkit-details-marker]:hidden">
+                <details className="group" data-testid="simple-sources">
+                  <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 font-medium text-muted hover:text-fg [&::-webkit-details-marker]:hidden">
                     <ChevronRight className="size-3.5 shrink-0 text-faint transition-transform duration-150 group-open:rotate-90" strokeWidth={2} aria-hidden />
                     <span>Data tables &amp; SQL ({plural(nonSearchCited.length, "table")})</span>
                   </summary>
@@ -1834,7 +1930,8 @@ export function SimpleAnswer({
                   <ChevronRight className="ml-0.5 size-3.5 shrink-0 text-faint transition-transform duration-150 group-open:ml-auto group-open:rotate-90" strokeWidth={2} aria-hidden />
                 </summary>
                 <div className="space-y-3.5 border-t border-border/60 px-4 py-3.5 text-[13px] leading-5">
-                  <VerificationBody meta={verificationMeta} inspect={cleanInspect} steps={steps} sqlSources={sqlSources} />
+                  <VerificationBody meta={verificationMeta} inspect={cleanInspect} steps={steps} sqlSources={sqlSources}
+                    sources={{ ordered: [], cited: answer.cited ?? [], stepOf: stepRead.stepOf, scope: citeScope, leftOut: answer.sources_left_out }} />
                 </div>
               </details>
             );

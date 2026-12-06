@@ -490,6 +490,50 @@ def _basename(path: Optional[str]) -> Optional[str]:
     return cleaned.strip() or None
 
 
+# a record's number by the generic names, in order; a reference to another record (an item
+# or party code) last: a lot row's ``item_code`` is its product's, never the lot's number
+NUMBER_KEYS: tuple[str, ...] = (
+    "number", "no", "po_number", "so_number", "order_number", "invoice_number",
+    "quote_number", "document_number", "batch_code", "batch_number", "code",
+    "customer_code", "vendor_code", "supplier_code",
+    "item_code", "item_no", "item_number", "product_code", "sku",
+)
+
+
+def _own_number(kind: str, mapping: Mapping[str, Any]) -> Optional[str]:
+    """The number a record's row holds under its own kind's name (a Lot's ``lot_number``, a
+    Production batch's ``batch_code``, a Sales order's ``order_number``)."""
+    words = [w for w in re.split(r"[^a-z]+", str(kind or "").lower()) if w]
+    for w in reversed(words):
+        got = _first_field(mapping, (f"{w}_number", f"{w}_no", f"{w}_code"))
+        # a placeholder ("N", "X", "-") is no number: then the record has none of its own
+        if got and any(ch.isdigit() for ch in got):
+            return got
+    return None
+
+
+def _has_own_column(kind: str, mapping: Mapping[str, Any]) -> bool:
+    words = [w for w in re.split(r"[^a-z]+", str(kind or "").lower()) if w]
+    keys = {f"{w}_{x}" for w in words for x in ("number", "no", "code")}
+    return any(k in keys for k in mapping) or any(
+        isinstance(mapping.get(n), Mapping) and any(k in keys for k in mapping[n])
+        for n in ("row", "fields"))
+
+
+def record_number(kind: str, mapping: Mapping[str, Any]) -> tuple[Optional[str], Optional[str]]:
+    """(the record's own number, the other record it is of): its kind's own number first,
+    with the generic number (an item code) as context when that differs; else the generic
+    number alone. One definition for every title an answer's source gets."""
+    own = _own_number(kind, mapping)
+    generic = _first_field(mapping, NUMBER_KEYS)
+    if own:
+        return own, (generic if generic and generic.lower() not in own.lower() else None)
+    if generic and _has_own_column(kind, mapping):
+        # a lot whose own number is blank: never titled by its item's code, said as of it
+        return None, generic
+    return generic, None
+
+
 def _title_for(
     handle: str,
     kind: str,
@@ -497,6 +541,7 @@ def _title_for(
     *,
     who: Optional[str] = None,
     number: Optional[str] = None,
+    of: Optional[str] = None,
 ) -> str:
     raw = _first_field(mapping, (
         "subject",
@@ -515,6 +560,10 @@ def _title_for(
     if handle.startswith(("bc://", "api://", "portal://", "mc://", "mission-control://", "record://")):
         if number and raw and number.lower() not in raw.lower():
             return f"{kind} {number} · {raw}"[:220]
+        if number and of:   # a lot of an item: the lot's number, the item as context
+            return f"{kind} {number} · {of}"[:220]
+        if of and not number:   # no number of its own: what it is of
+            return f"{kind} of {of}"[:220]
         if number:
             if who and who.lower() not in number.lower():
                 return f"{kind} {number} · {who}"[:220]
@@ -585,28 +634,12 @@ def _extract_from_mapping(
         "as_of",
         "captured_at",
     ))
-    number = _first_field(mapping, (
-        "number",
-        "no",
-        "po_number",
-        "so_number",
-        "order_number",
-        "invoice_number",
-        "quote_number",
-        "document_number",
-        "batch_code", "batch_number",
-        "code",
-        "customer_code",
-        "vendor_code",
-        "supplier_code",
-        "item_code", "item_no", "item_number", "product_code",
-        "sku",
-    ))
+    number, of = record_number(kind, mapping)
     raw_text = _first_field(mapping, ("text", "said", "body", "content", "snippet", "body_preview"))
     excerpt = _clean_excerpt(
         _first_field(mapping, ("snippet", "text", "said", "body", "body_preview", "content"))
     )
-    title = _title_for(handle, kind, mapping, who=who, number=number)
+    title = _title_for(handle, kind, mapping, who=who, number=number, of=of)
     fields_for_links: dict[str, Any] = {}
     for src in (
         mapping,
@@ -644,7 +677,12 @@ def _extract_from_mapping(
         fields_for_links["number"] = number
     sys_name = _system_for_handle(handle)
     in_app_url = None if handle.startswith("https://") else source_open_url(handle)
+    # a file's own name and folder (never its display title): what ``machine_files`` judges
+    file_name = _first_field(mapping, ("filename", "file_name", "name"))
+    folder = _first_field(mapping, ("path", "folder", "file_path", "relative_path"))
     return {
+        "_file_name": file_name,
+        "_folder": folder,
         "handle": handle,
         "system": sys_name,
         "kind": kind,
@@ -682,10 +720,14 @@ def _extract_object_id_row(
     sys_name = _system_for_binding(binding)
     who = _first_field(row_map, ("vendor_name", "vendor", "supplier_name", "supplier", "customer_name", "customer", "party"))
     when = _first_field(row_map, ("order_date", "invoice_date", "document_date", "due_date", "date", "record_date", "as_of"))
-    number = _first_field(row_map, ("number", "no", "po_number", "so_number", "order_number", "invoice_number", "quote_number", "document_number", "code", "customer_code", "vendor_code", "item_code", "sku"))
+    number, of = record_number(kind, row_map)
     label = _first_field(row_map, ("label", "name", "title", "subject"))
     if number and label and number.lower() not in label.lower():
         title = f"{kind} {number} · {label}"[:220]
+    elif number and of:
+        title = f"{kind} {number} · {of}"[:220]
+    elif of:
+        title = f"{kind} of {of}"[:220]
     elif number:
         title = f"{kind} {number} · {who}"[:220] if who and who.lower() not in number.lower() else f"{kind} {number}"[:220]
     elif label:
@@ -721,7 +763,7 @@ def _merge_item(existing: dict[str, Any], incoming: dict[str, Any]) -> None:
         or (incoming.get("opened") and len(incoming["title"]) > len(existing["title"]))
     ):
         existing["title"] = incoming["title"]
-    for field in ("who", "when", "excerpt", "_record_type", "_number"):
+    for field in ("who", "when", "excerpt", "_record_type", "_number", "_file_name", "_folder"):
         if not existing.get(field) and incoming.get(field):
             existing[field] = incoming[field]
     # the longest text read of it (an opened document over its search snippet)
@@ -1021,6 +1063,78 @@ def name_live_system(items: list[dict[str, Any]], systems: Any) -> list[dict[str
     return out
 
 
+def file_places_finder(backend: Any) -> Optional[Any]:
+    """``places(handles)``: ``{handle: (file name, folder path)}`` for each SharePoint file
+    (``biz.sharepoint_files``, any version: the handle before "@") and mail attachment
+    (``biz.attachments``, its name; an attachment has no folder) among ``handles``, for
+    ``machine_files``. None without a database."""
+    from . import assist_routes
+    pool = assist_routes._pool(backend)
+    if pool is None:
+        return None
+
+    def places(handles: Sequence[str]) -> dict[str, tuple[str, str]]:
+        bare = {h.split("@", 1)[0]: h for h in handles if h.startswith("sharepoint://")}
+        att = {_attachment_key(h): h for h in handles if "#attachment=" in h}
+        if not bare and not att:
+            return {}
+        out: dict[str, tuple[str, str]] = {}
+        with pool.connection() as pg:
+            pg.execute("SET LOCAL statement_timeout = '5s'")
+            if bare:
+                rows = pg.execute(
+                    "SELECT b, f.name, f.path FROM unnest(%s::text[]) AS b, LATERAL (SELECT name, "
+                    "path FROM biz.sharepoint_files WHERE handle >= b || '@' AND handle < b || '@~' "
+                    "ORDER BY handle DESC LIMIT 1) AS f", (list(bare),)).fetchall()
+                out.update({bare[b]: (str(name or ""), str(path or "")) for b, name, path in rows
+                            if b in bare})
+            if att:
+                rows = pg.execute("SELECT handle, name FROM biz.attachments WHERE handle = ANY(%s)",
+                                  (list(att),)).fetchall()
+                out.update({att[h]: (str(name or ""), "") for h, name in rows if h in att})
+            pg.rollback()
+        return out
+
+    return places
+
+
+def _attachment_key(handle: str) -> str:
+    """An attachment's handle as ``biz.attachments`` keys it: without a page ("&page=2")."""
+    return re.sub(r"&page=[0-9]+$", "", handle)
+
+
+def machine_files(items: Sequence[Mapping[str, Any]],
+                  places: Mapping[str, tuple[str, str]]) -> dict[str, str]:
+    """``{handle: why}`` for the files among ``items`` that a system keeps for itself
+    (``record_evidence.machine_file``: a cache or hidden folder, a database, log or temp
+    file), judged by the file's own name and folder path (``places``, else what the read
+    carried as ``_file_name`` / ``_folder``), never by its display title. A file whose name
+    and folder are both unknown is kept: a source is never hidden on a guess."""
+    from operating.record_evidence import machine_file
+    out: dict[str, str] = {}
+    for it in items:
+        h = str(it.get("handle") or "")
+        if not (h.startswith("sharepoint://") or "#attachment=" in h):
+            continue
+        name, folder = places.get(h) or ("", "")
+        name = name or str(it.get("_file_name") or "")
+        folder = folder or str(it.get("_folder") or "")
+        if not name and not folder:
+            continue
+        why = machine_file(name, folder)
+        if why:
+            out[h] = why
+    return out
+
+
+def sources_left_out(machine: Mapping[str, str]) -> Optional[dict[str, Any]]:
+    """The answer's ``sources_left_out``: how many machine files were read and what they
+    were, each kind once; None when there were none."""
+    if not machine:
+        return None
+    return {"count": len(machine), "kinds": sorted(set(machine.values()))}
+
+
 def record_systems_finder(backend: Any) -> Optional[Any]:
     """``systems(type, handles)``: for the records of ``type`` that ``handles`` name (as the
     merged view holds them — primary ``handle`` OR any merged copy in ``party_handles``, with
@@ -1300,12 +1414,16 @@ def evidence_items(
     find_rows: Any = None,
     record_systems: Any = None,
     portal_ids: Any = None,
+    file_places: Any = None,
+    left_out: Optional[dict[str, str]] = None,
 ) -> list[dict[str, Any]]:
     """Extract exact original items read during an Ask run, expand short refs, rank what
     the answer names first (then what was opened), and attach direct external source URLs
     (``reader``: a message links through the reader's own copy; none: ``no_link`` says
     why). Each item's ``excerpt`` is the passage of what was read that shares most with the
-    answer (verbatim), and ``why`` says its part in the answer."""
+    answer (verbatim), and ``why`` says its part in the answer. A file a system keeps for
+    itself (``machine_files``) is not listed: it goes into ``left_out`` (handle: why), which
+    the answer carries as ``sources_left_out`` so the panel says so."""
     ref_map = _build_ref_map(events)
     answer_lower = str(answer_text or "").strip().lower()
     if answer is None and answer_lower:
@@ -1698,8 +1816,21 @@ def evidence_items(
     # a message the reader holds no copy of opens as the copy captured from its mailbox: say whose
     copies = mailbox_copies([it["handle"] for it in items if it["handle"] not in links],
                             state_dir=state_dir) if reader is not None else {}
+    # a file a system keeps for itself (a cache, a log, a database) is never a source
+    files = [it for it in items if str(it.get("handle") or "").startswith("sharepoint://")
+             or "#attachment=" in str(it.get("handle") or "")]
+    try:
+        places = file_places([str(it["handle"]) for it in files]) if (files and file_places) else {}
+    except Exception as error:  # noqa: BLE001 - what the read carried decides then, logged
+        LOG.warning("ask evidence: file names and folders not read (%s)", type(error).__name__)
+        places = {}
+    machine = machine_files(items, places)
+    if left_out is not None:
+        left_out.update(machine)   # counted on the answer: the panel says they were read
     out: list[dict[str, Any]] = []
     for it in items:
+        if it["handle"] in machine:
+            continue
         calculation_item(it)   # however a query result came in (a mark, a reference): ours
         ext_url, ext_label = links.get(it["handle"], (None, None))
         if it.get("_live_copy"):

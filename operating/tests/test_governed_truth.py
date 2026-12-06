@@ -35,17 +35,16 @@ class GovernedPredicatesTests(unittest.TestCase):
         self.assertEqual(gt.open_order_where(), measures_mod.where_sql("open_orders"))
         self.assertEqual(gt.late_order_where(), measures_mod.where_sql("late_orders"))
         self.assertEqual(gt.overdue_receivable_where(), measures_mod.where_sql("receivables_overdue_net"))
-        self.assertEqual(
-            gt.overdue_receivable_where(gross=True),
-            measures_mod.where_sql("receivables_overdue_gross"),
-        )
+        # one overdue-receivables definition: no second measure of it
+        self.assertNotIn("receivables_overdue_gross", measures_mod.measures())
         self.assertEqual(gt.overdue_payable_where(), measures_mod.where_sql("payables_overdue"))
 
         aliased_po = gt.late_po_where("p")
         self.assertIn("p.verdict", aliased_po)
-        # 12-04: a BC pilot order counts as late (late_purchase_orders' bc_pilot is on by
-        # default); the predicate carries no pilot guard of its own
-        self.assertNotIn("pilot", aliased_po)
+        # a BC pilot order is left out of late (late_purchase_orders' bc_pilot is off by
+        # default, as in every measure): the aliased predicate carries the measure's own guard
+        self.assertIn("(coalesce(to_jsonb(p) ->> 'record_class'", aliased_po)
+        self.assertIn("= 'pilot') IS NOT TRUE", aliased_po)
         self.assertEqual(aliased_po, measures_mod.where_sql("late_purchase_orders")
                          .replace("verdict", "p.verdict")
                          .replace("to_jsonb(purchase_orders)", "to_jsonb(p)"))
@@ -70,8 +69,8 @@ class GovernedPredicatesTests(unittest.TestCase):
         self.assertFalse(gt.is_po_received({"status": "open", "ordered_quantity": 100, "received_quantity": 40}))
 
         self.assertTrue(gt.is_po_governed_late({"status": "open", "verdict": "late", "pilot": False}))
-        # a pilot order is a real order (the measure counts it, flagged)
-        self.assertTrue(gt.is_po_governed_late({"status": "open", "verdict": "late", "pilot": True}))
+        # a pilot order is left out by default, as every measure leaves it out
+        self.assertFalse(gt.is_po_governed_late({"status": "open", "verdict": "late", "pilot": True}))
         self.assertFalse(gt.is_po_governed_late({"status": "closed", "verdict": "late", "pilot": False}))
         self.assertFalse(gt.is_po_governed_late({"status": "open", "verdict": "on_track", "pilot": False}))
 
@@ -96,16 +95,14 @@ class GovernedPredicatesTests(unittest.TestCase):
         self.assertFalse(gt.is_order_governed_late({**live_so, "is_test": "true"}))
         self.assertTrue(gt.is_order_governed_open({**live_so, "is_test": False}))
         self.assertFalse(gt.is_order_governed_open({**live_so, "record_class": "test"}))
-        # a pilot or unknown record is counted (and flagged by the measure)
-        self.assertTrue(gt.is_order_governed_open({**live_so, "record_class": "pilot", "pilot": True}))
+        # a pilot record is left out by default, an unknown one is counted (and flagged)
+        self.assertFalse(gt.is_order_governed_open({**live_so, "record_class": "pilot", "pilot": True}))
         self.assertTrue(gt.is_order_governed_open({**live_so, "record_class": "unknown"}))
         self.assertFalse(gt.is_order_governed_late({**live_so, "days_late": 0}))
 
-        # Overdue invoice (AR net vs gross vs AP)
-        self.assertTrue(gt.is_invoice_governed_overdue({"days_overdue": 12, "document_type": "credit_note"}))
-        self.assertFalse(
-            gt.is_invoice_governed_overdue({"days_overdue": 12, "document_type": "credit_note"}, gross=True)
-        )
+        # Overdue invoice (AR and AP): an invoice only, a credit is never overdue debt
+        self.assertFalse(gt.is_invoice_governed_overdue({"days_overdue": 12, "document_type": "credit_note"}))
+        self.assertTrue(gt.is_invoice_governed_overdue({"days_overdue": 12, "document_type": "invoice"}))
         self.assertTrue(
             gt.is_invoice_governed_overdue({"days_overdue": 12, "document_type": "invoice"}, payable=True)
         )
@@ -346,8 +343,9 @@ class RecordChecksAndAlertsWiringTests(unittest.TestCase):
         self.assertIn("kind=purchase_order&h=", open_f.links[0]["canonical_href"])
 
     def test_alert_rules_carry_governed_pilot_and_live_order_guards(self) -> None:
-        # purchase orders: the measures decide (12-04: a BC pilot order is a real order, counted
-        # open and late); the rules carry the governed open/late where and no pilot guard
+        # purchase orders: the measures decide (a BC pilot order is left out of open and late
+        # like any other measure's default); the rules carry the governed open/late where, so
+        # the pilot guard in them is that where's own text and no copy of it
         # (the rule's FROM names the view ``r``: the measure's own where, read for that alias)
         self.assertIn(measures_mod.where_sql("late_purchase_orders", alias="r"),
                       alerts_mod.RULES["po_late"].select)
@@ -358,14 +356,11 @@ class RecordChecksAndAlertsWiringTests(unittest.TestCase):
                                  ("vendor_no_reply", "p")):
             sql = alerts_mod.RULES[rule_name].select
             self.assertIn(gt.governed_where("open_purchase_orders", alias), sql, rule_name)
-            self.assertNotIn("pilot", sql, rule_name)
-        for rule_name in ("po_late", "po_due", "po_undated", "eta_slipped", "vendor_no_reply"):
-            self.assertNotIn("pilot", alerts_mod.RULES[rule_name].select, rule_name)
-        # the at-risk walk starts from late_purchase_orders' own rows too, so a late pilot PO
-        # puts a customer order at risk like any late PO, with no pilot guard of its own
+            self.assertNotIn(" AND NOT pilot", sql, rule_name)
+        # the at-risk walk starts from late_purchase_orders' own rows too, so a pilot PO puts
+        # no customer order at risk, by the measure's guard and not one of its own
         at_risk = alerts_mod.RULES["customer_order_at_risk"].select
         self.assertIn(gt.late_po_where("p"), at_risk)
-        self.assertNotIn("pilot", at_risk)
         for rule_name in ("customer_order_slower_than_usual", "customer_order_open_long", "customer_order_at_risk"):
             sql = alerts_mod.RULES[rule_name].select
             self.assertIn("open_state", sql, rule_name)

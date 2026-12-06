@@ -209,11 +209,16 @@ class OrgTiles(unittest.TestCase):
         import re
         found = 0
         for s in ins.builtin():
-            # per mailbox and thread, or per thread across every mailbox (customers_waiting)
-            for m in re.finditer(r"DISTINCT ON \((e\.)?(?:mailbox, (?:e\.)?)?thread\)", s.sql or ""):
+            # per mailbox and thread, or per conversation across every mailbox (customers_waiting,
+            # customers_reply_unknown: ``operating.mail_conversations``)
+            for m in re.finditer(r"DISTINCT ON \((e\.|l\.)?(?:mailbox, (?:e\.)?)?(?:thread|conv)\)", s.sql or ""):
                 end = s.sql.index(")", s.sql.index("ORDER BY", m.end()))
-                self.assertTrue(s.sql[:end].endswith("received_at DESC, "
-                                                     f"{m.group(1) or ''}message_id DESC"), s.id)
+                head = s.sql[:end]
+                if m.group(0).endswith("conv)"):
+                    self.assertIn("received_at DESC, l.message_id DESC NULLS LAST, l.handle DESC", head, s.id)
+                else:
+                    self.assertTrue(head.endswith("received_at DESC, "
+                                                  f"{m.group(1) or ''}message_id DESC"), s.id)
                 found += 1
         self.assertGreaterEqual(found, 4)
 

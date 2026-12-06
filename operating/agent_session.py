@@ -966,6 +966,11 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
         if not failed:
             with lock:
                 open_refs.learn(json.dumps(mcp_result), refs)
+                # an in-process tool's result is the session's too (a document's table read
+                # by plx.read_document is a result a later document may cite, doc://)
+                seen.append({"type": "tool_call", "name": tool_name, "is_error": False,
+                             "arguments": dict(args) if isinstance(args, Mapping) else {},
+                             "result": content})
         if guard_loop is not None and not failed:
             nudge = guard_loop.observe(tool_name, args, mcp_result)
             if nudge:

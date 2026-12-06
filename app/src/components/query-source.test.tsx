@@ -4,8 +4,9 @@ import type { SourceView } from "@/lib/types";
 
 const getSource = vi.fn();
 vi.mock("@/lib/api", () => ({ getSource: (...a: unknown[]) => getSource(...a) }));
-vi.mock("@/components/auth", () => ({ useAuth: () => ({ state: { status: "signed-out" } }) }));
-vi.mock("@/components/shell-access", () => ({ isOpsReader: () => false }));
+const auth = vi.hoisted(() => ({ advanced: false }));
+vi.mock("@/components/auth", () => ({ useAuth: () => ({ state: auth.advanced ? { status: "signed-in", me: { ops_reader: true } } : { status: "signed-out" } }) }));
+vi.mock("@/components/shell-access", () => ({ isOpsReader: (me: { ops_reader?: boolean } | null | undefined) => !!me?.ops_reader }));
 
 import { QuerySource } from "./query-source";
 
@@ -73,5 +74,32 @@ describe("a calculation's records behind it", () => {
     render(<QuerySource view={{ ...view, query: flat }} />);
     expect(screen.queryByTestId("query-records-mode")).toBeNull();
     expect(screen.getByRole("heading", { name: "Records behind it (3)" })).toBeTruthy();
+  });
+});
+
+describe("the rows page reads as a page, never raw", () => {
+  it("shows flags as yes/no, dates as days, money with its currency, and drops control characters", async () => {
+    const { shownCell } = await import("./query-source");
+    const cols = ["lot_number", "on_hold", "received_date", "total", "total_currency"];
+    const row = ["\u001bNA", "True", "2026-10-30", "4948.93", "CAD"];
+    expect(shownCell(row[0], cols[0], row, cols)).toBe("NA");
+    expect(shownCell(row[1], cols[1], row, cols)).toBe("Yes");
+    expect(shownCell("False", cols[1], row, cols)).toBe("No");
+    expect(shownCell(row[2], cols[2], row, cols)).toBe("30 Oct 2026");
+    expect(shownCell(row[3], cols[3], row, cols)).toBe("4,948.93 CAD");
+  });
+});
+
+describe("the statement behind a calculation", () => {
+  beforeEach(() => { getSource.mockReset(); auth.advanced = false; });
+  const withSql = { ...view, query: { ...grouped, statement: "SELECT sum(revenue) FROM biz.sales_invoice_lines" } } as unknown as SourceView;
+
+  it("is shown to an Advanced reader only, as main had it", () => {
+    const { unmount } = render(<QuerySource view={withSql} />);
+    expect(screen.queryByTestId("query-sql")).toBeNull();
+    unmount();
+    auth.advanced = true;
+    render(<QuerySource view={withSql} />);
+    expect(screen.getByTestId("query-sql").textContent).toContain("SELECT sum(revenue)");
   });
 });

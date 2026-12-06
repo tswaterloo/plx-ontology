@@ -983,6 +983,7 @@ def _run_link_types() -> list[str]:
     return list(dict.fromkeys([
         *po_status.TWIN_LINKS, po_status.LINE_OF, po_status.RECEIPT_RECEIVES_LINE,
         po_status.QC_RECEIVES_LINE, po_status.RECEIVED_LOT, *po_status.CONFIRMATION_LINKS,
+        *po_status.SUPPLIER_LEAD_LINKS,
         *TEST_ORDER_LINKS, *TEST_TWIN_LINKS, *RECEIPT_LINKS, *_identity_link_types(),
         *declared_qc_links(),
         pg.LINE_LINK, pg.SUPPLIER_LINK, CONFIRMATION_LINK, *so_status.twin_links(),

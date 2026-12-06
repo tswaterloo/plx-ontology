@@ -229,9 +229,13 @@ class TestWave32cMeasureAndPackageErgonomics(unittest.TestCase):
         self.assertIn("open_state='live'", base["open_orders"]["definition"])
         self.assertIn("Realized", base["batches_on_hold"]["definition"])
         self.assertIn("365", base["batches_on_hold"]["definition"])
-        # 12-04 convention: a BC pilot order is a real order, counted in and flagged; the
-        # definition says how to leave them out
-        self.assertIn("bc_pilot=false", base["purchases_ordered"]["definition"])
+        # 12-05 convention (988c024dc9): a BC pilot order is left out unless asked for, said in
+        # the definition's words and as the measure's bc_pilot parameter (off), never as a
+        # filter of its own
+        self.assertIn("Business Central pilot orders are left out unless asked for",
+                      base["purchases_ordered"]["definition"])
+        self.assertFalse({p["id"]: p for p in measures.parameters_of(
+            base["purchases_ordered"])}["bc_pilot"]["default"])
         self.assertNotIn("NOT pilot", base["purchases_ordered"]["definition"])
 
         # order_value_booked by customer_handle builds valid SQL

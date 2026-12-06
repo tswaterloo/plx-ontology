@@ -24,6 +24,7 @@ import json
 import os
 import unittest
 from types import SimpleNamespace
+from typing import Mapping
 from unittest import mock
 
 from operating import briefs as br
@@ -67,7 +68,9 @@ class _FakePg:
         with_transcript: bool = False,
         n_emails: int = 2,
         n_pos: int = 2,
+        not_counted: Mapping[str, int] = {},
     ) -> None:
+        self.not_counted = dict(not_counted)   # per table: rows each stated exclusion leaves out
         self.reader_mailboxes = set(reader_mailboxes)
         self.reader_chats = set(reader_chats)
         self.excluded_handles = set(excluded_handles)
@@ -309,6 +312,12 @@ class _FakePg:
                 ("bob@petralabx.com", "Bob Buyer", "oid-bob"),
             ])
 
+        # what the measures leave out of the orders selected: one count per stated exclusion
+        for table in ("purchase_orders", "sales_orders"):
+            if f"from {table} where" in low and "count(*) filter" in low:
+                n_buckets = low.count("count(*) filter")
+                return _FakeResult([tuple([self.not_counted.get(table, 0)] * n_buckets)])
+
         # biz_page.purchase_orders
         if "from purchase_orders" in low:
             rows = []
@@ -542,6 +551,93 @@ class MeetingBriefDoorTests(unittest.TestCase):
                     pg, self._door(), {"plx.reader_audience": '["mail:bob"]'},
                     MEETING_OID, now=NOW, reader_addrs=["bob@petralabx.com"], biz_schema="biz",
                 )
+
+    def test_open_orders_are_the_measures_rows_not_a_bare_status_test(self):
+        """The brief's open sales and purchase orders are the rows ``open_orders`` and
+        ``open_purchase_orders`` count (12-04: a stale order, a copy of an order of record or
+        a trial record is not open work), never ``status = 'open'`` alone."""
+        from operating import measures
+        pg = _FakePg(reader_mailboxes={"alice"}, reader_chats={"chat-1"})
+        with mock.patch("operating.ontology_tools_sql.scoped_read", side_effect=_run_fake_scoped_read):
+            mbd.build(pg, self._door(), {"a": "1"}, MEETING_OID, now=NOW, biz_schema="biz")
+        reads = {"sales_orders": "open_orders", "purchase_orders": "open_purchase_orders"}
+        for table, measure in reads.items():
+            sql = next(q for q in pg.queries if f"FROM {table} WHERE" in q and "OVER ()" in q)
+            self.assertIn(measures.where_sql(measure).replace("%", "%%"), sql, table)
+        so = next(q for q in pg.queries if "FROM sales_orders WHERE" in q and "OVER ()" in q)
+        self.assertIn("'live') <> 'live') IS NOT TRUE", so)
+
+    def test_the_orders_left_out_are_counted_and_said_beside_the_list(self):
+        """12-06 live: 496 of 730 open sales orders were not live, and the brief showed live
+        ones only without saying so. The section says how many each stated exclusion left out
+        (the record lists' left-out note), for sales and purchase orders alike."""
+        pg = _FakePg(reader_mailboxes={"alice"}, reader_chats={"chat-1"},
+                     not_counted={"sales_orders": 7, "purchase_orders": 0})
+        with mock.patch("operating.ontology_tools_sql.scoped_read", side_effect=_run_fake_scoped_read):
+            brief = mbd.build(pg, self._door(), {"a": "1"}, MEETING_OID, now=NOW, biz_schema="biz")
+        note = _sec(brief, "orders")["note"]
+        self.assertIn("7 sales orders (not live)", note)
+        self.assertIn("left out (name an order to list it)", note)
+        self.assertNotIn("purchase orders (", note)      # a count of 0 says nothing
+        self.assertIn(" shown; ", note)
+        # nothing left out: no note
+        quiet = _FakePg(reader_mailboxes={"alice"}, reader_chats={"chat-1"})
+        with mock.patch("operating.ontology_tools_sql.scoped_read", side_effect=_run_fake_scoped_read):
+            brief = mbd.build(quiet, self._door(), {"a": "1"}, MEETING_OID, now=NOW, biz_schema="biz")
+        self.assertIsNone(_sec(brief, "orders")["note"])
+
+    def test_an_order_the_reader_names_is_listed_whatever_its_state(self):
+        """The measure's filter narrows the counterparties' orders only: the named record is
+        an alternative (OR) outside it, and is never counted among the rows left out."""
+        pg = _FakePg(reader_mailboxes={"alice"}, reader_chats={"chat-1"})
+        where, left_out = mbd._selected_open(
+            pg, "sales_orders", "open_orders", "sales orders",
+            ["customer_handle = ANY(%(ch)s::text[])"], "handle = ANY(%(recs)s::text[])",
+            {"ch": ["c"], "recs": ["so-named"]})
+        from operating import measures
+        counted = measures.where_sql("open_orders").replace("%", "%%")
+        self.assertEqual(where, f"({counted} AND (customer_handle = ANY(%(ch)s::text[]))) OR "
+                                "(handle = ANY(%(recs)s::text[]))")
+        count_sql = pg.queries[-1]
+        self.assertIn("AND NOT (handle = ANY(%(recs)s::text[]))", count_sql)
+        self.assertEqual(len(left_out), count_sql.count("count(*) FILTER"))
+        # only the named records: nothing is filtered, so nothing is left out
+        where, left_out = mbd._selected_open(
+            pg, "sales_orders", "open_orders", "sales orders", [], "handle = ANY(%(recs)s::text[])",
+            {"recs": ["so-named"]})
+        self.assertEqual((where, left_out), ("(handle = ANY(%(recs)s::text[]))", []))
+
+    def test_a_named_order_is_kept_and_the_left_out_count_is_the_selections_own(self):
+        """On a real table: the counterparty's live order is listed, its stale order is
+        counted as left out, and an order the reader names is listed although it is stale and
+        is not in the left-out count."""
+        try:
+            import psycopg
+            from operating.tests import pg_testdb
+            name, dsn = pg_testdb.create_db()
+        except Exception as exc:  # no Postgres server: the fake-based tests still run
+            self.skipTest(f"no Postgres server: {exc}")
+        self.addCleanup(pg_testdb.drop_db, name)
+        c = psycopg.connect(dsn, autocommit=True)
+        self.addCleanup(c.close)
+        c.execute("CREATE TABLE sales_orders (handle text, status text, order_type text, "
+                  "of_record boolean, source_systems text, open_state text, record_class text, "
+                  "customer_handle text)")
+        rows = [("live", "open", "order", True, "sage", "live", "real", "cust"),
+                ("stale", "open", "order", True, "sage", "stale", "real", "cust"),
+                ("stale2", "open", "order", True, "sage", "stale", "real", "cust"),
+                ("named", "open", "order", True, "sage", "stale", "real", "cust"),
+                ("other_live", "open", "order", True, "sage", "live", "real", "other")]
+        for r in rows:
+            c.execute("INSERT INTO sales_orders VALUES (%s, %s, %s, %s, %s, %s, %s, %s)", r)
+        params = {"ch": ["cust"], "recs": ["named"]}
+        where, left_out = mbd._selected_open(
+            c, "sales_orders", "open_orders", "sales orders",
+            ["customer_handle = ANY(%(ch)s::text[])"], "handle = ANY(%(recs)s::text[])", params)
+        listed = sorted(r[0] for r in c.execute(f"SELECT handle FROM sales_orders WHERE {where}", params))
+        self.assertEqual(listed, ["live", "named"])
+        self.assertEqual(dict(left_out)["sales orders (not live)"], 2)
+        self.assertEqual(sum(n for _, n in left_out), 2)
 
     def test_guardrail1_no_silent_truncation_and_constant_query_count(self):
         pg_small = _FakePg(reader_mailboxes={"alice"}, reader_chats={"chat-1"}, n_emails=2, n_pos=2)

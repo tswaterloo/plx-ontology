@@ -28,22 +28,17 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class MeasureExclusionsSurfacingTests(unittest.TestCase):
     def test_measures_json_defaults_unchanged(self) -> None:
-        # not_live and the invoice measures' bc_pilot stay off (left out, said beside); 12-04:
-        # a BC pilot purchase order is a real order, so every purchase-order measure counts it
-        # in (bc_pilot on, flagged)
+        # not_live and bc_pilot stay off in every measure (left out, said beside): 12-05
+        # (988c024dc9) one default for BC pilot records, orders and invoices alike, counted in
+        # only when a reader asks (the parameter on), then flagged
         po_measures = {"late_purchase_orders", "open_purchase_orders", "purchases_ordered",
                        "purchase_orders_placed", "purchases_by_category"}
         seen = set()
         for mid, entry in ms.base_measures().items():
             for p in ms.parameters_of(entry):
-                if p.get("id") == "not_live":
+                if p.get("id") in ("not_live", "bc_pilot"):
                     self.assertFalse(p.get("default", False), (mid, p["id"]))
-                elif p.get("id") == "bc_pilot":
-                    # 12-05 (record_class): a pilot record of any kind is real, counted in
-                    # and flagged; only the invoice measures leave BC-only invoices out
-                    invoiced = entry.get("view") in ("sales_invoices", "sales_invoice_lines")
-                    self.assertEqual(bool(p.get("default", False)), not invoiced,
-                                     (mid, p["id"]))
+                if p.get("id") == "bc_pilot":
                     seen.add(mid)
         self.assertLessEqual(po_measures, seen)
 

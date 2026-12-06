@@ -100,8 +100,13 @@ _DATE_MD = re.compile(  # guard-ok: month names of a date
     r"(?![\w:%])")
 _DATE_ISO = re.compile(r"(?<![\w/.-])((?:19|20)[0-9]{2})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"
                        r"(?:[T ][0-9:.+Z-]{4,})?(?![\w/-])")
-_NUMBER = re.compile(r"(?<![\w./:#-])(?<![0-9],)-?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
-                     r"(?![\w/:]|\.[0-9]|,[0-9]{3})")
+# A figure: a number standing alone. One joined to a "/" is a date's, a path's or a
+# fraction's part (12/07, 3/4), never read; a decimal one is a figure whatever it is
+# divided by or divides: "US$19.56/4 = 4.95" holds the typed figure 19.56.
+_NUMBER = re.compile(r"(?<![\w.:#-])(?<![0-9],)"
+                     r"(?:(?<!/)-?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
+                     r"(?![\w/:]|\.[0-9]|,[0-9]{3})"
+                     r"|-?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)\.[0-9]+(?![\w:]|\.[0-9]|,[0-9]{3}))")
 # a record number: letters and at least three digits in one token (PO100109, R-0098,
 # OR1000153951); shorter mixes are labels (Q3, H1, B12), never checked as records
 _CODE = re.compile(r"(?<![\w/.:#@-])(?=(?:[\w./#-]*?[0-9]){3})(?=[\w./#-]*[A-Za-z])[A-Za-z0-9]"
@@ -440,7 +445,11 @@ def _add_column_sums(back: Backing, got: Mapping[str, Any]) -> None:
 
 
 def backing(events: Sequence[Mapping[str, Any]], asked: Sequence[str] = (),
-            files: Sequence[str] = (), today: Optional[dt.date] = None) -> Backing:
+            files: Sequence[str] = (), today: Optional[dt.date] = None, *,
+            dated: bool = True) -> Backing:
+    """What the session's results (``events``), the person's words (``asked``) and their
+    files hold. ``dated`` (default): today and yesterday count as held too (an answer may
+    say the date it was asked); False for what one result alone holds."""
     back = Backing()
     for event in events:
         if event.get("type") != "tool_call" or event.get("is_error") \
@@ -461,6 +470,8 @@ def backing(events: Sequence[Mapping[str, Any]], asked: Sequence[str] = (),
                 back.dates.add((day.month, day.day, day.year))
     for said in [*asked, *files]:
         back.read(str(said or ""))
+    if not dated:
+        return back
     today = today or dt.datetime.now(TZ).date()
     for day in (today, today - dt.timedelta(days=1)):
         back.dates.add((day.month, day.day, day.year))

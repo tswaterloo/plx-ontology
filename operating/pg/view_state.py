@@ -424,7 +424,16 @@ def notify(message: str, environ: Mapping[str, str] = os.environ) -> bool:
     return False
 
 
-PROGRESS_SQL = ("SELECT coalesce(max(greatest(state_change, query_start)), 'epoch') "
+# The run moved: a statement of its sessions started or ended, or one is running and not
+# waiting on a lock (then the clock: a single INSERT or read that works for more than
+# WatchdogSec is not stuck). 12-05: the records refresh's one-statement inserts of ~215k rows
+# ran past 600 s on a loaded box, the watchdog stopped them, the transaction rolled back after
+# writing ~0.8 GB of WAL (shipped off AWS all the same), and the next run read even more: three
+# aborts in two hours. A session waiting on a lock, idle in a transaction or gone does not move
+# it; RuntimeMaxSec and each build's statement_timeout still bound a working statement.
+PROGRESS_SQL = ("SELECT CASE WHEN bool_or(state = 'active' AND wait_event_type IS DISTINCT FROM "
+                "'Lock') THEN clock_timestamp() ELSE coalesce(max(greatest(state_change, "
+                "query_start)), 'epoch') END "
                 "FROM pg_stat_activity WHERE application_name = %s AND pid <> pg_backend_pid()")
 
 
@@ -433,7 +442,8 @@ class Heartbeat:
     something new, or ``moved()`` was called), ``WATCHDOG=1`` and ``beat`` of the current
     step's views; when it did not, nothing (systemd's ``WatchdogSec`` then stops a stuck
     run). ``progress``: the newest statement start or finish of the refresh's own database
-    sessions (``PROGRESS_SQL`` on its ``application_name``)."""
+    sessions, or the clock while one of them runs a statement not waiting on a lock
+    (``PROGRESS_SQL`` on its ``application_name``)."""
 
     def __init__(self, progress: Callable[[], Any], on_beat: Callable[[Sequence[str], str], None],
                  environ: Mapping[str, str] = os.environ, every: float = BEAT_SECONDS):

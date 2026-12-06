@@ -46,6 +46,8 @@ FAMILIES: dict[str, tuple[tuple[str, ...], str]] = {
     "sage_gl": (("sage.gl_*",), "Sage 300 General Ledger rows (journal entries and their "
                 "details, posting journals, batches, account statistics) linked to their "
                 "batch, entry and GL account."),
+    "sage_ic": (("sage.ic_*",), "Sage 300 Inventory Control rows (inventory history, item "
+                "stock by location) linked to the Sage item they name."),
     "portal_raw": (("silver.*", "public.*"), "Portal silver tables (FileMaker copies keyed by "
                    "the FileMaker id) linked to the FileMaker record they copy, and Portal "
                    "gold rows linked by their natural keys."),

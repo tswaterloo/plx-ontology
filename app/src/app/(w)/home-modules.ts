@@ -9,7 +9,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { takeHomePins } from "@/lib/home-pins";
 
-export type Section = "decisions" | "holds" | "customers" | "waiting";
+export type Section = "decisions" | "holds" | "customers" | "waiting" | "other";
 export type ModType = "ask" | "needs" | "today" | "pulse" | "kpi" | "late" | "assist" | "insight" | "assist-view" | "workflow";
 export type Size = "s" | "m" | "l" | "xl";
 export type Mod = { key: string; type: ModType; size: Size; sections?: Section[]; metrics?: string[]; insight?: string; cols?: number; h?: number; view?: Record<string, unknown>; workflow?: string; title?: string };
@@ -19,8 +19,8 @@ export type Preset = "exec" | "purchasing" | "quality" | "sales" | "production" 
 export type Layout = { v: 2; preset: Preset; mods: Mod[]; density: "comfortable" | "compact"; holdsDecluttered?: boolean; customersDecluttered?: boolean; execCustomersDecluttered?: boolean; pricingSplit?: boolean; asksOnly?: boolean; pricingBack?: boolean; waitingBack?: boolean; quietBuyerCleaned?: boolean; execGridBalanced?: boolean; execListsPaired?: boolean };
 
 // 12-01 walk: "Decisions" held 72 pricing alerts under 5 people asks; pricing alerts are their own section
-export const SECTIONS: Section[] = ["decisions", "holds", "customers", "waiting"];
-export const SECTION_LABEL: Record<Section, string> = { decisions: "Decisions", holds: "Quality holds", customers: "Customers ordering less", waiting: "Waiting on others" };
+export const SECTIONS: Section[] = ["decisions", "holds", "customers", "waiting", "other"];
+export const SECTION_LABEL: Record<Section, string> = { decisions: "Decisions", holds: "Quality holds", customers: "Customers ordering less", waiting: "Waiting on others", other: "Late orders and other alerts" };
 export const SIZES: Size[] = ["s", "m", "l", "xl"];
 export const SIZE_LABEL: Record<Size, string> = { s: "Narrow", m: "Half", l: "Wide", xl: "Full" };
 
@@ -36,6 +36,13 @@ export const MODULES: { type: ModType; title: string; about: string; sizes: Size
   { type: "late", title: "Late purchase orders", about: "Open POs past their date, latest first.", sizes: ["s", "m", "l"], size: "s" },
   { type: "assist", title: "Assist", about: "Work ready for your approval and what is running.", sizes: ["s", "m"], size: "s" },
 ];
+
+/** The sections a Needs-you card lists, in order: the ones it chose first, then every other, so a
+ *  current item is never hidden by a layout choice. A card made for one section lists only that. */
+export function needsOrder(chosen: Section[] | undefined): Section[] {
+  const picked = chosen ?? SECTIONS;
+  return picked.length === 1 ? picked : [...picked, ...SECTIONS.filter((s) => !picked.includes(s))];
+}
 
 // Needs you: what people ask of the reader. Pricing alerts are not asks (owner 12-02): they stay
 // in Insights alerts, not here.
@@ -547,6 +554,22 @@ const SAFE_FRIENDLY_REF = /^[^:/\\\u0000-\u001f\u007f]{1,100}$/;
 /** Destination URL when clicking a row in a Home InsightList (e.g. Customers waiting on us,
  *  Overdue receivables, Supplier lead time). Customer and supplier rows open their record page
  *  directly (/account?kind=... or /customer/<code>); other lists fall back to Ask. */
+/** The "Customers waiting on us" panel's line for the conversations whose reply status cannot be
+ *  known (``customers_reply_unknown``): how many, and the reason its rows carry. Null when none. */
+export function replyUnknownNote(
+  cols: readonly string[],
+  rows: readonly (readonly unknown[])[],
+): { count: number; reason: string; text: string } | null {
+  const n = cols.indexOf("threads_reply_unknown");
+  const why = cols.indexOf("reason");
+  if (n < 0) return null;
+  const count = rows.reduce((t, r) => t + (Number.isFinite(Number(r[n])) ? Number(r[n]) : 0), 0);
+  if (count <= 0) return null;
+  const reason = why >= 0 ? String(rows.find((r) => r[why] != null)?.[why] ?? "").trim() : "";
+  const noun = count === 1 ? "conversation" : "conversations";
+  return { count, reason, text: `${count} more ${noun} not counted: reply unknown${reason ? ` (${reason})` : ""}` };
+}
+
 export function insightRowHref(
   cols: readonly string[],
   row: readonly unknown[],
@@ -664,10 +687,15 @@ export function orderInsightListRows<T extends readonly unknown[]>(
   });
 }
 
-/** Days-late threshold above which a Home Late PO badge shifts from urgent red to calm neutral review styling. */
-export const LATE_PO_STALE_DAYS = 180;
+/** A list that shows fewer rows than there are says so: "8 of 9", never a bare "All" or a silent cut.
+ *  null when everything is shown. */
+export function shownOfTotal(shown: number, total: number): string | null {
+  return shown > 0 && total > shown ? `${shown} of ${total}` : null;
+}
 
-const STALE_PO_REASON_RE = /dates?\s+out\s+of\s+order|needs?\s+review|probably\s+closed|stale/i;
+/** The words the server puts before a late PO's data issues in its reason (``page_sql._late_value``):
+ *  a header total that differs from its lines, unpriced lines, a header date that differs from a line's. */
+export const DATA_CHECK = "data check:";
 
 export interface LatePoBadgeState {
   tone: "stale" | "bad" | "warn";
@@ -675,27 +703,29 @@ export interface LatePoBadgeState {
   title?: string;
 }
 
-/** Classify a Home Late purchase orders row badge: stale/historical or >180d anomaly rows
- *  always use calm neutral review styling rather than urgent red alarm badges. */
+/** A Home Late purchase orders row badge. Days late are the server's, from a real expected date
+ *  (an unreceived line's own, else the header's); no age makes a row "check dates". A row is
+ *  flagged only for what the data says: probably closed (``stale``), or a data issue its reason
+ *  names (header and lines disagree), shown beside the days, never instead of them. */
 export function latePoBadgeState(p: {
   stale?: boolean | null;
   days_late?: number | null;
   reason?: string | null;
 }): LatePoBadgeState | null {
   if (typeof p.days_late !== "number" || !Number.isFinite(p.days_late) || p.days_late <= 0) return null;
-  const isAnomalyOrStale = Boolean(p.stale) || p.days_late > LATE_PO_STALE_DAYS || STALE_PO_REASON_RE.test(p.reason ?? "");
-  if (isAnomalyOrStale) {
+  if (p.stale) {
     return {
       tone: "stale",
-      label: p.stale ? `${p.days_late} days · may be closed` : `${p.days_late} days · check dates`,
-      title: p.stale
-        ? "Flagged for review — very old due date with no recent open activity; likely already closed or needs date cleanup."
-        : "Flagged for review — due date is over 180 days old or dates look out of order; check whether the PO is already received or needs closing.",
+      label: `${p.days_late} days · may be closed`,
+      title: "Flagged for review: very old due date with no recent open activity; likely already closed or needs date cleanup.",
     };
   }
+  const reason = p.reason ?? "";
+  const at = reason.indexOf(DATA_CHECK);
   return {
     tone: p.days_late > 14 ? "bad" : "warn",
-    label: `${p.days_late} days`,
+    label: at >= 0 ? `${p.days_late} days · check data` : `${p.days_late} days`,
+    ...(reason ? { title: at >= 0 ? reason.slice(at) : reason } : {}),
   };
 }
 

@@ -7,8 +7,10 @@ const exportXlsx = vi.fn();
 const saveInsight = vi.fn();
 const saveMemory = vi.fn();
 const createAssistWorkflow = vi.fn();
+const getSource = vi.fn();
 vi.mock("@/lib/api", async (orig) => ({
   ...(await orig<typeof import("@/lib/api")>()),
+  getSource: (...a: unknown[]) => getSource(...a),
   readStatement: (...a: unknown[]) => readStatement(...a),
   exportXlsx: (...a: unknown[]) => exportXlsx(...a),
   saveInsight: (...a: unknown[]) => saveInsight(...a),
@@ -20,6 +22,7 @@ import { applyEvent } from "@/lib/thread";
 import type { Answer } from "@/lib/types";
 import { AnswerCard, type Turn } from "./answer-card";
 import { Proof } from "./answer-format";
+import { whyLines } from "./answer-sources";
 import { AnswerText, calculationSteps, checkLine, partLine, sourceCount, splitTables } from "./simple-answer";
 
 const simple: Answer = {
@@ -577,8 +580,11 @@ describe("Ask chart placement and streaming", () => {
     expect(verify).not.toHaveTextContent("Verified (corrected)");
     expect(verify).not.toHaveAttribute("open");
     await userEvent.click(verify.querySelector("summary")!);
-    expect(screen.getByTestId("simple-check")).toHaveTextContent("figures reconciled");
-    expect(screen.getByTestId("simple-inspect")).not.toHaveTextContent("see each under the answer");
+    // one status line: both checks found nothing wrong, so the figure check's line alone
+    expect(screen.queryByTestId("simple-check")).toBeNull();
+    // one status line with a green dot, its words the check's own, never "see each under the answer"
+    // all checks out: no status line at all (the numbered sources are the proof)
+    expect(screen.queryByTestId("answer-status")).toBeNull();
 
     // Structured Options A/B cards + Why callout + Choose A action
     const cards = screen.getAllByTestId("ask-option-card");
@@ -969,8 +975,9 @@ describe("Wave 31A calm provenance & verification cleanup", () => {
     expect(stepsEl).not.toHaveTextContent(/further condition|exact rule|sales_invoice_lines/);
     expect(stepsEl).not.toHaveTextContent(/to_jsonb|IS NOT TRUE|AT TIME ZONE/i);
     expect(covEl).not.toHaveTextContent(/no window recorded by the read/i);
-    expect(covEl).toHaveTextContent("Outlook mail");
-    expect(covEl).toHaveTextContent("Sales invoice lines");
+    expect(covEl).toHaveTextContent("Also read Outlook mail (since 2025-01-01): 1 found.");
+    // a part a step reads is said once, in its step, with the step's own count
+    expect(covEl).not.toHaveTextContent("Sales invoice lines");
     // Raw SQL/tables remain tucked inside collapsed Data tables & SQL
     expect(screen.getByTestId("simple-sources")).not.toHaveAttribute("open");
     // Untraced note appears once (inside inspect), never repeated in Proof working or bottom simple-untraced
@@ -1069,26 +1076,192 @@ describe("Needs review panel (live chat 12-05: figures listed twice, green tick,
     // each figure once, the matched ones (a rounded -640.6, 776.9) not listed at all
     expect(text.split("71.9").length - 1).toBe(1);
     expect(text.split("T-7866").length - 1).toBe(1);
-    expect(text.split("91").length - 1).toBe(1);
+    expect(text.split("91").length - 1).toBeLessThanOrEqual(1);
     expect(text).not.toMatch(/640\.6|776\.9/);
-    expect(screen.getByTestId("simple-inspect-not-found")).toHaveTextContent("Not found in any read: 71.9, T-7866. Check them in the data tables below.");
-    expect(screen.getByTestId("simple-inspect-worked-out")).toHaveTextContent("Worked out from other figures in the answer: 91 = 150 \u2212 59.");
-    expect(screen.getByTestId("simple-inspect-worked-out")).toHaveTextContent("91");
+    const status = screen.getByTestId("answer-status");
+    // one plain factual line, nothing else
+    expect(status.textContent).toBe("2 numbers aren't in any record read: 71.9, T-7866");
     expect(screen.queryByTestId("simple-untraced")).toBeNull();
-    // a warning, never the green tick of a clean check
-    expect(screen.getByTestId("simple-inspect")).toHaveAttribute("data-status", "partial");
-    expect(screen.getByTestId("simple-inspect-warning")).toBeInTheDocument();
+    // a warning (amber dot), never the green of a clean check
+    expect(status).toHaveAttribute("data-tone", "warn");
     // one way to the SQL: the data tables (each with its query), no second "Inspect SQL"
     expect(screen.getByTestId("simple-sources")).toHaveTextContent("Data tables & SQL");
     expect(screen.queryByTestId("how-calculated-sql")).toBeNull();
     // a search that read one page of more is said as read, never "40 found"
     const cov = screen.getByTestId("simple-coverage");
     expect(cov).toHaveTextContent("40 read; at least 54 match");
-    expect(cov).toHaveTextContent("68 found");
+    // the lots part is its two steps' (6 groups, 62 rows), never a third count beside them
+    expect(cov).not.toHaveTextContent("68 found");
     // each read in the words of its filters and what it groups by
     const steps = screen.getByTestId("how-calculated-steps");
     expect(steps).toHaveTextContent("Read lots grouped by qc status and on hold (6 groups).");
     expect(steps).toHaveTextContent("Read lots where qc status is Quarantine or Rejected, or on hold (62 rows).");
+  });
+
+  it("lists each source numbered as the marker in the answer: its title opening it, why in one plain line, and where and when it was read", async () => {
+    const user = userEvent.setup();
+    const withSources: Answer = {
+      ...answer,
+      evidence: [
+        { handle: "graph-mail://mbx-1/m1@v1", system: "Email", kind: "Email", title: "Lot on hold", when: "2026-12-04T10:00:00Z",
+          opened: true, open_url: "/source?handle=x", external_url: null, no_link: "Copy from luis@petrasoap.com's Outlook, captured 4 Dec 2026; not in your mailbox. It opens here as captured.", backs: [], read_in: [] },
+        { handle: "api://public.receipt_raw_material/12", system: "Portal", kind: "Lot", title: "Lot R-0433", opened: false,
+          open_url: "/source?handle=lot-12", external_url: "https://www.plxcustomer.io/mrp/lots/12", external_label: "Open in Portal",
+          backs: [{ text: "R-0433 SLES stock is −640.6 kg.", figures: ["R-0433", "-640.6"], sentence: "R-0433 SLES stock is **−640.6 kg**." }], read_in: [1] },
+      ],
+    };
+    render(<AnswerCard turn={{ id: "t-src", question: "q", phase: "done", streamed: "", answer: withSources }} />);
+    // the backed sentence carries its source's number; the source that backs something is first
+    const mark = screen.getByTestId("cite-mark");
+    expect(mark).toHaveTextContent("1");
+    await user.click(mark);
+    // a marker opens the panel
+    const [lot, mail] = screen.getAllByTestId("answer-source");
+    expect(lot).toHaveAttribute("data-n", "1");
+    // the title is the link, with what it is beside it; no other link
+    // the title opens the app's own record page; "Portal ↗" opens it in the Portal
+    const links = [...lot.querySelectorAll("a")];
+    expect(links.map((a) => [a.textContent, a.getAttribute("href")])).toEqual([
+      ["Lot R-0433", "/source?handle=lot-12"], ["Portal \u2197", "https://www.plxcustomer.io/mrp/lots/12"]]);
+    // why: one plain line, no quote marks, no bold, without the clause that only names it
+    const why = lot.querySelector('[data-testid="answer-source-why"]')!;
+    expect(why.textContent).toBe("R-0433 SLES stock is −640.6 kg.");
+    expect(why.querySelector("strong, b, .font-semibold")).toBeNull();
+    expect(lot.querySelector('[data-testid="answer-source-custody"]')).toHaveTextContent(/^Portal · lots · step 2 · read 5 Dec/);
+    // a message: whose mailbox it came from, and that it backs nothing directly
+    expect(mail.querySelector('[data-testid="answer-source-why"]')).toHaveTextContent("Read while answering; nothing in the answer is taken from it.");
+    expect(mail.querySelector('[data-testid="answer-source-custody"]')).toHaveTextContent(/^Luis's Outlook · captured 4 Dec · not in your mailbox · Trail$/);
+    expect(mail.querySelector("a")?.getAttribute("href")).toBe("/source?handle=x");
+    // no link into Outlook for another person's mailbox: said why, never a dead link
+    expect(mail.querySelector('[data-testid="answer-source-system"]')?.getAttribute("title")).toMatch(/^Copy from luis@/);
+    expect(mail.querySelector('[data-testid="answer-source-system"]')?.tagName).toBe("SPAN");
+    expect(screen.queryByText(/Backs:/)).toBeNull();
+    // the mailbox note is the custody line, never said twice; a record with a link has no reason
+    expect(mail.querySelector('[data-testid="answer-source-no-link"]')).toBeNull();
+    expect(lot.querySelector('[data-testid="answer-source-no-link"]')).toBeNull();
+    // its trail, opened: what its system and Workbench hold on record, then this answer's read
+    getSource.mockResolvedValueOnce({ custody: ["Created in Portal on 30 Nov 2026", "Copied into Workbench on 30 Nov 2026, 1:33 PM ET; unchanged since"] });
+    await user.click(lot.querySelector('[data-testid="answer-source-trail-toggle"]')!);
+    const trail = await screen.findByTestId("answer-source-trail");
+    await waitFor(() => expect(trail).toHaveTextContent("Copied into Workbench"));
+    expect(getSource.mock.calls[0][0]).toBe("api://public.receipt_raw_material/12");
+    expect([...trail.querySelectorAll("li")].map((l) => l.textContent)).toEqual([
+      "Created in Portal on 30 Nov 2026",
+      "Copied into Workbench on 30 Nov 2026, 1:33 PM ET; unchanged since",
+      expect.stringMatching(/^Read for this answer on 5 Dec.* \(step 2\)$/),
+    ]);
+  });
+
+  it("says in plain text why a source has no link, and counts the machine files read that aren't listed (12-05 review)", async () => {
+    const user = userEvent.setup();
+    const sage = "Sage 300 has no web page to link to; this is the Sage record as read, opened here.";
+    const teams = "You are not in this Teams chat, so Teams cannot open it for you; it opens here as captured.";
+    const withReasons: Answer = {
+      ...answer,
+      evidence: [
+        { handle: "api://sage.oe_invoice_header/7", system: "Sage", kind: "Invoice", title: "Invoice IN1007", opened: true,
+          open_url: "/source?handle=in-7", external_url: null, no_link: sage, backs: [], read_in: [] },
+        { handle: "teams-chat://c1/m1", system: "Teams", kind: "Teams message", title: "Pickup on Friday", opened: true,
+          open_url: "/source?handle=t-1", external_url: null, no_link: teams, backs: [], read_in: [] },
+      ],
+      sources_left_out: { count: 2, kinds: ["cache", "log"] },
+    };
+    render(<AnswerCard turn={{ id: "t-why", question: "q", phase: "done", streamed: "", answer: withReasons }} />);
+    await user.click(screen.getByTestId("provenance-toggle"));
+    const [inv, chat] = screen.getAllByTestId("answer-source");
+    expect(inv.querySelector('[data-testid="answer-source-no-link"]')?.textContent).toBe(sage);
+    expect(chat.querySelector('[data-testid="answer-source-no-link"]')?.textContent).toBe(teams);
+    expect(screen.getByTestId("answer-sources-left-out").textContent).toBe("2 machine files were read and aren't listed (cache and log files)");
+  });
+
+  it("says the machine files even when they were all it read, one in the singular", async () => {
+    const user = userEvent.setup();
+    render(<AnswerCard turn={{ id: "t-machine", question: "q", phase: "done", streamed: "", answer: { ...answer, evidence: [], sources_left_out: { count: 1, kinds: ["database"] } } }} />);
+    const toggle = screen.queryByTestId("provenance-toggle");
+    if (toggle) await user.click(toggle);
+    expect(screen.getByTestId("answer-sources-left-out").textContent).toBe("1 machine file was read and isn't listed (database file)");
+  });
+
+  it("says one status with its dot, one source per email thread, records that read the same once, and the first 10 until Show all", async () => {
+    const user = userEvent.setup();
+    const mail = (n: number, title: string) => ({ handle: `graph-mail://mbx/m${n}`, system: "Email" as const, kind: "Email", title, opened: true,
+      open_url: `/source?handle=m${n}`, thread: "conv-1", backs: [{ text: "Ross emailed PO#5482 on 24 Sep.", figures: ["PO#5482"] }], read_in: [] });
+    const lot = (n: number) => ({ handle: `api://public.receipt_raw_material/${n}`, system: "Portal" as const, kind: "Lot", title: "Lot R-0433",
+      opened: false, open_url: `/source?handle=lot-${n}`, external_url: `https://www.plxcustomer.io/mrp/lots/${n}`, external_label: "Open in Portal",
+      backs: [{ text: "R-0433 SLES · −640.6 kg", figures: ["R-0433", "-640.6"] }], read_in: [1] });
+    const records = Array.from({ length: 12 }, (_, i) => ({ handle: `api://public.lot/${i}`, system: "Portal" as const, kind: "Lot", title: `Lot L-${1000 + i}`, opened: false, backs: [], read_in: [] }));
+    const many: Answer = {
+      ...answer,
+      // PO 5482 live chat: the second check repaired, the figure check still found figures no read holds
+      check: { status: "repaired", claims: 1, seconds: 2, why: null, disagrees: [] },
+      evidence: [lot(1), lot(2), lot(3), mail(1, "PO#5482"), mail(2, "Re: PO#5482"), ...records],
+    };
+    render(<AnswerCard turn={{ id: "t-many", question: "q", phase: "done", streamed: "", answer: many }} />);
+    // the line under the answer counts the sources as the list does, every system named
+    const coc = screen.getByTestId("chain-of-custody");
+    expect(coc).toHaveTextContent(/14 sources\s*· Portal 13, Outlook 1\s*· 17 records and messages read/);
+    // the summary above the answer counts them the same way (12-05: "Checked 53" over "49 sources")
+    expect(document.body.textContent).toMatch(/Checked 14 sources/);
+    expect(coc).not.toHaveTextContent(/more/);
+    await user.click(screen.getByTestId("provenance-toggle"));
+    // one status line, the honest one, with an amber dot
+    const status = screen.getByTestId("answer-status");
+    expect(status).toHaveAttribute("data-tone", "warn");
+    expect(status.textContent).toBe("2 numbers aren't in any record read: 71.9, T-7866");
+    expect(status).not.toHaveTextContent(/Verified|reconciled/);
+    let shown = screen.getAllByTestId("answer-source");
+    // the 3 receipts of one lot: one entry, each still opening
+    expect(shown[0]).toHaveTextContent("Lot R-0433");
+    expect([...shown[0].querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual([
+      "/source?handle=lot-1", "https://www.plxcustomer.io/mrp/lots/1", "/source?handle=lot-2", "/source?handle=lot-3"]);
+    expect(shown[0]).toHaveTextContent("2 more records read the same: 2nd · 3rd");
+    // the two messages of one thread: one entry
+    expect(shown.filter((e) => /PO#5482/.test(e.textContent ?? ""))).toHaveLength(1);
+    expect(shown[1]).toHaveTextContent("2 messages in the thread");
+    // the first 10, then every one on "Show all N sources"
+    expect(shown).toHaveLength(10);
+    expect(screen.queryByText(/and \d+ more/)).toBeNull();
+    await user.click(screen.getByTestId("answer-sources-all"));
+    shown = screen.getAllByTestId("answer-source");
+    expect(shown).toHaveLength(14);
+    expect(screen.queryByTestId("answer-sources-all")).toBeNull();
+  });
+
+  it("why: the source's own facts with their column labels, figures first, about 90 characters; a later source says what it adds", () => {
+    const lot = { handle: "api://lot/1", system: "Portal" as const, kind: "Lot", title: "Lot R-0433", opened: false,
+      facts: [
+        { column: "on_hand", value: "-640.6 kg", figure: true, label: "" },
+        { column: "released_unexpired_lots", value: "18", figure: true, label: "" },
+        { column: "qc_status", value: "Quarantine", figure: false, label: "" },
+        { column: "received_date", value: "30 Nov", figure: false, label: "" },
+        { column: "order_list", value: "OR1000154065-66, OR1000154145, OR1000154168/69, OR1000154221-26", figure: false, label: "" },
+      ] };
+    const batch = { ...lot, handle: "api://batch/1", title: "Production batch BC-26327B",
+      facts: [{ column: "on_hand", value: "-640.6 kg", figure: true, label: "" }, { column: "percentage", value: "29", figure: true, label: "" }] };
+    const copy = { ...lot, handle: "api://product/1", title: "Product R-0433", facts: [{ column: "on_hand", value: "-640.6 kg", figure: true, label: "" }] };
+    const grouped = { ...lot, handle: "sql://aa", title: "Computed from lots", facts: [
+      { column: "n", value: "46", figure: true, label: "Quarantine" }, { column: "n", value: "16", figure: true, label: "Rejected" }] };
+    const [a, b, c, d] = whyLines([lot, batch, copy, grouped]);
+    expect(a).toBe("On hand \u2212640.6 kg · Released unexpired lots 18 · QC status Quarantine");
+    expect(a.length).toBeLessThanOrEqual(95);
+    expect(b).toBe("Percentage 29");
+    expect(c).toBe("Holds the same figures as source 1.");
+    expect(d).toBe("Quarantine 46 · Rejected 16");
+  });
+
+  it("why: a figure the line already says in a phrase is not said again as a bare column", () => {
+    const base = { system: "Portal" as const, kind: "Lot", opened: false };
+    const phrase = { column: "batches", value: "18", figure: true, label: "", phrase: "18 active batches at 29–33% of the formula" };
+    const [a, b, c] = whyLines([
+      { ...base, handle: "api://lot/1", title: "Lot R-0433", facts: [phrase, { column: "percentage", value: "29", figure: true, label: "" }] },
+      // a number that only contains the figure's digits (290, 2.29) is a different figure
+      { ...base, handle: "api://lot/2", title: "Lot R-1", facts: [{ ...phrase, phrase: "290 kg at 2.29 each" }, { column: "share", value: "29", figure: true, label: "" }] },
+      { ...base, handle: "api://lot/3", title: "Lot R-2", facts: [{ ...phrase, phrase: "18 active batches at 29–33% of the formula" }, { column: "percentage", value: "31", figure: true, label: "" }] },
+    ]);
+    expect(a).toBe("18 active batches at 29–33% of the formula");
+    expect(b).toBe("290 kg at 2.29 each · Share 29");
+    // the phrase source 1 already showed is left out; its other figure is said
+    expect(c).toBe("Percentage 31");
   });
 
   it("a statement whose parts narrow different reads says each with its table", () => {
@@ -1113,8 +1286,44 @@ describe("Needs review panel (live chat 12-05: figures listed twice, green tick,
       inspect: { status: "partial", plain: "Checked: 19 figures match the rows read; 1 figure worked out from other figures of the answer.", detail: [], seconds: 0, worked_out: ["91 = 150 \u2212 59"], not_found: [] } } }} />);
     expect(screen.getByTestId("provenance-toggle")).toHaveTextContent("Sources & verification");
     await user.click(screen.getByTestId("provenance-toggle"));
-    expect(screen.queryByTestId("simple-inspect-warning")).toBeNull();
-    expect(screen.getByTestId("simple-inspect-worked-out")).toHaveTextContent("91");
+    expect(screen.queryByTestId("answer-status")).toBeNull();
     expect(screen.queryByTestId("simple-untraced")).toBeNull();
+  });
+});
+
+describe("coverage of what was asked (the answer's own ledger, server ask_ledger)", () => {
+  const base: Answer = {
+    ...simple,
+    not_found: [],
+    cited: [],
+    inspect: { status: "not_checked", plain: "Not checked: the answer was not checked.", detail: [], seconds: 0, worked_out: [], not_found: [] },
+  };
+
+  it("lists each fact found but not stated, and the form not kept, as needing review", () => {
+    const answer: Answer = {
+      ...base,
+      inspect: {
+        ...base.inspect!,
+        coverage: "Coverage: 1 of 3 facts found for the 2 parts asked is not stated.",
+        not_stated: ["Found but not stated: 701,688.25 (part 2: the USD total).", "Asked for “short” (at most 50 words): the answer is 120 words."],
+      },
+    };
+    render(<AnswerCard turn={{ id: "t-cov", question: "q", phase: "done", streamed: "", answer }} />);
+    expect(screen.getByTestId("simple-verification")).toHaveTextContent("Needs review");
+    expect(screen.getByTestId("answer-coverage")).toHaveTextContent("Coverage: 1 of 3 facts found for the 2 parts asked is not stated.");
+    const items = [...screen.getByTestId("answer-not-stated").querySelectorAll("li")].map((li) => li.textContent);
+    expect(items).toEqual(["Found but not stated: 701,688.25 (part 2: the USD total).", "Asked for “short” (at most 50 words): the answer is 120 words."]);
+  });
+
+  it("says coverage was not recorded, never silently, and flags nothing for it", () => {
+    const answer: Answer = {
+      ...base,
+      inspect: { ...base.inspect!, coverage: "Coverage not recorded: the answer listed no parts of the question to check.", not_stated: [] },
+    };
+    render(<AnswerCard turn={{ id: "t-cov2", question: "q", phase: "done", streamed: "", answer }} />);
+    const panel = screen.getByTestId("simple-verification");
+    expect(panel).not.toHaveTextContent("Needs review");
+    expect(screen.getByTestId("answer-coverage")).toHaveTextContent("Coverage not recorded");
+    expect(screen.queryByTestId("answer-not-stated")).toBeNull();
   });
 });

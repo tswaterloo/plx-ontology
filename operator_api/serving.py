@@ -735,6 +735,10 @@ def record_words(handle: str) -> str:
     # the ledgers' table prefixes are accounting shorthand, not words: "ar customer" is the
     # customer, "ap vendor" the supplier
     part = re.sub(r"^(?:ar|ap) ", "", part)
+    # Sage's order entry tables ("oe order header", "oe invoice header"): the sales order or
+    # invoice; a table's "header" is the document itself
+    part = re.sub(r"^oe ", "sales ", part)
+    part = re.sub(r" header$", "", part)
     part = {"vendor": "supplier", "batch record": "batch"}.get(part, part)
     if system == "Email":
         return "Email message"

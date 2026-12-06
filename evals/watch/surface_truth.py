@@ -420,7 +420,7 @@ def check_insights(pg: Any, *, schema: str = "biz") -> dict[str, Any]:
         try:
             gov_ar = pg.execute(
                 f"SELECT amount_due_currency, round(sum(amount_due), 2) FROM {schema}.customer_balances "
-                f"WHERE {gt.overdue_receivable_where()} AND coalesce(customer, '') !~* '\\m(do\\s+not\\s+use|don''?t\\s+use)\\M' "
+                f"WHERE {gt.overdue_receivable_where()} "
                 f"GROUP BY 1 ORDER BY 1"
             ).fetchall()
             details["governed_overdue_ar"] = {str(c): str(v) for c, v in gov_ar if c}
@@ -432,7 +432,7 @@ def check_insights(pg: Any, *, schema: str = "biz") -> dict[str, Any]:
     if _table_exists(pg, f"{schema}.sales_invoice_lines"):
         total += 1
         filled = measures_mod.fill(str((by_id.get("revenue_this_month_outlook") or {}).get("sql") or ""))
-        if "(pilot) IS NOT TRUE" in filled or "NOT (pilot)" in filled:
+        if f"{measures_mod.bc_pilot_sql('sales_invoice_lines')} IS NOT TRUE" in filled:
             passed += 1
         else:
             issues.append("revenue_this_month_outlook filled SQL missing pilot exclusion")

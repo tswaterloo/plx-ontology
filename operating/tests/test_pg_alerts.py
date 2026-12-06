@@ -46,6 +46,9 @@ class AlertRules(unittest.TestCase):
         cls.addClassCleanup(cls.conn.close)
         with open(bv.MIGRATION, encoding="utf-8") as fh:
             cls.conn.execute(re.sub(r"\bbiz\b", S, fh.read()))
+        # the record keys a rule matches links by (``operating.record_handles``)
+        pg_testdb.apply_migrations(cls.conn, [Path(bv.MIGRATION).with_name(
+            "0111_record_keys.sql")])
 
     def setUp(self):
         for t in TABLES:
@@ -73,6 +76,8 @@ class AlertRules(unittest.TestCase):
         values.update(handle=handle, access_class=cls, ai_ok=ai, col_class=col)
         if table == "purchase_orders":
             values.setdefault("pilot", False)   # the view always states it
+        if table in ("sales_invoices", "sales_invoice_lines"):
+            values.setdefault("document_kind", "invoice")   # the view always states it
         names = ", ".join(f'"{k}"' for k in values)
         self.conn.execute(f"INSERT INTO {S}.{table} ({names}) VALUES "
                           f"({', '.join(['%s'] * len(values))})", list(values.values()))
@@ -178,6 +183,58 @@ class AlertRules(unittest.TestCase):
         back = self.rows("po_late")["p1"]
         self.assertEqual(back["state"], "open")
         self.assertGreater(back["first_seen"], first["first_seen"])
+
+    def test_an_alert_follows_its_record_across_a_data_version_move(self):
+        """A reload moves every record's version (12-05 Portal load: 2,909 of 3,586 alerts
+        kept an old one): the alert is the same alert, never resolved and opened as new."""
+        old, new = "api://x/p1@00000000000000aa-21992", "api://x/p1@00000000000000aa-157421"
+        self.po(old, 3)
+        self.po("api://x/p2@00000000000000aa-21992", 3)
+        self.fire("po_late")
+        first = self.rows("po_late")[old]
+        self.conn.execute(f"UPDATE {S}.purchase_orders SET handle = %s WHERE handle = %s",
+                          (new, old))
+        self.conn.execute(f"DELETE FROM {S}.purchase_orders WHERE handle = %s",
+                          ("api://x/p2@00000000000000aa-21992",))
+        out = self.fire("po_late", day="2026-11-18")["po_late"]
+        now = self.rows("po_late")
+        self.assertEqual((out["open"], out["opened"], out["resolved"]), (1, 0, 1))
+        self.assertNotIn(old, now)
+        self.assertEqual((now[new]["state"], now[new]["since"], now[new]["first_seen"]),
+                         ("open", first["since"], first["first_seen"]))
+        # another record's alert is never carried onto it: it resolves as its own
+        self.assertEqual(now["api://x/p2@00000000000000aa-21992"]["state"], "resolved")
+
+    def test_a_version_move_carries_1_10_60_alerts_each_once(self):
+        for n in (1, 10, 60):
+            with self.subTest(n=n):
+                self.conn.execute(f"DELETE FROM {S}.purchase_orders")
+                self.conn.execute(f"DROP TABLE IF EXISTS {S}.alerts")
+                self.conn.execute(f"DROP TABLE IF EXISTS {S}.alert_runs")
+                for i in range(n):
+                    self.po(f"api://x/c{i}@00000000000000aa-1", 3)
+                self.fire("po_late")
+                self.conn.execute(f"UPDATE {S}.purchase_orders SET handle = replace(handle, "
+                                  "'@00000000000000aa-1', '@00000000000000aa-2')")
+                out = self.fire("po_late", day="2026-11-18")["po_late"]
+                self.assertEqual((out["open"], out["opened"], out["resolved"]), (n, 0, 0))
+                self.assertEqual(sorted(self.rows("po_late")),
+                                 sorted(f"api://x/c{i}@00000000000000aa-2" for i in range(n)))
+
+    def test_a_vendor_thread_linked_at_an_older_version_still_waits(self):
+        self.put("purchase_orders", "api://x/po9@00000000000000aa-157421", po_number="PO9",
+                 supplier="V", status="open")
+        at = dt.datetime(2026, 11, 7, 12, tzinfo=dt.timezone.utc)
+        self._insert(dict(handle="m9", unit=5, ai_ok=True, excluded=False, mailbox=ME,
+                          mailbox_shared=False, sender="us@petrasoap.com", subject="PO",
+                          to_addresses=["v@vendor.example"], cc_addresses=[], thread="t-9",
+                          records=["api://x/po9@00000000000000aa-21992"], object_ids=["m9"],
+                          received_at=at, sent_at=at))
+        self.value("m9", "body_preview", "Please confirm the delivery date for this order.",
+                   "x")
+        self.fire("vendor_no_reply")
+        self.assertEqual(set(self.rows("vendor_no_reply")),
+                         {"api://x/po9@00000000000000aa-157421"})
 
     def test_a_run_writes_only_the_alerts_that_changed(self):
         """N = 1, 10, 60 open alerts run again unchanged: every one is still open and

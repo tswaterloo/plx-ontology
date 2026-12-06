@@ -349,6 +349,16 @@ Changed:
 Changed:
 - Portal data step B2a: eight more Portal and FileMaker relations staff ask about (FileMaker projects, supplier price tiers, product selling prices, stock movements, bin stock and more) bound into the model with business views over them. Applied live 4:23 PM ET (served). Reviewed: LAND. [migration]
 
+## Update 2026-12-06
+Changed:
+- Data accuracy, one definition each: pilot (po_pilot derived from the measures record_class), FX rate (fx_rate.py: usable, attributed, label from the same row), figure sums (figure_sums.py: a sum over mixed currencies or units is refused with its reason, never one number)
+- meeting brief open-order lists through the open-order measures
+- stale test_order_open_state fixed. No rebuild.
+- URGENT Home Late card: page reads resolve whole-row reads (to_jsonb(alias) ->> col) to plain columns from the read own pg_catalog, never per row
+- the late-PO list took 32 s through the guarded view. All 775 page reads resolve. No rebuild.
+- Data accuracy, PO value: migrated Portal lines priced from their FileMaker twin (unit price held the extended amount on some, so line totals double-multiplied)
+- unverifiable lines carry no price for any reader (stated_* keep the source figures)
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

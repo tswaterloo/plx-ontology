@@ -22,7 +22,7 @@ vi.mock("@/components/insights/news", () => ({ InsightNewsList: () => null }));
 vi.mock("@/components/home/alerts-view", () => ({ AlertsView: () => <div>Alerts</div> }));
 vi.mock("@/components/home/late-view", () => ({ LateView: () => <div>Late</div> }));
 
-const api = vi.hoisted(() => ({ requestDraft: vi.fn(), needs: [] as unknown[], schedule: null as unknown, scheduleFails: false }));
+const api = vi.hoisted(() => ({ requestDraft: vi.fn(), needs: [] as unknown[], meta: {} as Record<string, unknown>, schedule: null as unknown, scheduleFails: false }));
 const need = (over: Record<string, unknown>) => ({
   id: "matter:f1", kind: "task", source: "teams", source_label: "Teams", title: "Get Ricardo to expand the data access",
   line: "You said you would ask Ricardo for read access to the new mailbox", person: null, basis_at: "2026-12-04T17:00:00Z",
@@ -36,7 +36,7 @@ vi.mock("@/lib/api", async (orig) => {
     ...actual,
     afterPageReads: () => Promise.resolve(),
     getSidebar: () => Promise.resolve({ home_decisions: 1, assist_ready: 0 }),
-    getHomeNeeds: () => Promise.resolve({ items: api.needs }),
+    getHomeNeeds: () => Promise.resolve({ items: api.needs, ...api.meta }),
     getAssistJobs: () => Promise.resolve({ status: "ok", reason: "", jobs: [] }),
     getAutopilotDrafts: () => Promise.resolve({ items: [] }),
     getOpsAlarms: () => Promise.resolve({ configured: false, open: [], checks: [] }),
@@ -63,6 +63,7 @@ beforeEach(() => {
   setSavedUser("employee:h5");
   api.requestDraft.mockReset().mockResolvedValue({ status: "working" });
   api.needs = [need({})];
+  api.meta = {};
   api.schedule = { throughput: { production: { open_batches: 228, active_holds: 1 } }, open_backlog: { past_required_date_count: 73, late_active_count: 48, open_orders_count: 579 }, blocker_summary: { total_blockers: 108 } };
   api.scheduleFails = false;
 });
@@ -88,6 +89,41 @@ describe("Home, 12-05 owner walk", () => {
     const section = await screen.findByRole("region", { name: /Needs/ });
     await within(section).findByText(/Get Ricardo/);
     expect(within(section).queryByTestId("need-draft-failed")).toBeNull();
+  });
+
+  it("counts every current item the server sent: a late order and a quality hold are not hidden, and a stale reason is said as the server words it", async () => {
+    api.needs = [
+      need({ id: "late:po1", kind: "late_po", source: "pos", title: "PO4837", object_type: "PurchaseOrder", days_late: 258, plan_status: null, matter_id: null }),
+      need({ id: "alert:h1", kind: "alert", source: "alerts", title: "BC-26280B", object_type: "Batch", plan_status: null, matter_id: null }),
+    ];
+    api.meta = { status: "partial", why: "Open work was last refreshed 5 Dec, 8:56 p.m. ET; matters opened or closed since then are not in this list yet." };
+    render(<WHome />);
+    const section = await screen.findByRole("region", { name: /Needs/ });
+    await within(section).findByText("PO4837");
+    expect(within(section).getByText(/BC-26280B/)).toBeTruthy();
+    expect(section).toHaveTextContent("2 open");
+    expect(section).not.toHaveTextContent("0 open");
+    const note = within(section).getByTestId("needs-partial-note");
+    expect(note).toHaveTextContent("Open work was last refreshed 5 Dec, 8:56 p.m. ET");
+    expect(note).not.toHaveTextContent("still loading");
+  });
+
+  it("counts a task on a batch once in the header though it sits in two groups", async () => {
+    api.needs = [need({ id: "matter:b1", title: "Release the batch", object_type: "Batch", plan_status: null, matter_id: null })];
+    render(<WHome />);
+    const section = await screen.findByRole("region", { name: /Needs/ });
+    await within(section).findAllByText(/Release the batch/);
+    expect(within(section).getAllByText(/Release the batch/)).toHaveLength(2);
+    expect(section).toHaveTextContent("1 open");
+    expect(section).not.toHaveTextContent("2 open");
+  });
+
+  it("shows no checks-loading note when the list is complete", async () => {
+    api.meta = { status: "ok" };
+    render(<WHome />);
+    const section = await screen.findByRole("region", { name: /Needs/ });
+    await within(section).findByText(/Get Ricardo/);
+    expect(within(section).queryByTestId("needs-partial-note")).toBeNull();
   });
 
   it("keeps the keyboard keys behind ?, never a standing strip", async () => {

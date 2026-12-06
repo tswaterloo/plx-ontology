@@ -193,6 +193,9 @@ class CurrencyAuditTests(unittest.TestCase):
                         "margin_usd_converted_cad": Decimal("250.00"),
                         "margin_missing_rate_usd": Decimal("0"),
                     }])
+                if "unknown_cost_usd" in sql:
+                    return FakeCursor([{"month_key": "2026-01", "unknown_cost_cad": Decimal("44000.00"),
+                                        "unknown_cost_usd": Decimal("500.00")}])
                 if "NOT IN ('USD', 'CAD')" in sql:
                     return FakeCursor([])
                 return FakeCursor([{"invoice_count": 3}])
@@ -213,7 +216,15 @@ class CurrencyAuditTests(unittest.TestCase):
         self.assertIn(governed_truth.governed_where("gross_margin", alias="l"), margin_sql)   # one definition
         self.assertNotIn("to_jsonb(sales_invoice_lines)", margin_sql)
         self.assertTrue(all("biz_page.sales_invoice_lines" in sql for sql, _ in pg.queries))
-        self.assertTrue(all("NOT COALESCE(l.pilot, false)" in sql for sql, _ in pg.queries))
+        # the revenue-side queries and the unknown-cost query take their lines from the measures'
+        # own definitions, not a hand-written pilot guard
+        revenue_where = governed_truth.governed_where("revenue", alias="l")
+        self.assertTrue(all(revenue_where in sql for sql, _ in pg.queries
+                            if "usd_with_rate" in sql or "NOT IN ('USD', 'CAD')" in sql or "COUNT(DISTINCT" in sql))
+        unknown_sql = next(sql for sql, _ in pg.queries if "unknown_cost_usd" in sql)
+        self.assertIn(governed_truth.governed_where("revenue_without_cost", alias="l"), unknown_sql)
+        self.assertEqual((report.months[0].margin_unknown_cost_cad, report.months[0].margin_unknown_cost_usd),
+                         (44000.0, 500.0))
 
 
 if __name__ == "__main__":

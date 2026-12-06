@@ -228,18 +228,23 @@ class AskMixin:
         while the door mark it was read under is the reader's live one, and is otherwise
         read again through their door now (``ask_reopen.check``: ``answer`` is the kept
         answer, its cited tables and ``_door_mark``); each result so re-checked is added to
-        ``rechecked``. ``budget`` (``ask_reopen.Budget``): the page request's time for
-        re-reads and host re-opens; what it leaves undecided withholds (``UNDECIDED``)."""
+        ``rechecked``. A row it read without its record's handle (``record://``) is a row of
+        one of those results, decided with them (``ask_reopen.check``'s ``rows``), never by
+        the record read policy (which knows no such handle: every such turn was withheld,
+        12-05). ``budget`` (``ask_reopen.Budget``): the page request's time for re-reads
+        and host re-opens; what it leaves undecided withholds (``UNDECIDED``)."""
         if not handles:
             return None
         from . import ask_reopen
         budget = budget or ask_reopen.Budget()
         sql_handles = [h for h in handles if h.startswith("sql://")]
-        other_handles = [h for h in handles if not h.startswith("sql://")]
-        if sql_handles:
+        row_handles = [h for h in handles if h.startswith("record://")]
+        other_handles = [h for h in handles if not h.startswith(("sql://", "record://"))]
+        if sql_handles or row_handles:
             why, again = ask_reopen.check(self, reader, answer or {}, sql_handles,
                                           self._ask_door_mark(reader), budget,
-                                          shared_owner_key=shared_owner_key)
+                                          shared_owner_key=shared_owner_key,
+                                          rows=row_handles)
             if why:
                 return why
             if rechecked is not None:
@@ -266,6 +271,11 @@ class AskMixin:
                     and marker.get("reason") in (ITEM_REFUSED, "item_refused")):
                 hosted.append(handle)
                 continue
+            # said in the log (scheme and rule only), so a withheld turn is never unexplained
+            logging.getLogger("operator_api.ask_reopen").info(
+                "ask reopen: a cited %s: source is withheld (%s)",
+                handle.partition(":")[0],
+                marker.get("reason") if isinstance(marker, Mapping) else marker)
             return ask_reopen.SOURCE_CLOSED
         if hosted:
             opened = ask_reopen.hosts_open(self, reader, hosted, budget)

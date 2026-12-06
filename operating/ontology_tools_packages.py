@@ -33,7 +33,12 @@ from typing import Any, Mapping, Sequence
 from operating import measures as _ms
 from operating import open_refs
 from operating.ontology_tools_identity import ToolError
+from operating.po_pilot import bc_pilot_po_sql, pilot_column_sql as _rec_pilot
 from operating.pg import business_views as bv
+
+# a BC pilot purchase order, by the one record class (``po_pilot``): every pilot flag, count
+# and filter of the purchase order reads below is this expression, never the raw column
+_PILOT = bc_pilot_po_sql()
 
 PO_PACKAGE = "plx.purchase_order_package"
 PARTY_BRIEF = "plx.party_relationship_brief"
@@ -110,6 +115,22 @@ def _with_ref(row: dict[str, Any], handle_key: str = "handle", ref_key: str = "r
     return row
 
 
+def _links(pg: Any, param: str) -> str:
+    """SQL: a row's ``records`` name any record of the handles ``%(param)s`` at ANY data
+    version (``operating.record_handles``: a reload moves every version, the links keep
+    theirs), by the keys ``_with_keys`` adds; exact versions on a store without 0111."""
+    from operating import record_handles
+    return record_handles.links_name_sql(
+        "records", f"%({param}_keys)s::text[]", f"%({param})s::text[]",
+        record_handles.keys_function_ready(pg))
+
+
+def _with_keys(params: dict[str, Any], param: str) -> dict[str, Any]:
+    """``params`` with ``<param>_keys``: the record keys of the handles ``params[param]``."""
+    from operating.record_handles import record_keys
+    return {**params, f"{param}_keys": record_keys(params[param])}
+
+
 def _fetch_dicts(pg: Any, sql: str, params: Any = None, *, withheld_out: set[str] | None = None) -> list[dict[str, Any]]:
     cur = pg.execute(sql, params) if params is not None else pg.execute(sql)
     cols = [d[0] for d in cur.description or ()]
@@ -168,18 +189,18 @@ def _pct(governed: str) -> str:
 
 def po_open_sql(include_pilot: bool) -> str:
     """The open purchase orders as ``open_purchase_orders`` counts them (BC pilot orders
-    counted in, flagged); ``include_pilot`` false leaves them out."""
-    if include_pilot:
-        return _ms.where_sql("open_purchase_orders")
-    return _ms.counted_where("open_purchase_orders", {"bc_pilot": False})
+    left out); ``include_pilot`` counts them in, flagged."""
+    return _ms.counted_where("open_purchase_orders", {"bc_pilot": include_pilot})
 
 
-def po_pilot_left_out_sql() -> str:
+def po_pilot_left_out_sql(table: str = "purchase_orders") -> str:
     """BC pilot purchase orders left out, in the words of the purchase-order measures' stated
-    exclusion (``bc_pilot``), for a list that is not the open ones."""
+    exclusion (``bc_pilot``), for a list that is not the open ones: read for the row of
+    ``table`` (a PO's own lines, receipts and invoices carry its class and flag)."""
     pilot = next(p for p in _ms.parameters_of(_ms.measures()["open_purchase_orders"])
                  if p["id"] == "bc_pilot")
-    return f"({pilot['excludes_where']}) IS NOT TRUE"
+    text = pilot["excludes_where"].replace("to_jsonb(purchase_orders)", f"to_jsonb({table})")
+    return f"({text}) IS NOT TRUE"
 
 
 def po_open_counted_as(include_pilot: bool, pilot_n: Any) -> dict[str, Any]:
@@ -206,12 +227,15 @@ def party_open_orders_sql() -> str:
 
 def party_open_pos_sql() -> str:
     """Per supplier and currency: the open purchase orders ``open_purchase_orders`` counts
-    (``AS open``, their total ``open_value``) and the BC pilot orders among them or left out,
-    as the measure says (``open__bc_pilot``), over the measure's own rows."""
+    (``AS open``, their total ``open_value``, ``open_unpriced``: those with no total, which
+    ``open_value`` leaves out) and the BC pilot orders among them or left out, as the measure
+    says (``open__bc_pilot``), over the measure's own rows."""
     return (
         "SELECT supplier_handle, total_currency, "
         + _pct(_ms.count_columns("open_purchase_orders", "open")) + ", "
-        f"sum(total) FILTER (WHERE {_pct(_ms.where_sql('open_purchase_orders'))}) AS open_value "
+        f"sum(total) FILTER (WHERE {_pct(_ms.where_sql('open_purchase_orders'))}) AS open_value, "
+        f"count(*) FILTER (WHERE total IS NULL AND {_pct(_ms.where_sql('open_purchase_orders'))}) "
+        "AS open_unpriced "
         "FROM purchase_orders "
         f"WHERE supplier_handle = ANY(%(h)s) AND {_pct(_ms.base_where_sql('open_purchase_orders'))} "
         "GROUP BY supplier_handle, total_currency"
@@ -245,6 +269,7 @@ def _summarize_po_agg(
     ``GROUP BY status, pilot, currency`` result."""
     open_n = draft_n = closed_n = unknown_n = 0
     pilot_n = non_pilot_n = 0
+    unpriced = {"pilot": 0, "non_pilot": 0}   # orders with no total: the sums leave them out
     all_totals: dict[str, Decimal] = defaultdict(Decimal)
     non_pilot_totals: dict[str, Decimal] = defaultdict(Decimal)
     pilot_totals: dict[str, Decimal] = defaultdict(Decimal)
@@ -264,6 +289,7 @@ def _summarize_po_agg(
             pilot_n += n
         else:
             non_pilot_n += n
+        unpriced["pilot" if is_pilot else "non_pilot"] += int(r.get("unpriced") or 0)
         raw_amt = r.get("total_amt")
         if raw_amt is not None and raw_amt != "":
             try:
@@ -298,7 +324,14 @@ def _summarize_po_agg(
         "po_totals_by_currency": _fmt(all_totals if include_pilot else non_pilot_totals),
         "non_pilot_totals_by_currency": _fmt(non_pilot_totals),
         "pilot_totals_by_currency": _fmt(pilot_totals),
+        "unpriced": {**unpriced, "po": unpriced["non_pilot"] + (unpriced["pilot"] if include_pilot else 0)},
     }
+
+
+def _unpriced_count(rows: Sequence[Mapping[str, Any]]) -> int:
+    """The orders among ``rows`` that state no total (NULL): a currency total over them leaves
+    these out, so it is never given without this count."""
+    return sum(1 for r in rows if r.get("total") is None)
 
 
 def _draft_header(r: Mapping[str, Any]) -> dict[str, Any]:
@@ -1323,13 +1356,13 @@ class PackageTools:
                 "requested_date, promised_date, status, status_reason, copy_statuses, "
                 "receipt_note, supplier_date_note, verdict, verdict_reason, days_late, "
                 "total, total_currency, total_basis, lines_total, lines_total_currency, "
-                "purchaser, line_count, as_of, pilot, supplier_handle, source_systems, "
+                f"purchaser, line_count, as_of, {_PILOT} AS pilot, supplier_handle, source_systems, "
                 f"handle, withheld FROM purchase_orders{where_sql} {order_sql}",
                 "SELECT po_number, supplier_po_number, supplier, vendor_number, order_date, "
                 "requested_date, promised_date, status, status_reason, copy_statuses, "
                 "receipt_note, supplier_date_note, verdict, verdict_reason, days_late, "
                 "total, total_currency, total_basis, lines_total, lines_total_currency, "
-                "purchaser, line_count, as_of, pilot, supplier_handle, source_systems, "
+                f"purchaser, line_count, as_of, {_PILOT} AS pilot, supplier_handle, source_systems, "
                 f"handle, withheld FROM purchase_orders{legacy_where_sql} {order_sql}",
                 params,
                 limit,
@@ -1344,15 +1377,17 @@ class PackageTools:
                 agg_rows = _fetch_dicts_fallback(
                     pg,
                     "SELECT lower(coalesce(status, '')) AS status, "
-                    "coalesce(pilot, false) AS pilot, "
+                    f"{_PILOT} AS pilot, "
                     "total_currency AS currency, "
-                    "COUNT(*) AS n, SUM(total) AS total_amt "
+                    "COUNT(*) AS n, SUM(total) AS total_amt, "
+                    "COUNT(*) FILTER (WHERE total IS NULL) AS unpriced "
                     f"FROM purchase_orders{base_where_sql} "
                     "GROUP BY 1, 2, 3",
                     "SELECT lower(coalesce(status, '')) AS status, "
-                    "coalesce(pilot, false) AS pilot, "
+                    f"{_PILOT} AS pilot, "
                     "total_currency AS currency, "
-                    "COUNT(*) AS n, SUM(total) AS total_amt "
+                    "COUNT(*) AS n, SUM(total) AS total_amt, "
+                    "COUNT(*) FILTER (WHERE total IS NULL) AS unpriced "
                     f"FROM purchase_orders{base_legacy_where_sql} "
                     "GROUP BY 1, 2, 3",
                     params,
@@ -1374,11 +1409,11 @@ class PackageTools:
                     rows = _fetch_dicts_fallback(
                         pg,
                         "SELECT po_number, portal_po_number, supplier_po_number, order_date, "
-                        "total, total_currency, pilot, handle, withheld FROM purchase_orders "
+                        f"total, total_currency, {_PILOT} AS pilot, handle, withheld FROM purchase_orders "
                         f"WHERE {' AND '.join(d_clauses)} "
                         "ORDER BY order_date DESC NULLS LAST, handle LIMIT %(_guard)s",
                         "SELECT po_number, supplier_po_number, order_date, "
-                        "total, total_currency, pilot, handle, withheld FROM purchase_orders "
+                        f"total, total_currency, {_PILOT} AS pilot, handle, withheld FROM purchase_orders "
                         f"WHERE {' AND '.join(d_legacy)} "
                         "ORDER BY order_date DESC NULLS LAST, handle LIMIT %(_guard)s",
                         {**params, "_guard": _SECTION_ROWS_GUARD + 1},
@@ -1393,20 +1428,20 @@ class PackageTools:
             if not pos:
                 pilot_matches: list[dict[str, Any]] = []
                 if not include_pilot:
-                    p_clauses = ["pilot IS TRUE", *base_clauses]
-                    p_legacy = ["pilot IS TRUE", *base_legacy_clauses]
+                    p_clauses = [_PILOT, *base_clauses]
+                    p_legacy = [_PILOT, *base_legacy_clauses]
                     try:
                         p_params = {**params, "pilot_lim": int(params["lim"]) + 1}
                         pilot_matches = _fetch_dicts_fallback(
                             pg,
                             "SELECT po_number, portal_po_number, supplier_po_number, supplier, order_date, "
                             "requested_date, status, verdict, days_late, total, total_currency, "
-                            "source_systems, pilot, handle, withheld FROM purchase_orders "
+                            f"source_systems, {_PILOT} AS pilot, handle, withheld FROM purchase_orders "
                             f"WHERE {' AND '.join(p_clauses)} "
                             "ORDER BY order_date DESC NULLS LAST, handle LIMIT %(pilot_lim)s",
                             "SELECT po_number, supplier_po_number, supplier, order_date, "
                             "requested_date, status, verdict, days_late, total, total_currency, "
-                            "source_systems, pilot, handle, withheld FROM purchase_orders "
+                            f"source_systems, {_PILOT} AS pilot, handle, withheld FROM purchase_orders "
                             f"WHERE {' AND '.join(p_legacy)} "
                             "ORDER BY order_date DESC NULLS LAST, handle LIMIT %(pilot_lim)s",
                             p_params,
@@ -1422,6 +1457,7 @@ class PackageTools:
                     pilot_status_counts = unfiltered_agg["status_counts"]
                     true_pilot_n = unfiltered_agg["pilot_po_count"]
                     pilot_totals = unfiltered_agg["pilot_totals_by_currency"]
+                    pilot_unpriced = unfiltered_agg["unpriced"]["pilot"]
                 else:
                     pilot_status_counts = {
                         "open": sum(1 for r in pilot_matches if str(r.get("status") or "").lower() == "open"),
@@ -1437,13 +1473,14 @@ class PackageTools:
                     }
                     true_pilot_n = len(pilot_matches)
                     pilot_totals = _sum_by_currency(pilot_matches, "total", "total_currency")
+                    pilot_unpriced = _unpriced_count(pilot_matches)
                 pilot_draft_pos = [
                     _draft_header(r)
                     for r in pilot_matches
                     if str(r.get("status") or "").lower() == "draft"
                 ]
                 if pilot_status_counts["draft"] > len(pilot_draft_pos):
-                    fetched_drafts = _fetch_all_drafts("pilot IS TRUE" if not include_pilot else "")
+                    fetched_drafts = _fetch_all_drafts(_PILOT if not include_pilot else "")
                     if fetched_drafts:
                         pilot_draft_pos = fetched_drafts
                 return _apply_truncation({
@@ -1462,7 +1499,8 @@ class PackageTools:
                     **({"pilot_purchase_orders": pilot_matches,
                         "pilot_po_count": true_pilot_n,
                         "pilot_truncated": pilot_truncated,
-                        "pilot_totals_by_currency": pilot_totals}
+                        "pilot_totals_by_currency": pilot_totals,
+                        "pilot_unpriced_count": pilot_unpriced}
                        if pilot_matches else {}),
                     "note": (
                         f"No non-pilot POs matched, but {true_pilot_n} BC-only (pilot=true) PO(s) matched "
@@ -1570,7 +1608,8 @@ class PackageTools:
             )
 
             # 1. PO lines
-            pilot_clause = f" AND {po_pilot_left_out_sql()}" if not include_pilot else ""
+            def pilot_clause(table: str) -> str:
+                return f" AND {po_pilot_left_out_sql(table)}" if not include_pilot else ""
             pol_num_pred = (
                 f"((po_number = ANY(%(n)s) OR portal_po_number = ANY(%(n)s)) AND {sup_scope_sql})"
                 if sup_scope_sql
@@ -1585,17 +1624,17 @@ class PackageTools:
                 pg,
                 "SELECT po_number, portal_po_number, supplier, item_code, description, ordered_quantity, "
                 "received_quantity, invoiced_quantity, uom, unit_price, unit_price_currency, "
-                "line_total, line_total_currency, expected_date, pilot, po_handle, handle, withheld "
+                "line_total, line_total_currency, expected_date, " + _rec_pilot("purchase_order_lines") + ", po_handle, handle, withheld "
                 "FROM purchase_order_lines "
                 f"WHERE (po_handle = ANY(%(h)s) OR {pol_num_pred})"
-                + pilot_clause
+                + pilot_clause("purchase_order_lines")
                 + " ORDER BY po_number, item_code",
                 "SELECT po_number, supplier, item_code, description, ordered_quantity, "
                 "received_quantity, invoiced_quantity, uom, unit_price, unit_price_currency, "
-                "line_total, line_total_currency, expected_date, pilot, po_handle, handle, withheld "
+                "line_total, line_total_currency, expected_date, " + _rec_pilot("purchase_order_lines") + ", po_handle, handle, withheld "
                 "FROM purchase_order_lines "
                 f"WHERE (po_handle = ANY(%(h)s) OR {pol_num_legacy})"
-                + pilot_clause
+                + pilot_clause("purchase_order_lines")
                 + " ORDER BY po_number, item_code",
                 {"h": all_handles_list, "n": exact_nums, **sup_params},
                 _SECTION_ROWS_GUARD,
@@ -1616,16 +1655,16 @@ class PackageTools:
             receipts, _ = _fetch_capped_fallback(
                 pg,
                 "SELECT receipt_number, received_date, status, po_number, supplier, "
-                "line_count, total_received_qty, pilot, po_handle, handle, withheld "
+                "line_count, total_received_qty, " + _rec_pilot("receipts") + ", po_handle, handle, withheld "
                 "FROM receipts "
                 f"WHERE (po_handle = ANY(%(h)s) OR {rec_num_pred})"
-                + pilot_clause
+                + pilot_clause("receipts")
                 + " ORDER BY received_date DESC NULLS LAST",
                 "SELECT receipt_number, received_date, status, po_number, supplier, "
-                "line_count, total_received_qty, pilot, po_handle, handle, withheld "
+                "line_count, total_received_qty, " + _rec_pilot("receipts") + ", po_handle, handle, withheld "
                 "FROM receipts "
                 f"WHERE (po_handle = ANY(%(h)s) OR {rec_num_legacy})"
-                + pilot_clause
+                + pilot_clause("receipts")
                 + " ORDER BY received_date DESC NULLS LAST",
                 {"h": all_handles_list, "n": exact_nums, **sup_params},
                 _SECTION_ROWS_GUARD,
@@ -1643,10 +1682,10 @@ class PackageTools:
                 pg,
                 "SELECT receipt_number, received_date, po_number, product, item_code, "
                 "received_quantity, unit, unit_cost, unit_cost_currency, lot_number, "
-                "lab_id, expiry_date, pilot, receipt_handle, lot_handle, handle, withheld "
+                "lab_id, expiry_date, " + _rec_pilot("receipt_lines") + ", receipt_handle, lot_handle, handle, withheld "
                 "FROM receipt_lines "
                 f"WHERE ({' OR '.join(rl_clauses)})"
-                + pilot_clause
+                + pilot_clause("receipt_lines")
                 + " ORDER BY received_date DESC NULLS LAST",
                 {"h": all_handles_list, "n": exact_nums, "rh": receipt_handles},
                 _SECTION_ROWS_GUARD,
@@ -1684,16 +1723,16 @@ class PackageTools:
                 "SELECT supplier, supplier_code, supplier_handle, document_number, document_type, document_date, "
                 "due_date, original_amount, original_amount_currency, amount_due, "
                 "amount_due_currency, paid, po_number, description, vendor_group, payee_class, "
-                "pilot, handle, withheld FROM supplier_invoices "
+                "" + _rec_pilot("supplier_invoices") + ", handle, withheld FROM supplier_invoices "
                 f"WHERE ({' OR '.join(inv_clauses)})"
-                + pilot_clause
+                + pilot_clause("supplier_invoices")
                 + " ORDER BY document_date DESC NULLS LAST",
                 "SELECT supplier, supplier_code, document_number, document_type, document_date, "
                 "due_date, original_amount, original_amount_currency, amount_due, "
                 "amount_due_currency, paid, po_number, description, vendor_group, payee_class, "
-                "pilot, handle, withheld FROM supplier_invoices "
+                "" + _rec_pilot("supplier_invoices") + ", handle, withheld FROM supplier_invoices "
                 f"WHERE ({' OR '.join(inv_legacy_clauses)})"
-                + pilot_clause
+                + pilot_clause("supplier_invoices")
                 + " ORDER BY document_date DESC NULLS LAST",
                 inv_params,
                 _SECTION_ROWS_GUARD,
@@ -1756,15 +1795,18 @@ class PackageTools:
             po_events: list[dict[str, Any]] = []
             has_ev = pg.execute("SELECT to_regclass('po_events') IS NOT NULL").fetchone()
             if has_ev and has_ev[0]:
+                # an event names its PO by the handle it was read against: matched by
+                # record, whatever version the PO's handle is now (``asked_join``)
+                from operating.purchasing_events import asked_join
                 po_events, _ = _fetch_capped(
                     pg,
-                    "SELECT po_handle, kind, event_date, eta_means, supplier_ref, carrier, "
-                    "tracking, bol, invoice_number, amount, currency, quote, attachment, "
-                    "attachment_handle, confidence, said_at, sender, subject, handle, withheld "
-                    "FROM (SELECT * FROM po_events OFFSET 0) ev "
-                    "WHERE po_handle = ANY(%(h)s::text[]) "
+                    "SELECT want.h AS po_handle, kind, event_date, eta_means, supplier_ref, "
+                    "carrier, tracking, bol, invoice_number, amount, currency, quote, "
+                    "attachment, attachment_handle, confidence, said_at, sender, subject, "
+                    "handle, withheld FROM "
+                    f"{asked_join('(SELECT * FROM po_events OFFSET 0)')} "
                     "ORDER BY said_at DESC NULLS LAST",
-                    {"h": all_handles_list},
+                    {"po": all_handles_list},
                     _SECTION_ROWS_GUARD,
                     section="po_events",
                     truncated_sections=truncated_sections,
@@ -1776,9 +1818,9 @@ class PackageTools:
                 pg,
                 "SELECT received_at, received_date, sender, subject, "
                 f"left(said, {_MAX_SNIPPET}) AS snippet, attachments, handle, withheld "
-                "FROM emails WHERE records && %(h)s::text[] AND NOT is_bulk "
+                "FROM emails WHERE " + _links(pg, "h") + " AND NOT is_bulk "
                 "ORDER BY received_at DESC",
-                {"h": all_handles_list},
+                _with_keys({"h": all_handles_list}, "h"),
                 _SECTION_ROWS_GUARD,
                 section="emails",
                 truncated_sections=truncated_sections,
@@ -1791,9 +1833,9 @@ class PackageTools:
                 pg,
                 "SELECT created_at, created_date, author, chat_topic, "
                 f"left(said, {_MAX_SNIPPET}) AS snippet, handle, withheld "
-                "FROM teams_messages WHERE records && %(h)s::text[] "
+                "FROM teams_messages WHERE " + _links(pg, "h") + " "
                 "ORDER BY created_at DESC",
-                {"h": all_handles_list},
+                _with_keys({"h": all_handles_list}, "h"),
                 _SECTION_ROWS_GUARD,
                 section="teams_messages",
                 truncated_sections=truncated_sections,
@@ -1804,8 +1846,8 @@ class PackageTools:
             raw_atts, _ = _fetch_capped(
                 pg,
                 "SELECT name, extension, size, handle, withheld FROM attachments "
-                "WHERE records && %(h)s::text[] ORDER BY handle",
-                {"h": all_handles_list},
+                "WHERE " + _links(pg, "h") + " ORDER BY handle",
+                _with_keys({"h": all_handles_list}, "h"),
                 _SECTION_ROWS_GUARD,
                 section="attachments",
                 truncated_sections=truncated_sections,
@@ -1832,8 +1874,8 @@ class PackageTools:
             # Surface any matching BC-only (pilot=true) POs transparently when include_pilot=False
             pilot_extra: list[dict[str, Any]] = []
             if not include_pilot:
-                p_clauses = ["pilot IS TRUE"]
-                p_legacy = ["pilot IS TRUE"]
+                p_clauses = [_PILOT]
+                p_legacy = [_PILOT]
                 if handle:
                     p_clauses.append("handle = %(handle)s")
                     p_legacy.append("handle = %(handle)s")
@@ -1854,12 +1896,12 @@ class PackageTools:
                         pg,
                         "SELECT po_number, portal_po_number, supplier_po_number, supplier, order_date, "
                         "requested_date, status, verdict, days_late, total, total_currency, "
-                        "source_systems, pilot, handle, withheld FROM purchase_orders "
+                        f"source_systems, {_PILOT} AS pilot, handle, withheld FROM purchase_orders "
                         f"WHERE {' AND '.join(p_clauses)} "
                         "ORDER BY order_date DESC NULLS LAST, handle LIMIT %(pilot_lim)s",
                         "SELECT po_number, supplier_po_number, supplier, order_date, "
                         "requested_date, status, verdict, days_late, total, total_currency, "
-                        "source_systems, pilot, handle, withheld FROM purchase_orders "
+                        f"source_systems, {_PILOT} AS pilot, handle, withheld FROM purchase_orders "
                         f"WHERE {' AND '.join(p_legacy)} "
                         "ORDER BY order_date DESC NULLS LAST, handle LIMIT %(pilot_lim)s",
                         {**params, "pilot_lim": limit + 1},
@@ -1911,6 +1953,7 @@ class PackageTools:
                 true_non_pilot_count = unfiltered_agg["non_pilot_po_count"]
                 true_pilot_count = unfiltered_agg["pilot_po_count"]
                 po_totals_by_ccy = unfiltered_agg["po_totals_by_currency"]
+                unpriced = unfiltered_agg["unpriced"]
                 non_pilot_totals_by_ccy = unfiltered_agg["non_pilot_totals_by_currency"]
                 pilot_totals_by_ccy = unfiltered_agg["pilot_totals_by_currency"]
             else:
@@ -1932,6 +1975,8 @@ class PackageTools:
                 po_totals_by_ccy = _sum_by_currency(pos, "total", "total_currency")
                 non_pilot_totals_by_ccy = _sum_by_currency(non_pilot_rows, "total", "total_currency")
                 pilot_totals_by_ccy = _sum_by_currency(pilot_rows, "total", "total_currency")
+                unpriced = {"po": _unpriced_count(pos), "non_pilot": _unpriced_count(non_pilot_rows),
+                            "pilot": _unpriced_count(pilot_rows)}
             draft_pos = [
                 _draft_header(r)
                 for r in all_matched_pos
@@ -1967,9 +2012,12 @@ class PackageTools:
                 "attachment_count": len(attachments),
                 "po_events_count": len(po_events),
                 "po_totals_by_currency": po_totals_by_ccy,
-                **({"non_pilot_totals_by_currency": non_pilot_totals_by_ccy}
+                "po_unpriced_count": unpriced["po"],
+                **({"non_pilot_totals_by_currency": non_pilot_totals_by_ccy,
+                    "non_pilot_unpriced_count": unpriced["non_pilot"]}
                    if has_pilot_any else {}),
-                **({"pilot_totals_by_currency": pilot_totals_by_ccy}
+                **({"pilot_totals_by_currency": pilot_totals_by_ccy,
+                    "pilot_unpriced_count": unpriced["pilot"]}
                    if has_pilot_any else {}),
                 "supplier_invoiced_by_currency": _sum_by_currency(
                     supplier_bills, "original_amount", "original_amount_currency"
@@ -2309,7 +2357,7 @@ class PackageTools:
             "on_time, days_late AS shipment_days_late, carrier, status, pilot, handle, withheld "
             "FROM ("
             "  SELECT customer_handle, shipment_number, ship_date, order_number, required_date, "
-            "         on_time, days_late, carrier, status, pilot, handle, withheld, "
+            "         on_time, days_late, carrier, status, " + _rec_pilot("shipments") + ", handle, withheld, "
             "         ROW_NUMBER() OVER ("
             "             PARTITION BY customer_handle "
             "             ORDER BY ship_date DESC NULLS LAST, handle"
@@ -2326,6 +2374,7 @@ class PackageTools:
             ships_by_c[s["customer_handle"]].append(s)
 
         # Batched pre-tax invoiced sales summary (YTD + last 6 months by YYYY-MM & currency)
+        # (every document_kind: sales net of Sage credit notes, as the revenue measure is)
         invoiced_by_c: dict[str, dict[str, Any]] = {}
         inv_rows = _fetch_dicts_optional(
             pg,
@@ -2482,38 +2531,40 @@ class PackageTools:
             po_agg, "supplier_handle", "total_currency", count_key="open", total_key="open_value"
         )
         po_left_out_by_s: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        po_unpriced_by_s: dict[str, int] = defaultdict(int)
         for r in po_agg:
             if r.get("supplier_handle"):
+                po_unpriced_by_s[r["supplier_handle"]] += int(r.get("open_unpriced") or 0)
                 for col, n in r.items():
                     if col.startswith("open__"):
                         po_left_out_by_s[r["supplier_handle"]][col] += int(n or 0)
         # 2) Top-10 sample rows per supplier via ROW_NUMBER() OVER (PARTITION BY supplier_handle):
-        #    the measure's rows, BC pilot ones listed with their pilot flag
+        #    the measure's rows (a BC pilot order is left out of them, as of its count)
         pos = _fetch_dicts_fallback(
             pg,
             "SELECT supplier_handle, po_number, portal_po_number, supplier_po_number, order_date, requested_date, "
             "promised_date, status, verdict, days_late, total, total_currency, pilot, handle, withheld "
             "FROM ("
             "  SELECT supplier_handle, po_number, portal_po_number, supplier_po_number, order_date, requested_date, "
-            "         promised_date, status, verdict, days_late, total, total_currency, pilot, handle, withheld, "
+            f"         promised_date, status, verdict, days_late, total, total_currency, {_PILOT} AS pilot, handle, withheld, "
             "         ROW_NUMBER() OVER ("
             "             PARTITION BY supplier_handle "
             "             ORDER BY order_date DESC NULLS LAST, handle"
             "         ) AS _rn "
             "  FROM purchase_orders "
-            f"  WHERE supplier_handle = ANY(%(h)s) AND {_pct(_ms.base_where_sql('open_purchase_orders'))}"
+            f"  WHERE supplier_handle = ANY(%(h)s) AND {_pct(_ms.where_sql('open_purchase_orders'))}"
             ") _po WHERE _rn <= 10 ORDER BY supplier_handle, _rn",
             "SELECT supplier_handle, po_number, supplier_po_number, order_date, requested_date, "
             "promised_date, status, verdict, days_late, total, total_currency, pilot, handle, withheld "
             "FROM ("
             "  SELECT supplier_handle, po_number, supplier_po_number, order_date, requested_date, "
-            "         promised_date, status, verdict, days_late, total, total_currency, pilot, handle, withheld, "
+            f"         promised_date, status, verdict, days_late, total, total_currency, {_PILOT} AS pilot, handle, withheld, "
             "         ROW_NUMBER() OVER ("
             "             PARTITION BY supplier_handle "
             "             ORDER BY order_date DESC NULLS LAST, handle"
             "         ) AS _rn "
             "  FROM purchase_orders "
-            f"  WHERE supplier_handle = ANY(%(h)s) AND {_pct(_ms.base_where_sql('open_purchase_orders'))}"
+            f"  WHERE supplier_handle = ANY(%(h)s) AND {_pct(_ms.where_sql('open_purchase_orders'))}"
             ") _po WHERE _rn <= 10 ORDER BY supplier_handle, _rn",
             {"h": handles},
             withheld_out=withheld,
@@ -2571,6 +2622,7 @@ class PackageTools:
                             *_ms.flagged_sql("open_purchase_orders"))},
                         **po_left_out_by_s.get(h, {})}, "open")},
                     "total_by_currency": exact_po_totals,
+                    "unpriced_count": po_unpriced_by_s.get(h, 0),
                     "orders": sample_pos,
                     **({"orders_truncated": True} if exact_po_count > len(sample_pos) else {}),
                 },
@@ -2834,7 +2886,7 @@ class PackageTools:
                     "SELECT shipment_number, ship_date, delivery_date, status, carrier, "
                     "tracking_number, freight_cost, freight_cost_currency, total_units, customer_po, "
                     "order_number, order_date, required_date, required_date_note, on_time, days_late, "
-                    "customer, customer_chain, order_handle, customer_handle, pilot, handle, withheld "
+                    "customer, customer_chain, order_handle, customer_handle, " + _rec_pilot("shipments") + ", handle, withheld "
                     f"FROM shipments WHERE {' AND '.join(s_where)} "
                     "ORDER BY ship_date DESC NULLS LAST",
                     s_params,
@@ -2941,7 +2993,8 @@ class PackageTools:
                         "SELECT invoice_number, customer, customer_code, invoice_date, due_date, "
                         "order_number, customer_po, status, subtotal, subtotal_currency, "
                         "tax, tax_currency, total, total_currency, remaining, remaining_currency, "
-                        "pilot, order_handle, shipment_handle, customer_handle, handle, withheld "
+                        "pilot, order_handle, shipment_handle, customer_handle, handle, withheld, "
+                        "document_kind "
                         f"FROM sales_invoices WHERE ({' OR '.join(si_or_primary)}){si_date} "
                         "ORDER BY invoice_date DESC NULLS LAST, handle"
                     )
@@ -3002,7 +3055,7 @@ class PackageTools:
                     pg,
                     "SELECT supplier, supplier_code, document_number, document_type, document_date, "
                     "due_date, original_amount, original_amount_currency, amount_due, "
-                    "amount_due_currency, paid, po_number, description, payee_class, pilot, handle, withheld "
+                    "amount_due_currency, paid, po_number, description, payee_class, " + _rec_pilot("supplier_invoices") + ", handle, withheld "
                     f"FROM supplier_invoices WHERE {' AND '.join(ap_where)} "
                     "ORDER BY document_date DESC NULLS LAST",
                     ap_params,
@@ -3038,12 +3091,12 @@ class PackageTools:
                     related_pos, _ = _fetch_capped_fallback(
                         pg,
                         "SELECT po_number, portal_po_number, supplier, item_code, description, ordered_quantity, "
-                        "received_quantity, uom, po_status, expected_date, source_systems, pilot, "
+                        "received_quantity, uom, po_status, expected_date, source_systems, " + _rec_pilot("purchase_order_lines") + ", "
                         "po_handle, handle, withheld "
                         f"FROM purchase_order_lines WHERE {' AND '.join(po_w)} "
                         "ORDER BY expected_date DESC NULLS LAST",
                         "SELECT po_number, supplier, item_code, description, ordered_quantity, "
-                        "received_quantity, uom, po_status, expected_date, source_systems, pilot, "
+                        "received_quantity, uom, po_status, expected_date, source_systems, " + _rec_pilot("purchase_order_lines") + ", "
                         "po_handle, handle, withheld "
                         f"FROM purchase_order_lines WHERE {' AND '.join(po_w_legacy)} "
                         "ORDER BY expected_date DESC NULLS LAST",
@@ -3206,16 +3259,16 @@ class PackageTools:
                                 with pg.transaction():
                                     rec_em_rows = _fetch_dicts(
                                         pg,
-                                        f"SELECT handle FROM emails WHERE records && %(rh)s::text[] AND NOT is_bulk{date_cond} "
+                                        f"SELECT handle FROM emails WHERE {_links(pg, 'rh')} AND NOT is_bulk{date_cond} "
                                         "ORDER BY received_at DESC LIMIT 80",
-                                        {**em_p, "rh": rec_em_handles},
+                                        _with_keys({**em_p, "rh": rec_em_handles}, "rh"),
                                     )
                             else:
                                 rec_em_rows = _fetch_dicts(
                                     pg,
-                                    f"SELECT handle FROM emails WHERE records && %(rh)s::text[] AND NOT is_bulk{date_cond} "
+                                    f"SELECT handle FROM emails WHERE {_links(pg, 'rh')} AND NOT is_bulk{date_cond} "
                                     "ORDER BY received_at DESC LIMIT 80",
-                                    {**em_p, "rh": rec_em_handles},
+                                    _with_keys({**em_p, "rh": rec_em_handles}, "rh"),
                                 )
                             rec_hs = [r.get("handle") for r in rec_em_rows if r.get("handle")]
                             rec_email_matched.update(str(h) for h in rec_hs)
@@ -3339,8 +3392,8 @@ class PackageTools:
                     rec_atts, _ = _fetch_capped(
                         pg,
                         "SELECT name, extension, size, handle, withheld FROM attachments "
-                        "WHERE records && %(rh)s::text[] ORDER BY handle",
-                        {"rh": rec_handles},
+                        "WHERE " + _links(pg, "rh") + " ORDER BY handle",
+                        _with_keys({"rh": rec_handles}, "rh"),
                         _SECTION_ROWS_GUARD,
                         section="shipping_documents",
                         truncated_sections=truncated_sections,
@@ -3429,7 +3482,10 @@ class PackageTools:
                 "ap_by_vendor": ap_by_vendor,
                 "related_po_count": len(related_pos),
                 **({"sales_order_count": len(resolved_orders)} if resolved_orders else {}),
-                **({"sales_invoice_count": len(sales_invoices),
+                **({"sales_invoice_count": sum(1 for r in sales_invoices
+                                               if r.get("document_kind") in (None, "invoice")),
+                    "sales_credit_note_count": sum(1 for r in sales_invoices
+                                                   if r.get("document_kind") == "credit_note"),
                     "sales_invoices_by_currency": _sum_by_currency(sales_invoices, "total", "total_currency")}
                    if sales_invoices else {}),
                 "carrier_email_count": len(carrier_emails),
@@ -3527,7 +3583,7 @@ class PackageTools:
                 rows, _ = _fetch_capped(
                     pg,
                     "SELECT item_code, max(item_name) AS item_name, quantity_unit, "
-                    "unit_price_currency, coalesce(pilot, false) AS pilot, "
+                    "unit_price_currency, " + _rec_pilot("sales_invoice_lines") + ", "
                     "count(*) AS invoice_lines, sum(quantity) AS total_qty, "
                     "min(unit_price) AS min_unit_price, max(unit_price) AS max_unit_price, "
                     "round(avg(unit_price)::numeric, 4) AS avg_unit_price, "
@@ -3535,7 +3591,7 @@ class PackageTools:
                     "max(invoice_date) AS last_invoiced, "
                     "max(invoice_handle) AS sample_invoice_handle "
                     f"FROM sales_invoice_lines WHERE {' AND '.join(clauses)} "
-                    "GROUP BY item_code, quantity_unit, unit_price_currency, coalesce(pilot, false) "
+                    "GROUP BY item_code, quantity_unit, unit_price_currency, " + _ms.bc_pilot_sql("sales_invoice_lines") + " "
                     "ORDER BY last_invoiced DESC NULLS LAST, invoice_lines DESC",
                     params,
                     limit,

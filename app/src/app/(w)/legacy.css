@@ -363,13 +363,12 @@
 /* the answer's actions fit one line: the right/wrong marks are named for screen readers and by their tooltips */
 [data-dir="w"] [data-testid="simple-answer-footer"] [data-testid="feedback"] > button > span { display: none; }
 
-/* the thread is wide enough for a table; its sentences stay at a reading length */
-[data-dir="w"] .ask-frame [data-testid="simple-answer"] :is(p, ul, ol):not(table *, .proof *, details *, [data-testid^="display-panel-"]:not([data-testid="display-panel-brief"]) *) { max-width: 76ch; }
-/* a table wider than the thread scrolls, and its edge shows there is more */
+/* a table wider than the thread scrolls, and its edge shows there is more; the covers are the colour the
+   answer sits on (--answer-page), so no white band shows at either end of a table on the warm page */
 [data-dir="w"] .table-scroll {
   background:
-    linear-gradient(to right, var(--w-canvas) 30%, transparent) left / 32px 100% no-repeat local,
-    linear-gradient(to left, var(--w-canvas) 30%, transparent) right / 32px 100% no-repeat local,
+    linear-gradient(to right, var(--answer-page, var(--w-canvas)) 30%, transparent) left / 32px 100% no-repeat local,
+    linear-gradient(to left, var(--answer-page, var(--w-canvas)) 30%, transparent) right / 32px 100% no-repeat local,
     radial-gradient(farthest-side at 0 50%, color-mix(in srgb, var(--w-ink) 14%, transparent), transparent) left / 12px 100% no-repeat scroll,
     radial-gradient(farthest-side at 100% 50%, color-mix(in srgb, var(--w-ink) 14%, transparent), transparent) right / 12px 100% no-repeat scroll;
 }

@@ -138,6 +138,7 @@ export function FileViewer({
   canOpen,
   parentHref,
   parentLabel,
+  textBelow = false,
 }: {
   handle: string;
   name?: string | null;
@@ -146,6 +147,9 @@ export function FileViewer({
   canOpen?: boolean | null;
   parentHref?: string | null;
   parentLabel?: string | null;
+  /** The page below shows what was read from the file: a failed open of the original then
+   * says so, never "couldn't find that" over a page that opened. */
+  textBelow?: boolean;
 }) {
   const isTextOnly = original === "text_only" || canOpen === false;
   const [shown, setShown] = useState<Shown>(() => (isTextOnly ? { state: "text_only" } : { state: "loading" }));
@@ -199,7 +203,7 @@ export function FileViewer({
       )}
       {shown.state === "gone" && (
         <p className="text-[13px] text-muted" data-testid="file-gone">
-          {shown.message}
+          {textBelow ? "The file itself can't be opened here right now; what was read from it is below." : shown.message}
         </p>
       )}
       {shown.state === "ready" && safeReadyUrl && (

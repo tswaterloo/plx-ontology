@@ -1803,7 +1803,7 @@ export type PreparedItem = {
   /** Staged dry-run system changes prepared for this item (confirmed on their own card). */
   prepared_writes?: { prepared_id?: string | null; system?: string | null; operation?: string | null; summary?: string | null; status?: string | null; dry_run?: boolean | null }[];
   /** Proactively prepared research reports, spreadsheets, or draft documents ready to download. */
-  prepared_documents?: { file_id?: string | null; name?: string | null; kind?: string | null; download_url?: string | null; summary?: string | null }[];
+  prepared_documents?: { file_id?: string | null; name?: string | null; kind?: string | null; download_url?: string | null; summary?: string | null; ask?: string | null; made_on_open?: boolean | null }[];
   /** On an Assist matter: when it is due, and its kind (wait: you are waiting on someone; promise: you said you would). */
   due_at?: string | null; matter_kind?: string | null;
   /** The conversation it belongs to (one row per conversation in a list); a key, never shown. */
@@ -3846,6 +3846,15 @@ export interface InstructReport {
   sources: { item: string; records: string; as_of: string; measure: string; statement: string }[];
   summary?: string[];
   next_steps?: string[];
+  /** Where the designed report is (``report_html``: one self-contained page, no script, its
+   *  own content policy), when the file was made from a layout; the page frames it as it is
+   *  and prints it as the PDF. */
+  page_url?: string | null;
+  /** The designed report as an A4 PDF, and its tables whole as a workbook. */
+  pdf_url?: string | null;
+  workbook_url?: string | null;
+  deck_url?: string | null;
+  word_url?: string | null;
 }
 
 /** The report page of a made file (its tables, charts and figures in the app, printable as PDF). */

@@ -87,8 +87,8 @@ export function foldMeetings(list: ({ start: string; end: string; location?: str
   return [...out.values()];
 }
 
-export type NeedFilter = "you" | "customers" | "quality" | "waiting" | "all";
-export const NEED_LABELS: Record<NeedFilter, string> = { you: "Needs you", customers: "Customers ordering less", quality: "Quality holds", waiting: "Waiting on others", all: "Everything" };
+export type NeedFilter = "you" | "customers" | "quality" | "waiting" | "other" | "all";
+export const NEED_LABELS: Record<NeedFilter, string> = { you: "Needs you", customers: "Customers ordering less", quality: "Quality holds", waiting: "Waiting on others", other: "Late orders and other alerts", all: "Everything" };
 
 const PRICING_ALERT_KINDS = new Set([
   "price_below_cost",
@@ -143,13 +143,16 @@ export function useHome() {
     () => (needs.data?.items ?? []).filter((i) => !gone.has(i.id) && !isEmptyNeedShell(i)),
     [needs.data, gone],
   );
-  const groups = useMemo<Record<NeedFilter, HomeNeedItem[]>>(() => ({
-    you: items.filter(isDecision),
-    customers: items.filter((i) => i.kind === "alert" && i.object_type === "Customer" && !isPricingAlert(i)),
-    quality: items.filter((i) => i.object_type === "Batch"),
-    waiting: items.filter((i) => i.kind === "waiting"),
-    all: items,
-  }), [items]);
+  const groups = useMemo<Record<NeedFilter, HomeNeedItem[]>>(() => {
+    const you = items.filter(isDecision);
+    const customers = items.filter((i) => i.kind === "alert" && i.object_type === "Customer" && !isPricingAlert(i));
+    const quality = items.filter((i) => i.object_type === "Batch");
+    const waiting = items.filter((i) => i.kind === "waiting");
+    const named = new Set([...you, ...customers, ...quality, ...waiting]);
+    // every current item the server sent lands in exactly one group: late orders and alerts
+    // about anything else are "other", never dropped
+    return { you, customers, quality, waiting, other: items.filter((i) => !named.has(i)), all: items };
+  }, [items]);
   const ready = useMemo(() => (jobs.data?.jobs ?? []).filter((j) => j.pieces.some((p) => p.status === "prepared" && !p.decision)), [jobs.data]);
   const workingCount = useMemo(
     () => (jobs.data?.jobs ?? []).filter((j) => j.status === "queued" || j.status === "running").length,

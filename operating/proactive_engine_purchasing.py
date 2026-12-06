@@ -213,7 +213,7 @@ def _late_or_unconfirmed_po(st: _Store, as_of: date) -> dict[str, Any]:
             order_gap(_gap(
                 "late_po", name, rep, "PurchaseOrder", "overdue",
                 summary=_late_summary(basis, need, po.need.doubt),
-                missing=f"When will the purchase order due {need.isoformat()} be received?",
+                missing=f"When will the purchase order due {_say(need)} be received?",
                 why="The order is still open after its due date.",
                 priority=_doubt_priority("medium", po.need.doubt), about=("PurchaseOrder", "expected_date"),
                 groups=[need_cites, *status_cites], extra=number + found,
@@ -233,7 +233,7 @@ def _late_or_unconfirmed_po(st: _Store, as_of: date) -> dict[str, Any]:
             order_gap(_gap(
                 "late_po", name, rep, "PurchaseOrder", "overdue",
                 summary=_late_summary(basis, need, po.need.doubt),
-                missing=f"When will the purchase order due {need.isoformat()} be received?",
+                missing=f"When will the purchase order due {_say(need)} be received?",
                 why="The order is still open after its due date. A document that may be its "
                     "supplier's confirmation names a number another order also holds.",
                 priority=_doubt_priority("medium", po.need.doubt), about=("PurchaseOrder", "expected_date"),
@@ -248,7 +248,7 @@ def _late_or_unconfirmed_po(st: _Store, as_of: date) -> dict[str, Any]:
                     "unconfirmed_po", name, rep, "PurchaseOrder", "unconfirmed",
                     summary=_unconfirmed_summary(basis, need, po.need.doubt),
                     missing=f"Has the supplier confirmed the purchase order due "
-                            f"{need.isoformat()}?",
+                            f"{_say(need)}?",
                     why="The order is open, its due date has come and no supplier "
                         "confirmation is linked to any copy of it in the store.",
                     priority=_doubt_priority("high", po.need.doubt), about=("PurchaseOrder", "expected_date"),
@@ -260,7 +260,7 @@ def _late_or_unconfirmed_po(st: _Store, as_of: date) -> dict[str, Any]:
             order_gap(_gap(
                 "late_po", name, rep, "PurchaseOrder", "overdue",
                 summary=_late_summary(basis, need, po.need.doubt),
-                missing=f"When will the purchase order due {need.isoformat()} be "
+                missing=f"When will the purchase order due {_say(need)} be "
                         "received?",
                 why="The order is still open after its due date.",
                 priority=_doubt_priority("medium", po.need.doubt), about=("PurchaseOrder", "expected_date"),
@@ -276,7 +276,7 @@ def _late_or_unconfirmed_po(st: _Store, as_of: date) -> dict[str, Any]:
         if verdict == po_status.AT_RISK:
             counts["evaluated"] += count("evaluated")
             counts["at_risk"] += count("at_risk")
-            shown = po.promise.latest.isoformat()
+            shown = _say(po.promise.latest)
             by_link: dict[int, tuple[dict[str, Any], list]] = {}
             for row, link in po.promise.items:
                 if row["value"] is not None and po_status.day_of(row["value"]) \
@@ -285,8 +285,8 @@ def _late_or_unconfirmed_po(st: _Store, as_of: date) -> dict[str, Any]:
             order_gap(_gap(
                 "late_po", name, rep, "PurchaseOrder", "confirmed_after_need_date",
                 summary=f"The supplier confirmed delivery on {shown}, after the need date "
-                        f"{need.isoformat()}" + _doubt_words(po.need.doubt),
-                missing=f"Can the purchase order needed by {need.isoformat()} arrive in time, "
+                        f"{_say(need)}" + _doubt_words(po.need.doubt),
+                missing=f"Can the purchase order needed by {_say(need)} arrive in time, "
                         f"or must the plan move to {shown}?",
                 why="A linked supplier confirmation states a delivery date later than the "
                     "order's need date.",
@@ -351,7 +351,8 @@ def _late_or_unconfirmed_po(st: _Store, as_of: date) -> dict[str, Any]:
 # where an order's due date comes from (``po_status.Need.basis``), as a gap words it
 _DUE_WORDS = {"requested": "its need date",
               "vendor_eta": "the supplier's confirmed date",
-              "lead_time": "its lead-time due date"}
+              "lead_time": "its lead-time due date",
+              "supplier_lead_time": "the date expected from the supplier's lead time"}
 
 
 PO_ACTIVITY = ("order_date", "portal_created_at", "fm_created_at", *active.EDIT_TIME_PROPS)
@@ -380,6 +381,12 @@ def _historic_orders(st: _Store, as_of: date, order_of: Mapping[str, Any]) -> se
         po_status.OPEN, as_of=as_of, dates=dates.get(order, ())) == active.HISTORIC}
 
 
+def _say(day: date) -> str:
+    """A day in words for a sentence ("2 Dec"): ``time_window.day_words``, the one wording."""
+    from operating.time_window import day_words
+    return day_words(day)
+
+
 def _doubt_words(doubt: str | None) -> str:
     """What a doubted due date says (``po_status.Need.doubt``, BIZ-007): the date is the
     order's own day, kept and judged, but it may be a form default."""
@@ -394,14 +401,15 @@ def _doubt_priority(priority: str, doubt: str | None) -> str:
 
 
 def _late_summary(basis: str, need: date, doubt: str | None = None) -> str:
-    return (f"An open purchase order is past {_DUE_WORDS[basis]} {need.isoformat()}"
+    return (f"An open purchase order is past {_DUE_WORDS[basis]} {_say(need)}"
             + _doubt_words(doubt))
 
 
 def _unconfirmed_summary(basis: str, need: date, doubt: str | None = None) -> str:
     due = ("needed by" if basis == "requested" else "due by its lead time on"
-           if basis == "lead_time" else "due by")
-    return (f"An open purchase order {due} {need.isoformat()} has no supplier confirmation"
+           if basis == "lead_time" else "expected by the supplier's lead time on"
+           if basis == "supplier_lead_time" else "due by")
+    return (f"An open purchase order {due} {_say(need)} has no supplier confirmation"
             + _doubt_words(doubt))
 
 

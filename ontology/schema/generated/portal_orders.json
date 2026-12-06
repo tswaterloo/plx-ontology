@@ -15390,6 +15390,41 @@
    ]
   },
   {
+   "id": "RelPublicAppSalesOrder.warehouse",
+   "from": "RelPublicAppSalesOrder",
+   "to": "RelPublicAppWarehouse",
+   "name": "warehouse",
+   "reverse_name": "inverse_warehouse_warehou_3",
+   "cardinality": "N:1",
+   "description": "Prisma foreign key SalesOrder.warehouse (public.app_sales_order.warehouse_id -> public.app_warehouse.id).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.app_sales_order",
+     "to_binding": "gen.public.app_warehouse",
+     "pairs": [
+      {
+       "from": "warehouse_id",
+       "to": "id",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "portal/prisma/schema.prisma",
+       "commit": "52c9116f77ab",
+       "symbol": "SalesOrder",
+       "lines": "4063",
+       "note": "@relation(fields: [warehouse_id], references: [id])"
+      }
+     ]
+    }
+   ]
+  },
+  {
    "id": "RelPublicAppSalesOrderLine.product",
    "from": "RelPublicAppSalesOrderLine",
    "to": "RelPublicAppProduct",
@@ -15468,6 +15503,41 @@
       }
      ],
      "link_contract": "portal-so-line-to-so"
+    }
+   ]
+  },
+  {
+   "id": "RelPublicAppSalesOrderLine.warehouse",
+   "from": "RelPublicAppSalesOrderLine",
+   "to": "RelPublicAppWarehouse",
+   "name": "warehouse",
+   "reverse_name": "inverse_warehouse_warehou_4",
+   "cardinality": "N:1",
+   "description": "Prisma foreign key SalesOrderLine.warehouse (public.app_sales_order_line.warehouse_id -> public.app_warehouse.id).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.app_sales_order_line",
+     "to_binding": "gen.public.app_warehouse",
+     "pairs": [
+      {
+       "from": "warehouse_id",
+       "to": "id",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "portal/prisma/schema.prisma",
+       "commit": "52c9116f77ab",
+       "symbol": "SalesOrderLine",
+       "lines": "4102",
+       "note": "@relation(fields: [warehouse_id], references: [id])"
+      }
+     ]
     }
    ]
   },
@@ -15851,6 +15921,76 @@
        "symbol": "Shipment",
        "lines": "4190",
        "note": "@relation(fields: [ship_release_id], references: [id])"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicAppShipment.warehouse",
+   "from": "RelPublicAppShipment",
+   "to": "RelPublicAppWarehouse",
+   "name": "warehouse",
+   "reverse_name": "inverse_warehouse",
+   "cardinality": "N:1",
+   "description": "Prisma foreign key Shipment.warehouse (public.app_shipment.warehouse_id -> public.app_warehouse.id).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.app_shipment",
+     "to_binding": "gen.public.app_warehouse",
+     "pairs": [
+      {
+       "from": "warehouse_id",
+       "to": "id",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "portal/prisma/schema.prisma",
+       "commit": "52c9116f77ab",
+       "symbol": "Shipment",
+       "lines": "4188",
+       "note": "@relation(fields: [warehouse_id], references: [id])"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicAppShipmentLine.lot",
+   "from": "RelPublicAppShipmentLine",
+   "to": "RelPublicAppInventoryLot",
+   "name": "lot",
+   "reverse_name": "inverse_lot",
+   "cardinality": "N:1",
+   "description": "Prisma foreign key ShipmentLine.lot (public.app_shipment_line.lot_id -> public.app_inventory_lot.id).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.app_shipment_line",
+     "to_binding": "gen.public.app_inventory_lot",
+     "pairs": [
+      {
+       "from": "lot_id",
+       "to": "id",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "portal/prisma/schema.prisma",
+       "commit": "52c9116f77ab",
+       "symbol": "ShipmentLine",
+       "lines": "4278",
+       "note": "@relation(fields: [lot_id], references: [id])"
       }
      ]
     }

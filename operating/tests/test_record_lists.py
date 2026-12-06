@@ -30,7 +30,7 @@ class RecordListSpecs(unittest.TestCase):
             self.assertIn(spec.direction, ("asc", "desc"))
             for f in spec.filters:
                 # the BC pilot flag is read with the row and offered as a filter, never a column
-                self.assertIn(f.name, names + ([rl.PILOT] if spec.pilot else []))
+                self.assertIn(f.name, names + ([rl.PILOT] if spec.pilot else []) + [rl.SCOPE])
 
     def test_a_list_leaves_out_the_pilot_flag_a_repeated_total_and_the_columns_blank_in_the_data(self):
         every = {c.name for spec in rl.specs().values() for c in spec.columns}
@@ -66,6 +66,45 @@ class RecordListSpecs(unittest.TestCase):
         # they are the ones the page door answers (an unknown name is refused there)
         for name in reads:
             self.assertEqual(page_reads.QUERIES[name], reads[name])
+
+    def test_every_record_list_shows_real_records_by_default_with_the_measures_own_class(self):
+        from operating import measures
+        scoped = [s for s in rl.specs().values() if s.scoped]
+        self.assertTrue(scoped)
+        self.assertIn("sales_orders", {s.view for s in scoped})
+        for spec in scoped:
+            self.assertIsNotNone(spec.filter(rl.SCOPE))
+            cls = measures.record_class_sql(spec.view)
+            for name in (rl.list_name(spec.view, spec.sort, spec.direction), f"list__{spec.view}__count"):
+                sql = rl.queries()[name].sql
+                self.assertIn(f"{cls} = 'test'", sql)
+                self.assertIn(f"{cls} = 'pilot'", sql)
+                self.assertIn(f"%({rl.param(rl.SCOPE)})s = 'all'", sql)   # one filter lifts it
+            self.assertIn(f"list__{spec.view}__left_out", rl.queries())
+
+    def test_the_counts_beside_a_filters_options_are_of_the_rows_the_list_shows(self):
+        reads = rl.queries()
+        for spec in rl.specs().values():
+            if not spec.scoped or f"list__{spec.view}__choices" not in reads:
+                continue
+            q = reads[f"list__{spec.view}__choices"]
+            self.assertIn(rl._scope_term(spec), q.sql)   # the list's own scope text, not a copy
+            self.assertIn(rl.param(rl.SCOPE), q.params)
+        self.assertIn(rl._scope_term(rl.specs()["sales_orders"]),
+                      reads["list__sales_orders__choices"].sql)
+
+    def test_the_sales_order_list_leaves_out_quotes_by_the_booked_measures_own_row_definition(self):
+        from operating import measures
+        sql = rl.queries()["list__sales_orders__count"].sql
+        self.assertIn(measures.base_where_sql("orders_booked"), sql)
+        self.assertIn("'quotes'", rl.queries()["list__sales_orders__left_out"].sql)
+
+    def test_a_late_sort_reads_the_days_of_the_rows_the_late_measure_counts(self):
+        from operating import measures
+        for view, measure in (("sales_orders", "late_orders"), ("purchase_orders", "late_purchase_orders")):
+            sql = rl.queries()[rl.list_name(view, "days_late", "desc")].sql
+            self.assertIn(f"CASE WHEN coalesce({measures.where_sql(measure)}, false) THEN \"days_late\" END", sql)
+            self.assertIn('ORDER BY "days_late" DESC NULLS LAST', sql)
 
 
 if __name__ == "__main__":

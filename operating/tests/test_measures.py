@@ -116,20 +116,13 @@ class Catalogue(unittest.TestCase):
         for name, opts in _variants():
             m = measures.measures().get(name)
             if m in piloted:
-                # a stated parameter (S2, R1), applied at its default (12-04: a BC pilot
-                # purchase order is a real order, counted and flagged as pilot)
+                # a stated parameter (S2, R1), applied at its default: one default for every
+                # measure, real records only, a BC pilot record left out and said
                 pilot = {p["id"]: p for p in measures.parameters_of(m)}.get("bc_pilot")
                 self.assertIsNotNone(pilot, name)
                 stmt = measures.statement(name, **opts)[0]
-                # a pilot record is a real record, counted in (on) and flagged; the invoice
-                # measures alone leave BC-only invoices out (off) and show them beside the
-                # headline (conventions.json "record_class")
-                self.assertEqual(bool(pilot["default"]), m.get("view") not in (
-                    "sales_invoices", "sales_invoice_lines"), name)
-                if pilot["default"]:
-                    self.assertNotRegex(stmt, r"\(pilot\) IS NOT TRUE", (name, opts))
-                else:
-                    self.assertRegex(stmt, r"\(pilot\) IS NOT TRUE", (name, opts))
+                self.assertFalse(pilot["default"], name)
+                self.assertIn(f"({pilot['excludes_where']}) IS NOT TRUE", stmt, (name, opts))
             if m in of_record:
                 self.assertRegex(measures.statement(name, **opts)[0],
                                  r"(?<!NOT )\bof_record\b(?! *=)", (name, opts))
@@ -517,7 +510,7 @@ class MeasureDoor(unittest.TestCase):
         and last day in, the day after out, pilot left out) and the parts add up to the
         whole change; without against the period just before is used."""
         out = self.call({"sql": "SELECT invoice_number, invoice_date, customer, pilot FROM "
-                                "sales_invoices WHERE pilot OR NOT pilot"}, FULL)
+                                "sales_invoices WHERE (pilot OR NOT pilot) AND document_kind = 'invoice'"}, FULL)
         invoices = [dict(zip(out["columns"], r)) for r in self.rows(out)]
         days = sorted({dt.date.fromisoformat(str(r["invoice_date"])[:10]) for r in invoices})
         self.assertGreater(len(days), 2)
@@ -659,7 +652,7 @@ class MeasureDoor(unittest.TestCase):
 
         since = dt.date.today() - dt.timedelta(days=3650)
         invoices = raw("SELECT invoice_number, invoice_date, pilot FROM sales_invoices "
-                       "WHERE pilot OR NOT pilot")
+                       "WHERE (pilot OR NOT pilot) AND document_kind = 'invoice'")
         kept = {r["invoice_number"] for r in invoices if not _true(r["pilot"])
                 and dt.date.fromisoformat(str(r["invoice_date"])[:10]) > since}
         self.assertTrue(any(_true(r["pilot"]) for r in invoices))
@@ -835,11 +828,12 @@ class MeasureDoor(unittest.TestCase):
         self.assertEqual((int(row["numerator"]), int(row["denominator"])), (len(late), len(kept)))
         self.assertEqual(Decimal(str(row["value"])),
                          (Decimal(100 * len(late)) / len(kept)).quantize(Decimal("0.01")))
-        docs = self.raw("SELECT amount_due, amount_due_currency, days_overdue "
+        # the share of open invoices past due: the same overdue as receivables_overdue_net
+        docs = self.raw("SELECT amount_due, amount_due_currency, days_overdue, document_type "
                         "FROM customer_balances")
         want = {}
         for d in docs:
-            if d["amount_due"] is None:
+            if d["amount_due"] is None or d["document_type"] != "invoice":
                 continue
             num, den = want.get(d["amount_due_currency"], (Decimal(0), Decimal(0)))
             amt = Decimal(str(d["amount_due"]))
@@ -863,7 +857,7 @@ class MeasureDoor(unittest.TestCase):
         import statistics
         days = 400
         ages = self.raw("SELECT handle, extract(epoch FROM now() - invoice_date) AS s "
-                        "FROM sales_invoices WHERE NOT pilot AND invoice_date <= now() AND "
+                        "FROM sales_invoices WHERE NOT pilot AND document_kind = 'invoice' AND invoice_date <= now() AND "
                         f"invoice_date > now() - interval '{days * 13} days'")
         buckets: dict = {}
         for a in ages:

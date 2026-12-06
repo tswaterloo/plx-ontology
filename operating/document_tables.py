@@ -55,6 +55,15 @@ ATTACHED_TO = "Attachment.attached_to"
 IN_ATTACHMENT = "ContainerMember.in_attachment"
 SENT_BY = {"customer": "Email.sent_by_customer", "supplier": "Email.sent_by_supplier"}
 RETIRED = re.compile(r"(?i)\b(do ?n[o']?t use|don'?t use|not in use|inactive|obsolete)\b")
+
+
+def is_retired(name: Any) -> bool:
+    """A record its own name retires ("do not use", inactive, obsolete): the one definition
+    (``RETIRED``) every reader of it shares: the party index (``Parties.retired``), the
+    autopilot's customer resolution and, as SQL, ``measures.not_retired_sql``."""
+    return bool(RETIRED.search(str(name or "")))
+
+
 PARTY_EMAIL_PROPS = ("bc_email", "email", "email_2", "email_3", "website")
 PUBLIC_DOMAINS = frozenset({"gmail.com", "googlemail.com", "outlook.com", "hotmail.com",
                             "live.com", "yahoo.com", "yahoo.ca", "icloud.com", "me.com",
@@ -842,8 +851,8 @@ class Parties:
             "SELECT object_id FROM objects WHERE object_type = ?", (object_type,))]
         names = values(conn, ids, ("name",))
         # a record its own name retires ("do not use") is no party anyone sends as
-        self.retired = {oid for oid, props in names.items() if RETIRED.search(
-            str(first(props, "name") or ""))}
+        self.retired = {oid for oid, props in names.items()
+                        if is_retired(first(props, "name"))}
         for oid, props in values(conn, ids, PARTY_EMAIL_PROPS).items():
             if oid in self.retired:
                 continue

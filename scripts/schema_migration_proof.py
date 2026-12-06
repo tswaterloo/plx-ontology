@@ -2,7 +2,7 @@
 
 ``python3 -m scripts.schema_migration_proof --from-ref A --to-ref B --work DIR
 [--state-dir /data/plx-state] [--control 3] [--real] [--fraction F [--whole REL]...]
-[--sample-only] [--views NAME... [--proof-sql FILE]]``
+[--sample-only] [--views NAME... [--proof-sql FILE]] [--workers N]``
 
 1. :func:`ontology.schema_migrate.diff` of the schema at ``A`` and at ``B``.
 2. A capture sample: every Portal mirror row of the relations the affected units read,
@@ -33,6 +33,7 @@ Prints one JSON report. Nothing outside ``--work`` and the scratch databases is 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import io
 import json
@@ -51,6 +52,27 @@ def _scratch_db() -> tuple[str, str]:
     with psycopg.connect(dsn, autocommit=True) as pg:
         scratch_db.apply_migrations(pg, scratch_db.ontology_migrations())
     return name, dsn
+
+
+def _wal_lsn(dsn: str) -> str:
+    import psycopg
+    with psycopg.connect(dsn) as pg:
+        return pg.execute("SELECT pg_current_wal_lsn()::text").fetchone()[0]
+
+
+def _wal_since(dsn: str, lsn: str) -> dict[str, Any]:
+    """The WAL the server wrote since ``lsn`` (the whole cluster's: a quiet scratch server is
+    the apply's alone) and the settings that size it, so it can be scaled to the served
+    cluster's (a standby receives every byte)."""
+    import psycopg
+    with psycopg.connect(dsn) as pg:
+        written = pg.execute("SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), %s::pg_lsn)",
+                             (lsn,)).fetchone()[0]
+        settings = dict(pg.execute(
+            "SELECT name, setting FROM pg_settings WHERE name IN ('wal_level', "
+            "'full_page_writes', 'wal_compression', 'checkpoint_timeout', 'max_wal_size')"
+        ).fetchall())
+    return {"bytes": int(written), "settings": settings}
 
 
 def _hash(row: Any) -> int:
@@ -224,6 +246,9 @@ def main(argv: Any = None) -> int:
                         help="business views to build on the migrated database")
     parser.add_argument("--proof-sql", type=Path, default=None,
                         help="read-only statements run over the built views")
+    parser.add_argument("--workers", type=int, default=None,
+                        help="build the sample's layer fitted, its units on this many worker "
+                             "processes (as ontology.unit_layer_workers build does)")
     args = parser.parse_args(argv)
     if not 0 < args.fraction <= 1:
         parser.error("--fraction must be in (0, 1]")
@@ -274,13 +299,26 @@ def main(argv: Any = None) -> int:
             top = pg.execute("SELECT max(ver) FROM ontology.object_versions").fetchone()[0]
         t = time.monotonic()
         layer = work / "migration.sqlite"
-        with project.MirrorCaptures(sample) as source:
-            built = build_layer(migration, new, {"portal_api": source}, layer,
-                                delta_mark=delta_mark(dsn))
+        fit_seen: dict[str, Any] = {}
+        with contextlib.ExitStack() as stack:
+            if args.workers:
+                from ontology.unit_layer_fit import fitted
+                fit_seen = stack.enter_context(fitted(new, workers=args.workers))
+            with project.MirrorCaptures(sample) as source:
+                built = build_layer(migration, new, {"portal_api": source}, layer,
+                                    delta_mark=delta_mark(dsn))
+        built_seconds = round(time.monotonic() - t, 2)
+        wal = _wal_lsn(dsn)
+        t_apply = time.monotonic()
         applied = apply_migration(layer, dsn)
         report["migration_sample"] = {"build": built, "apply": applied,
+                                      "build_seconds": built_seconds,
+                                      "apply_seconds": round(time.monotonic() - t_apply, 2),
                                       "seconds": round(time.monotonic() - t, 2),
-                                      "layer_bytes": layer.stat().st_size}
+                                      "layer_bytes": layer.stat().st_size,
+                                      "apply_wal": _wal_since(dsn, wal),
+                                      "units": {k: v for k, v in (fit_seen.get("units") or {})
+                                                .items() if k != "task_seconds"}}
         with psycopg.connect(dsn) as pg:
             report["database_bytes"] = pg.execute(
                 "SELECT pg_database_size(current_database())").fetchone()[0]

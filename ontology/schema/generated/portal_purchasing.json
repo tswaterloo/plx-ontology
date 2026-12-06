@@ -2641,6 +2641,175 @@
    ]
   },
   {
+   "id": "RelPublicAppSupplierCertification",
+   "description": "Supplier certification: a certification a supplier holds: type, number, issued and expiry dates (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it). Generated raw type: one record of the Portal reporting-API relation public.app_supplier_certification. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
+   "availability": {
+    "state": "served"
+   },
+   "bindings": [
+    {
+     "id": "gen.public.app_supplier_certification",
+     "source": "portal_api",
+     "relation": "public.app_supplier_certification",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "gold_native_staging"
+     },
+     "evidence": [
+      {
+       "kind": "live_trace",
+       "ref": "live GET /v1/relations@2026-12-04",
+       "note": "public.app_supplier_certification is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
+      },
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ],
+     "note": "Lineage is the unconfirmed per-schema default; curated bindings add row-level lineage rules."
+    }
+   ],
+   "properties": [
+    {
+     "name": "cert_number",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_supplier_certification",
+       "path": "cert_number",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "cert_type",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_supplier_certification",
+       "path": "cert_type",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "created_at",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_supplier_certification",
+       "path": "created_at",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "expiry_date",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_supplier_certification",
+       "path": "expiry_date",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_supplier_certification",
+       "path": "id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "is_active",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_supplier_certification",
+       "path": "is_active",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "issued_date",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_supplier_certification",
+       "path": "issued_date",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "supplier_id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_supplier_certification",
+       "path": "supplier_id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "updated_at",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.app_supplier_certification",
+       "path": "updated_at",
+       "parser": "as_is"
+      }
+     ]
+    }
+   ],
+   "identity_keys": [
+    {
+     "name": "source_key",
+     "properties": [
+      "id"
+     ],
+     "tier": "lead",
+     "unique": false,
+     "scope": "within_binding",
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ]
+    }
+   ],
+   "evidence": [
+    {
+     "kind": "live_trace",
+     "ref": "live GET /v1/relations@2026-12-04",
+     "note": "public.app_supplier_certification is listed by GET /v1/relations (domain purchasing); it is not in the pinned manifest."
+    }
+   ],
+   "display": [
+    "cert_type",
+    "cert_number"
+   ]
+  },
+  {
    "id": "RelPublicBcPurchaseInvoiceSnapshot",
    "description": "Generated raw type: one record of the Portal reporting-API relation public.bc_purchase_invoice_snapshot. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
    "availability": {
@@ -57004,6 +57173,41 @@
    ]
   },
   {
+   "id": "RelPublicAppPrLineItem.reorder_rule",
+   "from": "RelPublicAppPrLineItem",
+   "to": "RelPublicAppReorderRule",
+   "name": "reorder_rule",
+   "reverse_name": "inverse_reorder_rule",
+   "cardinality": "N:1",
+   "description": "Prisma foreign key PRLineItem.reorderRule (public.app_pr_line_item.reorder_rule_id -> public.app_reorder_rule.id).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.app_pr_line_item",
+     "to_binding": "gen.public.app_reorder_rule",
+     "pairs": [
+      {
+       "from": "reorder_rule_id",
+       "to": "id",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "portal/prisma/schema.prisma",
+       "commit": "52c9116f77ab",
+       "symbol": "PRLineItem",
+       "lines": "3786",
+       "note": "@relation(fields: [reorder_rule_id], references: [id])"
+      }
+     ]
+    }
+   ]
+  },
+  {
    "id": "RelPublicAppPurchaseOrder.created_by_user",
    "from": "RelPublicAppPurchaseOrder",
    "to": "RelPublicAppUser",
@@ -57100,6 +57304,41 @@
        "symbol": "PurchaseOrder",
        "lines": "3626",
        "note": "@relation(fields: [supplier_id], references: [id])"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicAppPurchaseOrder.warehouse",
+   "from": "RelPublicAppPurchaseOrder",
+   "to": "RelPublicAppWarehouse",
+   "name": "warehouse",
+   "reverse_name": "inverse_warehouse_warehou",
+   "cardinality": "N:1",
+   "description": "Prisma foreign key PurchaseOrder.warehouse (public.app_purchase_order.warehouse_id -> public.app_warehouse.id).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.app_purchase_order",
+     "to_binding": "gen.public.app_warehouse",
+     "pairs": [
+      {
+       "from": "warehouse_id",
+       "to": "id",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "portal/prisma/schema.prisma",
+       "commit": "52c9116f77ab",
+       "symbol": "PurchaseOrder",
+       "lines": "3627",
+       "note": "@relation(fields: [warehouse_id], references: [id])"
       }
      ]
     }
@@ -57430,6 +57669,41 @@
        "symbol": "Receipt",
        "lines": "3917",
        "note": "@relation(fields: [supplier_id], references: [id])"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicAppReceipt.warehouse",
+   "from": "RelPublicAppReceipt",
+   "to": "RelPublicAppWarehouse",
+   "name": "warehouse",
+   "reverse_name": "inverse_warehouse_warehou_2",
+   "cardinality": "N:1",
+   "description": "Prisma foreign key Receipt.warehouse (public.app_receipt.warehouse_id -> public.app_warehouse.id).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.app_receipt",
+     "to_binding": "gen.public.app_warehouse",
+     "pairs": [
+      {
+       "from": "warehouse_id",
+       "to": "id",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "portal/prisma/schema.prisma",
+       "commit": "52c9116f77ab",
+       "symbol": "Receipt",
+       "lines": "3918",
+       "note": "@relation(fields: [warehouse_id], references: [id])"
       }
      ]
     }

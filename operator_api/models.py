@@ -456,10 +456,13 @@ class NextAction(_Model):
 class DueDate(_Model):
     """The order's due date as the one PO reader decides it, with where it comes from."""
     date: str = Field(description="The due date (ISO).")
-    basis: Literal["requested", "vendor_eta", "lead_time"] = Field(
+    basis: Literal["requested", "vendor_eta", "lead_time", "supplier_lead_time"] = Field(
         description="requested: a requested-by date a record states; vendor_eta: the "
                     "supplier's confirmed date (no record states one); lead_time: the order "
-                    "date plus the order's lead time. A default date is never a due date.")
+                    "date plus the order's lead time; supplier_lead_time: expected from the "
+                    "supplier's lead time (the order date plus the lead time the supplier's "
+                    "item record states), the lowest trust. A default date is never a due "
+                    "date.")
     source: Source = Field(description="The cited value it rests on, opened for this "
                                        "reader.")
 
@@ -746,6 +749,28 @@ class CitedTable(_Model):
                                             description="Structured result profile and coverage metadata for the Sources panel.")
 
 
+class EvidenceFact(_Model):
+    """One cell of a source the answer uses (``ask_backs._facts``)."""
+    column: str = Field(description="The column it is in, as the result names it.")
+    value: str = Field(description="Its value as the answer writes it (a figure), or as read.")
+    figure: bool = Field(False, description="True when the answer quotes it as a figure.")
+    label: str = Field("", description="The row's first cell, for a result's rows that differ "
+                                       "only by it (a grouped count); else empty.")
+    phrase: Optional[str] = Field(None, description="For a column the query named itself (an "
+                                  "alias): the answer's own clause naming the figure, shown "
+                                  "instead of the column's name.")
+
+
+class EvidenceBack(_Model):
+    """One sentence of an answer a source backs (``ask_backs``)."""
+    text: str = Field(description="The sentence as the answer reads.")
+    figures: list[str] = Field(default_factory=list, description="Its figures and record "
+                               "numbers the source holds, as the answer writes them.")
+    sentence: Optional[str] = Field(None, json_schema_extra=_optional, description="The "
+                                    "sentence (or table row) as the answer's text writes it, "
+                                    "so the app can mark it with the source's number.")
+
+
 class EvidenceItem(_Model):
     """One exact original item (email, Teams message, SharePoint file, calendar event,
     ERP record, or web page) read during an Ask session, with both an in-app viewer link
@@ -779,6 +804,23 @@ class EvidenceItem(_Model):
                                          "this item shows the captured Workbench copy.")
     copy_label: Optional[str] = Field(None, json_schema_extra=_optional,
                                       description="Plain label shown when opens_copy is True (e.g. 'Opens copy').")
+    backs: list["EvidenceBack"] = Field(
+        default_factory=list, json_schema_extra=_optional,
+        description="The answer's sentences this source backs, each with the figures and "
+                    "record numbers in it the source holds (``ask_backs``); empty when the "
+                    "answer takes nothing from it.")
+    facts: list["EvidenceFact"] = Field(
+        default_factory=list, json_schema_extra=_optional,
+        description="The source's own cells the answer uses, figures first (``ask_backs``): "
+                    "the app's one-line why.")
+    thread: Optional[str] = Field(
+        None, json_schema_extra=_optional,
+        description="An email's conversation (``emails.thread``, else its message id): the "
+                    "sources list says one thread once (``ask_backs.threads``).")
+    read_in: list[int] = Field(
+        default_factory=list, json_schema_extra=_optional,
+        description="Positions in the answer's ``cited`` results whose rows are this source "
+                    "(where it was read, by which statement, as of when).")
 
 
 class CardEvidence(_Model):
@@ -860,6 +902,15 @@ class AnswerInspect(_Model):
                                   "with how (\"91 = 150 \u2212 59\"); ``plain`` only counts them.")
     not_found: list[str] = Field(default_factory=list, description="Figures (and codes) no "
                                  "read holds, each once; ``plain`` only counts them.")
+    coverage: str = Field(default_factory=str, description="The answer against its own "
+                          "ledger of what the question asks (``ask_ledger``), in one line: how "
+                          "many facts found for its parts are not stated, or that coverage was "
+                          "not recorded (no ledger, or one that could not be read). Empty: an "
+                          "answer from before the ledger.")
+    not_stated: list[str] = Field(default_factory=list, description="Each fact the ledger "
+                                  "lists that the answer, its tables and the files it made "
+                                  "do not state (\"Found but not stated: ...\"), and each "
+                                  "form the ledger recorded that the answer does not keep.")
 
 
 class AnswerStateCard(_Model):
@@ -874,6 +925,15 @@ class AnswerStateCard(_Model):
     supplier: Optional[str] = None
     system: Optional[str] = None
     section: Optional[Literal["runs", "qc_holds", "orders_at_risk", "inbound"]] = None
+
+
+class SourcesLeftOut(_Model):
+    """The files an answer read that a system keeps for itself (a cache or hidden folder, a
+    database, a log or temp file: ``record_evidence.machine_file``, judged by file name and
+    folder): never listed as sources, always counted so the panel says so."""
+    count: int = Field(ge=1, description="How many such files were read.")
+    kinds: list[Literal["cache", "hidden", "database", "log", "temp"]] = Field(
+        description="What they were, each once.")
 
 
 class AnswerPayload(_Model):
@@ -995,6 +1055,10 @@ class AnswerPayload(_Model):
         description="Exact original items (emails, Teams messages, SharePoint files, "
                     "calendar events, ERP records, web pages) read during this Ask turn, "
                     "with direct links to open each original in its source system.")
+    sources_left_out: Optional[SourcesLeftOut] = Field(
+        None, json_schema_extra=_optional,
+        description="Files read that a system keeps for itself, counted and not listed as "
+                    "sources (none when there were none).")
     definitions: list[MeasureCited] = Field(
         default_factory=list, description="The named measures the answer's figures rest "
         "on, once each: what each counts, its owner and its definition's version.")
@@ -1265,9 +1329,16 @@ class LatePo(_Model):
     due_date: Optional[str] = None
     days_late: Optional[int] = None
     open_lines: Optional[int] = None
-    amount: Optional[Money] = Field(None, description="The order's total in its own "
-                                    "currency, when this reader may open it.")
-    amount_suspect: Optional[str] = Field(None, description="Why the total is suspect "
+    date_basis: Optional[str] = Field(None, description="What due_date is: a stated date "
+                                      "(requested, line expected, supplier promised) or an estimate "
+                                      "(lead_time, supplier_lead_time: order date plus a lead time). "
+                                      "An estimate is lower trust and is said so.")
+    amount: Optional[Money] = Field(None, description="What is still to receive on the order "
+                                    "(its open lines' own totals, prorated by the unreceived "
+                                    "share), in their one currency, when this reader may open it. "
+                                    "When amount_suspect is set it is the whole order's total "
+                                    "instead, not what is still to receive.")
+    amount_suspect: Optional[str] = Field(None, description="Why the amount is not the open value "
                                           "(shown as a check, never as fact).")
     reason: str
     confirmation: Optional[Literal["none_found", "found_unverified", "needs_check",
@@ -2659,6 +2730,10 @@ class SourceQuery(_Model):
     records_by_line: bool = Field(False, json_schema_extra=_optional, description="The records are lines, not documents.")
     records_lines: Optional[int] = Field(None, json_schema_extra=_optional, description=(
         "How many lines the records hold in all (documents or not)."))
+    records_for: list[str] = Field(default_factory=list, json_schema_extra=_optional,
+                                   description="The result's rows (their first cell) the "
+                                   "records are of: the groups the answer's figures came from; "
+                                   "empty when they are the whole result's.")
 
 
 class RecordFact(_Model):
@@ -2728,6 +2803,11 @@ class SourceView(_Model):
     text_offset: int = 0
     next_offset: Optional[int] = None
     changed_since: bool = False
+    custody: list[str] = Field(
+        default_factory=list, json_schema_extra=_optional,
+        description="Its chain of custody in plain lines, oldest first (``ask_custody``): "
+                    "created and last changed in its system, sent and received (a mail), "
+                    "copied into Workbench and changed since; only what is on record.")
     external_url: Optional[str] = Field(
         None, json_schema_extra=_optional,
         description="Direct https URL to open this original in Outlook, SharePoint, Teams, or Business Central.")
@@ -5141,7 +5221,8 @@ class AutopilotPrepared(_Model):
     prepared_documents: list[dict[str, Any]] = Field(
         default_factory=list, json_schema_extra=_optional,
         description="Proactively prepared reports, spreadsheets, or draft documents "
-        "(file_id, name, kind, download_url, summary).")
+        "(file_id, name, kind, download_url, summary; ask and made_on_open for a document "
+        "designed when its person opens it).")
     premise: Optional["AssistPremise"] = Field(None, json_schema_extra=_optional)
     due_at: Optional[str] = Field(None, json_schema_extra=_optional, description="An Assist "
                                   "matter: when it is due (from its reading or its record); "
@@ -6423,6 +6504,14 @@ class InstructReport(_Model):
     sources: list[ReportSource] = Field(default_factory=list)
     summary: list[str] = Field(default_factory=list)
     next_steps: list[str] = Field(default_factory=list)
+    page_url: Optional[str] = Field(None, json_schema_extra=_optional, description=(
+        "Where the designed report page is (``report.html``: no script, its own content "
+        "policy), when the file was made from a layout; ``pdf_url`` and ``workbook_url`` "
+        "are its PDF and its workbook with every table whole."))
+    pdf_url: Optional[str] = Field(None, json_schema_extra=_optional)
+    workbook_url: Optional[str] = Field(None, json_schema_extra=_optional)
+    deck_url: Optional[str] = Field(None, json_schema_extra=_optional)
+    word_url: Optional[str] = Field(None, json_schema_extra=_optional)
 
 
 class WorkLogSave(_Model):

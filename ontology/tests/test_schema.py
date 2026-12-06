@@ -111,9 +111,12 @@ class CommittedSkeletonTests(unittest.TestCase):
         # One bound Portal type per relation of the pinned catalog: the 248 the live API
         # served on 2026-10-26, the six production/QC relations bound since 2026-12-04 and
         # step B1's eight FileMaker relations (formula family, batch lines, requisitions, INCI,
-        # supplier documents) and step B2a's eight (projects, price tiers, selling prices,
-        # warehouse bins, movements and bin stock, crew layouts and their steps).
-        self.assertEqual(len([t for t in compiled.object_types.values() if t["bindings"]]), 270)
+        # supplier documents), step B2a's eight (projects, price tiers, selling prices,
+        # warehouse bins, movements and bin stock, crew layouts and their steps) and step C's
+        # 83 (inventory ledgers and monthly counts, Portal lots, bins and warehouse, Sage IC
+        # history and item locations, the small production and product relations, and the
+        # QMS, planning and warehouse tables still empty upstream).
+        self.assertEqual(len([t for t in compiled.object_types.values() if t["bindings"]]), 353)
         self.assertEqual({t["availability"]["state"] for t in compiled.object_types.values()
                           if not t["bindings"]}, {"not_served"})
         self.assertGreater(len(compiled.link_types), 0)
@@ -123,9 +126,9 @@ class CommittedSkeletonTests(unittest.TestCase):
     def test_every_served_relation_is_bound_or_explicitly_excluded(self):
         compiled = compile_docs(_docs())
         served = set(_CATALOG.served())
-        # The 104 relations of the manifest at Portal 52c9116 plus the 166 more the live
+        # The 104 relations of the manifest at Portal 52c9116 plus the 249 more the live
         # GET /v1/relations reads served (live_added records its count and digest).
-        self.assertEqual(len(_CATALOG.relations), 270)
+        self.assertEqual(len(_CATALOG.relations), 353)
         bound = set(compiled.portal_bindings())
         self.assertEqual(served - bound - set(compiled.excluded_relations), set())
         self.assertEqual(set(_COVERAGE["relations"]), set(_CATALOG.relations))
@@ -920,7 +923,7 @@ class LiveProbeInjectedTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(report["ok"])
         self.assertEqual(report["unbound_relation_count"], 0)
-        self.assertEqual(report["served_relations"], 270)   # steps B1 and B2a: +8 each
+        self.assertEqual(report["served_relations"], 353)   # B1, B2a: +8 each; C: +83
         self.assertEqual(report["catalog_evidence_mode"], "live-read")
 
     def test_probe_reports_degraded_and_unbound(self):
@@ -950,10 +953,10 @@ class LiveProbeInjectedTests(unittest.TestCase):
                                                            "columns are missing or not granted")
         code, report = self._run(rels)
         self.assertEqual(code, 0)
-        # The digest of this read: the 270-relation catalog pinned from the 2026-12-04 live
-        # read (phase A and steps B1 and B2a of the newly served relations) with the eight sage
+        # The digest of this read: the 353-relation catalog pinned from the 2026-12-04 live
+        # read (phase A and steps B1, B2a and C of the newly served relations) with the eight sage
         # relations above marked unavailable.
-        self.assertEqual(report["catalog_digest_prefix"], "sha256:cb7634a14ae2d128")
+        self.assertEqual(report["catalog_digest_prefix"], "sha256:b63e6d0cd7cc3ead")
         self.assertEqual((report["missing_relation_count"], report["missing_unexplained_count"]),
                          (8, 0))
         parts = live_verify.blocked_parts(report)

@@ -97,6 +97,12 @@ MAX_VENDOR_VALUES = 2   # the vendor-promise verdict's cited promise dates (late
 _RANKED = frozenset({"no_due_date", "due_dates_disagree"})
 
 
+
+# The lateness entry's ``governing`` for each due-date basis (``po_status.BASES``): a basis
+# not listed fails loudly, never read as a requested-by date.
+GOVERNING = {"requested": "expected", "vendor_eta": "vendor_promise",
+             "lead_time": "lead_time", "supplier_lead_time": "supplier_lead_time"}
+
 def closed_short_note(lines: Sequence[Mapping[str, Any]]) -> str | None:
     """``closed short: N of M <unit> received`` over the lines with an outstanding quantity
     (``po_status.ContextSource.line_report``'s decided quantities, summed as Decimal, one
@@ -589,8 +595,7 @@ def lateness(tools: "ProcessTools", ctx: "_Ctx", graph: Mapping[str, Any], oid: 
     if lo is not None:
         # a requested-by date a record states, else a labelled due date (owner,
         # 2026-11-06): the supplier's own confirmed date, or the order's lead time
-        entry["governing"] = {"vendor_eta": "vendor_promise", "lead_time": "lead_time"
-                              }.get(need.basis, "expected")
+        entry["governing"] = GOVERNING[need.basis]
         if lo != hi:
             reasons.add("expected_dates_disagree")
     elif blocking is None:

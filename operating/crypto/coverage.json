@@ -314,7 +314,7 @@
   "biz.purchase_orders": {"via": "builder", "by": "business_views (receipt_note seal not built)", "built": false,
    "tokenise": {"purchaser": {}},
    "seal": {"receipt_note": {}},
-   "keep": {"company": ["supplier"], "ids": ["handle", "supplier_handle"], "codes": ["copy_statuses", "lines_total_currency", "po_number", "source_systems", "status", "status_reason", "supplier_po_number", "total_basis", "total_currency", "vendor_number", "verdict", "verdict_reason"]}},
+   "keep": {"company": ["supplier"], "ids": ["handle", "supplier_handle"], "codes": ["copy_statuses", "date_basis", "lines_total_currency", "po_number", "source_systems", "status", "status_reason", "supplier_po_number", "total_basis", "total_currency", "vendor_number", "verdict", "verdict_reason"]}},
   "biz.purchase_order_lines": {"keep": {"company": ["supplier", "description"], "ids": ["handle", "po_handle", "supplier_handle"], "codes": ["item_code", "line_total_currency", "po_number", "po_status", "source_systems", "unit_price_currency", "uom", "verdict"]}},
   "biz.sales_orders": {"tokenise": {"salesperson": {}},
    "keep": {"company": ["customer", "customer_chain"], "ids": ["handle", "customer_handle", "covered_by_handle", "party_id", "chain_id", "customer_party"], "codes": ["covered_by", "covers", "customer_code", "customer_po", "open_state", "order_number", "order_type", "required_date_basis", "required_date_note", "source_systems", "status", "status_basis", "status_reason", "value_basis", "value_currency", "value_note"]}},

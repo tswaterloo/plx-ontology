@@ -58,6 +58,8 @@ class CurrencyAuditBucketModel(_FinanceModel):
     margin_cad: float = 0.0
     margin_functional_cad: float = 0.0
     margin_missing_rate_usd: float = 0.0
+    margin_unknown_cost_cad: float = 0.0
+    margin_unknown_cost_usd: float = 0.0
 
 
 class CurrencyAuditResponse(_FinanceModel):

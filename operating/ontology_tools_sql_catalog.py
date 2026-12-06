@@ -466,15 +466,18 @@ DOC_UNTIL_TRAIN: dict[tuple[str, str], str] = {
     ('purchase_order_lines', 'item_code'):
         'text: item code (sparse: ~8% filled; match description ILIKE too)',
     ('purchase_order_lines', 'line_total'):
-        'money: extended line amount (~50% filled; unpriced BC lines carry NULL)',
+        'money: extended line amount (~50% filled; unpriced BC lines carry NULL, and so do '
+        "migrated lines no origin line checks: amount_basis 'migrated_unverified', whose "
+        'source figure is stated_line_total, not verified; count such lines, never sum them)',
     ('purchase_order_lines', 'source_systems'):
         'text: the systems holding a copy of this row, sorted and comma separated: bc (Bu'
         "siness Central), filemaker, portal (the Portal app), sage; e.g. 'bc,filemaker,po"
         "rtal' (one system's rows: source_systems LIKE '%bc%'); the row's other columns a"
         "re the joined thing's. 'bc,portal' is held in Business Central and the Portal",
     ('purchase_order_lines', 'unit_price'):
-        'money: unit price (~50% filled; NULL on unpriced BC lines — always check uom '
-        'when comparing per-kg vs per-drum prices)',
+        'money: unit price (~50% filled; NULL on unpriced BC lines and on '
+        "amount_basis 'migrated_unverified' lines (stated_unit_price holds the unverified "
+        'source figure) — always check uom when comparing per-kg vs per-drum prices)',
     ('purchase_order_lines', 'portal_po_number'):
         'text: Portal synthetic migrated PO number (e.g. PO100083) when canonical po_number '
         'uses the FileMaker fm_po_number (e.g. PO5148); NULL otherwise',
@@ -565,9 +568,19 @@ DOC_UNTIL_TRAIN: dict[tuple[str, str], str] = {
         "re the joined thing's. 'bc,portal' is held in Business Central and the Portal",
     ('sales_invoices', ''):
         'Every customer invoice once. Sage first; Business Central invoices carry pilot ='
-        " true. Each amount in the invoice's own currency; total includes tax, subtotal i"
-        's before tax. Note: due_date, remaining, status and tax are ~99.9% NULL here; '
+        " true. A Sage credit note is a negative row here (document_kind = credit_note): "
+        'a sum of subtotal nets credits; count invoices and customers invoiced only with '
+        "document_kind = 'invoice'. Each amount in the invoice's own currency; total incl"
+        'udes tax, subtotal is before tax. Note: due_date, remaining, status and tax are ~99.9% NULL here; '
         'open AR balances and due dates live in customer_balances and receivable_documents.',
+    ('sales_invoices', 'document_kind'):
+        "text: invoice or credit_note (a Sage credit note is a negative invoice). Count of "
+        "invoices or of customers invoiced: document_kind = 'invoice' only; sums of "
+        'subtotal or total over both net the credits',
+    ('sales_invoice_lines', 'document_kind'):
+        "text: invoice or credit_note (a credit note is one negative line, line_type = "
+        "credit_note, with no cost and no margin). Sums of revenue over both net the "
+        "credits; count invoices with document_kind = 'invoice' only",
     ('sales_invoices', 'due_date'):
         'date: due date (~99.9% NULL on sales_invoices; read due_date from '
         'customer_balances or receivable_documents)',

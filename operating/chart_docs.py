@@ -72,10 +72,28 @@ def _rule(sid: int, x: int, y: int, w: int) -> str:
 
 
 def _para(text: str, size: int, bold: bool = False, color: str = INK,
-          bullet: bool = False) -> str:
-    ppr = ('<a:pPr marL="228600" indent="-228600"><a:buChar char="&#8226;"/></a:pPr>'
-           if bullet else "")
+          bullet: bool = False, after: int = 0) -> str:
+    space = f'<a:spcAft><a:spcPts val="{after}"/></a:spcAft>' if after else ""
+    ppr = (f'<a:pPr marL="228600" indent="-228600">{space}<a:buChar char="&#8226;"/></a:pPr>'
+           if bullet else f"<a:pPr>{space}</a:pPr>" if space else "")
     return f"<a:p>{ppr}{_run(text, size, bold, color)}</a:p>"
+
+
+def _picture(sid: int, rid: str, x: int, y: int, w: int, h: int, alt: str) -> str:
+    """A picture filling its box, its words as its alternative text."""
+    return (f'<p:pic><p:nvPicPr><p:cNvPr id="{sid}" name="Slide {sid}" descr="{escape(alt, {chr(34): "&quot;"})}"/>'
+            '<p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>'
+            f'<p:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch>'
+            f'</p:blipFill><p:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{w}" cy="{h}"/>'
+            '</a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>')
+
+
+def _shape(sid: int, geom: str, x: int, y: int, w: int, h: int, fill: str) -> str:
+    """A filled shape (a rule, a bar, an arrow head) with no outline."""
+    return (f'<p:sp><p:nvSpPr><p:cNvPr id="{sid}" name="Shape {sid}"/><p:cNvSpPr/><p:nvPr/>'
+            f'</p:nvSpPr><p:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{w}" cy="{h}"/>'
+            f'</a:xfrm><a:prstGeom prst="{geom}"><a:avLst/></a:prstGeom><a:solidFill>'
+            f'<a:srgbClr val="{fill}"/></a:solidFill><a:ln><a:noFill/></a:ln></p:spPr></p:sp>')
 
 
 def _grid(chart: Mapping[str, Any]) -> tuple[list[str], list[list[str]],
@@ -113,24 +131,40 @@ def _pptx_table(sid: int, chart: Mapping[str, Any], x: int, y: int, w: int, h: i
 def table_frame(sid: int, header: Sequence[str], rows: Sequence[Sequence[str]],
                 fills: Sequence[Sequence[Optional[str]]], x: int, y: int, w: int, h: int,
                 *, big: bool = False, right: Sequence[bool] = (),
-                widths: Sequence[int] = (), font: int = 1100) -> str:
+                widths: Sequence[int] = (), font: int = 1100, plain: bool = False,
+                rule: str = "E3E0D8", muted: str = MUTED) -> str:
     """A native PowerPoint table: a shaded header row and ``rows`` (up to 40), ``right``:
-    the columns aligned right (numbers), ``widths``: relative column widths."""
+    the columns aligned right (numbers), ``widths``: relative column widths. ``plain``: the
+    report's quiet table (a muted header over a rule, hairlines between rows, no fills)."""
     rows = list(rows)[:40]
     ncol = max(len(header), 1)
     weights = list(widths) if len(widths) == ncol else [1] * ncol
     col_ws = [w * k // max(sum(weights), 1) for k in weights]
     row_h = min(370840 if font <= 1100 else 500000, h // max(len(rows) + 1, 1))
 
+    def line(tag: str, colour: Optional[str]) -> str:
+        if colour is None:
+            return f"<a:{tag} w=\"0\"><a:noFill/></a:{tag}>"
+        return (f'<a:{tag} w="9525"><a:solidFill><a:srgbClr val="{colour}"/></a:solidFill>'
+                f"</a:{tag}>")
+
     def cell(text: str, fill: Optional[str], bold: bool = False, size: int = font,
-             c: int = 0) -> str:
-        fill_xml = f'<a:solidFill><a:srgbClr val="{fill}"/></a:solidFill>' if fill else ""
+             c: int = 0, head: bool = False) -> str:
         align = '<a:pPr algn="r"/>' if c < len(right) and right[c] else ""
+        if plain:
+            ink = muted if head else INK
+            edges = (line("lnL", None) + line("lnR", None) + line("lnT", None)
+                     + line("lnB", "9A968C" if head else rule))
+            return (f'<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p>{align}'
+                    f"{_run(text, size - (100 if head else 0), bold and not head, ink)}</a:p>"
+                    f'</a:txBody><a:tcPr marL="0" marR="91440" anchor="{"b" if head else "t"}">'
+                    f"{edges}<a:noFill/></a:tcPr></a:tc>")
+        fill_xml = f'<a:solidFill><a:srgbClr val="{fill}"/></a:solidFill>' if fill else ""
         return (f'<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p>{align}'
                 f"{_run(text, size, bold, ox.ink(fill))}</a:p></a:txBody><a:tcPr>{fill_xml}"
                 "</a:tcPr></a:tc>")
     from operating.doc_render import HOUSE_NAVY, display
-    trs = [f'<a:tr h="{row_h}">' + "".join(cell(t, HOUSE_NAVY, True, c=c)
+    trs = [f'<a:tr h="{row_h}">' + "".join(cell(t, HOUSE_NAVY, True, c=c, head=True)
                                            for c, t in enumerate(header)) + "</a:tr>"]
     rows = [[display(str(t)) for t in row] for row in rows]
     for r, row in enumerate(rows):
@@ -173,11 +207,67 @@ def pptx(slides: Sequence[Mapping[str, Any]], placed: Any = None) -> bytes:
                  "/ppt/theme/theme1.xml": "application/vnd.openxmlformats-officedocument."
                  "theme+xml"}
     chart_no = 1
+    pictures = False
     notes: dict[int, list[str]] = {}
     for n, slide in enumerate(slides, 1):
         tree = [_text_box(2, "Title", MARGIN, 300000, SLIDE_W - 2 * MARGIN, 640080,
                           [_para(str(slide.get("title") or ""), 2600, True)])]
         srels = [("rId1", "slideLayout", "../slideLayouts/slideLayout1.xml")]
+        if slide.get("items") is not None:   # a slide laid out item by item (report_deck)
+            tree = []
+            for k, item in enumerate(slide["items"]):
+                sid = 100 + k
+                x, y, w, h = (int(item[a]) for a in ("x", "y", "w", "h"))
+                kind = item.get("kind")
+                if kind == "text":
+                    tree.append(_text_box(sid, "Text", x, y, w, h, [
+                        _para(str(p.get("text") or ""), int(p.get("size") or 1400),
+                              bool(p.get("bold")), str(p.get("color") or INK),
+                              bool(p.get("bullet")), int(p.get("after") or 0))
+                        for p in item.get("paras") or ()]))
+                elif kind in ("rect", "arrow"):
+                    tree.append(_shape(sid, "rightArrow" if kind == "arrow" else "rect",
+                                       x, y, w, h, str(item.get("fill") or INK)))
+                elif kind == "table":
+                    tree.append(table_frame(sid, item["header"], item["rows"], [], x, y, w, h,
+                                            right=item.get("right") or (),
+                                            widths=item.get("widths") or (),
+                                            font=int(item.get("font") or 1100), plain=True))
+                elif kind == "picture":   # a PNG drawn elsewhere (a designed slide)
+                    media = f"ppt/media/slide{n}_{k}.png"
+                    parts[media] = item["png"]
+                    rid = f"rId{len(srels) + 1}"
+                    srels.append((rid, "image", f"../media/slide{n}_{k}.png"))
+                    tree.append(_picture(sid, rid, x, y, w, h, str(item.get("alt") or "")))
+                    pictures = True
+                elif kind == "chart":
+                    made = ox.embedded_charts(item["chart"], "ppt", chart_no)
+                    for i, (name, chart_parts) in enumerate(made):
+                        parts.update(chart_parts)
+                        overrides["/" + name] = ox.CT_CHART
+                        rid = f"rId{len(srels) + 1}"
+                        srels.append((rid, "chart", "../" + name.split("/", 1)[1]))
+                        tree.append(_chart_frame(sid * 10 + i, rid, x, y, w, h))
+                    chart_no += len(made)
+            slide_notes = [str(t) for t in slide.get("notes") or () if str(t).strip()]
+            if slide_notes:
+                notes[n] = slide_notes
+                srels.append((f"rId{len(srels) + 1}", "notesSlide",
+                              f"../notesSlides/notesSlide{n}.xml"))
+                parts[f"ppt/notesSlides/notesSlide{n}.xml"] = _notes_slide(notes[n])
+                parts[f"ppt/notesSlides/_rels/notesSlide{n}.xml.rels"] = ox.rels(
+                    [("rId1", "notesMaster", "../notesMasters/notesMaster1.xml"),
+                     ("rId2", "slide", f"../slides/slide{n}.xml")])
+                overrides[f"/ppt/notesSlides/notesSlide{n}.xml"] = PML + "notesSlide+xml"
+            bg = slide.get("background")
+            bg_xml = (f'<p:bg><p:bgPr><a:solidFill><a:srgbClr val="{bg}"/></a:solidFill>'
+                      '<a:effectLst/></p:bgPr></p:bg>') if bg else ""
+            parts[f"ppt/slides/slide{n}.xml"] = (
+                f'{ox.XML}<p:sld {_NS}><p:cSld>{bg_xml}<p:spTree>{_TREE}{"".join(tree)}'
+                '</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>')
+            parts[f"ppt/slides/_rels/slide{n}.xml.rels"] = ox.rels(srels)
+            overrides[f"/ppt/slides/slide{n}.xml"] = PML + "slide+xml"
+            continue
         chart = slide.get("chart")
         lines = [str(t) for t in slide.get("lines") or ()]
         body_top = 1050000
@@ -341,7 +431,8 @@ def pptx(slides: Sequence[Mapping[str, Any]], placed: Any = None) -> bytes:
         "ppt/slideLayouts/_rels/slideLayout1.xml.rels": ox.rels(
             [("rId1", "slideMaster", "../slideMasters/slideMaster1.xml")]),
         "ppt/theme/theme1.xml": THEME})
-    types = ox.content_types({**ox.BASE_TYPES, "xlsx": ox.CT_XLSX}, overrides)
+    types = ox.content_types({**ox.BASE_TYPES, "xlsx": ox.CT_XLSX,
+                              **({"png": "image/png"} if pictures else {})}, overrides)
     return ox.zip_parts({"[Content_Types].xml": types, **parts})
 
 

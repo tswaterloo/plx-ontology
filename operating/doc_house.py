@@ -202,16 +202,13 @@ def _deck(bk: Mapping[str, Any], placed: Any = None) -> bytes:
     slides: list[dict[str, Any]] = [{"layout": "title", "title": title, "lines": [
         *([f"Data as of {as_of}"] if as_of else [])]}]
     figs = [{"label": f["label"],
-             "note": (f"= {f['basis']}" if f.get("basis") else f.get("note") or ""),
+             "note": f.get("note") or "",
              "shown": (f"{f['currency']} " if f.get("currency") else "")
              + rm.shown(f.get("value"), {"type": f["type"]})}
             for f in bk.get("figures") or ()]
     if figs:
-        stated = [f for f in bk.get("figures") or () if not f.get("basis")]
         slides.append({"layout": "figures", "title": summary[0] if summary else "Key figures",
-                       "figures": figs, "lines": [*summary[1:2], *(
-                           ["Figures without an = line are as the answer states them; the "
-                            "others are the file's own tables."] if stated else summary[2:3])]})
+                       "figures": figs, "lines": [*summary[1:3]]})
     elif len(summary) > 1:
         slides.append({"title": summary[0], "lines": summary[1:3]})
     for n, chart in enumerate(bk.get("charts") or ()):   # in the order make was given them
@@ -317,12 +314,8 @@ def _with_cover(content: str, title: str, figures: Sequence[Mapping[str, Any]],
             last = f["basis"] if basis else (f.get("note") or "")
             out.append(f"| {cell(f['label'])} | {cell(v + unit)} | {cell(last)} |")
         return out
-    checked = [f for f in figs if f.get("basis")]
-    stated = [f for f in figs if not f.get("basis")]
-    if checked:
-        cover += block("Key figure", checked, True)
-    if stated:   # not found in the document's tables: as the answer states them
-        cover += block("From the answer", stated, False)
+    if figs:   # one list, each with its plain note; no formula on the cover
+        cover += block("Key figure", figs, False)
     return "\n".join(head + cover + [""] + lines)
 
 

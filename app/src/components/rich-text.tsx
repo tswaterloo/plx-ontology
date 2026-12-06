@@ -6,6 +6,7 @@ import { Check, Copy, Workflow } from "@/lib/icons";
 import { inlines, type Block, type Inline } from "@/lib/markdown";
 import { openRecordByNumber } from "@/components/answer-format";
 import { recordIndexKeys } from "@/lib/record-match";
+import { withCites } from "@/lib/citations";
 
 function DiagramSkeleton() {
   return (
@@ -159,6 +160,10 @@ function renderCodeAware(
   keyPrefix: string,
   knownRecords?: ReadonlySet<string>,
 ): ReactNode {
+  if (text.includes("\u27e6")) {
+    // the answer's citation numbers, each a small marker pointing at its source
+    return withCites(text, (part, key) => renderCodeAware(part, linkRecords, `${keyPrefix}-${key}`, knownRecords));
+  }
   const fixed = normalizeCurrencyTrailingZeros(text);
   if (!fixed.includes("`")) return renderTextWithRecords(fixed, linkRecords, keyPrefix, knownRecords);
   const parts = fixed.split(INLINE_CODE_RE);

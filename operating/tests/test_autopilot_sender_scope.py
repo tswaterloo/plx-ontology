@@ -430,5 +430,34 @@ class SenderScope(ta.Fixture):
                          for d in got["customer_notices"]}
                 self.assertEqual(by_to, {"C100": ours, "C200": theirs})
 
+
+class RetiredCustomersAreNotResolved(unittest.TestCase):
+    """The autopilot leaves out a customer its own name retires (``document_tables.is_retired``,
+    the one definition), whatever its number and block flag say."""
+
+    class Ctx:
+        rows = {
+            "Customer:live": {"name": {"value": "Acme Soap Inc"}, "erp_code": {"value": "ACME01"}},
+            "Customer:old": {"name": {"value": "Acme Soap- DO NOT USE, use ACME01"},
+                             "erp_code": {"value": "ACME02"}},
+        }
+
+        def linked_many(self, cands, link_types):
+            return []
+
+        def read(self, oids, props):
+            return {o: self.rows[o] for o in oids}
+
+    def test_a_retired_duplicate_is_not_a_customer_number(self):
+        got = aw.customer_numbers(self.Ctx(), ["Customer:live", "Customer:old"])
+        self.assertEqual(got, {"ACME01": ["Customer:live"]})
+
+    def test_a_name_with_the_word_inside_a_real_name_is_kept(self):
+        ctx = self.Ctx()
+        ctx.rows = {"Customer:x": {"name": {"value": "Interactive Media Ltd"},
+                                   "erp_code": {"value": "INTR01"}}}
+        self.assertEqual(aw.customer_numbers(ctx, ["Customer:x"]), {"INTR01": ["Customer:x"]})
+
+
 if __name__ == "__main__":
     unittest.main()

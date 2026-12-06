@@ -105,7 +105,7 @@ function Figure({ f }: { f: ReportFigure }) {
         {value}
         {f.currency ? <span className="ml-1 text-[12px] font-normal text-muted">{f.currency}</span> : null}
       </dd>
-      {f.basis ? <dd className="mt-0.5 text-[12px] text-muted">= {f.basis}</dd> : f.note ? <dd className="mt-0.5 text-[12px] text-muted">{f.note}</dd> : null}
+      {f.note ? <dd className="mt-0.5 text-[12px] text-muted">{f.note}</dd> : null}
     </div>
   );
 }
@@ -277,24 +277,13 @@ export function ReportView({ report }: { report: InstructReport }) {
         </div>
       </header>
 
-      {report.figures.some((f) => f.basis) && (
+      {report.figures.length > 0 && (
         <dl className="mt-6 grid grid-cols-1 gap-x-8 sm:grid-cols-2 lg:grid-cols-3" data-testid="report-figures">
-          {report.figures.filter((f) => f.basis).map((f, i) => (
+          {report.figures.map((f, i) => (
             <Figure key={i} f={f} />
           ))}
         </dl>
       )}
-      {report.figures.some((f) => !f.basis) && (
-        <section className="mt-5" data-testid="report-stated-figures">
-          <h2 className="text-[12px] font-medium text-muted">From the answer</h2>
-          <dl className="grid grid-cols-1 gap-x-8 sm:grid-cols-2 lg:grid-cols-3">
-            {report.figures.filter((f) => !f.basis).map((f, i) => (
-              <Figure key={i} f={f} />
-            ))}
-          </dl>
-        </section>
-      )}
-
 
       {report.charts.length > 0 && (
         <section className="mt-8 break-inside-avoid-page" data-testid="report-charts">
@@ -363,6 +352,79 @@ export function ReportView({ report }: { report: InstructReport }) {
   );
 }
 
+/** A designed report: the server's page in a frame of its own (its styles never meet the
+ *  app's; no script runs in it; its own content policy), as tall as its content, printed on
+ *  its own as the PDF. */
+export function DesignedReport({ report }: { report: InstructReport }) {
+  const frame = useRef<HTMLIFrameElement>(null);
+  const [height, setHeight] = useState(900);
+  // the same report as each kind of file (one layout drawn each way); the file Ask made first
+  const formats = (
+    [
+      ["PowerPoint", report.deck_url],
+      ["PDF", report.pdf_url],
+      ["Word", report.word_url],
+      ["Excel, every table", report.workbook_url],
+    ] as [string, string | null | undefined][]
+  )
+    .map(([label, href]) => [label, safeHref(href ?? "")] as [string, string | null])
+    .filter((x): x is [string, string] => Boolean(x[1]));
+  useEffect(() => {
+    const el = frame.current;
+    if (!el) return;
+    let seen: ResizeObserver | null = null;
+    const fit = () => {
+      const doc = el.contentDocument;
+      if (doc?.documentElement) setHeight(doc.documentElement.scrollHeight);
+    };
+    const onLoad = () => {
+      fit();
+      const body = el.contentDocument?.body;
+      if (body && typeof ResizeObserver !== "undefined") {
+        seen = new ResizeObserver(fit);
+        seen.observe(body);
+      }
+    };
+    el.addEventListener("load", onLoad);
+    return () => {
+      el.removeEventListener("load", onLoad);
+      seen?.disconnect();
+    };
+  }, [report.page_url]);
+  return (
+    <div className="mx-auto max-w-[1180px] print:hidden" data-testid="report-designed">
+      <div className="flex flex-wrap items-baseline justify-end gap-x-5 gap-y-1 py-3 pl-16 pr-6 text-[12.5px] text-muted sm:pl-6">
+        <span>Download</span>
+        {formats.map(([label, href]) => (
+          <a key={label} href={href} className="underline underline-offset-2 hover:text-fg">
+            {label}
+          </a>
+        ))}
+        <button type="button" onClick={() => frame.current?.contentWindow?.print()} className="underline underline-offset-2 hover:text-fg">
+          Print
+        </button>
+      </div>
+      {/* the page as paper: A4 wide, centred, with room round it; the page's own margins
+          are inside it (the server's paper CSS), as it prints */}
+      <div className="px-3 pb-10 sm:px-6" data-testid="report-desk">
+        <div
+          className="mx-auto w-full max-w-[210mm] border border-border bg-white shadow-[0_1px_3px_rgba(0,0,0,0.08)]"
+          data-testid="report-paper"
+        >
+          <iframe
+            ref={frame}
+            title={report.title || report.name}
+            src={safeHref(report.page_url ?? "") ?? undefined}
+            sandbox="allow-same-origin allow-modals allow-popups allow-popups-to-escape-sandbox"
+            className="block w-full border-0"
+            style={{ height }}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** The report page of one made file, read through the file's own door. */
 export function ReportPage({ fileId }: { fileId: string }) {
   const [report, setReport] = useState<InstructReport | null>(null);
@@ -378,5 +440,5 @@ export function ReportPage({ fileId }: { fileId: string }) {
   }, [fileId]);
   if (error) return <p className="mx-auto max-w-[1100px] px-6 py-8 text-[13px] text-muted">{error}</p>;
   if (!report) return <p className="mx-auto max-w-[1100px] px-6 py-8 text-[13px] text-muted">Loading the report</p>;
-  return <ReportView report={report} />;
+  return report.page_url ? <DesignedReport report={report} /> : <ReportView report={report} />;
 }

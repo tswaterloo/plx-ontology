@@ -352,7 +352,7 @@ class PackageToolsExecutionTests(unittest.TestCase):
         self.assertEqual(said["measure"], "open_orders")
         self.assertEqual({x["parameter"]: x["count"] for x in said["left_out"]},
                          {"copy_of_record": 0, "order_entry_forms": 2, "not_live": 4,
-                          "test_records": 0})
+                          "test_records": 0, "bc_pilot": 0})
         lc = cust["last_contact"]
         self.assertEqual(lc["most_recent_date"], "2026-11-29")
         self.assertEqual(lc["most_recent_channel"], "teams")
@@ -700,6 +700,48 @@ class NestedSeqScanPlanGuardTests(unittest.TestCase):
         self.assertEqual(got2, bad_plan)
         self.assertIn("SET LOCAL enable_nestloop = off", pg_fallback.stmts)
         self.assertIn("SET LOCAL enable_nestloop = on", pg_fallback.stmts)
+
+
+class PurchaseOrderTotalsSayWhatTheyLeaveOut(unittest.TestCase):
+    """``purchase_orders.total`` is NULL where no price is verified: a sum over it leaves those
+    orders out, so every package sum carries how many (never a total silently short)."""
+
+    def test_the_all_orders_aggregate_counts_orders_with_no_total_per_scope(self):
+        rows = [
+            {"status": "open", "pilot": False, "currency": "CAD", "n": 5,
+             "total_amt": Decimal("100"), "unpriced": 2},
+            {"status": "open", "pilot": True, "currency": "CAD", "n": 3,
+             "total_amt": None, "unpriced": 3},
+            {"status": "closed", "pilot": False, "currency": "USD", "n": 1,
+             "total_amt": Decimal("7"), "unpriced": 0},
+        ]
+        got = pkg._summarize_po_agg(rows, include_pilot=True)
+        self.assertEqual(got["unpriced"], {"po": 5, "non_pilot": 2, "pilot": 3})
+        self.assertEqual(got["po_totals_by_currency"], {"CAD": "100.00", "USD": "7.00"})
+        self.assertEqual(pkg._summarize_po_agg(rows, include_pilot=False)["unpriced"]["po"], 2)
+
+    def test_the_row_fallback_counts_a_missing_total_not_a_zero(self):
+        rows = [{"total": None}, {"total": Decimal("0")}, {"total": Decimal("4")}, {}]
+        self.assertEqual(pkg._unpriced_count(rows), 2)
+
+    def test_a_suppliers_open_orders_count_those_with_no_total_beside_the_sum(self):
+        import psycopg
+        from operating.tests import pg_testdb
+        name, dsn = pg_testdb.create_db()
+        self.addCleanup(pg_testdb.drop_db, name)
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute("CREATE TABLE purchase_orders (handle text, supplier_handle text, "
+                      "status text, total numeric, total_currency text)")
+            for h, total in (("a", "10"), ("b", "5.5"), ("c", None), ("d", None), ("e", None)):
+                c.execute("INSERT INTO purchase_orders VALUES (%s, 's1', 'open', %s, 'CAD')",
+                          (h, total))
+            c.execute("INSERT INTO purchase_orders VALUES ('x', 's1', 'closed', NULL, 'CAD')")
+            cur = c.execute(pkg.party_open_pos_sql(), {"h": ["s1"]})
+            cols = [d.name for d in cur.description]
+            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["open"], rows[0]["open_value"], rows[0]["open_unpriced"]),
+                         (5, Decimal("15.5"), 3))
 
 
 if __name__ == "__main__":

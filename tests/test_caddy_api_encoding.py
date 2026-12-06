@@ -120,6 +120,19 @@ class ApiEncodingTests(unittest.TestCase):
         self.assertLess(len(body), len(raw) / 5)
         self.assertEqual(json.loads(gzip.decompress(body)), BIG)
 
+    def test_the_report_page_alone_may_be_framed_by_this_site(self):
+        # review 4a84a3811d: the site-wide deferred DENY overwrote the report route's
+        # SAMEORIGIN; each path now gets exactly one frame policy
+        _, got = self.get("/api/instruct/files/f_%s/report.html" % ("0a" * 12), None)
+        got.read()
+        self.assertEqual(got.headers.get_all("X-Frame-Options"), ["SAMEORIGIN"])
+        self.assertIn("frame-ancestors 'self'", got.getheader("Content-Security-Policy"))
+        for path in ("/api/home", "/api/instruct/files/f_%s/report.html.x" % ("0a" * 12)):
+            _, got = self.get(path, None)
+            got.read()
+            self.assertEqual(got.headers.get_all("X-Frame-Options"), ["DENY"], path)
+            self.assertIn("frame-ancestors 'none'", got.getheader("Content-Security-Policy"))
+
     def test_an_event_stream_is_never_compressed_and_its_first_event_arrives_at_once(self):
         RELEASE.clear()
         conn, got = self.get("/api/stream", "gzip, zstd")

@@ -425,8 +425,12 @@ class PurchasingLoopTests(unittest.TestCase):
                 self.assertNotIn("LIMIT", sql)
             if ".purchase_orders" in sql:
                 self.assertNotIn("pilot IS NOT TRUE", sql)
-        self.assertTrue(any(".purchase_orders" in sql and "source_systems, pilot" in sql
+        # the order's pilot flag is its record class (the one definition), never the raw column
+        from operating.po_pilot import bc_pilot_po_sql
+        self.assertTrue(any(".purchase_orders" in sql and f"{bc_pilot_po_sql()} AS pilot" in sql
                             for sql, _params in fake_pg.queries))
+        self.assertFalse(any(".purchase_orders" in sql and "source_systems, pilot" in sql
+                             for sql, _params in fake_pg.queries))
 
     def test_a_card_holds_only_its_own_records_and_each_file_once(self) -> None:
         """Quality watch 12-02: a number shared with a BC sandbox test PO, another supplier's

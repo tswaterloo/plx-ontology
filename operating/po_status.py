@@ -721,9 +721,10 @@ class Need:
     others: tuple = ()
     unparseable: tuple = ()
     undated: tuple = ()   # open lines holding no readable date (``line_need``)
-    # where the due date comes from: ``requested`` (a requested-by date a record states),
-    # or, only when no record states one, a labelled source: ``vendor_eta`` (the
-    # supplier's confirmed date) or ``lead_time`` (the order day plus its lead time)
+    # where the due date comes from (``BASES``): ``requested`` (a requested-by date a record
+    # states), or, only when no record states one, a labelled source: ``vendor_eta`` (the
+    # supplier's confirmed date), ``lead_time`` (the order day plus its lead time) or
+    # ``supplier_lead_time`` (the order day plus the supplier's lead time for each open line)
     basis: str = "requested"
     marks: tuple = ()     # markings of the links a labelled due date is read through
     # dates the records hold that are defaults (a computed or bulk-written day, a
@@ -732,6 +733,23 @@ class Need:
     # the due date is one of the order's own days (``OWN_DAY``): kept and judged, but it
     # may be a form default, so the late rule says so at low priority (BIZ-007)
     doubt: str | None = None
+    # where the judged date comes from: ``header`` (the order's requested-by date) or ``line``
+    # (an open line's own expected date governs it); ``header_hi`` is the header's own day when
+    # the judged one is a line's, so a header and lines that disagree are said, never chosen
+    source: str = "header"
+    header_hi: date | None = None
+
+
+def date_basis(need: Any) -> str | None:
+    """Which date a purchase order is judged against (``purchase_orders.date_basis``)."""
+    if need is None or need.lo is None:
+        return None
+    if need.basis == "vendor_eta":
+        return "supplier_promised_date"
+    if need.basis in ("lead_time", SUPPLIER_LEAD):
+        return need.basis
+    return "line_expected_date" if need.source == "line" else "header_requested_date"
+
 
 
 def need_date(dated: Iterable[tuple[int, date | None, Any]]) -> Need:
@@ -762,7 +780,30 @@ def line_need(dated: Iterable[tuple[date | None, Any]], today: date) -> Need:
         return Need(undated=undated)
     first = parsed[0][0]
     return Need(first, first, tuple(i for d, i in parsed if d == first),
-                tuple(i for d, i in parsed if d != first), undated=undated)
+                tuple(i for d, i in parsed if d != first), undated=undated, source="line")
+
+
+def line_judged(header: Need, dated: Iterable[tuple[date | None, Any]]) -> Need:
+    """The header's requested-by date judged per open line: each open line against its own
+    expected date, a line with none against the header's. The order is late once any open line
+    is, so the judged date is the earliest of them (``lo``/``hi`` as the header's when an
+    undated line takes it); the header's own day is kept (``header_hi``) beside a line's that
+    differs. No open line holds a date of its own: the header's need unchanged."""
+    dated = list(dated)
+    own = [(d, i) for d, i in dated if d is not None]
+    if header.lo is None or not own:
+        return header
+    undated = [i for d, i in dated if d is None]
+    days = [d for d, _ in own]
+    lo = min([*days, *([header.lo] if undated else [])])
+    hi = min([*days, *([header.hi] if undated else [])])
+    if lo == header.lo and hi == header.hi and not [d for d in days if d != header.hi]:
+        return header
+    first = min(own, key=lambda e: e[0])
+    return replace(header, lo=lo, hi=hi, source="line" if min(days) <= hi else "header",
+                   header_hi=header.hi,
+                   governing=(first[1], *header.governing),
+                   others=header.others, undated=tuple(undated))
 
 
 @dataclass(frozen=True)
@@ -1461,12 +1502,14 @@ def own_doubt(need: "Need", own: set[date]) -> bool:
 
 
 def _labelled_due(source: Any, stated: "Promise", records: Sequence[str],
-                  defaults: "DateDefaults | None", need: "Need") -> "Need":
+                  defaults: "DateDefaults | None", need: "Need",
+                  today: date | None = None) -> "Need":
     """The due date of an order no record states a requested-by date for, from a labelled
     source only: the supplier's confirmed delivery date (a settled confirmation's,
     ``vendor_eta``), else the order day plus the order's own lead time (``lead_time``; a
-    lead time a bulk share of the orders carry is a default and dates nothing). None
-    found: ``need`` unchanged (undated)."""
+    lead time a bulk share of the orders carry is a default and dates nothing), else each
+    open line's order day plus the supplier's lead time for its item (``supplier_lead_time``,
+    the lowest trust: ``supplier_lead_need``). None found: ``need`` unchanged (undated)."""
     if stated.latest is not None:
         rows = tuple(row for row, _link in (i for i in stated.items if isinstance(i, tuple))
                      if isinstance(row, Mapping) and day_of(row.get("value")) == stated.latest)
@@ -1487,10 +1530,68 @@ def _labelled_due(source: Any, stated: "Promise", records: Sequence[str],
         if days > 0:
             due = start + timedelta(days=int(days))
             return replace(need, lo=due, hi=due, basis="lead_time", governing=tuple(items))
+    if today is not None and hasattr(source, "supplier_lead_dates"):
+        return supplier_lead_need(source.supplier_lead_dates(records), today, need)
     return need
 
 
 LEAD_TIME = "lead_time_days"
+
+# Where a due date comes from (``Need.basis``), most trusted first: a requested-by date a
+# record states, the supplier's confirmed date, the order day plus the order's own lead
+# time, the order day plus the supplier's lead time for the items on it. Every place that
+# says a basis in words reads this one list (tests/test_po_supplier_lead.py holds them to it).
+SUPPLIER_LEAD = "supplier_lead_time"
+BASES = ("requested", "vendor_eta", "lead_time", SUPPLIER_LEAD)
+
+# The supplier's own lead time for an item: ``SupplierItem.lead_time_days`` (the Portal's
+# supplier product, FileMaker's raw material and packaging supplier rows), reached from an
+# open line by two stored keys at once: the line's item (``PurchaseOrderLine.for_item``) is
+# the supplier item's item (``SupplierItem.for_item``) and the order's supplier
+# (``PurchaseOrder.ordered_from``) is the one offering it (``SupplierItem.offered_by``). It
+# is the supplier's own figure per item (5,305 Portal rows over 46 values on 2026-12-06, the
+# commonest, 10 days, on 16%: a spread of real lead times, so the orders' bulk-default test
+# is not asked of it), never a requested-by date: it dates an order only when nothing else
+# does, and says so.
+ORDERED_FROM = "PurchaseOrder.ordered_from"
+LINE_ITEM = "PurchaseOrderLine.for_item"
+SUPPLIER_ITEM_TYPE = "SupplierItem"
+ITEM_OFFERED_BY = "SupplierItem.offered_by"
+ITEM_FOR = "SupplierItem.for_item"
+SUPPLIER_LEAD_LINKS = (ORDERED_FROM, LINE_ITEM, ITEM_OFFERED_BY, ITEM_FOR)
+
+
+def supplier_item_due(start: date | None, rows: Sequence[Mapping[str, Any]]) -> date | None:
+    """One open line's due date from the lead-time rows of the supplier items matching it:
+    the order day plus the one positive lead time they state; None when the order has no
+    day, no item states one, or the items matching the line state different ones (never
+    chosen between)."""
+    days = {_number(r.get("value")) for r in rows if r.get("value") not in (None, "")}
+    if start is None or len(days) != 1 or None in days:
+        return None
+    lead = next(iter(days))
+    if lead <= 0 or lead != lead.to_integral_value():
+        return None
+    return start + timedelta(days=int(lead))
+
+
+def supplier_lead_need(dated: Sequence[tuple[date | None, Sequence[Any], Sequence[str]]],
+                       today: date, need: "Need") -> "Need":
+    """From ``(due or None, items, link marks)`` per open line (``supplier_lead_dates``):
+    the open lines' rule (``line_need``: the earliest line's day, a later one deciding
+    nothing while a line is undated) with basis ``supplier_lead_time``; ``need`` unchanged
+    when no line is dated so."""
+    found = line_need([(day, i) for i, (day, _items, _m) in enumerate(dated)], today)
+    if found.lo is None:
+        return need
+
+    def items(indexes: Sequence[int]) -> tuple:
+        return tuple(x for i in indexes for x in dated[i][1])
+
+    marks = tuple(dict.fromkeys(m for _d, _i, ms in dated for m in ms if m))
+    return replace(need, lo=found.lo, hi=found.hi, basis=SUPPLIER_LEAD,
+                   governing=items(found.governing), others=items(found.others),
+                   undated=items(found.undated), source="line", marks=marks)
 
 
 # A record's order day: its stated order date, else FileMaker's own creation time of the
@@ -1515,6 +1616,26 @@ def order_day(props: Mapping[str, Sequence[Mapping[str, Any]]]
             return None
         return next(iter(days)), rows
     return None
+
+
+def first_order_day(found: Iterable[tuple[Any, tuple[date, list] | None]]
+                    ) -> tuple[date, list, Any] | None:
+    """The order's own day from its copies' ``order_day``s (``(copy, found)`` each): the
+    EARLIEST plausible one (``source_defaults.placeholder_day``: a blank-date sentinel is
+    none), with its rows and copy. A copy made by an import or a posting is never earlier
+    than the order it copies (the Portal's 2026-03-28 migration day on a FileMaker order, a
+    BC posting days later), so the earliest is the order's own day; no share or threshold
+    is read. The one rule ``purchase_orders.order_date`` and the supplier lead time count
+    from."""
+    from operating.source_defaults import placeholder_day
+
+    best = None
+    for copy, day_rows in found:
+        if day_rows is None or placeholder_day(day_rows[0]):
+            continue
+        if best is None or day_rows[0] < best[0]:
+            best = (day_rows[0], day_rows[1], copy)
+    return best
 
 
 def _lead_time(props: Mapping[str, Sequence[Mapping[str, Any]]]
@@ -1699,14 +1820,16 @@ def read(source: Any, oid: str, today: date | None = None, *, dates: bool = True
         found = _date_conflict(raw)
         if found is not None:
             out.conflicts.append({**found, "marks": list(firm_marks)})
+        lines = []
+        for day, item in (source.line_dates(dated) if hasattr(source, "line_dates") else []):
+            if day is not None and _default_date(defaults, item, day, own):
+                defaulted.append(item)
+                day = None   # a default day dates nothing: the line is undated
+            lines.append((day, item))
         if out.need.lo is None:   # no header date: the open lines' own expected dates
-            lines = []
-            for day, item in source.line_dates(dated):
-                if day is not None and _default_date(defaults, item, day, own):
-                    defaulted.append(item)
-                    day = None   # a default day dates nothing: the line is undated
-                lines.append((day, item))
             out.need = line_need(lines, today)
+        else:   # a header date: each open line against its own date, else the header's
+            out.need = line_judged(out.need, lines)
         # confirmations linked to ANY copy of the order (its settled twins and every
         # other system's record of it), never only the record asked about
         stated = source.promises(oid, [*members, *(t for t in firm if t not in members)])
@@ -1718,7 +1841,7 @@ def read(source: Any, oid: str, today: date | None = None, *, dates: bool = True
             # no record states a requested-by date: a due date only from a labelled
             # source, the supplier's own confirmed date, else the order's lead time
             out.need = _labelled_due(source, out.promise, [*members, *firm], defaults,
-                                     out.need)
+                                     out.need, today)
         if defaulted:
             out.need = replace(out.need, defaulted=tuple(defaulted))
         if own_doubt(out.need, own):
@@ -2252,10 +2375,18 @@ class ContextSource:
         """The store's default days per date property (counts only, never a record)."""
         return DateDefaults.of_store(self.tools.base.store.conn)
 
+    def _cited(self, oid: str, rows: Iterable[Any]) -> list[dict[str, Any]]:
+        """``oid``'s value rows as this reader cites them (the contract's ``value``); none
+        when any of them cannot be cited (never decided from the citable part)."""
+        from operating.ontology_tools import _value_out
+        rows = _value_rows(rows)
+        otype = self.ctx.obj(oid)["object_type"]
+        cited = [v for v in (_value_out(r, otype, 200)[0] for r in rows) if v]
+        return cited if len(cited) == len(rows) else []
+
     def _own(self, oid: str) -> dict[str, list]:
         values = self.ctx.values(oid) if self.ctx.visible([oid]) else {}
-        return {p: [r for r in values.get(p, ()) if isinstance(r, Mapping)]
-                for p in (*OWN_DAY_PROPS, LEAD_TIME)}
+        return {p: self._cited(oid, values.get(p, ())) for p in (*OWN_DAY_PROPS, LEAD_TIME)}
 
     def own_days(self, oid: str) -> set[date]:
         own = self._own(oid)
@@ -2264,6 +2395,73 @@ class ContextSource:
 
     def lead_time(self, oid: str) -> tuple[date, Decimal, list] | None:
         return _lead_time(self._own(oid))
+
+    def _supplier_items_of(self, root_type: str, oid: str, hops: Sequence[tuple[str, str]]
+                           ) -> tuple[set[str], bool]:
+        """The supplier items this reader reaches from ``oid`` along ``hops`` (link,
+        direction) at the graph's tier floor, and whether the reach is proven complete
+        for this reader (a hidden link or record: not)."""
+        reach = self._reach(root_type, oid, [[{"link": link, "direction": way}
+                                              for link, way in hops]], SUPPLIER_ITEM_TYPE)
+        return ({r for r in reach.records
+                 if self.ctx.obj(r)["object_type"] == SUPPLIER_ITEM_TYPE}, bool(reach.proven))
+
+    def supplier_lead_dates(self, records: Sequence[str]
+                            ) -> list[tuple[date | None, tuple, tuple]]:
+        """``StoreSource.supplier_lead_dates`` as this reader reads it: per open line (the
+        lateness ``lines`` declaration) of each copy whose supplier offers supplier items,
+        the supplier items both the line's item and the order's supplier reach. A reach
+        not proven complete for this reader, or a lead time withheld from it, dates the
+        line nothing (another item it cannot see may state another lead time)."""
+        spec = self.spec
+        if not spec:
+            return []
+        ctx, out = self.ctx, []
+        start = first_order_day((r, order_day(self._own(r))) for r in records)
+        for record in records:
+            offered, offered_proven = self._supplier_items_of(
+                self.graph["root_type"], record, ((ORDERED_FROM, "forward"),
+                                                  (ITEM_OFFERED_BY, "reverse")))
+            if not offered:
+                # no supplier item this reader reaches from the copy's supplier (a BC
+                # posting's vendor offers none): the copy dates nothing, as in the store's
+                # reader, and blocks nothing either
+                continue
+            reach = self._reach(self.graph["root_type"], record, spec["paths"],
+                                spec["object_type"])
+            for lid in sorted(r for r in reach.records
+                              if ctx.obj(r)["object_type"] == spec["object_type"]):
+                ordered, received, unit = self._quantities(lid, (spec["ordered"],
+                                                                 spec["received"]))
+                if UNREAD not in (ordered, received, unit) and not line_open(ordered, received):
+                    continue
+                made, made_proven = self._supplier_items_of(
+                    spec["object_type"], lid, ((LINE_ITEM, "forward"), (ITEM_FOR, "reverse")))
+                items = sorted(offered & made)
+                if not (offered_proven and made_proven) or any(
+                        LEAD_TIME in ctx.withheld(i) for i in items):
+                    out.append((None, (lid,), ()))
+                    continue
+                rows = [r for i in items for r in self._cited(i, ctx.values(i).get(LEAD_TIME, ()))
+                        if r.get("value") not in (None, "")]
+                due = supplier_item_due(start[0] if start else None, rows)
+                out.append((due, (*start[1], *rows) if due and start else (lid,), ()))
+        return out
+
+
+def _value_rows(rows: Iterable[Any]) -> list[dict[str, Any]]:
+    """A reader's value rows as dicts: the store hands ``sqlite3.Row`` (or the Postgres
+    compat ``Row``), neither a ``Mapping``; a row of neither kind is no value row. Until
+    12-06 ``ContextSource._own`` kept only ``Mapping`` rows and so read no order day and no
+    lead time at all: ``plx.process`` never dated an order by its lead time (and its own
+    days never raised the own-day doubt)."""
+    out = []
+    for row in rows:
+        if isinstance(row, Mapping):
+            out.append(dict(row))
+        elif hasattr(row, "keys"):
+            out.append({k: row[k] for k in row.keys()})
+    return out
 
 
 @dataclass
@@ -2410,6 +2608,86 @@ class StoreSource:
         """The record's order day and lead time in days, with their rows; None when
         either is not one readable value."""
         return _lead_time(self.props(oid))
+
+    def _supplier_items(self) -> dict[str, Any]:
+        """Read once, set-wise, on the first order no other date dates: each order's
+        suppliers and each line's items (settled links), the supplier items by (supplier,
+        item) and their lead-time rows."""
+        found = getattr(self, "_si", None)
+        if found is not None:
+            return found
+        st = self.st
+
+        def ends(link_type: str) -> dict[str, list[tuple[str, str]]]:
+            out: dict[str, list[tuple[str, str]]] = defaultdict(list)
+            for link in st.links((link_type,), CONFIRMING):
+                out[link["from_object"]].append((link["to_object"], link["markings"]))
+            return out
+
+        offered, made = ends(ITEM_OFFERED_BY), ends(ITEM_FOR)
+        pairs: dict[tuple[str, str], list[tuple[str, tuple[str, str]]]] = defaultdict(list)
+        for item, sellers in offered.items():
+            for seller, seller_marks in sellers:
+                for product, product_marks in made.get(item, ()):
+                    pairs[(seller, product)].append((item, (seller_marks, product_marks)))
+        self._si = {"ordered_from": ends(ORDERED_FROM), "line_item": ends(LINE_ITEM),
+                    "pairs": pairs, "sellers": {s for (s, _p) in pairs},
+                    "leads": st.values((SUPPLIER_ITEM_TYPE,), (LEAD_TIME,),
+                                       objects=sorted(offered))}
+        return self._si
+
+    def supplier_lead_dates(self, records: Sequence[str]
+                            ) -> list[tuple[date | None, tuple, tuple]]:
+        """Per open line of each copy whose supplier offers supplier items (a copy whose
+        supplier offers none, a BC posting, states no supplier lead time and its lines say
+        nothing either way): ``(due or None, items, link marks)``, the due date the order
+        day plus the supplier's lead time for the line's item (``supplier_item_due``), the
+        items the order-day rows and the supplier items' lead-time rows (an undated line:
+        its record)."""
+        out: list[tuple[date | None, tuple, tuple]] = []
+        start = self.order_start(records)
+        for record in records:
+            for line, line_marks in self.lines_of.get(record, []):
+                props = (self.line_values.get(line) or {"props": {}})["props"]
+                want = self._one(props.get(ORDERED, []))
+                got = self._one(props.get(RECEIVED_QTY, []))
+                if UNREAD not in (want, got) and not line_open(
+                        want[0] if want else None, got[0] if got else None):
+                    continue
+                found = self.line_supplier_lead(start, record, line, line_marks)
+                if found is not None:
+                    out.append(found)
+        return out
+
+    def order_start(self, records: Sequence[str]) -> tuple[date, list, Any] | None:
+        """The order's own day over its copies (``first_order_day``)."""
+        return first_order_day((r, order_day(self.props(r))) for r in records)
+
+    def line_supplier_lead(self, start: tuple[date, list, Any] | None, record: str,
+                           line: str, line_marks: str = "[]"
+                           ) -> tuple[date | None, tuple, tuple] | None:
+        """One line of copy ``record`` of an order whose own day is ``start``
+        (``order_start``): ``(due or None, items, link marks)`` as ``supplier_lead_dates``
+        states it; None when the copy's supplier offers no supplier items (the line says
+        nothing either way)."""
+        idx = self._supplier_items()
+        sellers = [(s, m) for s, m in idx["ordered_from"].get(record, ())
+                   if s in idx["sellers"]]
+        if not sellers:
+            return None
+        rows: list[dict[str, Any]] = []
+        marks: list[str] = [line_marks]
+        for product, product_marks in idx["line_item"].get(line, ()):
+            for seller, seller_marks in sellers:
+                for item, item_marks in idx["pairs"].get((seller, product), ()):
+                    rows += [r for r in ((idx["leads"].get(item) or {"props": {}})
+                                         ["props"].get(LEAD_TIME, []))
+                             if r.get("value") not in (None, "")]
+                    marks += [product_marks, seller_marks, *item_marks]
+        due = supplier_item_due(start[0] if start else None, rows)
+        if due is None or start is None:
+            return None, (line,), ()
+        return due, (*start[1], *rows), tuple(marks)
 
     def own_days(self, oid: str) -> set[date]:
         """The record's own days (created, migrated, ordered)."""

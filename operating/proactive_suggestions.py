@@ -70,6 +70,9 @@ _DAY = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 # Where a due date comes from, as a card says it (``po_status`` ``Need.basis``).
 _BASIS_SAID = {"requested": "the requested-by date on the order",
                "vendor_eta": "the supplier's confirmed date; no requested-by date is on record",
+               "supplier_lead_time": "expected from the supplier's lead time (the order date "
+                                     "plus the lead time its item record states); no "
+                                     "requested-by date is on record",
                "lead_time": "the order date plus its lead time; no requested-by date is on "
                             "record"}
 
@@ -212,7 +215,8 @@ def _qty(entry: Any) -> str:
 
 # How a draft states the due date by its basis (``po_status`` ``Need.basis``).
 _DUE_SAID = {"requested": "was needed by {}", "vendor_eta": "was due by {}, your confirmed date",
-             "lead_time": "was due by {} (its lead time)"}
+             "lead_time": "was due by {} (its lead time)",
+             "supplier_lead_time": "was expected by {} (your lead time for these items)"}
 
 
 def vendor_draft(*, po_number: str, supplier: str | None, need_date: str | None,

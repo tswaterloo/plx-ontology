@@ -172,6 +172,11 @@ def _api(rel, key):
     return f"api://{rel}/%7B%22id%22%3A%22{key}%22%7D@0000000000000001-1"
 
 
+def _api_read(rel, key, generation):
+    """``_api``'s record as an earlier read named it (another read generation)."""
+    return f"api://{rel}/%7B%22id%22%3A%22{key}%22%7D@00000000000000aa-{generation}"
+
+
 def cust(s, binding, key, name, code, currency=None):
     oid = f"Customer:{binding}:{key}"
     s.obj(oid, f"api:{binding}", _api(binding, key), "gold_etl_from_fm")
@@ -183,11 +188,14 @@ def cust(s, binding, key, name, code, currency=None):
 
 
 def doc(s, key, customer, number, amount, currency, *, paid="0", due="20261001",
-        markings="[]", amount_markings=None, paid_on=None):
+        markings="[]", amount_markings=None, paid_on=None, kind="1", tax=None, home=None):
     oid = f"{AR}:gen.sage.ar_open_document:{key}"
     s.obj(oid, "api:sage.ar_open_document", _api("sage.ar_open_document", key),
           "gold_etl_from_fm", markings=markings)
-    for prop, value in (("idinvc", number), ("idcust", "C1"), ("trxtypetxt", "1"),
+    for prop, value in (("amttaxtc", tax), ("amtinvchc", home)):
+        if value is not None:
+            s.val(oid, prop, "text", value)
+    for prop, value in (("idinvc", number), ("idcust", "C1"), ("trxtypetxt", kind),
                         ("dateinvc", "20260901"), ("datedue", due), ("codecurn", currency),
                         ("swpaid", paid), ("amtinvctc", amount)):
         s.val(oid, prop, "text", value)
@@ -424,6 +432,32 @@ def operations_fixture(s):
         "typemove": "Put Away", "idlab": "BASE-LAB", "idloc": "A01-A01", "qty": "1"})
 
 
+def inventory_fixture(s):
+    """One of each step C record (business_views_inventory): a FileMaker raw material move
+    and month count, a Portal lot and its move, a Sage history line and item location, so
+    every view has a row the door checks run over (operating.tests.test_inventory_views
+    proves the views)."""
+    raw = "Product:portal.app_product:base-raw"
+    mv = obj(s, "RelPublicInventoryItem", "gen.public.inventory_item", "base-inv", {
+        "datecreated": "2025-02-07", "type_u": "Received", "amtonhand_c": "5", "idlab": "BASE-LAB"})
+    s.link("base-inv-m", "RelPublicInventoryItem.raw_material", mv, raw, "verified")
+    month = obj(s, "RelPublicInventoryRaw", "gen.public.inventory_raw", "base-month", {
+        "dateinventory": "2025-06-01", "amtonhand_c": "5"})
+    s.link("base-month-m", "RelPublicInventoryRaw.raw_material", month, raw, "verified")
+    lot = obj(s, "RelPublicAppInventoryLot", "gen.public.app_inventory_lot", "base-lot", {
+        "lot_number": "BASE-LOT", "quantity_on_hand": "5", "uom": "ea"})
+    s.link("base-lot-p", "RelPublicAppInventoryLot.product", lot, raw, "verified")
+    move = obj(s, "RelPublicAppInventoryTransaction", "gen.public.app_inventory_transaction",
+               "base-lotmv", {"transaction_type": "PUT_AWAY", "quantity": "5"})
+    s.link("base-lotmv-l", "RelPublicAppInventoryTransaction.lot", move, lot, "verified")
+    hist = obj(s, "RelSageIcHist", "gen.sage.ic_hist", "base-ich", {
+        "transdate": "20250210", "transtype": "1", "app": "PO", "quantity": "5"})
+    s.link("base-ich-i", "RelSageIcHist.item", hist, raw, "verified")
+    loc = obj(s, "RelSageIcItemLocation", "gen.sage.ic_item_location", "base-icl", {
+        "location": "11", "qtyonhand": "5"})
+    s.link("base-icl-i", "RelSageIcItemLocation.item", loc, raw, "verified")
+
+
 def build():
     s = tab.Store()
     acme_p = cust(s, "portal.app_customer", "acme", "Acme Ltd", "ACME")
@@ -444,6 +478,8 @@ def build():
     doc(s, "d2", acme_s, "INV-2", "300.00", "USD", due="20261201")   # not yet due
     doc(s, "d3", beta, "INV-3", "50.00", "CAD", amount_markings='["finance"]')
     doc(s, "d4", beta, "INV-4", "999.00", "CAD", paid="1", paid_on="20260920")
+    doc(s, "cn1", acme_s, "CN-1", "-113.00", "CAD", paid="1", kind="3", tax="-13", home="-113")
+    doc(s, "cn2", beta, "CN-2", "-250.00", "USD", paid="1", kind="3", tax="0", home="-312.5")
     gone_doc = doc(s, "d5", beta, "GONE-1", "777.77", "CAD")
     doc(s, "d6", beta, "SECRET-FIN", "4444.44", "CAD", markings='["finance"]')
     doc(s, "d7", gone, "INV-7", "5.00", "CAD")
@@ -729,6 +765,9 @@ def build():
     iline(s, "s1-b", s1, "2", "120.00", "240.00", "4.5", "CAD", conv=("12", "1"),
           disc="12.00", item=label)
     iline(s, "s1-c", s1, "0", "0", "15.00", "0", "CAD", conv=("0", "0"), kind="2")
+    s0 = sinv(s, "s0l", "IN-Z0", "2024-04-02", "33.00", "CAD", acme_s, sub="30.00")
+    iline(s, "s0-a", s0, "2", "10.00", "20.00", "0", "CAD", item=base)
+    iline(s, "s0-b", s0, "1", "10.00", "10.00", "4", "CAD", item=base)
     iline(s, "s2-a", s2, "8", "127.50", "1020.00", "131.25", "USD", item=base)
     iline(s, "s2-b", s2, "1", "10.00", "10.00", "9.99", "USD", cost_markings='["finance"]')
     iline(s, "s3-a", s3, "1", "1.00", "1.00", "0.5", "CAD")
@@ -823,6 +862,7 @@ def build():
                                                 p_gone, a_gone, p_gone_item))
     production_fixture(s)
     operations_fixture(s)
+    inventory_fixture(s)
     s.conn.commit()
     return s
 
@@ -1231,8 +1271,8 @@ class BusinessViews(unittest.TestCase):
         # sold by the case of 12, costed per each: 2 x 12 x 4.50; revenue after discount
         self.assertEqual((b["revenue"], b["cost"], b["margin"]),
                          (("228", "CAD"), ("108", "CAD"), ("120", "CAD")))
-        self.assertEqual((c["line_type"][0], c["cost"], c["margin"]),
-                         ("misc", ("0", "CAD"), ("15", "CAD")))
+        self.assertEqual((c["line_type"][0], c["cost"], c["margin"], c["margin_basis"][0]),
+                         ("misc", (None, None), (None, None), "cost_unknown"))
         _out, usd = self.lines("IN-L2")
         u = usd["line s2-a"]
         # cost stated in CAD for a USD line: converted at the invoice's own rate (1.25 CAD
@@ -1259,8 +1299,8 @@ class BusinessViews(unittest.TestCase):
         pairs = sorted(((g["measures"][0].get("currency") or "", g["measures"][0]["value"]),
                         (g["measures"][1].get("currency"), g["measures"][1]["value"]))
                        for g in total["groups"])
-        self.assertEqual(pairs, [(("", None), ("USD", "20")),
-                                 (("CAD", "342.9"), ("CAD", "604.9")),
+        self.assertEqual(pairs, [(("", None), ("CAD", "15")), (("", None), ("USD", "20")),
+                                 (("CAD", "327.9"), ("CAD", "589.9")),
                                  (("USD", "182.01"), ("USD", "1030"))])
         self.assertNotIn("line s3-a", json.dumps(self.call({
             "view": "sales_invoice_lines", "select": ["description"], "limit": 200})))
@@ -1331,7 +1371,7 @@ class BusinessViews(unittest.TestCase):
                              "where": [{"field": "pilot", "op": "=", "value": pilot}],
                              "limit": 200}, OPS)
             ours |= {self.text(r["values"]["invoice_number"]["value"]) for r in biz["rows"]}
-        self.assertLessEqual(ours, shown)
+        self.assertLessEqual(ours - {"CN-1", "CN-2"}, shown)   # credit notes: AR documents
         self.assertLessEqual(shown - ours, {"IN-GONE"})
         out = self.call({"view": "sales_invoices", "where": self.nov(),
                          "measures": [{"fn": "sum", "field": "total"}]}, OPS)
@@ -1549,7 +1589,7 @@ class BusinessViews(unittest.TestCase):
         lines' sum, total_basis 'lines'; a header's own total stands beside a lines total
         that differs; one unpriced line leaves no lines total; a reader without a priced
         line's marking never reads the lines-derived amounts."""
-        cols = ["po_number", "total", "total_basis", "lines_total"]
+        cols = ["po_number", "total", "total_basis", "lines_total", "header_lines_differ"]
 
         def rows(actor):
             out = self.call({"view": "purchase_orders", "select": cols, "where": [
@@ -1561,11 +1601,11 @@ class BusinessViews(unittest.TestCase):
         def v(cell):
             return None if cell is None else cell.get("value")
         got = rows(FULL)
-        self.assertEqual({k: (v(x["total"]), v(x["total_basis"]), v(x["lines_total"]))
-                          for k, x in got.items()},
-                         {"PO-LN": ("112.5", "lines", "112.5"),
-                          "PO-HL": ("130", "header", "100"),
-                          "PO-NP": ("0", "header", None)})
+        # a stated 0 with no priced line is no price (NULL, never 0); header 130 vs lines 100 is flagged
+        self.assertEqual({k: (v(x["total"]), v(x["total_basis"]), v(x["lines_total"]),
+                              v(x["header_lines_differ"])) for k, x in got.items()},
+                         {"PO-LN": ("112.5", "lines", "112.5", False), "PO-HL": ("130", "header", "100", True),
+                          "PO-NP": (None, None, None, None)})
         # a reader without the finance line never reads its sum, nor a part of it (the
         # order's status is read from its lines too: the row is that line's class)
         ops = rows(OPS)
@@ -1613,9 +1653,8 @@ class BusinessViews(unittest.TestCase):
     def test_bc_pilot_orders_are_flagged_and_counted_late_by_the_measure(self):
         """Served 12-01: BC's developer test PO100109 was Home's second late PO and BC
         106001 (posted from a 2016 FileMaker draft) its first. A BC order no other system
-        issued is pilot. 12-04: a pilot order is a real order, so the late measure every late
-        list, alert and page reads counts it, flagged as pilot. An order the Portal issued and
-        completed is no pilot, and its BC posting's inflated total and unreceived draft lines
+        issued is pilot. 12-05: every measure leaves a pilot order out unless asked
+        (``bc_pilot``), flagged as pilot. An order the Portal issued and completed is no pilot, and its BC posting's inflated total and unreceived draft lines
         never speak for it."""
         from operating import measures
         cols = ["po_number", "pilot", "verdict", "status", "status_reason", "total",
@@ -1655,7 +1694,7 @@ class BusinessViews(unittest.TestCase):
                 "SELECT received_quantity FROM biz.purchase_order_lines l JOIN "
                 "biz.purchase_orders p ON p.handle = l.po_handle WHERE p.po_number = "
                 "'PO-BT'").fetchall()
-        self.assertEqual([r[0] for r in late], ["PO-1", "PO-FIN", "PO100-MG", "PO100-PL"])
+        self.assertEqual([r[0] for r in late], ["PO-1", "PO-FIN"])
         self.assertEqual([str(r[0]) for r in pbt_lines], ["4"])   # the Portal's lines
 
     def test_copies_stating_different_statuses_are_named_on_the_row(self):
@@ -2714,12 +2753,15 @@ class PurchaseOrderIdentity(unittest.TestCase):
         rows = [  # (row handle, kind, date, said, message handle, message record, means)
             (_api("portal.app_purchase_order", "eta"), "eta", "2026-11-01",
              dt.datetime(2026, 10, 20, 15), "graph-mail://box/m1", mail.format("m1"), "arrive"),
-            # revised later: the latest message's date governs
-            (_api("portal.app_purchase_order", "eta"), "eta", "2026-11-05",
+            # revised later: the latest message's date governs. Read against the PO's
+            # handle of an earlier Portal read (12-05: a Portal load moved every Portal
+            # PO's handle version; PO5482 lost its 9 Oct date and 57 days late): the step
+            # is the record's whatever version its handle is now
+            (_api_read("portal.app_purchase_order", "eta", 21992), "eta", "2026-11-05",
              dt.datetime(2026, 10, 25, 15), "graph-mail://box/m2", mail.format("m2"), "arrive"),
             (_api("portal.app_purchase_order", "dlv"), "eta", "2026-11-01",
              dt.datetime(2026, 10, 20, 15), "graph-mail://box/m3", mail.format("m3"), "arrive"),
-            (_api("portal.app_purchase_order", "dlv"), "delivered", None,
+            (_api_read("portal.app_purchase_order", "dlv", 21992), "delivered", None,
              dt.datetime(2026, 11, 3, 15), "graph-mail://box/m4", mail.format("m4"), ""),
             (_api("portal.app_purchase_order", "dlvu"), "delivered", None,
              dt.datetime(2026, 11, 4, 15), "graph-mail://box/m8", mail.format("m8"), ""),
@@ -2731,7 +2773,11 @@ class PurchaseOrderIdentity(unittest.TestCase):
              dt.datetime(2026, 10, 26, 15), "graph-mail://box/m6", mail.format("m6"), "ship"),
             # a date whose meaning was not read dates nothing either
             (_api("portal.app_purchase_order", "none"), "eta", "2026-11-02",
-             dt.datetime(2026, 10, 21, 15), "graph-mail://box/m7", mail.format("m7"), "")]
+             dt.datetime(2026, 10, 21, 15), "graph-mail://box/m7", mail.format("m7"), ""),
+            # a step naming another record (one whose id only starts like this order's)
+            # never dates this order, whatever its version
+            (_api_read("portal.app_purchase_order", "non", 3), "eta", "2026-10-01",
+             dt.datetime(2026, 9, 21, 15), "graph-mail://box/m9", mail.format("m9"), "arrive")]
         with mock.patch.object(bvs, "_mail_eta_rows", lambda rd: rows):
             bv.build(cls.dsn, ["suppliers", "purchase_orders"], schema=SCHEMA, as_of=AS_OF)
 
@@ -2792,6 +2838,28 @@ class PurchaseOrderIdentity(unittest.TestCase):
                          ("unknown", "no_requested_date", None, None, None))
         self.assertEqual(ship["note"],
                          "Supplier said it ships 19 Nov 2026; no delivery date given")
+
+    def test_an_event_names_its_po_by_record_in_python_and_sql_alike(self):
+        """One rule (``purchasing_events.record_key``) wherever an event is matched to its
+        PO: the view (Python) and the readers' SQL (``record_key_sql``) agree on every
+        handle shape, versioned or not."""
+        import psycopg
+        from operating import purchasing_events as pe
+        shapes = [_api("portal.app_purchase_order", "eta"),
+                  _api_read("portal.app_purchase_order", "eta", 21992),
+                  "bc://production/c/purchaseOrders/43a1@ae9590e2cdcedba5-150765",
+                  "sage://po_header/%7B%22porhseq%22%3A%224509063%22%7D@5a1c-671",
+                  "graph-mail://box@x.com/AAk%3D@1f-3", "graph-mail://box@x.com/AAk%3D",
+                  "po:1", "", "x@y", "@y"]
+        with psycopg.connect(self.dsn) as c:
+            for h in shapes:
+                with self.subTest(handle=h):
+                    (got,) = c.execute(f"SELECT {pe.record_key_sql('%(h)s::text')}",
+                                       {"h": h}).fetchone()
+                    self.assertEqual(got, pe.record_key(h))
+        self.assertEqual(pe.record_key(shapes[0]), pe.record_key(shapes[1]))
+        self.assertNotEqual(pe.record_key(shapes[0]),
+                            pe.record_key(_api("portal.app_purchase_order", "et")))
 
     def test_the_mail_date_joins_the_columns_read_from_it(self):
         import psycopg

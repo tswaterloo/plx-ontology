@@ -7,7 +7,7 @@ vi.mock("@/components/answer-chart", () => ({
   ),
 }));
 
-import { REPORT_FIRST_ROWS, ReportView, fixed, shownCell } from "./report-view";
+import { DesignedReport, REPORT_FIRST_ROWS, ReportView, fixed, shownCell } from "./report-view";
 import type { InstructReport } from "@/lib/api";
 
 function report(rows: number): InstructReport {
@@ -131,5 +131,27 @@ describe("printing the report", () => {
     expect(shell.style.getPropertyValue("overflow")).toBe("hidden");
     expect(shell.style.getPropertyValue("height")).toBe("100vh");
     expect(side.getAttribute("style")).toBeNull();
+  });
+});
+
+describe("a designed report", () => {
+  it("frames the server's page with no script allowed, and only from the app's own address", () => {
+    const base = { ...report(1), page_url: "/api/instruct/files/f_0123456789abcdef01234567/report.html" };
+    const { container, rerender } = render(<DesignedReport report={base} />);
+    const frame = container.querySelector("iframe")!;
+    expect(frame.getAttribute("src")).toBe(base.page_url);
+    expect(frame.getAttribute("sandbox")).not.toMatch(/allow-scripts/);
+    rerender(<DesignedReport report={{ ...base, page_url: "javascript:alert(1)" }} />);
+    expect(container.querySelector("iframe")!.getAttribute("src")).toBeNull();
+  });
+
+  it("shows the page as paper: A4 wide, centred, with room round it (live 12-06: flush left)", () => {
+    const base = { ...report(1), page_url: "/api/instruct/files/f_0123456789abcdef01234567/report.html" };
+    render(<DesignedReport report={base} />);
+    const paper = screen.getByTestId("report-paper");
+    expect(paper.querySelector("iframe")).not.toBeNull();
+    expect(paper.className).toMatch(/mx-auto/);
+    expect(paper.className).toMatch(/max-w-\[210mm\]/);
+    expect(screen.getByTestId("report-desk").className).toMatch(/px-/);
   });
 });

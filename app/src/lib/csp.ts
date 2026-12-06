@@ -20,7 +20,10 @@ export function buildCsp(nonce: string, { dev = false }: { dev?: boolean } = {})
     // blob: only: Chrome hands a PDF in a frame to its viewer as plugin content, which object-src
     // governs (a blob frame inherits this policy); blob URLs are made by the app's own scripts
     "object-src blob:",
-    `frame-src ${MICROSOFT_LOGIN} blob:`, // MSAL's silent token renewal runs in a hidden iframe; blob: a PDF the reader opened
+    // MSAL's silent token renewal runs in a hidden iframe; blob: a PDF the reader opened;
+    // 'self': a designed report page (/api/instruct/files/<id>/report.html), served with its
+    // own policy (no script, inline styles only) and framed sandboxed without scripts
+    `frame-src 'self' ${MICROSOFT_LOGIN} blob:`,
     "frame-ancestors 'none'",
     "base-uri 'self'",
     "form-action 'self'",

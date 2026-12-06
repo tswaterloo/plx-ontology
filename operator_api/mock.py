@@ -791,6 +791,8 @@ class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMix
 
         rows = [{c.name: value(c, i) for c in spec.columns} for i in range(57)]
         for k, v in filters.items():
+            if spec.filter(k).kind == "scope":
+                continue   # the demo holds real records only
             rows = [r for r in rows if str(r[k]) == v or (isinstance(r[k], bool) and (v == "yes") == r[k])]
         if q:
             rows = [r for r in rows if q.lower() in " ".join(str(r[c]) for c in spec.search).lower()]
@@ -811,6 +813,8 @@ class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMix
 
         options = lambda f: ([m.RecordFilterOption(value="", label="All")] + (
             [m.RecordFilterOption(value=x, label=x, count=19) for x in states] if f.kind == "choice" else
+            [m.RecordFilterOption(value=v, label=lab) for v, lab in record_lists.SCOPE_OPTIONS if v]
+            if f.kind == "scope" else
             [m.RecordFilterOption(value="yes", label="Yes"), m.RecordFilterOption(value="no", label="No")]))
         return m.RecordList(
             view=view, title=spec.title, total=len(rows), offset=offset,

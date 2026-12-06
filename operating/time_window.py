@@ -143,6 +143,25 @@ def business_today(now: Optional[datetime] = None) -> date:
     return (now or datetime.now(timezone.utc)).astimezone(ZoneInfo(BUSINESS_TZ)).date()
 
 
+def day_words(day: object, today: Optional[date] = None) -> str:
+    """A calendar day (a date, or an ISO day text) said in words, the one way every human line
+    of the server states a date: "2 Dec", with the year ("2 Dec 2025") when it is not the
+    business year of ``today`` (default: now, business zone). Structured fields stay ISO; this
+    is for sentences only. Text that is not a day comes back as it was."""
+    if isinstance(day, datetime):
+        day = day.astimezone(_business_zone()).date() if day.tzinfo else day.date()
+    elif isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day.strip()):
+        try:
+            day = date.fromisoformat(day.strip())
+        except ValueError:
+            return day
+    if not isinstance(day, date):
+        return str(day)
+    year = (today or business_today()).year
+    out = f"{day.day} {day:%b}"
+    return out if day.year == year else f"{out} {day.year}"
+
+
 def _months_back(day: date, months: int) -> date:
     month = day.month - 1 - months
     year, month = day.year + month // 12, month % 12 + 1

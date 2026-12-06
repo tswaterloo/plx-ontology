@@ -25,6 +25,19 @@ a result whose kept mark differs from the reader's live one is decided again:
    ``UNDECIDED``). ``keeps_out`` is False only when the door holds every class with rows
    in the views read, hides no document-resolved row, masks no cell and refuses no view.
 
+A statement naming a view refused to every reader now (its rows carry a mark its masks do
+not cover yet: a views rebuild, ``door.reader_scope``) is not read and not opened: the turn
+says it is updating (``UPDATING``), never that a source is closed to the reader, and is
+asked again after ``FAILED_KEPT_SECONDS``.
+
+A row the answer read without its record's handle (``record://<view>/<number>``,
+``row_identity``) is a row of one of its query results, shown as the result read it: it is
+decided as that result. Every cited table whose statement names the row's view is
+re-checked with the rest (above); a row no cited statement names withholds the turn
+(``NOT_KEPT``). (12-05: these rows went to the record read policy, which knows no such
+handle, and every turn citing one said "A source of this answer is no longer open to you":
+33 of the owner's 536 kept turns and a staff reader's.)
+
 Answers kept before the store (2026-12-02) name no result on their cited tables: their
 ``sql://`` handles are re-checked through every table of the answer that names none (the
 answer lists every result it read, ``cited_more`` 0). A result kept for another reader, or
@@ -65,7 +78,9 @@ UNREAD = ("A result this answer read could not be read again just now, so it cou
           "checked against your access.")
 MOVED = ("A result this answer read comes back differently for you now, and your access "
          "keeps some of what it reads from you, so it is not shown.")
-REASONS = frozenset({SOURCE_CLOSED, UNDECIDED, NOT_KEPT, REFUSED, UNREAD, MOVED})
+UPDATING = ("A table this answer read is being updated just now, so it cannot be checked "
+            "against your access yet. Open it again in a few minutes.")
+REASONS = frozenset({SOURCE_CLOSED, UNDECIDED, NOT_KEPT, REFUSED, UNREAD, MOVED, UPDATING})
 
 
 def reason(held: Any) -> str:
@@ -147,19 +162,32 @@ def _unnamed_tables(answer: Mapping[str, Any]) -> Optional[list[dict[str, Any]]]
     return out
 
 
+def _same_record(cell: Any) -> Any:
+    """A cell as compared by ``_contained``: a record handle (``scheme://...``) as the record
+    it names, anything else as it is."""
+    if isinstance(cell, str) and "://" in cell and " " not in cell:
+        from operating.record_handles import record_key
+        return record_key(cell)
+    return cell
+
+
 def _contained(columns: Sequence[Any], rows: Sequence[Any], now_columns: Sequence[str],
                now_rows: Sequence[Sequence[Optional[str]]]) -> bool:
-    """Every kept row is among the rows read now (each once, by column name)."""
+    """Every kept row is among the rows read now (each once, by column name). A cell that is
+    a record handle is compared as the record it names (``record_handles.record_key``):
+    a load that moves the data version (the 12-05 Portal load moved every Portal handle's;
+    418 of 1,042 kept results hold such handles) is not a row gone."""
     at = {c: i for i, c in enumerate(now_columns)}
     if any(str(c) not in at for c in columns):
         return False
     pick = [at[str(c)] for c in columns]
-    have = Counter(tuple(r[i] if i < len(r) else None for i in pick) for r in now_rows)
+    have = Counter(tuple(_same_record(r[i] if i < len(r) else None) for i in pick)
+                   for r in now_rows)
     for row in rows:
         cells = row.get("cells") if isinstance(row, Mapping) else row
         if not isinstance(cells, (list, tuple)) or len(cells) != len(columns):
             return False
-        key = tuple(aq._cell(c) for c in cells)
+        key = tuple(_same_record(aq._cell(c)) for c in cells)
         if have[key] <= 0:
             return False
         have[key] -= 1
@@ -214,6 +242,9 @@ def recheck(backend: Any, reader: Any, saved: Mapping[str, Any],
     an answer shaped by rows they can no longer read)."""
     from . import insights
     from .errors import UserFacing
+    got = door_of(backend, reader)
+    if got is not None and names_any(saved["statement"], got[0].get("refused") or ()):
+        return UPDATING      # refused to every reader now: a rebuild, not their access
     keeps = keeps_out(backend, reader, saved["statement"])
     if keeps is False:
         return None          # every row of what it reads is theirs now: nothing to read
@@ -230,9 +261,53 @@ def recheck(backend: Any, reader: Any, saved: Mapping[str, Any],
     return MOVED if keeps else UNDECIDED
 
 
+def names_any(statement: str, views: Any) -> bool:
+    """Whether ``statement`` names any of ``views`` (a whole word, as ``keeps_out`` names
+    the relations a statement reads: an alias of the same name counts too, the safe side)."""
+    return any(re.search(rf"\b{re.escape(str(v))}\b", statement, re.I) for v in views or ())
+
+
+_VIEW_NAME = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
+
+
+def reads_view(statement: str, view: str) -> bool:
+    """Whether ``statement`` reads ``view`` as a relation: named right after FROM or JOIN
+    (schema-qualified or quoted alike). Stricter than ``names_any`` on purpose: a row is
+    stood for by the results that read its view, never by one that only names a column
+    of that name (a view listed later in a comma join is missed: withheld, the safe side)."""
+    return re.search(rf'\b(?:from|join)\s+(?:"?[a-z_][a-z0-9_]*"?\.)?"?{re.escape(view)}"?'
+                     r"(?![a-z0-9_])", statement, re.I) is not None
+
+
+def _rows_results(answer: Mapping[str, Any], rows: Sequence[str]
+                  ) -> Optional[tuple[list[str], bool, list[tuple[str, str]]]]:
+    """For the ``record://<view>/<number>`` rows the answer cites: (the result handles of
+    the cited tables whose statement names a row's view, whether a table naming no result
+    names one, each (row's view, its handle)); None when a row is not of that form."""
+    from .row_identity import _row_parts
+    views: list[tuple[str, str]] = []
+    for handle in dict.fromkeys(rows):
+        got = _row_parts(handle)
+        if got is None or not _VIEW_NAME.match(got[0]):
+            return None
+        views.append((got[0], handle))
+    handles: list[str] = []
+    unnamed = False
+    for t in answer.get("cited") or ():
+        if not isinstance(t, Mapping) or not isinstance(t.get("query"), str):
+            continue
+        if not any(reads_view(t["query"], v) for v, _h in views):
+            continue
+        if isinstance(t.get("result"), str) and t["result"].startswith("sql://"):
+            handles.append(t["result"])
+        else:
+            unnamed = True
+    return handles, unnamed, views
+
+
 def check(backend: Any, reader: Any, answer: Mapping[str, Any], handles: Sequence[str],
           door_now: Optional[str], budget: Optional["Budget"] = None, *,
-          shared_owner_key: Optional[str] = None
+          shared_owner_key: Optional[str] = None, rows: Sequence[str] = ()
           ) -> tuple[Optional[str], list[str]]:
     """(why the answer is withheld, or None; the results re-checked) for the ``sql://``
     ``handles`` it cites (a row of one, ``#row=n``, is its result): a result read under the
@@ -241,10 +316,24 @@ def check(backend: Any, reader: Any, answer: Mapping[str, Any], handles: Sequenc
     re-checked instead (all it can show is in them); none such, or not all listed:
     ``NOT_KEPT``. When ``shared_owner_key`` is provided (verified shared thread), saved
     queries belonging to that owner are looked up and ALWAYS re-checked under ``reader``'s
-    own door (never trusting the owner's door mark)."""
+    own door (never trusting the owner's door mark).
+
+    ``rows``: the ``record://<view>/<number>`` rows the answer cites (module docstring):
+    each cited table whose statement names a row's view is checked with ``handles``; a row
+    whose view no statement checked here names withholds the turn (``NOT_KEPT``)."""
     rechecked: list[str] = []
     todo: list[tuple[str, dict[str, Any]]] = []
     unnamed = False
+    row_views: list[tuple[str, str]] = []
+    if rows:
+        got_rows = _rows_results(answer, rows)
+        if got_rows is None or answer.get("cited_more"):
+            # not a row of the known form, or not every result is listed with the answer
+            # (the row's own result may be one not listed): nothing decides it
+            LOG.info("ask reopen: a cited row's result cannot be told; withheld")
+            return NOT_KEPT, rechecked
+        extra, unnamed, row_views = got_rows
+        handles = [*handles, *extra]
     for handle in dict.fromkeys(h.split("#", 1)[0] for h in handles):
         saved, why = saved_result(backend, reader, handle, answer,
                                   shared_owner_key=shared_owner_key)
@@ -257,6 +346,11 @@ def check(backend: Any, reader: Any, answer: Mapping[str, Any], handles: Sequenc
     full: Any = None
     if unnamed:
         loose = _unnamed_tables(answer)
+        if not loose and row_views:
+            # a row's statement is a table naming no result that cannot stand for it
+            # (one without its statement): nothing decides it
+            LOG.info("ask reopen: a cited row's result is not kept; withheld")
+            return NOT_KEPT, rechecked
         if not loose:
             # nothing stands for it: only a full reader opens it (every table the answer
             # shows was read through their own door, which keeps nothing out now)
@@ -268,21 +362,34 @@ def check(backend: Any, reader: Any, answer: Mapping[str, Any], handles: Sequenc
             if shared_owner_key:
                 loose = [{**item, "door_mark": None} for item in loose]
             todo += [(f"cited:{i}", saved) for i, saved in enumerate(loose)]
+    if row_views:
+        statements = [saved["statement"] for _label, saved in todo]
+        lost = [h for v, h in row_views if not any(reads_view(s, v) for s in statements)]
+        if lost:
+            LOG.info("ask reopen: %d cited row(s) name a view no kept result read; withheld",
+                     len(lost))
+            return NOT_KEPT, rechecked
     parts: dict[str, Any] = {}
     for label, saved in todo:
         mark = saved["door_mark"]
         if mark and door_now and hmac.compare_digest(mark, door_now):
             continue
         if mark and _same_access(backend, reader, mark, parts):
+            if names_any(saved["statement"], (parts.get("now") or {}).get("refused")):
+                LOG.info("ask reopen: a kept result reads a view being rebuilt; updating")
+                return UPDATING, rechecked
             continue
         if full is None:
             got = full_reader(backend, reader)
             full = False if got is None else got      # the views refused to everyone
-        if full is not False and not any(
-                re.search(rf"\b{re.escape(v)}\b", saved["statement"], re.I) for v in full):
-            continue
+        if full is not False:
+            if not names_any(saved["statement"], full):
+                continue
+            LOG.info("ask reopen: a kept result reads a view being rebuilt; updating")
+            return UPDATING, rechecked
         why = _decided(backend, reader, saved, door_now, budget or Budget())
         if why:
+            LOG.info("ask reopen: a kept result withheld: %s", why)
             return why, rechecked
         rechecked.append(label)
     return None, rechecked
@@ -339,7 +446,7 @@ def _decided(backend: Any, reader: Any, saved: Mapping[str, Any], door_now: Opti
     if seconds is None:
         return UNDECIDED
     why = recheck(backend, reader, saved, seconds)
-    failed = why in (UNREAD, UNDECIDED)
+    failed = why in (UNREAD, UNDECIDED, UPDATING)
     if door_now or why is not None:
         with _DECIDED_LOCK:
             _DECIDED[key] = (why, now + FAILED_KEPT_SECONDS if failed or not door_now
@@ -498,5 +605,5 @@ class Budget:
 
 
 __all__ = ["Budget", "MOVED", "host_opens", "hosts_open", "NOT_KEPT", "REASONS", "RECHECKED",
-           "REFUSED", "SOURCE_CLOSED", "UNDECIDED", "UNREAD", "check", "keeps_out", "reason",
-           "recheck", "saved_result"]
+           "REFUSED", "SOURCE_CLOSED", "UNDECIDED", "UNREAD", "UPDATING", "check", "keeps_out",
+           "names_any", "reads_view", "reason", "recheck", "saved_result"]

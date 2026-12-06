@@ -38,6 +38,8 @@ from decimal import Decimal, InvalidOperation
 import re
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
+from operating import figure_sums
+
 TYPES = ("text", "id", "integer", "number", "money", "percent", "date", "link")
 NUMERIC = frozenset({"integer", "number", "money", "percent"})
 VERSION = 1
@@ -156,16 +158,23 @@ def _money_totals(columns: Sequence[Mapping[str, Any]], rows: Sequence[Sequence[
         return sums, why   # a total of one row repeats it
     for c in wanted:
         col = columns[c]
-        curs: set[str] = set()
+        amounts: list[tuple[Decimal, str, None]] = []
         if c in currency_col:
             for r in rows:
                 cur = r[currency_col[c]] if currency_col[c] < len(r) else None
                 if c < len(r) and r[c] is not None:
-                    curs.add(str(cur or "").strip().upper())
-        stated = {x for x in curs if x}
-        if len(stated) > 1 or ("" in curs and stated):
-            why.append(f"{col['name']} is not totalled: its rows are in more than one "
-                       f"currency ({', '.join(sorted(x or 'none stated' for x in curs))}).")
+                    cell = r[c]
+                    if is_number_cell(cell):   # a cell that is no number adds nothing to a part
+                        amounts.append((Decimal(cell), str(cur or "").strip().upper(), None))
+        split = figure_sums.split(amounts)
+        stated = {cur for cur, _ in split if cur}
+        if figure_sums.refusal(split) is not None:   # the one rule: never one total over several currencies
+            parts = " + ".join(f"{total:,.2f} {cur or '(no currency stated)'}"
+                               for (cur, _), total in sorted(
+                                   split.items(), key=lambda kv: (kv[0][0] is None, kv[0][0] or "")))
+            name = str(col["name"])
+            why.append(f"{name[:1].upper()}{name[1:]} is not totalled: its rows are in more than one "
+                       f"currency; by currency: {parts}.")
             continue
         total = Decimal(0)
         n = 0
@@ -436,8 +445,9 @@ def shown(cell: Any, col: Mapping[str, Any]) -> str:
             return f"{d * 100:.1f}%"
         if ctype == "integer" or (ctype == "number" and d == d.to_integral_value()):
             return f"{d:,.0f}"
-        if ctype == "money":
-            return f"{d:,.2f}"
+        if ctype == "money":   # to the cent, or to its own places up to 4 (a unit cost)
+            own = -d.normalize().as_tuple().exponent  # type: ignore[operator]
+            return f"{d:,.{min(max(own, 2), 4)}f}"
         places = min(max(-d.normalize().as_tuple().exponent, 0), 4)  # type: ignore[operator]
         return f"{d:,.{places}f}"
     if ctype == "date":

@@ -377,6 +377,201 @@
    }
   },
   {
+   "name": "public.app_bin_location",
+   "schema": "public",
+   "relation": "app_bin_location",
+   "domain": "products",
+   "columns": [
+    "aisle",
+    "barcode",
+    "bin",
+    "code",
+    "created_at",
+    "id",
+    "is_active",
+    "level",
+    "max_weight",
+    "rack",
+    "status",
+    "updated_at",
+    "zone_id"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_calibration_record",
+   "schema": "public",
+   "relation": "app_calibration_record",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "equipment_id",
+    "calibration_date",
+    "next_due_date",
+    "performed_by",
+    "status",
+    "standard_used",
+    "reading_before",
+    "reading_after",
+    "certificate_url",
+    "notes",
+    "created_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": null,
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_capa",
+   "schema": "public",
+   "relation": "app_capa",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "capa_number",
+    "deviation_id",
+    "type",
+    "status",
+    "title",
+    "description",
+    "assigned_to",
+    "due_date",
+    "completed_at",
+    "verified_at",
+    "verified_by",
+    "effectiveness_check_date",
+    "effectiveness_result",
+    "notes",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_capa_action",
+   "schema": "public",
+   "relation": "app_capa_action",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "capa_id",
+    "description",
+    "assigned_to",
+    "due_date",
+    "completed_at",
+    "evidence",
+    "notes",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_capacity_scenario",
+   "schema": "public",
+   "relation": "app_capacity_scenario",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "name",
+    "from_date",
+    "to_date",
+    "demand_multiplier",
+    "parameters",
+    "result",
+    "created_by",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_changeover_event",
+   "schema": "public",
+   "relation": "app_changeover_event",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "equipment_id",
+    "from_product",
+    "to_product",
+    "started_at",
+    "completed_at",
+    "cleaning_method",
+    "allergen_clear",
+    "verified_by",
+    "notes",
+    "created_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": null,
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_crew_shift_capacity",
+   "schema": "public",
+   "relation": "app_crew_shift_capacity",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "scope_type",
+    "scope_key",
+    "operators_per_shift",
+    "effective_from",
+    "notes",
+    "created_by_id",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
    "name": "public.app_customer",
    "schema": "public",
    "relation": "app_customer",
@@ -473,6 +668,71 @@
    }
   },
   {
+   "name": "public.app_cycle_count",
+   "schema": "public",
+   "relation": "app_cycle_count",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "count_number",
+    "status",
+    "warehouse_id",
+    "zone_id",
+    "count_type",
+    "assigned_to",
+    "started_at",
+    "completed_at",
+    "approved_by",
+    "approved_at",
+    "notes",
+    "created_by",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_cycle_count_line",
+   "schema": "public",
+   "relation": "app_cycle_count_line",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "cycle_count_id",
+    "bin_id",
+    "lot_id",
+    "product_id",
+    "system_qty",
+    "counted_qty",
+    "variance_qty",
+    "variance_pct",
+    "scanned_bin",
+    "counted_by",
+    "counted_at",
+    "notes",
+    "created_at",
+    "updated_at",
+    "lp_id"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
    "name": "public.app_department",
    "schema": "public",
    "relation": "app_department",
@@ -493,6 +753,226 @@
    "since": {
     "column": "updated_at",
     "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_deviation",
+   "schema": "public",
+   "relation": "app_deviation",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "deviation_number",
+    "title",
+    "description",
+    "severity",
+    "status",
+    "source_type",
+    "source_id",
+    "root_cause",
+    "immediate_action",
+    "investigation_notes",
+    "closed_at",
+    "closed_by",
+    "created_by",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_eqms_event",
+   "schema": "public",
+   "relation": "app_eqms_event",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "record_id",
+    "field",
+    "from_value",
+    "to_value",
+    "user_name",
+    "system",
+    "created_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": null,
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_eqms_link",
+   "schema": "public",
+   "relation": "app_eqms_link",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "from_record_id",
+    "to_record_id",
+    "kind",
+    "origin_marker"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": null,
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_eqms_section",
+   "schema": "public",
+   "relation": "app_eqms_section",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "record_id",
+    "section_index",
+    "title",
+    "status",
+    "designated_role",
+    "signed_by_user_id",
+    "signed_by_name",
+    "meaning",
+    "signed_at",
+    "on_behalf_of_user_id",
+    "on_behalf_of_name"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": null,
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_eqms_sequence",
+   "schema": "public",
+   "relation": "app_eqms_sequence",
+   "domain": "full-read",
+   "columns": [
+    "prefix",
+    "year",
+    "last_value"
+   ],
+   "key": [
+    "prefix",
+    "year"
+   ],
+   "since": null,
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_equipment",
+   "schema": "public",
+   "relation": "app_equipment",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "code",
+    "name",
+    "category",
+    "type",
+    "description",
+    "manufacturer",
+    "model",
+    "serial_number",
+    "status",
+    "location_id",
+    "min_capacity",
+    "max_capacity",
+    "capacity_uom",
+    "is_suitable_to_use",
+    "last_calibration_date",
+    "next_calibration_date",
+    "purchase_date",
+    "warranty_expiry",
+    "images",
+    "notes",
+    "custom_fields",
+    "created_at",
+    "updated_at",
+    "deleted_at",
+    "created_by_id",
+    "location",
+    "purchase_cost",
+    "maintenance_schedule",
+    "efficiency",
+    "planned_uptime",
+    "shifts_per_day",
+    "hours_per_shift",
+    "external_id"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_equipment_asset",
+   "schema": "public",
+   "relation": "app_equipment_asset",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "asset_tag",
+    "area_code",
+    "area",
+    "line_number",
+    "line_label",
+    "type_code",
+    "type_name",
+    "role",
+    "seq",
+    "equipment_id",
+    "equipment_code",
+    "match_confidence",
+    "spec_doc_count",
+    "docs",
+    "source_folder_url",
+    "rated_bpm_min",
+    "rated_bpm_max",
+    "throughput_basis",
+    "fill_min_ml",
+    "fill_max_ml",
+    "container_min_dia_mm",
+    "container_max_dia_mm",
+    "container_max_height_mm",
+    "neck_id_min_mm",
+    "container_formats",
+    "viscosity_max_cps",
+    "spec_source",
+    "spec_confidence",
+    "spec_notes",
+    "created_at",
+    "updated_at",
+    "fiix_asset_id",
+    "display_name"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamptz"
    },
    "unavailable": null,
    "live_added": true
@@ -542,6 +1022,50 @@
     "id": "text",
     "updated_at": "timestamp(3) without time zone"
    }
+  },
+  {
+   "name": "public.app_fg_route_plan",
+   "schema": "public",
+   "relation": "app_fg_route_plan",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "project_key",
+    "fg_item_id",
+    "version",
+    "is_active",
+    "origin",
+    "note",
+    "created_by_id",
+    "created_by_email",
+    "created_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": null,
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_fg_route_plan_band",
+   "schema": "public",
+   "relation": "app_fg_route_plan_band",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "plan_id",
+    "min_qty",
+    "max_qty",
+    "routing_id",
+    "label"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": null,
+   "unavailable": null,
+   "live_added": true
   },
   {
    "name": "public.app_formulation",
@@ -640,6 +1164,356 @@
     "id"
    ],
    "since": null,
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_incoming_qc_record",
+   "schema": "public",
+   "relation": "app_incoming_qc_record",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "receipt_line_id",
+    "form_no",
+    "standard_attachment_id",
+    "standard_version",
+    "standard_file_name",
+    "arrived_version",
+    "lot_size",
+    "inspection_level",
+    "sample_code_letter",
+    "sample_size",
+    "retained_sample_qty",
+    "retained_sample_location",
+    "retained_sample_logged_at",
+    "outcome",
+    "inspected_by",
+    "inspected_at",
+    "notes",
+    "deviation_id",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_inventory",
+   "schema": "public",
+   "relation": "app_inventory",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "product_id",
+    "ingredient_id",
+    "location_id",
+    "current_quantity",
+    "reorder_point",
+    "reorder_quantity",
+    "safety_stock",
+    "lead_time_days",
+    "safety_cover_days",
+    "avg_daily_usage",
+    "unit_cost",
+    "status",
+    "last_count_date",
+    "last_transaction_at",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_inventory_item_transaction",
+   "schema": "public",
+   "relation": "app_inventory_item_transaction",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "inventory_id",
+    "transaction_type",
+    "quantity",
+    "unit_cost",
+    "reference",
+    "reason",
+    "from_location_id",
+    "to_location_id",
+    "performed_by",
+    "created_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": null,
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_inventory_lot",
+   "schema": "public",
+   "relation": "app_inventory_lot",
+   "domain": "products",
+   "columns": [
+    "batch_number",
+    "bin_id",
+    "created_at",
+    "expiry_date",
+    "id",
+    "lot_number",
+    "manufacturing_date",
+    "owner_customer_id",
+    "ownership",
+    "product_id",
+    "quantity_available",
+    "quantity_on_hand",
+    "quantity_reserved",
+    "receipt_id",
+    "received_date",
+    "status",
+    "supplier_lot_number",
+    "supply_source",
+    "uom",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_inventory_transaction",
+   "schema": "public",
+   "relation": "app_inventory_transaction",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "lot_id",
+    "bin_id",
+    "transaction_type",
+    "quantity",
+    "uom",
+    "reference_type",
+    "reference_id",
+    "from_bin_id",
+    "to_bin_id",
+    "performed_by",
+    "notes",
+    "created_at",
+    "reason",
+    "adjusts_inventory",
+    "lp_id"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": null,
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_label_complaint",
+   "schema": "public",
+   "relation": "app_label_complaint",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "number",
+    "shipment_line_id",
+    "customer_id",
+    "customer_po",
+    "product_id",
+    "fg_lot_id",
+    "fg_lot_number",
+    "ao_refs",
+    "description",
+    "status",
+    "cause",
+    "fix_kind",
+    "artwork_attachment_id",
+    "artwork_version",
+    "fix_ref",
+    "capa_id",
+    "capa_number",
+    "created_by_id",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_label_complaint_lot_disposition",
+   "schema": "public",
+   "relation": "app_label_complaint_lot_disposition",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "complaint_id",
+    "lot_id",
+    "lot_number",
+    "choice",
+    "held",
+    "prior_status",
+    "released_at",
+    "released_by_id",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_license_plate",
+   "schema": "public",
+   "relation": "app_license_plate",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "lp_number",
+    "lp_type",
+    "status",
+    "product_id",
+    "lot_id",
+    "bin_id",
+    "quantity",
+    "uom",
+    "source_type",
+    "source_id",
+    "source_number",
+    "custom_fields",
+    "created_by",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_line_product_diagram",
+   "schema": "public",
+   "relation": "app_line_product_diagram",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "fm_code",
+    "fm_code_norm",
+    "product_name",
+    "line_number",
+    "group_code",
+    "source",
+    "source_sheet",
+    "confidence",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_location",
+   "schema": "public",
+   "relation": "app_location",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "code",
+    "name",
+    "type",
+    "description",
+    "is_active",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_maintenance_work_order",
+   "schema": "public",
+   "relation": "app_maintenance_work_order",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "work_order_number",
+    "equipment_id",
+    "trigger",
+    "priority",
+    "description",
+    "assigned_to",
+    "scheduled_date",
+    "started_at",
+    "completed_at",
+    "status",
+    "parts_used",
+    "labor_hours",
+    "cost",
+    "notes",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
    "unavailable": null,
    "live_added": true
   },
@@ -787,6 +1661,31 @@
    }
   },
   {
+   "name": "public.app_manufacturing_order_allocation",
+   "schema": "public",
+   "relation": "app_manufacturing_order_allocation",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "mo_id",
+    "sales_order_line_id",
+    "allocated_qty",
+    "uom",
+    "notes",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
    "name": "public.app_manufacturing_order_line",
    "schema": "public",
    "relation": "app_manufacturing_order_line",
@@ -828,6 +1727,109 @@
    }
   },
   {
+   "name": "public.app_manufacturing_order_step",
+   "schema": "public",
+   "relation": "app_manufacturing_order_step",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "mo_id",
+    "step_order",
+    "name",
+    "description",
+    "equipment",
+    "operator_id",
+    "started_at",
+    "completed_at",
+    "notes",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_pick_line",
+   "schema": "public",
+   "relation": "app_pick_line",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "pick_list_id",
+    "product_id",
+    "lot_id",
+    "from_bin_id",
+    "requested_qty",
+    "picked_qty",
+    "uom",
+    "status",
+    "scanned_bin_code",
+    "scanned_item_code",
+    "picked_at",
+    "picked_by",
+    "return_bin_id",
+    "returned_qty",
+    "returned_at",
+    "sort_order",
+    "notes",
+    "created_at",
+    "updated_at",
+    "consumed_qty",
+    "consumed_at",
+    "dest_shipment_id",
+    "wms_qty",
+    "damaged_qty",
+    "loss_qty",
+    "lp_id"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_planning_slot",
+   "schema": "public",
+   "relation": "app_planning_slot",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "kind",
+    "record_id",
+    "part_no",
+    "day",
+    "vessel_id",
+    "shift_no",
+    "hours",
+    "pinned",
+    "placed_by_id",
+    "created_at",
+    "updated_at",
+    "unplaced"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
    "name": "public.app_pr_line_item",
    "schema": "public",
    "relation": "app_pr_line_item",
@@ -859,6 +1861,91 @@
     "id": "text",
     "updated_at": "timestamp(3) without time zone"
    }
+  },
+  {
+   "name": "public.app_preweigh_line",
+   "schema": "public",
+   "relation": "app_preweigh_line",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "task_id",
+    "ingredient_product_id",
+    "material_code",
+    "material_name",
+    "target_qty",
+    "uom",
+    "tolerance_pct",
+    "weighed_qty",
+    "within_tolerance",
+    "deviation_pct",
+    "source_lot_id",
+    "lot_number",
+    "photo_url",
+    "weighed_by",
+    "weighed_at",
+    "sort_order",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_preweigh_task",
+   "schema": "public",
+   "relation": "app_preweigh_task",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "task_number",
+    "batch_ref",
+    "batch_record_id",
+    "product_code",
+    "status",
+    "notes",
+    "created_by",
+    "completed_by",
+    "completed_at",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_prod_line_group_lookup",
+   "schema": "public",
+   "relation": "app_prod_line_group_lookup",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "prod_line_key",
+    "fm_code",
+    "line_number",
+    "group_code",
+    "created_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": null,
+   "unavailable": null,
+   "live_added": true
   },
   {
    "name": "public.app_product",
@@ -949,6 +2036,78 @@
    }
   },
   {
+   "name": "public.app_product_group_assignments",
+   "schema": "public",
+   "relation": "app_product_group_assignments",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "fm_code",
+    "group_code",
+    "line_number",
+    "created_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": null,
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_product_pack_spec",
+   "schema": "public",
+   "relation": "app_product_pack_spec",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "product_id",
+    "sage_item_no",
+    "shipper_pack_code",
+    "shipper_raw_size",
+    "case_length_in",
+    "case_width_in",
+    "case_height_in",
+    "case_gross_weight_lb",
+    "units_per_case",
+    "per_unit_net_weight_lb",
+    "max_stack_height_in",
+    "max_stack_weight_lb",
+    "pallet_base_length_in",
+    "pallet_base_width_in",
+    "pallet_tare_weight_lb",
+    "fm_cases_per_layer",
+    "fm_layers_per_pallet",
+    "freight_class",
+    "nmfc_code",
+    "commodity_description",
+    "tariff_code",
+    "hazmat",
+    "allow_rotate",
+    "stackable",
+    "max_overhang_pct",
+    "dim_source",
+    "weight_source",
+    "source",
+    "dim_parse_ok",
+    "notes",
+    "created_by",
+    "updated_by",
+    "created_at",
+    "updated_at",
+    "deleted_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
    "name": "public.app_product_selling_price",
    "schema": "public",
    "relation": "app_product_selling_price",
@@ -964,6 +2123,34 @@
     "updated_by",
     "created_at",
     "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_product_uom_barcode",
+   "schema": "public",
+   "relation": "app_product_uom_barcode",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "product_id",
+    "uom",
+    "units_per_case",
+    "barcode",
+    "source",
+    "is_active",
+    "notes",
+    "created_at",
+    "updated_at",
+    "deleted_at"
    ],
    "key": [
     "id"
@@ -1034,6 +2221,39 @@
     "id": "text",
     "updated_at": "timestamp(3) without time zone"
    }
+  },
+  {
+   "name": "public.app_production_vessel",
+   "schema": "public",
+   "relation": "app_production_vessel",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "code",
+    "name",
+    "capacity",
+    "capacity_unit",
+    "vessel_type",
+    "is_active",
+    "created_at",
+    "updated_at",
+    "department",
+    "sort_order",
+    "min_working_volume_kg",
+    "max_working_volume_kg",
+    "max_batches_per_day",
+    "shifts_per_day",
+    "hours_per_shift"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
   },
   {
    "name": "public.app_purchase_order",
@@ -1162,6 +2382,220 @@
     "id": "text",
     "updated_at": "timestamp(3) without time zone"
    }
+  },
+  {
+   "name": "public.app_qc_specification",
+   "schema": "public",
+   "relation": "app_qc_specification",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "product_id",
+    "name",
+    "target",
+    "unit",
+    "min_value",
+    "max_value",
+    "tolerance",
+    "test_method",
+    "is_active",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_qc_test",
+   "schema": "public",
+   "relation": "app_qc_test",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "test_number",
+    "lot_number",
+    "batch_number",
+    "mo_id",
+    "product_name",
+    "product_code",
+    "sample_quantity",
+    "collected_date",
+    "collected_by",
+    "tested_date",
+    "tested_by",
+    "status",
+    "overall_passed",
+    "expiry_date",
+    "released_by",
+    "released_at",
+    "notes",
+    "custom_fields",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_qc_test_result",
+   "schema": "public",
+   "relation": "app_qc_test_result",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "qc_test_id",
+    "specification_id",
+    "spec_name",
+    "expected_value",
+    "actual_value",
+    "unit",
+    "passed",
+    "notes",
+    "created_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": null,
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_qms_form",
+   "schema": "public",
+   "relation": "app_qms_form",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "form_number",
+    "title",
+    "sop_id",
+    "version",
+    "fields",
+    "is_active",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_qms_form_submission",
+   "schema": "public",
+   "relation": "app_qms_form_submission",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "form_id",
+    "submitted_by",
+    "data",
+    "status",
+    "reviewed_by",
+    "reviewed_at",
+    "reference_type",
+    "reference_id",
+    "notes",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_quality_test",
+   "schema": "public",
+   "relation": "app_quality_test",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "test_number",
+    "test_type",
+    "product_id",
+    "batch_record_id",
+    "lot_number",
+    "status",
+    "test_method",
+    "specification",
+    "sample_collected_at",
+    "test_started_at",
+    "test_completed_at",
+    "analyst_id",
+    "reviewer_id",
+    "approved_by",
+    "reviewed_at",
+    "approved_at",
+    "result",
+    "notes",
+    "instruments",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_quality_test_measurement",
+   "schema": "public",
+   "relation": "app_quality_test_measurement",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "quality_test_id",
+    "parameter",
+    "measured_value",
+    "uom",
+    "spec_min",
+    "spec_max",
+    "spec_target",
+    "result",
+    "notes",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
   },
   {
    "name": "public.app_quote",
@@ -1340,6 +2774,37 @@
    }
   },
   {
+   "name": "public.app_reorder_rule",
+   "schema": "public",
+   "relation": "app_reorder_rule",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "product_id",
+    "ingredient_id",
+    "reorder_point",
+    "reorder_quantity",
+    "safety_stock",
+    "lead_time_days",
+    "min_level",
+    "max_level",
+    "auto_generate_pr",
+    "supplier_id",
+    "is_active",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
    "name": "public.app_sales_order",
    "schema": "public",
    "relation": "app_sales_order",
@@ -1461,6 +2926,34 @@
    }
   },
   {
+   "name": "public.app_ship_release_line",
+   "schema": "public",
+   "relation": "app_ship_release_line",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "ship_release_id",
+    "order_line_ref",
+    "product_id",
+    "qty_authorized",
+    "qty_shipped",
+    "uom",
+    "notes",
+    "created_at",
+    "updated_at",
+    "sales_order_line_id"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
    "name": "public.app_shipment",
    "schema": "public",
    "relation": "app_shipment",
@@ -1507,6 +3000,58 @@
    }
   },
   {
+   "name": "public.app_shipment_allocation",
+   "schema": "public",
+   "relation": "app_shipment_allocation",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "shipment_line_id",
+    "sales_order_line_id",
+    "mo_id",
+    "lot_id",
+    "allocated_qty",
+    "uom",
+    "notes",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_shipment_dock_scan",
+   "schema": "public",
+   "relation": "app_shipment_dock_scan",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "shipment_id",
+    "lp_id",
+    "lp_number",
+    "lot_id",
+    "lot_number",
+    "result",
+    "reason",
+    "scanned_by",
+    "scanned_at",
+    "created_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": null,
+   "unavailable": null,
+   "live_added": true
+  },
+  {
    "name": "public.app_shipment_line",
    "schema": "public",
    "relation": "app_shipment_line",
@@ -1540,6 +3085,194 @@
     "id": "text",
     "updated_at": "timestamp(3) without time zone"
    }
+  },
+  {
+   "name": "public.app_sop",
+   "schema": "public",
+   "relation": "app_sop",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "sop_number",
+    "title",
+    "department",
+    "category",
+    "current_version",
+    "is_active",
+    "effective_date",
+    "review_date",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_sop_version",
+   "schema": "public",
+   "relation": "app_sop_version",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "sop_id",
+    "version",
+    "content",
+    "change_notes",
+    "approved_by",
+    "approved_at",
+    "effective_date",
+    "document_url",
+    "sharepoint_id",
+    "created_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": null,
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_stability_study",
+   "schema": "public",
+   "relation": "app_stability_study",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "study_number",
+    "title",
+    "product_id",
+    "batch_record_id",
+    "lot_number",
+    "protocol",
+    "storage_condition",
+    "start_date",
+    "planned_end_date",
+    "actual_end_date",
+    "status",
+    "overall_result",
+    "notes",
+    "created_by",
+    "updated_by",
+    "created_at",
+    "updated_at",
+    "deleted_at",
+    "fm_formula_id"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_stability_test",
+   "schema": "public",
+   "relation": "app_stability_test",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "formulation_id",
+    "condition",
+    "start_date",
+    "end_date",
+    "time_points",
+    "status",
+    "lab_reference",
+    "notes",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_stability_time_point",
+   "schema": "public",
+   "relation": "app_stability_time_point",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "study_id",
+    "label",
+    "target_days",
+    "planned_date",
+    "pulled_date",
+    "tested_date",
+    "status",
+    "result",
+    "summary",
+    "observations",
+    "results",
+    "created_at",
+    "updated_at",
+    "deleted_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_stock_movement",
+   "schema": "public",
+   "relation": "app_stock_movement",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "movement_number",
+    "movement_type",
+    "status",
+    "product_id",
+    "ingredient_id",
+    "quantity",
+    "uom",
+    "from_location_id",
+    "to_location_id",
+    "reason",
+    "notes",
+    "requested_by",
+    "approved_by",
+    "completed_by",
+    "requested_at",
+    "approved_at",
+    "completed_at",
+    "batch_record_id",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
   },
   {
    "name": "public.app_supplier",
@@ -1592,6 +3325,32 @@
     "id": "text",
     "updated_at": "timestamp(3) without time zone"
    }
+  },
+  {
+   "name": "public.app_supplier_certification",
+   "schema": "public",
+   "relation": "app_supplier_certification",
+   "domain": "purchasing",
+   "columns": [
+    "cert_number",
+    "cert_type",
+    "created_at",
+    "expiry_date",
+    "id",
+    "is_active",
+    "issued_date",
+    "supplier_id",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
   },
   {
    "name": "public.app_supplier_product",
@@ -1722,6 +3481,96 @@
    "live_added": true
   },
   {
+   "name": "public.app_test_lot",
+   "schema": "public",
+   "relation": "app_test_lot",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "origin",
+    "lot_ref",
+    "lot_number",
+    "supplier_lot_no",
+    "provisional_lab_id",
+    "raw_material_id",
+    "raw_supplier_id",
+    "supplier_id",
+    "raw_code",
+    "material_name",
+    "supplier_name",
+    "po_number",
+    "num_items",
+    "qty_per_item",
+    "qty_received",
+    "units",
+    "inventory_date",
+    "expiry_date",
+    "mfg_date",
+    "status",
+    "notes",
+    "qc_notes",
+    "created_by",
+    "created_at",
+    "released_at",
+    "expires_at",
+    "deployment",
+    "purged_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": null,
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_test_lot_allocation",
+   "schema": "public",
+   "relation": "app_test_lot_allocation",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "test_lot_id",
+    "batch_id",
+    "batch_item_id",
+    "batch_fingerprint",
+    "qty",
+    "provisional_lab_id",
+    "created_at",
+    "released_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": null,
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_training_record",
+   "schema": "public",
+   "relation": "app_training_record",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "user_id",
+    "sop_id",
+    "sop_version",
+    "trained_date",
+    "trained_by",
+    "assessment_passed",
+    "expiry_date",
+    "notes",
+    "created_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": null,
+   "unavailable": null,
+   "live_added": true
+  },
+  {
    "name": "public.app_user",
    "schema": "public",
    "relation": "app_user",
@@ -1793,6 +3642,152 @@
     "provenance",
     "updated_at",
     "user_id"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_warehouse",
+   "schema": "public",
+   "relation": "app_warehouse",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "name",
+    "code",
+    "address",
+    "is_active",
+    "temperature_controlled",
+    "created_at",
+    "updated_at",
+    "location_type",
+    "description",
+    "exclude_from_valuation"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_warehouse_transfer",
+   "schema": "public",
+   "relation": "app_warehouse_transfer",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "transfer_number",
+    "doc_type",
+    "status",
+    "from_warehouse_id",
+    "to_warehouse_id",
+    "git_warehouse_id",
+    "source_transfer_id",
+    "expected_arrival",
+    "notes",
+    "shipped_at",
+    "completed_at",
+    "created_by",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_warehouse_transfer_line",
+   "schema": "public",
+   "relation": "app_warehouse_transfer_line",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "transfer_id",
+    "product_id",
+    "lot_id",
+    "uom",
+    "qty_requested",
+    "qty_transferred",
+    "qty_received",
+    "from_bin_id",
+    "to_bin_id",
+    "git_bin_id",
+    "is_complete",
+    "notes",
+    "created_at",
+    "updated_at",
+    "lp_id"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_working_day_calendar",
+   "schema": "public",
+   "relation": "app_working_day_calendar",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "scope_type",
+    "scope_key",
+    "calendar_date",
+    "kind",
+    "label",
+    "created_by_id",
+    "created_at",
+    "updated_at"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "updated_at",
+    "mode": "timestamp-utc"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.app_zone",
+   "schema": "public",
+   "relation": "app_zone",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "warehouse_id",
+    "name",
+    "code",
+    "temperature_min",
+    "temperature_max",
+    "humidity_control",
+    "is_active",
+    "created_at",
+    "updated_at"
    ],
    "key": [
     "id"
@@ -2407,6 +4402,226 @@
    "live_added": true
   },
   {
+   "name": "public.bulk_inventory",
+   "schema": "public",
+   "relation": "bulk_inventory",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "dateinventory",
+    "year_c",
+    "month_c",
+    "idbulk",
+    "monthname_c",
+    "amtonhandopen",
+    "amtorderedopen",
+    "amtallocatedopen",
+    "reorderlevel",
+    "aux",
+    "unittypeordered",
+    "unittypeallocated",
+    "amtbackorderedopen",
+    "unittypebackordered",
+    "amtadjusted",
+    "productname",
+    "reorderflag_c",
+    "amtadjusted_c",
+    "amtallocated_c",
+    "amtbackordered_c",
+    "amtinventory_c",
+    "amtonhand_c",
+    "amtrfonhand_c",
+    "amtordered_c",
+    "amtrfallocation_c",
+    "amtcommittedopen",
+    "amtfree_c",
+    "amtrfcommitted_c",
+    "amtfreeopen",
+    "amtcommitted_c",
+    "amttotal_c",
+    "amtactual_c",
+    "monthcurrent",
+    "monthprevious_c",
+    "monthnext_c",
+    "auditcreator",
+    "auditeditor",
+    "audittimestampcreated",
+    "audittimestampmodified",
+    "amtreceived_c",
+    "amttotalallocated_c",
+    "amttotalcommitted_c",
+    "amtbackordered_c_grams",
+    "amtordered_c_grams",
+    "amtfree_c_grams",
+    "amttotal_c_grams",
+    "status",
+    "allocated",
+    "amttotalallocated_c_grams",
+    "checkamtallocated_c",
+    "checkamtcommitted_c",
+    "checkamtonhand_c",
+    "checkinventory_c",
+    "dev_reason"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "audittimestampmodified",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.bulk_inventory_item",
+   "schema": "public",
+   "relation": "bulk_inventory_item",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "idbulk",
+    "aux3",
+    "unittypebackordered",
+    "unittypeonhand",
+    "unittypeordered",
+    "amtallocated",
+    "amtreceived",
+    "datecreated",
+    "monthname_c",
+    "source",
+    "amtadjusted",
+    "adjustmentreason",
+    "idmobatch",
+    "amtrequested",
+    "type_c",
+    "idlabidbatch",
+    "amtremovefromallocation",
+    "amtremovefromonhand",
+    "lotno",
+    "month_c",
+    "year_c",
+    "amtactual",
+    "amtfree_c",
+    "amtcommitted",
+    "amtremovefromcommitted",
+    "idassemblyitem",
+    "idassemblyid",
+    "totalactual_s",
+    "monthyear",
+    "idbatchitem",
+    "totalreceived_s",
+    "user",
+    "timestamp",
+    "currentmonth_c",
+    "currentyear_c",
+    "totalallocated_s",
+    "totalcommitted_s",
+    "totalfree_s",
+    "totaladjusted_s",
+    "amttotalallocation_c",
+    "amttotalcommitted_c",
+    "monthno",
+    "yearno",
+    "idassemblystatus",
+    "idassemblydamage",
+    "move",
+    "auditcreator",
+    "auditeditor",
+    "audittimestampcreated",
+    "audittimestampmodified",
+    "amtallocated_grams",
+    "amtonhand_c",
+    "totalonhand_s",
+    "connectingtype_c",
+    "amtonhandcount",
+    "committed",
+    "amttotalallocated_ai_batch",
+    "amttotalcommitted_ai_batch",
+    "amttotalallocated_ai_assem",
+    "amttotalcommitted_ai_assem",
+    "aux",
+    "aux2"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "audittimestampmodified",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.bulk_inventory_lab_id",
+   "schema": "public",
+   "relation": "bulk_inventory_lab_id",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "datecreated",
+    "year_c",
+    "month_c",
+    "idbulk",
+    "monthname_c",
+    "amtonhand",
+    "amtordered",
+    "amtallocated",
+    "reorderlevel",
+    "aux3",
+    "unittypeallocated",
+    "amtbackordered",
+    "unittypebackordered",
+    "amtadjusted",
+    "productname",
+    "amtactual",
+    "reorderflag_c",
+    "amtadjusted_c",
+    "amtallocated_c",
+    "amtbackordered_c",
+    "amtinventory_c",
+    "amtonhand_c",
+    "amtrfonhand_c",
+    "amtordered_c",
+    "amtrfallocation_c",
+    "amtcommitted",
+    "amtfree_c",
+    "amtrfcommitted_c",
+    "amtfree",
+    "amtcommitted_c",
+    "amttotal_c",
+    "amtactual_c",
+    "idbatchlabid",
+    "lotno",
+    "bulk",
+    "amtonhand_script",
+    "availability_script",
+    "amtreceived_c",
+    "amttotalallocated_c",
+    "amttotalcommitted_c",
+    "auditcreator",
+    "auditeditor",
+    "audittimestampcreated",
+    "audittimestampmodified",
+    "amttotal_c_grams",
+    "availability_c",
+    "requirecheck_c",
+    "check",
+    "timeupload",
+    "amtonhandbeforedate_c"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "audittimestampmodified",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
    "name": "public.bulk_product",
    "schema": "public",
    "relation": "bulk_product",
@@ -2611,6 +4826,104 @@
     "audittimestampmodified": "timestamp with time zone",
     "id": "integer"
    }
+  },
+  {
+   "name": "public.finished_product_inventory",
+   "schema": "public",
+   "relation": "finished_product_inventory",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "dateinventory",
+    "year_c",
+    "month_c",
+    "idfinproduct",
+    "monthname_c",
+    "amtonhandopen",
+    "amtorderedopen",
+    "reorderlevel",
+    "amtadjusted",
+    "productname",
+    "amtactualopen",
+    "reorderflag_c",
+    "amtadjusted_c",
+    "amtonhand_c",
+    "amtrfonhand_c",
+    "amtordered_c",
+    "amtactual_c",
+    "monthcurrent",
+    "monthprevious_c",
+    "monthnext_c",
+    "auditcreator",
+    "auditeditor",
+    "audittimestampcreated",
+    "audittimestampmodified",
+    "amtproduced_c",
+    "status",
+    "checkamtonhand_c"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "audittimestampmodified",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.finished_product_inventory_item",
+   "schema": "public",
+   "relation": "finished_product_inventory_item",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "idfinproduct",
+    "amtproduced",
+    "datecreated",
+    "monthname_c",
+    "amtadjusted",
+    "adjustmentreason",
+    "type_c",
+    "amtremovefromallocation",
+    "amtremovefromonhand",
+    "month_c",
+    "year_c",
+    "amtactual",
+    "idassem",
+    "totalactual_s",
+    "monthyear",
+    "totalproduced_s",
+    "user",
+    "timestamp",
+    "currentmonth_c",
+    "currentyear_c",
+    "totaladjusted_s",
+    "monthno",
+    "yearno",
+    "move",
+    "auditcreator",
+    "auditeditor",
+    "audittimestampcreated",
+    "audittimestampmodified",
+    "amtonhand_c",
+    "totalonhand_s",
+    "idshipmentitem",
+    "aolotno",
+    "eaperbox",
+    "aux",
+    "amtonhandcount"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "audittimestampmodified",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
   },
   {
    "name": "public.finished_product_item",
@@ -3148,6 +5461,88 @@
    "live_added": true
   },
   {
+   "name": "public.inventory_item",
+   "schema": "public",
+   "relation": "inventory_item",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "idraw",
+    "idraw_idrec",
+    "amtallocated",
+    "amtreceived",
+    "amtordered_c",
+    "datecreated",
+    "monthfullname",
+    "source",
+    "amtadjusted",
+    "idbatch",
+    "idpo",
+    "amtrequested",
+    "type_u",
+    "idrec",
+    "amtremovefromallocation",
+    "amtremovefromonhand",
+    "idlab",
+    "monthno",
+    "yearno",
+    "amtactual",
+    "amtcommitted",
+    "amtremovefromcommitted",
+    "idbatchitem",
+    "idrawsupp",
+    "idraw_idlab",
+    "by",
+    "timestamp",
+    "idpoitem",
+    "adjustmentreason",
+    "idrawsupp_c",
+    "labidrawsupp",
+    "reorderraw_c",
+    "reorderrawsupp_c",
+    "reorderfind_c",
+    "amttotalallocation_c",
+    "amttotalcommitted_c",
+    "currentmonth_c",
+    "currentyear_c",
+    "auditcreator",
+    "auditeditor",
+    "audittimestampcreated",
+    "audittimestampmodified",
+    "amtcommitted_text_c",
+    "amtallocated_text_c",
+    "amtorderedfixed_c",
+    "amtallocated_grams",
+    "units",
+    "lotnonosys",
+    "alllotno_c",
+    "amtonhand_c",
+    "duplicates_check_c",
+    "committed",
+    "connectingtype_c",
+    "amtonhandcount",
+    "aux",
+    "amttotalallocated_ai",
+    "amttotalcommitted_ai",
+    "amtreceived_s",
+    "amttotalallocated_s",
+    "amttotalcommitted_s",
+    "amtadjusted_s",
+    "amtactual_s",
+    "amtonhand_s",
+    "id_num"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "audittimestampmodified",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
    "name": "public.inventory_lab_test",
    "schema": "public",
    "relation": "inventory_lab_test",
@@ -3226,6 +5621,153 @@
     "tempidbatchitem",
     "costsystem",
     "aux2"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "audittimestampmodified",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.inventory_raw",
+   "schema": "public",
+   "relation": "inventory_raw",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "dateinventory",
+    "year_c",
+    "month_c",
+    "idraw",
+    "monthname_c",
+    "amtonhandopen",
+    "amtorderedopen",
+    "amttotalallocatedopen",
+    "amtbackorderedopen",
+    "productname",
+    "reorderflag_c",
+    "amtadjusted_c",
+    "amtallocated_c",
+    "amtbackordered_c",
+    "amtinventory_c",
+    "amtonhand_c",
+    "amtrfonhand_c",
+    "amtordered_c",
+    "amtrfallocation_c",
+    "amttotalcommittedopen",
+    "amtfree_c",
+    "amtrfcommitted_c",
+    "amtcommitted_c",
+    "amttotal_c",
+    "amtactual_c",
+    "idsupp",
+    "monthcurrent",
+    "monthprevious_c",
+    "monthnext_c",
+    "auditcreator",
+    "auditeditor",
+    "audittimestampcreated",
+    "audittimestampmodified",
+    "amtreceived_c",
+    "amttotalallocated_c",
+    "amttotalcommitted_c",
+    "amtbackordered_c_grams",
+    "amtordered_c_grams",
+    "amtfree_c_grams",
+    "amttotal_c_grams",
+    "status",
+    "allocated",
+    "amttotalallocated_c_grams",
+    "cero",
+    "status_c",
+    "checkinventory_c",
+    "amtonhand_c_grams",
+    "amttotalcommitted_c_grams",
+    "aux",
+    "checkamtallocated_c",
+    "checkamtcommitted_c",
+    "checkamtonhand_c",
+    "postatus",
+    "sumlabids_c",
+    "amtexpired_c",
+    "no",
+    "amtavailable_c"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "audittimestampmodified",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.inventory_trade",
+   "schema": "public",
+   "relation": "inventory_trade",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "dateinventory",
+    "year_c",
+    "month_c",
+    "idraw",
+    "monthname_c",
+    "amtonhandopen",
+    "amtallocatedopen",
+    "unittypeonhand",
+    "unittypeordered",
+    "unittypeallocated",
+    "unittypebackordered",
+    "productname",
+    "reorderflag_c",
+    "amtadjusted_c",
+    "amtallocated_c",
+    "amtbackordered_c",
+    "amtinventory_c",
+    "amtonhand_c",
+    "amtrfonhand_c",
+    "amtordered_c",
+    "amtrfallocation_c",
+    "amtcommittedopen",
+    "amtfree_c",
+    "amtrfcommitted_c",
+    "amtcommitted_c",
+    "amttotal_c",
+    "idrawsupp",
+    "amtactual_c",
+    "idsupp",
+    "monthcurrent",
+    "monthprevious_c",
+    "monthnext_c",
+    "auditcreator",
+    "auditeditor",
+    "audittimestampcreated",
+    "audittimestampmodified",
+    "amtreceived_c",
+    "amttotalallocated_c",
+    "amttotalcommitted_c",
+    "amtbackordered_c_grams",
+    "amtordered_c_grams",
+    "amtfree_c_grams",
+    "amttotal_c_grams",
+    "status",
+    "allocated",
+    "amttotalallocated_c_grams",
+    "status_c",
+    "amtonhand_c_grams",
+    "amttotalcommitted_c_grams",
+    "checkamtallocated_c",
+    "checkamtcommitted_c",
+    "checkamtonhand_c",
+    "checkinventory_c",
+    "amtexpired_c"
    ],
    "key": [
     "id"
@@ -3466,6 +6008,136 @@
    }
   },
   {
+   "name": "public.packaging_inventory",
+   "schema": "public",
+   "relation": "packaging_inventory",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "dateinventory",
+    "year_c",
+    "month_c",
+    "idproduct",
+    "monthname_c",
+    "amtonhandopen",
+    "amtallocatedopen",
+    "productname",
+    "reorderflag_c",
+    "amtadjusted_c",
+    "amtallocated_c",
+    "amtonhand_c",
+    "amtrfonhand_c",
+    "amtordered_c",
+    "amtrfallocation_c",
+    "amtcommittedopen",
+    "amtfree_c",
+    "amtrfcommitted_c",
+    "amtcommitted_c",
+    "amttotal_c",
+    "monthcurrent",
+    "monthprevious_c",
+    "monthnext_c",
+    "auditcreator",
+    "auditeditor",
+    "audittimestampcreated",
+    "audittimestampmodified",
+    "amtactual_c",
+    "notification",
+    "amtreceived_c",
+    "amttotalallocated_c",
+    "amttotalcommitted_c",
+    "allocated",
+    "status_c",
+    "amttotal_c_grams",
+    "aux",
+    "checkamtallocated_c",
+    "checkamtcommitted_c",
+    "checkamtonhand_c",
+    "checkinventory_c"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "audittimestampmodified",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.packaging_inventory_item",
+   "schema": "public",
+   "relation": "packaging_inventory_item",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "idpack",
+    "amtallocated",
+    "amtbackordered_c",
+    "amtreceived",
+    "amtordered_c",
+    "datecreated",
+    "monthname_c",
+    "source",
+    "amtadjusted",
+    "adjustmentreason",
+    "idpo",
+    "amtrequested",
+    "type_c",
+    "idrec",
+    "amtremovefromallocation",
+    "amtremovefromonhand",
+    "lotno",
+    "month_c",
+    "year_c",
+    "amtactual",
+    "amtfree_c",
+    "amtcommitted",
+    "amtremovefromcommitted",
+    "idassemblyitem",
+    "idassemblymo",
+    "totalreceived_s",
+    "totalcommitted_s",
+    "totalordered_s",
+    "totalactual_s",
+    "totaladjusted_s",
+    "totalfree_s",
+    "timestamp",
+    "idpoitem",
+    "reorderpack_c",
+    "totalallocation_s",
+    "amttotalallocation_c",
+    "amttotalcommitted_c",
+    "currentmonth_c",
+    "currentyear_c",
+    "idpacksupp",
+    "monthno",
+    "yearno",
+    "move",
+    "auditcreator",
+    "auditeditor",
+    "audittimestampcreated",
+    "audittimestampmodified",
+    "totalonhand_s",
+    "amtonhand_c",
+    "aux",
+    "amtonhandcount",
+    "amttotalallocated_ai",
+    "amttotalcommitted_ai",
+    "id_num"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "audittimestampmodified",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
    "name": "public.packaging_supplier",
    "schema": "public",
    "relation": "packaging_supplier",
@@ -3515,6 +6187,39 @@
    }
   },
   {
+   "name": "public.people",
+   "schema": "public",
+   "relation": "people",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "name",
+    "status",
+    "type",
+    "category",
+    "auditcreator",
+    "auditeditor",
+    "audittimestampcreated",
+    "audittimestampmodified",
+    "description",
+    "datestart",
+    "document",
+    "documentdata",
+    "timestart",
+    "code",
+    "dept"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "audittimestampmodified",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
    "name": "public.production",
    "schema": "public",
    "relation": "production",
@@ -3552,6 +6257,41 @@
     "audittimestampmodified": "timestamp with time zone",
     "id": "integer"
    }
+  },
+  {
+   "name": "public.production_people",
+   "schema": "public",
+   "relation": "production_people",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "name",
+    "status",
+    "type",
+    "category",
+    "auditcreator",
+    "auditeditor",
+    "audittimestampcreated",
+    "audittimestampmodified",
+    "description",
+    "datestart",
+    "amount",
+    "document",
+    "documentdata",
+    "timestart",
+    "idprod",
+    "idppl",
+    "countinmo_c"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "audittimestampmodified",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
   },
   {
    "name": "public.project",
@@ -4090,6 +6830,139 @@
     "unitsreq",
     "urgent_c",
     "user"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "audittimestampmodified",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.sample_item",
+   "schema": "public",
+   "relation": "sample_item",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "name",
+    "status",
+    "type",
+    "category",
+    "auditcreator",
+    "auditeditor",
+    "audittimestampcreated",
+    "audittimestampmodified",
+    "description",
+    "datestart",
+    "amount",
+    "document",
+    "documentdata",
+    "timestart",
+    "idformulaitem",
+    "qty",
+    "lotno",
+    "thqty",
+    "actqty",
+    "idrawsupp",
+    "idraw",
+    "actsummsize_s",
+    "percact",
+    "percfirst",
+    "percrange",
+    "duplicate",
+    "idformula",
+    "idsemibulk",
+    "portalrow"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "audittimestampmodified",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.standard_cost",
+   "schema": "public",
+   "relation": "standard_cost",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "name",
+    "status",
+    "line",
+    "category",
+    "auditcreator",
+    "auditeditor",
+    "audittimestampcreated",
+    "audittimestampmodified",
+    "description",
+    "datestart",
+    "cost",
+    "document",
+    "documentdata",
+    "timestart",
+    "idfp",
+    "throughput",
+    "people",
+    "max",
+    "min",
+    "costvar_c",
+    "costfix_c",
+    "timefix_c",
+    "costvar_c_copy",
+    "timevar_c"
+   ],
+   "key": [
+    "id"
+   ],
+   "since": {
+    "column": "audittimestampmodified",
+    "mode": "timestamptz"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
+   "name": "public.standard_cost_item",
+   "schema": "public",
+   "relation": "standard_cost_item",
+   "domain": "full-read",
+   "columns": [
+    "id",
+    "name",
+    "status",
+    "type",
+    "categorymo",
+    "auditcreator",
+    "auditeditor",
+    "audittimestampcreated",
+    "audittimestampmodified",
+    "description",
+    "datestart",
+    "document",
+    "timestart",
+    "idstdcost",
+    "timefinish",
+    "uom_c",
+    "uomentry",
+    "costrateoh",
+    "exppeople",
+    "exptimefinish",
+    "exptimestart",
+    "people",
+    "typecost",
+    "throughput",
+    "time",
+    "costfix_c",
+    "costvar_c"
    ],
    "key": [
     "id"
@@ -12279,6 +15152,54 @@
    "live_added": true
   },
   {
+   "name": "sage.ic_hist",
+   "schema": "sage",
+   "relation": "ic_hist",
+   "domain": "full-read",
+   "columns": [
+    "acctset",
+    "location",
+    "itemno",
+    "fiscyear",
+    "fiscperiod",
+    "transdate",
+    "dayendseq",
+    "entryseq",
+    "lineno",
+    "audtdate",
+    "audttime",
+    "audtuser",
+    "audtorg",
+    "category",
+    "docnum",
+    "app",
+    "transtype",
+    "quantity",
+    "unit",
+    "srccurr",
+    "exrate",
+    "srcextcst",
+    "homeextcst",
+    "drilsrcty",
+    "drilldwnlk",
+    "drilapp",
+    "jobno",
+    "detailnum",
+    "compnum",
+    "datebus",
+    "_sage_pk"
+   ],
+   "key": [
+    "_sage_pk"
+   ],
+   "since": {
+    "column": "audtdate",
+    "mode": "yyyymmdd-text"
+   },
+   "unavailable": null,
+   "live_added": true
+  },
+  {
    "name": "sage.ic_item",
    "schema": "sage",
    "relation": "ic_item",
@@ -12366,6 +15287,64 @@
     "audtdate": "text",
     "audttime": "text"
    }
+  },
+  {
+   "name": "sage.ic_item_location",
+   "schema": "sage",
+   "relation": "ic_item_location",
+   "domain": "full-read",
+   "columns": [
+    "itemno",
+    "location",
+    "audtdate",
+    "audttime",
+    "audtuser",
+    "audtorg",
+    "pickingseq",
+    "active",
+    "dateactive",
+    "used",
+    "lastused",
+    "qtyonhand",
+    "qtyonorder",
+    "qtysalordr",
+    "qtyoffset",
+    "qtyshnocst",
+    "qtyrenocst",
+    "qtyadnocst",
+    "numnocst",
+    "totalcost",
+    "costoffset",
+    "costunit",
+    "costconv",
+    "stdcost",
+    "laststdcst",
+    "laststddat",
+    "lastshipdt",
+    "daystoship",
+    "unitsship",
+    "shipments",
+    "lastrcptdt",
+    "recentcost",
+    "cost1",
+    "cost2",
+    "lastcost",
+    "qtycommit",
+    "lastseralc",
+    "lastlotalc",
+    "leadtime",
+    "qtyminreq",
+    "_sage_pk"
+   ],
+   "key": [
+    "_sage_pk"
+   ],
+   "since": {
+    "column": "audtdate",
+    "mode": "yyyymmdd-text"
+   },
+   "unavailable": null,
+   "live_added": true
   },
   {
    "name": "sage.ic_item_uom",
@@ -15211,31 +18190,112 @@
    "public.app_access_policy_grant",
    "public.app_agent_access",
    "public.app_batch_record_material",
+   "public.app_bin_location",
+   "public.app_calibration_record",
+   "public.app_capa",
+   "public.app_capa_action",
+   "public.app_capacity_scenario",
+   "public.app_changeover_event",
+   "public.app_crew_shift_capacity",
+   "public.app_cycle_count",
+   "public.app_cycle_count_line",
    "public.app_department",
+   "public.app_deviation",
+   "public.app_eqms_event",
+   "public.app_eqms_link",
+   "public.app_eqms_section",
+   "public.app_eqms_sequence",
+   "public.app_equipment",
+   "public.app_equipment_asset",
+   "public.app_fg_route_plan",
+   "public.app_fg_route_plan_band",
    "public.app_formulation",
    "public.app_formulation_ingredient",
    "public.app_group_tasks",
+   "public.app_incoming_qc_record",
+   "public.app_inventory",
+   "public.app_inventory_item_transaction",
+   "public.app_inventory_lot",
+   "public.app_inventory_transaction",
+   "public.app_label_complaint",
+   "public.app_label_complaint_lot_disposition",
+   "public.app_license_plate",
+   "public.app_line_product_diagram",
+   "public.app_location",
+   "public.app_maintenance_work_order",
+   "public.app_manufacturing_order_allocation",
+   "public.app_manufacturing_order_step",
+   "public.app_pick_line",
+   "public.app_planning_slot",
+   "public.app_preweigh_line",
+   "public.app_preweigh_task",
+   "public.app_prod_line_group_lookup",
+   "public.app_product_group_assignments",
+   "public.app_product_pack_spec",
    "public.app_product_selling_price",
+   "public.app_product_uom_barcode",
    "public.app_production_groups",
+   "public.app_production_vessel",
+   "public.app_qc_specification",
+   "public.app_qc_test",
+   "public.app_qc_test_result",
+   "public.app_qms_form",
+   "public.app_qms_form_submission",
+   "public.app_quality_test",
+   "public.app_quality_test_measurement",
+   "public.app_reorder_rule",
+   "public.app_ship_release_line",
+   "public.app_shipment_allocation",
+   "public.app_shipment_dock_scan",
+   "public.app_sop",
+   "public.app_sop_version",
+   "public.app_stability_study",
+   "public.app_stability_test",
+   "public.app_stability_time_point",
+   "public.app_stock_movement",
+   "public.app_supplier_certification",
    "public.app_temporary_elevation_grant",
    "public.app_temporary_elevation_request",
+   "public.app_test_lot",
+   "public.app_test_lot_allocation",
+   "public.app_training_record",
    "public.app_user",
    "public.app_user_access_scope",
    "public.app_user_department_membership",
+   "public.app_warehouse",
+   "public.app_warehouse_transfer",
+   "public.app_warehouse_transfer_line",
+   "public.app_working_day_calendar",
+   "public.app_zone",
    "public.batch_item",
    "public.bc_invoice_snapshot",
    "public.bc_purchase_invoice_snapshot",
    "public.bulk_formula",
+   "public.bulk_inventory",
+   "public.bulk_inventory_item",
+   "public.bulk_inventory_lab_id",
    "public.document_raw_supplier",
+   "public.finished_product_inventory",
+   "public.finished_product_inventory_item",
    "public.formula",
    "public.formula_item",
    "public.formula_procedure",
    "public.inci_name",
    "public.inci_raw_material",
+   "public.inventory_item",
    "public.inventory_lab_test",
+   "public.inventory_raw",
+   "public.inventory_trade",
+   "public.packaging_inventory",
+   "public.packaging_inventory_item",
+   "public.people",
+   "public.production_people",
    "public.project",
    "public.rawsupp",
    "public.requisition",
+   "public.sample_item",
+   "public.standard_cost",
+   "public.standard_cost_item",
    "public.tier_pricing",
    "public.warehouse_location",
    "public.warehouse_location_product",
@@ -15373,11 +18433,13 @@
    "sage.gl_rval",
    "sage.gl_rvl",
    "sage.gl_sjn",
-   "sage.gl_srce"
+   "sage.gl_srce",
+   "sage.ic_hist",
+   "sage.ic_item_location"
   ],
   "note": "Added from a recorded live GET /v1/relations body (read-only reporting API): the relation is served live but is not in the pinned manifest.",
-  "live_served": 269,
-  "live_digest": "sha256:0b06cab3ed2d5b25c6eecde4ea116ccaa1cce4a7952259d5f07db10ef9bc376a",
+  "live_served": 352,
+  "live_digest": "sha256:69d5fd0bbcdd6663ece46eff7bdf2a95196e8ae8775e8ef3796929980d1b0f07",
   "skipped": [
    "public.access_log",
    "public.accesslog",
@@ -15416,17 +18478,11 @@
    "public.app_bc_request_fingerprint",
    "public.app_bench_item",
    "public.app_bill_of_materials",
-   "public.app_bin_location",
    "public.app_bom_line",
    "public.app_bom_specification",
    "public.app_bom_step",
    "public.app_brief_invite",
    "public.app_bulk_inventory_lab_id",
-   "public.app_calibration_record",
-   "public.app_capa",
-   "public.app_capa_action",
-   "public.app_capacity_scenario",
-   "public.app_changeover_event",
    "public.app_component_classification",
    "public.app_component_field",
    "public.app_component_field_value",
@@ -15436,7 +18492,6 @@
    "public.app_credit_application",
    "public.app_crew_absence",
    "public.app_crew_adjustment",
-   "public.app_crew_shift_capacity",
    "public.app_customer_contact",
    "public.app_customer_label_rule",
    "public.app_customer_local",
@@ -15447,9 +18502,6 @@
    "public.app_customer_pitch",
    "public.app_customer_requirement",
    "public.app_customer_supplied_item",
-   "public.app_cycle_count",
-   "public.app_cycle_count_line",
-   "public.app_deviation",
    "public.app_document",
    "public.app_document_chunk",
    "public.app_document_tag",
@@ -15460,20 +18512,12 @@
    "public.app_email_type",
    "public.app_entra_projection_intent",
    "public.app_entra_reconciliation_cursor",
-   "public.app_eqms_event",
-   "public.app_eqms_link",
    "public.app_eqms_record",
-   "public.app_eqms_section",
-   "public.app_eqms_sequence",
-   "public.app_equipment",
-   "public.app_equipment_asset",
    "public.app_feedback",
    "public.app_feedback_attachment",
    "public.app_feedback_event",
    "public.app_fg_item_revision",
    "public.app_fg_pack_draft",
-   "public.app_fg_route_plan",
-   "public.app_fg_route_plan_band",
    "public.app_fg_routing",
    "public.app_fm_mapping_override",
    "public.app_fm_tank_vessel_map",
@@ -15489,31 +18533,18 @@
    "public.app_grid_default",
    "public.app_grid_default_version",
    "public.app_grid_role_access",
-   "public.app_incoming_qc_record",
    "public.app_ingredient",
-   "public.app_inventory",
-   "public.app_inventory_item_transaction",
-   "public.app_inventory_lot",
-   "public.app_inventory_transaction",
    "public.app_invoice_link",
    "public.app_knowledge_gap",
    "public.app_label_change_check",
-   "public.app_label_complaint",
-   "public.app_label_complaint_lot_disposition",
    "public.app_label_complaint_photo",
    "public.app_lead",
-   "public.app_license_plate",
    "public.app_line_action_setup_standard",
    "public.app_line_diagram",
    "public.app_line_overhead_rate",
-   "public.app_line_product_diagram",
    "public.app_line_trial",
    "public.app_link_kind",
-   "public.app_location",
-   "public.app_maintenance_work_order",
-   "public.app_manufacturing_order_allocation",
    "public.app_manufacturing_order_comment",
-   "public.app_manufacturing_order_step",
    "public.app_material_evidence",
    "public.app_notification",
    "public.app_order_prepayment",
@@ -15521,26 +18552,17 @@
    "public.app_page_rating",
    "public.app_party_email_setting",
    "public.app_pd_number_sequence",
-   "public.app_pick_line",
    "public.app_pick_list",
    "public.app_pinned_communication",
-   "public.app_planning_slot",
    "public.app_policy_approval_type",
    "public.app_policy_approval_type_department",
    "public.app_policy_evidence_map",
    "public.app_policy_requirement_type",
    "public.app_pr_line_item_task_3818_backup",
-   "public.app_preweigh_line",
-   "public.app_preweigh_task",
    "public.app_printer_order_confirmation",
    "public.app_printer_order_confirmation_line",
-   "public.app_prod_line_group_lookup",
    "public.app_product_category",
-   "public.app_product_group_assignments",
    "public.app_product_line_override",
-   "public.app_product_pack_spec",
-   "public.app_product_uom_barcode",
-   "public.app_production_vessel",
    "public.app_project",
    "public.app_project_artwork",
    "public.app_project_artwork_check",
@@ -15565,62 +18587,38 @@
    "public.app_pulse_campaign",
    "public.app_pulse_response",
    "public.app_pulse_template",
-   "public.app_qc_specification",
-   "public.app_qc_test",
-   "public.app_qc_test_result",
-   "public.app_qms_form",
-   "public.app_qms_form_submission",
-   "public.app_quality_test",
    "public.app_quality_test_attachment",
-   "public.app_quality_test_measurement",
    "public.app_quote_volume",
    "public.app_rate_settings",
    "public.app_ready_to_quote_census_full",
    "public.app_record_link",
    "public.app_record_type",
-   "public.app_reorder_rule",
    "public.app_run_volume_tier",
    "public.app_sales_return",
    "public.app_sample_dispatch",
    "public.app_setting",
-   "public.app_ship_release_line",
-   "public.app_shipment_allocation",
-   "public.app_shipment_dock_scan",
    "public.app_shipment_order",
-   "public.app_sop",
-   "public.app_sop_version",
    "public.app_sourcing_request",
    "public.app_sourcing_sample",
    "public.app_sourcing_vendor_package",
    "public.app_sourcing_vendor_package_line",
-   "public.app_stability_study",
-   "public.app_stability_test",
-   "public.app_stability_time_point",
-   "public.app_stock_movement",
    "public.app_storage_finalize_job",
    "public.app_storage_location",
-   "public.app_supplier_certification",
    "public.app_supplier_contact",
    "public.app_supplier_location",
    "public.app_template_assembly_cost_matrix",
    "public.app_template_compounding_cost_matrix",
-   "public.app_test_lot",
-   "public.app_test_lot_allocation",
    "public.app_theoretical_fg",
    "public.app_three_pl_activity_snapshot",
    "public.app_three_pl_billing_line",
    "public.app_three_pl_billing_run",
    "public.app_three_pl_rate_card",
    "public.app_three_pl_rate_line",
-   "public.app_training_record",
    "public.app_ui_settings",
    "public.app_unit_of_measure",
    "public.app_user",
    "public.app_user_nav_preference",
    "public.app_user_pending_revision",
-   "public.app_warehouse",
-   "public.app_warehouse_transfer",
-   "public.app_warehouse_transfer_line",
    "public.app_work_center_equipment",
    "public.app_work_item",
    "public.app_work_routing_identity_map",
@@ -15628,9 +18626,7 @@
    "public.app_work_routing_run",
    "public.app_workflow_run",
    "public.app_workflow_template",
-   "public.app_working_day_calendar",
    "public.app_workstream",
-   "public.app_zone",
    "public.approvals",
    "public.artifacts",
    "public.auxiliary_table",
@@ -15656,9 +18652,6 @@
    "public.bc_vendor_payment_snapshot",
    "public.bcitem_labid",
    "public.bulk",
-   "public.bulk_inventory",
-   "public.bulk_inventory_item",
-   "public.bulk_inventory_lab_id",
    "public.calendar_addon",
    "public.calendar_sample_event",
    "public.chat_messages",
@@ -15685,8 +18678,6 @@
    "public.fccalendaraddon",
    "public.final_bulk",
    "public.finalbulk",
-   "public.finished_product_inventory",
-   "public.finished_product_inventory_item",
    "public.fm_mapping_overrides",
    "public.fm_row_count_audit",
    "public.fm_user",
@@ -15706,9 +18697,6 @@
    "public.graphics",
    "public.inbox_items",
    "public.ingredients",
-   "public.inventory_item",
-   "public.inventory_raw",
-   "public.inventory_trade",
    "public.item",
    "public.item_utility",
    "public.kanban",
@@ -15729,13 +18717,9 @@
    "public.oeitem",
    "public.organization",
    "public.pack",
-   "public.packaging_inventory",
-   "public.packaging_inventory_item",
    "public.packsupp",
-   "public.people",
    "public.prod",
    "public.product_realized",
-   "public.production_people",
    "public.productrealized",
    "public.project_actions",
    "public.project_governance_rules",
@@ -15756,13 +18740,10 @@
    "public.region",
    "public.resquisitions",
    "public.retain_sample",
-   "public.sample_item",
    "public.selector",
    "public.shipment",
    "public.shipment_item",
    "public.shipments",
-   "public.standard_cost",
-   "public.standard_cost_item",
    "public.theoretical_fgs",
    "public.todo_audit_log",
    "public.todo_comments",
@@ -15853,7 +18834,6 @@
    "sage.ic_cattx",
    "sage.ic_cupr",
    "sage.ic_glref",
-   "sage.ic_hist",
    "sage.ic_iced",
    "sage.ic_icedl",
    "sage.ic_iceds",
@@ -15863,7 +18843,6 @@
    "sage.ic_iopd",
    "sage.ic_ioph",
    "sage.ic_ioth",
-   "sage.ic_item_location",
    "sage.ic_item_location_bak_20261029",
    "sage.ic_itemo",
    "sage.ic_itmc",

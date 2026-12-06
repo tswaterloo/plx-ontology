@@ -141,6 +141,70 @@ class Meter(unittest.TestCase):
         self.assertFalse(meter.is_egress("10.201.0.1:5", "10.201.0.2:1055"))   # proxy leg
         self.assertFalse(meter.is_egress("127.0.0.1:1055", "127.0.0.1:5"))     # proxy server side
 
+    def test_a_socket_opened_between_samples_is_charged_whole(self):
+        # 12-05: rsync/ssh connections opened between two samples were never charged, so the
+        # hour's bytes showed up as "unattributed" instead of under the unit that sent them
+        unit = lambda p: "plx-spark-state-sync.service"   # noqa: E731
+        prev = meter.sample(_dev(0), _ss([]), 0, unit)
+        cur = meter.sample(_dev(5000), _ss([("1.1.1.1:5", "127.0.0.1:1055", "ssh", 11, 3000)]), 60, unit)
+        got = meter.charge(prev, cur)
+        self.assertEqual(got["units"], {"plx-spark-state-sync.service": 3000})
+        self.assertEqual(got["tailnet"], {"plx-spark-state-sync.service": 3000})
+        self.assertEqual(got["unattributed"], 2000)
+        # the last listing failed (ss error): a socket seen now may be old, never charged whole
+        blind = meter.sample(_dev(0), "", 0, unit, ss_ok=False)
+        self.assertEqual(meter.charge(blind, cur)["units"], {})
+        # an address pair reused by a new connection (its count went back): charged as new
+        again = meter.sample(_dev(9000), _ss([("1.1.1.1:5", "127.0.0.1:1055", "ssh", 11, 1000)]), 120, unit)
+        self.assertEqual(meter.charge(cur, again)["units"], {"plx-spark-state-sync.service": 1000})
+
+    def test_a_unit_with_a_ledger_is_charged_its_own_count(self):
+        # the WAL shipper opens one ssh per batch (6-60 s), between the minute's samples:
+        # its bytes are charged from its own count, never also from a socket seen in passing
+        ship = "plx-standby-wal-ship@s7d3d.service"
+        units = {11: ship, 12: "plx-api.service"}
+        rows = lambda a, b: _ss([("1.1.1.1:5", "127.0.0.1:1055", "ssh", 11, a),   # noqa: E731
+                                 ("1.1.1.1:6", "2.2.2.2:443", "node", 12, b)])
+        l0 = {ship: {"sent": 10_000, "run": 1.0, "missing": False}}
+        l1 = {ship: {"sent": 60_000, "run": 1.0, "missing": False}}
+        prev = meter.sample(_dev(0), rows(100, 100), 0, units.get, ledger=l0)
+        cur = meter.sample(_dev(80_000), rows(40_100, 2_100), 60, units.get, ledger=l1)
+        got = meter.charge(prev, cur)
+        self.assertEqual(got["units"], {ship: 50_000, "plx-api.service": 2_000})
+        self.assertEqual(got["tailnet"], {ship: 50_000})
+        self.assertEqual(got["unattributed"], 28_000)
+        # restarted (a new run): its whole new count is this interval's
+        l2 = {ship: {"sent": 7_000, "run": 2.0, "missing": False}}
+        nxt = meter.sample(_dev(90_000), rows(40_100, 2_100), 120, units.get, ledger=l2)
+        self.assertEqual(meter.charge(cur, nxt)["units"], {ship: 7_000})
+        # a ledger first seen: its count so far is history, not charged
+        self.assertEqual(meter.charge(meter.sample(_dev(0), rows(100, 100), 0, units.get), cur)
+                         ["units"], {ship: 40_000, "plx-api.service": 2_000})
+        # an unreadable ledger: left out, said, and the unit's sockets count again
+        lost = meter.sample(_dev(90_000), rows(45_100, 2_100), 120, units.get,
+                            ledger={ship: {"missing": True}})
+        self.assertEqual(meter.charge(cur, lost)["units"], {ship: 5_000})
+
+    def test_ledgers_read_from_the_registry_glob(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name, body in (("s7d3d", {"sent_bytes": 123, "started_at": 5.0}),
+                               ("sb4ec", "not json")):
+                Path(d, name).mkdir()
+                Path(d, name, "status.json").write_text(json.dumps(body) if isinstance(body, dict) else body)
+            reg = {"paths": {"plx-standby-wal-ship@.service": {
+                "budget_gb_day": 1, "kill": False, "what": "x",
+                "ledger": {"glob": f"{d}/*/status.json", "sent": "sent_bytes", "run": "started_at"}}}}
+            got = meter.ledgers(reg)
+        self.assertEqual(got["plx-standby-wal-ship@s7d3d.service"],
+                         {"sent": 123, "run": 5.0, "missing": False})
+        self.assertEqual(got["plx-standby-wal-ship@sb4ec.service"], {"missing": True})
+        # the live registry names the shipper's real status file
+        spec = REGISTRY["paths"]["plx-standby-wal-ship@.service"]["ledger"]
+        self.assertEqual(spec["glob"], "/data/plx-state/wal-ship/*/status.json")
+        src = (ROOT / "deploy/spark/standby_wal_ship.py").read_text()
+        self.assertIn('"started_at": self.started_at', src)
+        self.assertIn('"sent_bytes": 0', src)
+
     def test_alarm_and_kill_switch(self):
         # 3 MB/s of WAL ($23/day, kill:false) keeps the box over the kill line; beside it an
         # unlisted plx- service, a listed job over budget, a small session ssh (0.2 MB/s),

@@ -7,6 +7,12 @@ import { ConflictCard, FactList, HiddenNotice } from "./answer-parts";
 import { ObjectView } from "./object-view";
 import { SourceChip } from "./source-chip";
 
+// a record page now ends in its "Ask about this" box, whose composer reads the app router
+vi.mock("next/navigation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("next/navigation")>()),
+  useRouter: () => ({ push: vi.fn(), replace: vi.fn(), prefetch: vi.fn(), back: vi.fn() }),
+}));
+
 afterEach(() => vi.unstubAllGlobals());
 
 const bc: Source = {
@@ -745,6 +751,10 @@ describe("object page with optional sections absent", () => {
     expect(screen.queryByTestId("hidden-notice")).toBeNull();
     expect(screen.queryByTestId("late-lines")).toBeNull();
     expect(document.body.textContent).not.toMatch(/\b0 (more )?items?\b/);
+    // its "Ask about this" sits at the foot of the record's own column, beside the details panel, never in it
+    const ask = screen.getByTestId("record-ask");
+    expect(ask.closest("aside")).toBeNull();
+    expect(ask.parentElement!.contains(screen.getByTestId("object-title"))).toBe(true);
   });
 });
 

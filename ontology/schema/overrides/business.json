@@ -111,10 +111,202 @@
      "title"
     ]
    },
+   "public.app_bin_location": {
+    "decision": "type",
+    "label": "Portal bin",
+    "about": "a Portal warehouse bin (code, aisle, rack, level) in a zone",
+    "display": [
+     "code"
+    ],
+    "joins": [
+     {
+      "name": "zone",
+      "to_binding": "gen.public.app_zone",
+      "pairs": [
+       {
+        "from": "zone_id",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the zone the bin is in"
+     }
+    ]
+   },
+   "public.app_calibration_record": {
+    "decision": "type",
+    "label": "Calibration record",
+    "about": "a calibration of equipment: date, next due, who performed it, standard used, readings before and after (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "equipment_id",
+     "calibration_date"
+    ]
+   },
+   "public.app_capa": {
+    "decision": "type",
+    "label": "CAPA",
+    "about": "a corrective and preventive action: number, the deviation it answers, type, status, owner, due, completion, verification and effectiveness check (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "capa_number",
+     "title"
+    ]
+   },
+   "public.app_capa_action": {
+    "decision": "type",
+    "label": "CAPA action",
+    "about": "an action of a CAPA: description, owner, due date, completion and evidence (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "capa_id",
+     "description"
+    ]
+   },
+   "public.app_capacity_scenario": {
+    "decision": "type",
+    "label": "Capacity scenario",
+    "about": "a capacity planning scenario: dates, demand multiplier, parameters and result (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "name"
+    ]
+   },
+   "public.app_changeover_event": {
+    "decision": "type",
+    "label": "Changeover event",
+    "about": "a changeover of equipment from one product to another: times, cleaning, allergen clearance, verification (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "equipment_id",
+     "started_at"
+    ]
+   },
+   "public.app_crew_shift_capacity": {
+    "decision": "type",
+    "label": "Crew shift capacity",
+    "about": "operators per shift for a line or area from a date (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "scope_type",
+     "scope_key"
+    ]
+   },
+   "public.app_cycle_count": {
+    "decision": "type",
+    "label": "Cycle count",
+    "about": "a Portal cycle count of a warehouse or zone: type, status, who counted and approved (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "count_number"
+    ]
+   },
+   "public.app_cycle_count_line": {
+    "decision": "type",
+    "label": "Cycle count line",
+    "about": "a bin and lot counted: system, counted and variance quantities (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "cycle_count_id",
+     "bin_id"
+    ]
+   },
    "public.app_department": {
     "decision": "skip",
     "label": "Portal department",
     "reason": "system: Portal access-control departments (pii)"
+   },
+   "public.app_deviation": {
+    "decision": "type",
+    "label": "Deviation",
+    "about": "a quality deviation: number, title, severity, status, source, root cause, immediate action, investigation and closure (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "deviation_number",
+     "title"
+    ]
+   },
+   "public.app_eqms_event": {
+    "decision": "type",
+    "label": "eQMS record change",
+    "about": "a change to an eQMS record's field (from, to, who, when) (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "record_id",
+     "field"
+    ]
+   },
+   "public.app_eqms_link": {
+    "decision": "type",
+    "label": "eQMS record link",
+    "about": "a link between two eQMS records and its kind (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "from_record_id",
+     "kind"
+    ]
+   },
+   "public.app_eqms_section": {
+    "decision": "type",
+    "label": "eQMS record section",
+    "about": "a section of an eQMS record: title, status, the role that signs it, who signed and when (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "record_id",
+     "section_index"
+    ]
+   },
+   "public.app_eqms_sequence": {
+    "decision": "type",
+    "label": "eQMS number sequence",
+    "about": "the last number issued for an eQMS prefix in a year (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "prefix",
+     "year"
+    ]
+   },
+   "public.app_equipment": {
+    "decision": "type",
+    "label": "Equipment",
+    "about": "a piece of production equipment in the Portal register: code, name, location (line), category, model and serial number, capacity, calibration dates, status, shifts and planned uptime",
+    "display": [
+     "code",
+     "name"
+    ],
+    "text": [
+     "notes"
+    ]
+   },
+   "public.app_equipment_asset": {
+    "decision": "type",
+    "label": "Equipment asset",
+    "about": "a maintenance asset (asset tag, area, line, type, Fiix id) and, when matched, the register equipment it is, with its rated speeds and container limits",
+    "display": [
+     "asset_tag",
+     "display_name"
+    ],
+    "joins": [
+     {
+      "name": "equipment",
+      "to_binding": "gen.public.app_equipment",
+      "pairs": [
+       {
+        "from": "equipment_id",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the register equipment the asset is"
+     }
+    ]
+   },
+   "public.app_fg_route_plan": {
+    "decision": "type",
+    "label": "Finished-good route plan",
+    "about": "a routing plan of a finished good: version, origin and note (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "fg_item_id",
+     "version"
+    ]
+   },
+   "public.app_fg_route_plan_band": {
+    "decision": "type",
+    "label": "Finished-good route plan band",
+    "about": "a quantity band of a route plan and the routing it uses (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "plan_id",
+     "label"
+    ]
    },
    "public.app_formulation": {
     "decision": "type",
@@ -205,6 +397,230 @@
      }
     ]
    },
+   "public.app_incoming_qc_record": {
+    "decision": "type",
+    "label": "Incoming QC inspection",
+    "about": "the inspection of a receipt line: lot and sample sizes, retained sample, outcome, inspector and time (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "form_no",
+     "receipt_line_id"
+    ]
+   },
+   "public.app_inventory": {
+    "decision": "type",
+    "label": "Portal stock level",
+    "about": "a Portal stock level of a product or ingredient at a location: quantity, reorder point and quantity, safety stock, lead time, usage and status (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "product_id",
+     "location_id"
+    ]
+   },
+   "public.app_inventory_item_transaction": {
+    "decision": "type",
+    "label": "Portal stock level transaction",
+    "about": "a move of a Portal stock level: type, quantity, reference, reason, locations and who (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "inventory_id",
+     "transaction_type"
+    ]
+   },
+   "public.app_inventory_lot": {
+    "decision": "type",
+    "label": "Portal inventory lot",
+    "about": "a Portal inventory lot (the Portal's warehouse module, filled from Sage and FileMaker since 2026-07): its lot number, product, bin, quantity on hand, available and reserved in its unit, status (RELEASED, QUARANTINE, ...), supplier lot, batch and expiry",
+    "display": [
+     "lot_number"
+    ],
+    "joins": [
+     {
+      "name": "product",
+      "to_binding": "portal.app_product",
+      "pairs": [
+       {
+        "from": "product_id",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the product of the lot"
+     },
+     {
+      "name": "bin",
+      "to_binding": "gen.public.app_bin_location",
+      "pairs": [
+       {
+        "from": "bin_id",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the bin the lot is in"
+     }
+    ]
+   },
+   "public.app_inventory_transaction": {
+    "decision": "type",
+    "label": "Portal inventory transaction",
+    "about": "a move of a Portal inventory lot: receipt, issue, transfer, adjustment or cutover (transaction_type, reference_type and reference), the quantity and unit, the bins, when and by whom",
+    "display": [
+     "transaction_type",
+     "reference_type",
+     "created_at"
+    ],
+    "text": [
+     "notes"
+    ],
+    "joins": [
+     {
+      "name": "lot",
+      "to_binding": "gen.public.app_inventory_lot",
+      "pairs": [
+       {
+        "from": "lot_id",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the lot moved"
+     },
+     {
+      "name": "bin",
+      "to_binding": "gen.public.app_bin_location",
+      "pairs": [
+       {
+        "from": "bin_id",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the bin it moved from or in"
+     },
+     {
+      "name": "to_bin",
+      "to_binding": "gen.public.app_bin_location",
+      "pairs": [
+       {
+        "from": "to_bin_id",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the bin it moved to"
+     }
+    ]
+   },
+   "public.app_label_complaint": {
+    "decision": "type",
+    "label": "Label complaint",
+    "about": "a customer complaint about a label: shipment line, customer and PO, product, finished-goods lot, cause, fix and CAPA (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "number"
+    ]
+   },
+   "public.app_label_complaint_lot_disposition": {
+    "decision": "type",
+    "label": "Label complaint lot disposition",
+    "about": "what was decided for a lot a label complaint names: hold or release, by whom and when (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "complaint_id",
+     "lot_number"
+    ]
+   },
+   "public.app_license_plate": {
+    "decision": "type",
+    "label": "Portal license plate",
+    "about": "a Portal license plate (pallet label LP-...): the finished-goods lot it holds, the product, bin, quantity and unit, and the assembly order it came from",
+    "display": [
+     "lp_number"
+    ],
+    "joins": [
+     {
+      "name": "lot",
+      "to_binding": "gen.public.app_inventory_lot",
+      "pairs": [
+       {
+        "from": "lot_id",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the lot on the pallet"
+     },
+     {
+      "name": "product",
+      "to_binding": "portal.app_product",
+      "pairs": [
+       {
+        "from": "product_id",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the product on the pallet"
+     },
+     {
+      "name": "bin",
+      "to_binding": "gen.public.app_bin_location",
+      "pairs": [
+       {
+        "from": "bin_id",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the bin the pallet is in"
+     }
+    ]
+   },
+   "public.app_line_product_diagram": {
+    "decision": "type",
+    "label": "Line product assignment (line diagrams)",
+    "about": "a product (FileMaker code) the production line diagrams place on a line with its crew layout (group code), from the line diagram workbook",
+    "display": [
+     "fm_code",
+     "line_number"
+    ],
+    "joins": [
+     {
+      "name": "crew_layout",
+      "to_binding": "gen.public.app_production_groups",
+      "pairs": [
+       {
+        "from": "group_code",
+        "to": "group_code",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the crew layout the product runs with"
+     }
+    ]
+   },
+   "public.app_location": {
+    "decision": "type",
+    "label": "Portal site location",
+    "about": "a Portal site location (a Sage location code and what the site does)",
+    "display": [
+     "code",
+     "name"
+    ]
+   },
+   "public.app_maintenance_work_order": {
+    "decision": "type",
+    "label": "Maintenance work order",
+    "about": "a maintenance work order of equipment: trigger, priority, assignee, dates, status, parts and labour hours (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "work_order_number"
+    ]
+   },
    "public.app_manufacturer": {
     "decision": "links",
     "label": "Portal manufacturer",
@@ -212,6 +628,130 @@
     "links_to": "Supplier",
     "display": [
      "id"
+    ]
+   },
+   "public.app_manufacturing_order_allocation": {
+    "decision": "type",
+    "label": "Manufacturing order allocation",
+    "about": "a sales order line's quantity allocated to a manufacturing order (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "mo_id",
+     "sales_order_line_id"
+    ]
+   },
+   "public.app_manufacturing_order_step": {
+    "decision": "type",
+    "label": "Manufacturing order step",
+    "about": "a step of a manufacturing order: order, name, equipment, operator and times (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "mo_id",
+     "step_order"
+    ]
+   },
+   "public.app_pick_line": {
+    "decision": "type",
+    "label": "Pick line",
+    "about": "a line of a Portal pick list: product, lot, bin, requested, picked, returned and consumed quantities (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "pick_list_id",
+     "product_id"
+    ]
+   },
+   "public.app_planning_slot": {
+    "decision": "type",
+    "label": "Planning slot",
+    "about": "a production planning slot: the record planned, day, vessel, shift and hours, pinned or not (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "kind",
+     "day"
+    ]
+   },
+   "public.app_preweigh_line": {
+    "decision": "type",
+    "label": "Pre-weigh line",
+    "about": "a material weighed for a pre-weigh task: target and weighed quantity, tolerance, lot and who weighed it (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "task_id",
+     "material_code"
+    ]
+   },
+   "public.app_preweigh_task": {
+    "decision": "type",
+    "label": "Pre-weigh task",
+    "about": "a pre-weigh task of a batch: status, who created and completed it (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "task_number"
+    ]
+   },
+   "public.app_prod_line_group_lookup": {
+    "decision": "type",
+    "label": "Line product assignment (lookup)",
+    "about": "a product (FileMaker code) on a line and the crew layout it runs with, as the Portal's line/group lookup holds it",
+    "display": [
+     "prod_line_key"
+    ],
+    "joins": [
+     {
+      "name": "crew_layout",
+      "to_binding": "gen.public.app_production_groups",
+      "pairs": [
+       {
+        "from": "group_code",
+        "to": "group_code",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the crew layout the product runs with"
+     }
+    ]
+   },
+   "public.app_product_group_assignments": {
+    "decision": "type",
+    "label": "Line product assignment (group assignments)",
+    "about": "a product (FileMaker code) assigned to a crew layout on a line",
+    "display": [
+     "fm_code",
+     "group_code"
+    ],
+    "joins": [
+     {
+      "name": "crew_layout",
+      "to_binding": "gen.public.app_production_groups",
+      "pairs": [
+       {
+        "from": "group_code",
+        "to": "group_code",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the crew layout the product is assigned to"
+     }
+    ]
+   },
+   "public.app_product_pack_spec": {
+    "decision": "extends",
+    "label": "Product case and pallet specification",
+    "extends": "Product",
+    "about": "how a Portal product ships: units per case, case dimensions and weights, the shipper packaging, pallet base and stacking limits, freight class and tariff code",
+    "display": [
+     "product_id"
+    ],
+    "joins": [
+     {
+      "name": "product",
+      "to_binding": "portal.app_product",
+      "pairs": [
+       {
+        "from": "product_id",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the product specified"
+     }
     ]
    },
    "public.app_product_selling_price": {
@@ -240,6 +780,31 @@
      }
     ]
    },
+   "public.app_product_uom_barcode": {
+    "decision": "extends",
+    "label": "Product unit barcode",
+    "extends": "Product",
+    "about": "a barcode of a Portal product in one unit (EA, CSE, ...) with the units per case",
+    "display": [
+     "barcode",
+     "uom"
+    ],
+    "joins": [
+     {
+      "name": "product",
+      "to_binding": "portal.app_product",
+      "pairs": [
+       {
+        "from": "product_id",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the product the barcode is for"
+     }
+    ]
+   },
    "public.app_production_groups": {
     "decision": "type",
     "label": "Production line crew layout",
@@ -262,6 +827,175 @@
      "id"
     ]
    },
+   "public.app_production_vessel": {
+    "decision": "type",
+    "label": "Production vessel",
+    "about": "a compounding vessel or tank: capacity and unit, working volume, batches per day and shifts",
+    "display": [
+     "code",
+     "name"
+    ]
+   },
+   "public.app_qc_specification": {
+    "decision": "type",
+    "label": "QC specification",
+    "about": "a QC specification of a product: target, unit, limits, tolerance and test method (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "name",
+     "product_id"
+    ]
+   },
+   "public.app_qc_test": {
+    "decision": "type",
+    "label": "QC test",
+    "about": "a QC test of a lot or batch: sample, who collected and tested it, status, pass, release and expiry (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "test_number",
+     "lot_number"
+    ]
+   },
+   "public.app_qc_test_result": {
+    "decision": "type",
+    "label": "QC test result",
+    "about": "one specification's result in a QC test: expected and actual value, unit, pass (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "qc_test_id",
+     "spec_name"
+    ]
+   },
+   "public.app_qms_form": {
+    "decision": "type",
+    "label": "QMS form",
+    "about": "a Portal QMS form (form number, title, SOP, version, fields) (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "form_number",
+     "title"
+    ]
+   },
+   "public.app_qms_form_submission": {
+    "decision": "type",
+    "label": "QMS form submission",
+    "about": "a filled QMS form: who submitted and reviewed it, status, the record it is about (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "form_id",
+     "created_at"
+    ]
+   },
+   "public.app_quality_test": {
+    "decision": "type",
+    "label": "Quality test",
+    "about": "a quality test of a product or batch record: type, lot, method, specification, timings, analyst, reviewer, approver and result (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "test_number",
+     "test_type"
+    ]
+   },
+   "public.app_quality_test_measurement": {
+    "decision": "type",
+    "label": "Quality test measurement",
+    "about": "a measured parameter of a quality test with its limits and result (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "quality_test_id",
+     "parameter"
+    ]
+   },
+   "public.app_reorder_rule": {
+    "decision": "type",
+    "label": "Reorder rule",
+    "about": "a reorder rule of a product or ingredient: reorder point and quantity, safety stock, lead time, levels, supplier and whether a requisition is raised (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "product_id"
+    ]
+   },
+   "public.app_ship_release_line": {
+    "decision": "type",
+    "label": "Ship release line",
+    "about": "a product line of a ship release: quantity authorized and shipped (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "ship_release_id",
+     "product_id"
+    ]
+   },
+   "public.app_shipment_allocation": {
+    "decision": "type",
+    "label": "Shipment allocation",
+    "about": "a lot or manufacturing order allocated to a shipment line and sales order line (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "shipment_line_id",
+     "lot_id"
+    ]
+   },
+   "public.app_shipment_dock_scan": {
+    "decision": "type",
+    "label": "Shipment dock scan",
+    "about": "a license plate or lot scanned at the dock for a shipment and the result (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "shipment_id",
+     "lp_number"
+    ]
+   },
+   "public.app_sop": {
+    "decision": "type",
+    "label": "SOP",
+    "about": "a standard operating procedure: number, title, department, category, current version, effective and review dates (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "sop_number",
+     "title"
+    ]
+   },
+   "public.app_sop_version": {
+    "decision": "type",
+    "label": "SOP version",
+    "about": "a version of an SOP: content, change notes, approval and effective date, document link (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "sop_id",
+     "version"
+    ]
+   },
+   "public.app_stability_study": {
+    "decision": "type",
+    "label": "Stability study",
+    "about": "a stability study of a product lot: protocol, storage condition, dates, status and overall result (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "study_number",
+     "title"
+    ]
+   },
+   "public.app_stability_test": {
+    "decision": "type",
+    "label": "Stability test",
+    "about": "a stability test of a formulation under a condition: dates, time points, status, lab reference (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "formulation_id",
+     "condition"
+    ]
+   },
+   "public.app_stability_time_point": {
+    "decision": "type",
+    "label": "Stability time point",
+    "about": "a pull of a stability study: target days, planned, pulled and tested dates, status and results (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "study_id",
+     "label"
+    ]
+   },
+   "public.app_stock_movement": {
+    "decision": "type",
+    "label": "Portal stock movement",
+    "about": "a requested, approved and completed stock movement of a product or ingredient between locations (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "movement_number"
+    ]
+   },
+   "public.app_supplier_certification": {
+    "decision": "type",
+    "label": "Supplier certification",
+    "about": "a certification a supplier holds: type, number, issued and expiry dates (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "cert_type",
+     "cert_number"
+    ]
+   },
    "public.app_supplier_product_tier": {
     "decision": "extends",
     "label": "Portal supplier price tier",
@@ -281,6 +1015,33 @@
     "label": "Portal temporary elevation request",
     "reason": "system: Portal access-control elevation requests (pii)"
    },
+   "public.app_test_lot": {
+    "decision": "type",
+    "label": "Test lot",
+    "about": "a provisional lot received for testing: raw material, supplier, PO, quantities, dates, status and QC notes (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "lot_number",
+     "material_name"
+    ]
+   },
+   "public.app_test_lot_allocation": {
+    "decision": "type",
+    "label": "Test lot allocation",
+    "about": "a test lot allocated to a batch or batch line, with the quantity (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "test_lot_id",
+     "batch_id"
+    ]
+   },
+   "public.app_training_record": {
+    "decision": "type",
+    "label": "SOP training record",
+    "about": "a person's training on an SOP version: date, trainer, assessment and expiry (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "user_id",
+     "sop_id"
+    ]
+   },
    "public.app_user": {
     "decision": "skip",
     "label": "Portal user",
@@ -295,6 +1056,65 @@
     "decision": "skip",
     "label": "Portal department membership",
     "reason": "system: Portal access-control membership (pii)"
+   },
+   "public.app_warehouse": {
+    "decision": "type",
+    "label": "Portal warehouse",
+    "about": "a Portal warehouse (a Sage location: 11 manufacturing, 15 distribution, ...)",
+    "display": [
+     "code",
+     "name"
+    ]
+   },
+   "public.app_warehouse_transfer": {
+    "decision": "type",
+    "label": "Warehouse transfer",
+    "about": "a transfer between Portal warehouses: status, from and to, expected arrival, shipped and completed (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "transfer_number"
+    ]
+   },
+   "public.app_warehouse_transfer_line": {
+    "decision": "type",
+    "label": "Warehouse transfer line",
+    "about": "a product and lot on a warehouse transfer: quantities requested, transferred and received, bins (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "transfer_id",
+     "product_id"
+    ]
+   },
+   "public.app_working_day_calendar": {
+    "decision": "type",
+    "label": "Working day calendar entry",
+    "about": "a working or non-working day of a scope (plant, line) and its label (0 rows upstream on 2026-12-05: bound so rows flow when the Portal fills it)",
+    "display": [
+     "scope_key",
+     "calendar_date"
+    ]
+   },
+   "public.app_zone": {
+    "decision": "type",
+    "label": "Portal warehouse zone",
+    "about": "a zone of a Portal warehouse (distribution, quarantine, ...)",
+    "display": [
+     "code",
+     "name"
+    ],
+    "joins": [
+     {
+      "name": "warehouse",
+      "to_binding": "gen.public.app_warehouse",
+      "pairs": [
+       {
+        "from": "warehouse_id",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the warehouse the zone is in"
+     }
+    ]
    },
    "public.batch_item": {
     "decision": "extends",
@@ -391,6 +1211,146 @@
      }
     ]
    },
+   "public.bulk_inventory": {
+    "decision": "type",
+    "label": "Bulk monthly inventory",
+    "about": "one month's FileMaker inventory line of a bulk product, written on the first of the month by FileMaker's server script: the month (dateinventory), the quantity on hand, allocated, committed, free, on order as FileMaker counted them that month, and its status (Available, Conflict, ...)",
+    "display": [
+     "idbulk",
+     "dateinventory"
+    ],
+    "joins": [
+     {
+      "name": "bulk_product",
+      "to_binding": "portal.fm_bulk_product",
+      "pairs": [
+       {
+        "from": "idbulk",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the bulk product counted"
+     }
+    ]
+   },
+   "public.bulk_inventory_item": {
+    "decision": "type",
+    "label": "Bulk inventory transaction",
+    "about": "one FileMaker inventory transaction of a bulk product (made batch): the day, the move as FileMaker names it (type_c / connectingtype_c: Used, Committed, Adjustment, Received, ...), the quantities it moved (FileMaker's 'amt' columns are amounts of material in the item's unit, not money; amtonhand_c is the signed effect on stock on hand), the bulk product, the bulk lot (lab ID) and the assembly order or batch it went to and who recorded it",
+    "display": [
+     "id",
+     "type_c",
+     "datecreated"
+    ],
+    "text": [
+     "adjustmentreason"
+    ],
+    "joins": [
+     {
+      "name": "bulk_product",
+      "to_binding": "portal.fm_bulk_product",
+      "pairs": [
+       {
+        "from": "idbulk",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the bulk product moved"
+     },
+     {
+      "name": "bulk_lot",
+      "to_binding": "gen.public.bulk_inventory_lab_id",
+      "pairs": [
+       {
+        "from": "idlabidbatch",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the bulk lot (lab ID) moved"
+     },
+     {
+      "name": "assembly_order",
+      "to_binding": "portal.fm_assembly_order",
+      "pairs": [
+       {
+        "from": "idassemblyid",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the assembly order the bulk was committed to or used on"
+     },
+     {
+      "name": "assembly_order_line",
+      "to_binding": "portal.fm_assembly_order_item",
+      "pairs": [
+       {
+        "from": "idassemblyitem",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the assembly order component line it was used on"
+     },
+     {
+      "name": "batch",
+      "to_binding": "portal.fm_batch",
+      "pairs": [
+       {
+        "from": "idmobatch",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the batch it was committed to or used in (bulk used as an ingredient)"
+     }
+    ]
+   },
+   "public.bulk_inventory_lab_id": {
+    "decision": "type",
+    "label": "Bulk lot inventory",
+    "about": "a FileMaker bulk lot (lab ID: the made batch's code, BC-...): its bulk product, the quantities received, used, adjusted, allocated, committed and on hand as FileMaker computes them, and whether it is available",
+    "display": [
+     "lotno"
+    ],
+    "joins": [
+     {
+      "name": "bulk_product",
+      "to_binding": "portal.fm_bulk_product",
+      "pairs": [
+       {
+        "from": "idbulk",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the bulk product of the lot"
+     },
+     {
+      "name": "batch",
+      "to_binding": "portal.fm_batch",
+      "pairs": [
+       {
+        "from": "idbatchlabid",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the batch that made the lot"
+     }
+    ]
+   },
    "public.document_raw_supplier": {
     "decision": "extends",
     "label": "Raw material supplier document",
@@ -413,6 +1373,71 @@
       ],
       "tier": "verified",
       "why": "the material-supplier item the document is for"
+     }
+    ]
+   },
+   "public.finished_product_inventory": {
+    "decision": "type",
+    "label": "Finished product monthly inventory",
+    "about": "one month's FileMaker inventory line of a finished product: the month, the quantity on hand at its start and after the month's moves, produced and adjusted that month",
+    "display": [
+     "idfinproduct",
+     "dateinventory"
+    ],
+    "joins": [
+     {
+      "name": "finished_product",
+      "to_binding": "portal.fm_finished_product",
+      "pairs": [
+       {
+        "from": "idfinproduct",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the finished product counted"
+     }
+    ]
+   },
+   "public.finished_product_inventory_item": {
+    "decision": "type",
+    "label": "Finished product inventory transaction",
+    "about": "one FileMaker inventory transaction of a finished product: the day, the move as FileMaker names it (type_c: Shipped, Produced, Adjustment, ...), the quantities it moved (FileMaker's 'amt' columns are amounts of material in the item's unit, not money; amtonhand_c is the signed effect on stock on hand), the finished product, the assembly order that produced it and the shipment line that shipped it and who recorded it",
+    "display": [
+     "id",
+     "type_c",
+     "datecreated"
+    ],
+    "text": [
+     "adjustmentreason"
+    ],
+    "joins": [
+     {
+      "name": "finished_product",
+      "to_binding": "portal.fm_finished_product",
+      "pairs": [
+       {
+        "from": "idfinproduct",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the finished product moved"
+     },
+     {
+      "name": "assembly_order",
+      "to_binding": "portal.fm_assembly_order",
+      "pairs": [
+       {
+        "from": "idassem",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the assembly order that produced it"
      }
     ]
    },
@@ -598,6 +1623,86 @@
      }
     ]
    },
+   "public.inventory_item": {
+    "decision": "type",
+    "label": "Raw material inventory transaction",
+    "about": "one FileMaker inventory transaction of a raw material: the day, the move as FileMaker names it (type_u: Committed, Used, Received, Adjustment, Allocated, ...), the quantities it moved (FileMaker's 'amt' columns are amounts of material in the item's unit, not money; amtonhand_c is the signed effect on stock on hand), the raw material, the batch and batch line it was committed to or used in, the supplier item and lab-ID lot and who recorded it",
+    "display": [
+     "id",
+     "type_u",
+     "datecreated"
+    ],
+    "text": [
+     "adjustmentreason"
+    ],
+    "joins": [
+     {
+      "name": "raw_material",
+      "to_binding": "portal.fm_raw_material",
+      "pairs": [
+       {
+        "from": "idraw",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the raw material moved"
+     },
+     {
+      "name": "batch",
+      "to_binding": "portal.fm_batch",
+      "pairs": [
+       {
+        "from": "idbatch",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the batch it was committed to or used in"
+     },
+     {
+      "name": "batch_line",
+      "to_binding": "gen.public.batch_item",
+      "pairs": [
+       {
+        "from": "idbatchitem",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the batch material line it was committed to or used in"
+     },
+     {
+      "name": "supplier_item",
+      "to_binding": "portal.fm_raw_material_supplier",
+      "pairs": [
+       {
+        "from": "idrawsupp",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the supplier item (raw material supplier) of the lot, when named"
+     },
+     {
+      "name": "lab_test",
+      "to_binding": "gen.public.inventory_lab_test",
+      "pairs": [
+       {
+        "from": "idlab",
+        "to": "idlab",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the lab-ID lot's incoming lab test (its supplier lot and supplier)"
+     }
+    ]
+   },
    "public.inventory_lab_test": {
     "decision": "type",
     "label": "Raw material lab lot",
@@ -631,6 +1736,190 @@
       ],
       "tier": "verified",
       "why": "the raw material of the lot"
+     }
+    ]
+   },
+   "public.inventory_raw": {
+    "decision": "type",
+    "label": "Raw material monthly inventory",
+    "about": "one month's FileMaker inventory line of a raw material, written on the first of the month by FileMaker's server script: the month (dateinventory), the quantity on hand, allocated, committed, free, on order, expired, back-ordered as FileMaker counted them that month, and its status (Available, Conflict, ...)",
+    "display": [
+     "idraw",
+     "dateinventory"
+    ],
+    "joins": [
+     {
+      "name": "raw_material",
+      "to_binding": "portal.fm_raw_material",
+      "pairs": [
+       {
+        "from": "idraw",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the raw material counted"
+     }
+    ]
+   },
+   "public.inventory_trade": {
+    "decision": "type",
+    "label": "Supplier item monthly inventory",
+    "about": "one month's FileMaker inventory line of a raw material from one supplier (a supplier item), written on the first of the month by FileMaker's server script: the month (dateinventory), the quantity on hand, allocated, committed, free, on order, expired as FileMaker counted them that month, and its status (Available, Conflict, ...)",
+    "display": [
+     "idrawsupp",
+     "dateinventory"
+    ],
+    "joins": [
+     {
+      "name": "supplier_item",
+      "to_binding": "portal.fm_raw_material_supplier",
+      "pairs": [
+       {
+        "from": "idrawsupp",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the supplier item (raw material supplier) counted"
+     }
+    ]
+   },
+   "public.packaging_inventory": {
+    "decision": "type",
+    "label": "Packaging monthly inventory",
+    "about": "one month's FileMaker inventory line of a packaging item, written on the first of the month by FileMaker's server script: the month (dateinventory), the quantity on hand, allocated, committed, free, on order as FileMaker counted them that month, and its status (Available, Conflict, ...)",
+    "display": [
+     "idproduct",
+     "dateinventory"
+    ],
+    "joins": [
+     {
+      "name": "packaging",
+      "to_binding": "portal.fm_packaging",
+      "pairs": [
+       {
+        "from": "idproduct",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the packaging item counted"
+     }
+    ]
+   },
+   "public.packaging_inventory_item": {
+    "decision": "type",
+    "label": "Packaging inventory transaction",
+    "about": "one FileMaker inventory transaction of a packaging item: the day, the move as FileMaker names it (type_c: Used-Remove from OnHand, Committed, Received, Adjustment, ...; move: Status/Used, ...), the quantities it moved (FileMaker's 'amt' columns are amounts of material in the item's unit, not money; amtonhand_c is the signed effect on stock on hand), the packaging item, the assembly order and its component line it was committed to or used on and who recorded it",
+    "display": [
+     "id",
+     "type_c",
+     "datecreated"
+    ],
+    "text": [
+     "adjustmentreason"
+    ],
+    "joins": [
+     {
+      "name": "packaging",
+      "to_binding": "portal.fm_packaging",
+      "pairs": [
+       {
+        "from": "idpack",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the packaging item moved"
+     },
+     {
+      "name": "assembly_order",
+      "to_binding": "portal.fm_assembly_order",
+      "pairs": [
+       {
+        "from": "idassemblymo",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the assembly order it was committed to or used on"
+     },
+     {
+      "name": "assembly_order_line",
+      "to_binding": "portal.fm_assembly_order_item",
+      "pairs": [
+       {
+        "from": "idassemblyitem",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the assembly order component line it was committed to or used on"
+     }
+    ]
+   },
+   "public.people": {
+    "decision": "type",
+    "label": "FileMaker production staff member",
+    "about": "a person FileMaker production records name (compounders, operators): name, category (Compounder, ...), code, department and status",
+    "display": [
+     "name"
+    ]
+   },
+   "public.production_people": {
+    "decision": "type",
+    "label": "Production run crew member",
+    "about": "a person FileMaker records on a production run (assembly or batch production record): who worked on it",
+    "display": [
+     "idprod",
+     "idppl"
+    ],
+    "joins": [
+     {
+      "name": "person",
+      "to_binding": "gen.public.people",
+      "pairs": [
+       {
+        "from": "idppl",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the person who worked on the run"
+     },
+     {
+      "name": "assembly_run",
+      "to_binding": "portal.fm_production_ao",
+      "pairs": [
+       {
+        "from": "idprod",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the assembly production record (category AO) the person worked on"
+     },
+     {
+      "name": "batch_run",
+      "to_binding": "portal.fm_production_batch",
+      "pairs": [
+       {
+        "from": "idprod",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the batch production record (category BC) the person worked on"
      }
     ]
    },
@@ -768,6 +2057,108 @@
       ],
       "tier": "verified",
       "why": "the supplier asked"
+     }
+    ]
+   },
+   "public.sample_item": {
+    "decision": "type",
+    "label": "Formula sample ingredient line",
+    "about": "an ingredient line of a FileMaker lab sample of a formula: the formula and its formula line, the raw material, the theoretical and actual quantities and shares",
+    "display": [
+     "idformula",
+     "idformulaitem"
+    ],
+    "joins": [
+     {
+      "name": "formula",
+      "to_binding": "gen.public.formula",
+      "pairs": [
+       {
+        "from": "idformula",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the formula sampled"
+     },
+     {
+      "name": "formula_line",
+      "to_binding": "gen.public.formula_item",
+      "pairs": [
+       {
+        "from": "idformulaitem",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the formula line the sample line follows"
+     },
+     {
+      "name": "raw_material",
+      "to_binding": "portal.fm_raw_material",
+      "pairs": [
+       {
+        "from": "idraw",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the raw material weighed"
+     }
+    ]
+   },
+   "public.standard_cost": {
+    "decision": "type",
+    "label": "Standard production cost",
+    "about": "a FileMaker standard cost of producing a finished product on a line: fixed and variable cost and time, the throughput and quantity range it holds for",
+    "display": [
+     "name",
+     "line"
+    ],
+    "joins": [
+     {
+      "name": "finished_product",
+      "to_binding": "portal.fm_finished_product",
+      "pairs": [
+       {
+        "from": "idfp",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the finished product costed"
+     }
+    ]
+   },
+   "public.standard_cost_item": {
+    "decision": "extends",
+    "label": "Standard production cost step",
+    "extends": "RelPublicStandardCost",
+    "about": "a step of a FileMaker standard cost (setup, run, teardown): people, time, throughput and its fixed or variable cost with the overhead rate",
+    "display": [
+     "idstdcost",
+     "type"
+    ],
+    "text": [
+     "description"
+    ],
+    "joins": [
+     {
+      "name": "standard_cost",
+      "to_binding": "gen.public.standard_cost",
+      "pairs": [
+       {
+        "from": "idstdcost",
+        "to": "id",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the standard cost the step belongs to"
      }
     ]
    },
@@ -3051,6 +4442,55 @@
     "display": [
      "srceledger",
      "srcetype"
+    ]
+   },
+   "sage.ic_hist": {
+    "decision": "type",
+    "label": "Sage inventory history line",
+    "about": "one Sage IC inventory history line: an item's quantity moved in or out of a location on a day (transtype: receipt, shipment, assembly, adjustment, ...), its document number, fiscal year and period, unit, and the extended cost in home and source currency",
+    "display": [
+     "itemno",
+     "location",
+     "docnum"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item moved"
+     }
+    ]
+   },
+   "sage.ic_item_location": {
+    "decision": "type",
+    "label": "Sage item stock by location",
+    "about": "a Sage item at one location: quantity on hand, on order, on sales orders and committed, the last receipt, shipment and use dates, and its unit, recent, last and standard costs and total cost there",
+    "display": [
+     "itemno",
+     "location"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item"
+     }
     ]
    },
    "silver.assembly_order_damage": {

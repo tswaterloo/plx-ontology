@@ -20,9 +20,10 @@ from typing import Any, Mapping, Optional, Sequence
 from xml.sax.saxutils import escape
 
 # one categorical palette (as the app's light theme), the sequential ramp ends, waterfall
-PALETTE = ("2E6FB7", "E3832F", "2A9D74", "C9455B", "7C5CBF", "9C7A2E", "3FA7C9", "7F7F7F")
+# the house palette (report_html.LIGHT): restrained, distinct in print and on a projector
+PALETTE = ("24527D", "C98A3D", "5E8E6E", "8D6A93", "B4545B", "7C8696", "6FA3C7", "A7894F")
 RAMP = ((0xEE, 0xF4, 0xFB), (0x1F, 0x5A, 0x99))
-UP, DOWN, TOTAL = "2E6FB7", "E3832F", "4B5563"
+UP, DOWN, TOTAL = "24527D", "C98A3D", "3E4450"
 GRID, AXIS_TEXT = "E5E7EB", "5B6170"
 NATIVE = frozenset({"bar", "line", "area", "combo", "pie", "donut", "scatter", "histogram",
                     "funnel", "waterfall"})
@@ -142,7 +143,7 @@ def blocks(chart: Mapping[str, Any]) -> list[dict[str, Any]]:
                            -change if change < 0 else None, None])
             run = end
         helper.append([0.0, None, None, run])
-        block["rows"].append(["Total", None])
+        block["rows"].append([str(chart.get("total_label") or "Total"), None])
         block["helper"] = (["Bar starts at", "Rise", "Fall", "Total"], helper)
         block["total"] = run
     return [block]
@@ -185,8 +186,11 @@ def statement_provenance(*, count: Optional[int] = None, as_of: Any = None, sql:
 def provenance(chart: Mapping[str, Any]) -> list[str]:
     """What a file says about where its numbers come from."""
     count = chart.get('rows') or len(chart.get('labels') or ())
-    lines = [f"Source: {count} {'record' if count == 1 else 'records'}"
-             + (f", as of {str(chart['as_of'])[:10]}" if chart.get("as_of") else "") + "."]
+    # a report says its sources under each section in words (report_layout.source_words):
+    # its charts carry no second, record-count line
+    lines = [] if chart.get("sourced_elsewhere") else [
+        f"Source: {count} {'record' if count == 1 else 'records'}"
+        + (f", as of {str(chart['as_of'])[:10]}" if chart.get("as_of") else "") + "."]
     if chart.get("partial"):
         lines.append("The query returned only its first rows: this is of those rows.")
     if chart.get("shown") and chart.get("rows") and chart["shown"] < chart["rows"]:
@@ -394,7 +398,7 @@ def chart_xml(chart: Mapping[str, Any], block: Mapping[str, Any], *, sheet: str 
         plot = ('<c:barChart><c:barDir val="col"/><c:grouping val="stacked"/><c:varyColors '
                 f'val="0"/>{series}<c:gapWidth val="50"/><c:overlap val="100"/>'
                 '<c:axId val="1"/><c:axId val="2"/></c:barChart>' + _cat_ax(1, 2, title=xname)
-                + _val_ax(2, 1, title=names[0] if names else None))
+                + _val_ax(2, 1, title=block["header"][1] if len(block["header"]) > 1 else None))
         legend = False
     elif kind in ("line", "area"):
         stacked = bool(spec.get("stacked"))

@@ -4,6 +4,15 @@
 usage: python3 deploy/spark/spark_state_sync.py --host s7d3d [--jobs 4] [--blobs] [--text-blobs]
        [--only REL]...
        [--state /data/plx-state] [--dest plx-state-copy] [--dry-run]
+       python3 deploy/spark/spark_state_sync.py --host sb4ec --via s7d3d [--text-blobs] ...
+
+Every byte this sends from the box leaves AWS ($0.09/GB): a second Spark's copy is made from
+the first one's over the Sparks' LAN (``--via``), never sent from the box twice. ``--via
+s7d3d --host sb4ec``: this script is put on s7d3d (and checked) and run there over its copy
+(``~/plx-state-copy``, just synced from the box) toward sb4ec, with s7d3d's LAN ssh settings
+(``RELAY_SSH_CONFIG`` on s7d3d: a ``Host sb4ec`` entry for its LAN address and a key sb4ec
+accepts from s7d3d). Without those settings the relay fails (exit 2, the unit fails and
+alarms); it never falls back to sending the copy from the box.
 
 What goes: the stores an eval, bench or private API reads (``ALLOW``: the capture stores,
 case runtime, projection readings, autopilot/learning/answer bank, small JSON files). What never
@@ -49,6 +58,10 @@ DEST = "plx-state-copy"                    # under the Spark login's home
 SSH_CONFIG = os.environ.get("PLX_SPARK_SSH_CONFIG", "/data/plx-state/ts-petra/ssh_config")
 RSYNC_BIN = os.environ.get("PLX_SQLITE3_RSYNC", "/usr/local/lib/plx-ops/bin/sqlite3_rsync")
 REMOTE_RSYNC_BIN = "plx-ai/bin/sqlite3_rsync"   # under the Spark login's home
+# the relay (``--via``): where this script is put on the Spark that holds the copy, and the
+# ssh settings it uses there to reach the other Spark over the LAN (both under its home)
+RELAY_SCRIPT = "plx-ai/bin/spark_state_sync.py"
+RELAY_SSH_CONFIG = ".ssh/plx-state-relay.config"
 ROLLBACK_MAX = 256 * 1024 * 1024
 SEED_MIN = 512 * 1024 * 1024        # a store this big with no copy yet is streamed first
 
@@ -71,7 +84,13 @@ DENY = re.compile(
     r"work-[0-9T]+|delta-[0-9T]+\.sqlite[^/]*|\.store-facts-[^/]*|\.chunk-runs-[^/]*|"
     r"[^/]*\.st-[0-9a-f]+\.sqlite|"
     r"[^/]*\.new|[^/]*\.tmp|"
-    r"[^/]*\.lock|[^/]*-(wal|shm|journal)|\.[^/]*\.vacuum\.tmp"
+    r"[^/]*\.lock|[^/]*-(wal|shm|journal)|\.[^/]*\.vacuum\.tmp|"
+    # caches derived from a capture store, one per code version, rebuilt whole when the
+    # code changes (12-05: a 630 MB SharePoint lookup, 152,485 of its 153,704 pages new
+    # within 2.5 h): a Spark run builds and keeps its own in its copy from the synced store
+    # (operating.case_tools_host_index), so the box never sends them across AWS
+    r"\.sharepoint-lookup(-[0-9a-f]{16})?\.sqlite|\.identifier-index(-[0-9a-f]{16})?\.json|"
+    r"\.file-facts\.json"
     r")(/|$)", re.I)
 BLOB_DIRS = re.compile(r"(^|/)(blobs|blobs\.nvme)(/|$)")
 SQLITE_MAGIC = b"SQLite format 3\x00"
@@ -172,11 +191,15 @@ def plan(state: Path, *, blobs: bool = False, only: tuple[str, ...] = (),
     return out
 
 
-def _run(cmd: list[str], *, timeout: float) -> tuple[int, str]:
+def _run(cmd: list[str], *, timeout: float, keep: str = "") -> tuple[int, str]:
+    """(exit code, the last 400 characters of stderr else stdout); ``keep="stdout"``: stdout
+    whole, then stderr (rsync --stats prints its byte counts on stdout)."""
     try:
         got = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return 124, "timeout"
+    if keep == "stdout":
+        return got.returncode, (got.stdout or "") + (got.stderr or "")
     return got.returncode, (got.stderr or got.stdout or "").strip()[-400:]
 
 
@@ -253,10 +276,17 @@ def sync_rollback(state: Path, rel: str, host: str, dest: str, size: int, tmpdir
         local.unlink(missing_ok=True)
 
 
+def _rsync_sent(text: str) -> int | None:
+    """``Total bytes sent`` of ``rsync --stats`` (what crossed the wire, compressed)."""
+    m = re.search(r"Total bytes sent: ([\d,]+)", text)
+    return int(m.group(1).replace(",", "")) if m else None
+
+
 def sync_file_from(local: Path, rel: str, host: str, dest: str) -> dict:
-    code, msg = _run(["rsync", "-t", "--compress", "-e", shlex.join(ssh_base()), str(local),
-                      f"{host}:{dest}/{rel}"], timeout=6 * 3600)
-    return {"state": "ok" if code == 0 else "failed", **({} if code == 0 else {"error": msg})}
+    code, msg = _run(["rsync", "-t", "--compress", "--stats", "-e", shlex.join(ssh_base()),
+                      str(local), f"{host}:{dest}/{rel}"], timeout=6 * 3600, keep="stdout")
+    return {"state": "ok" if code == 0 else "failed", "sent": _rsync_sent(msg),
+            **({} if code == 0 else {"error": msg[-400:]})}
 
 
 def sync_files(state: Path, rels: list[str], host: str, dest: str) -> dict:
@@ -271,16 +301,18 @@ def sync_files(state: Path, rels: list[str], host: str, dest: str) -> dict:
             f.write("\n".join(batch) + "\n")
             lst = f.name
         try:
-            return _run(["rsync", "-t", "--compress", "--files-from", lst, "-e",
-                         shlex.join(ssh_base()), f"{state}/", f"{host}:{dest}/"], timeout=6 * 3600)
+            return _run(["rsync", "-t", "--compress", "--stats", "--files-from", lst, "-e",
+                         shlex.join(ssh_base()), f"{state}/", f"{host}:{dest}/"], timeout=6 * 3600,
+                        keep="stdout")
         finally:
             os.unlink(lst)
 
     current = list(rels)
     code, msg = run_batch(current)
+    sent = _rsync_sent(msg)
     vanished = 0
     if code == 24:
-        return {"state": "ok", "files": len(current), "vanished_warning": True}
+        return {"state": "ok", "files": len(current), "sent": sent, "vanished_warning": True}
     if code == 23:
         still = [r for r in current if (state / r).exists()]
         vanished = len(current) - len(still)
@@ -289,12 +321,14 @@ def sync_files(state: Path, rels: list[str], host: str, dest: str) -> dict:
                 return {"state": "ok", "files": 0, "vanished": vanished}
             current = still
             code, msg = run_batch(current)
+            again = _rsync_sent(msg)
+            sent = None if sent is None and again is None else (sent or 0) + (again or 0)
             if code == 24:
-                return {"state": "ok", "files": len(current), "vanished": vanished,
+                return {"state": "ok", "files": len(current), "sent": sent, "vanished": vanished,
                         "vanished_warning": True}
-    return {"state": "ok" if code == 0 else "failed", "files": len(current),
+    return {"state": "ok" if code == 0 else "failed", "files": len(current), "sent": sent,
             **({"vanished": vanished} if vanished else {}),
-            **({} if code == 0 else {"error": msg})}
+            **({} if code == 0 else {"error": msg[-400:]})}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -308,9 +342,18 @@ def main(argv: list[str] | None = None) -> int:
                     help="only the extracted text of captured files, not the file bodies")
     ap.add_argument("--only", action="append", default=[])
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--via", choices=("s7d3d", "sb4ec"), default=None,
+                    help="make --host's copy from this Spark's copy over the Sparks' LAN "
+                         "(the box sends commands only)")
     a = ap.parse_args(argv)
     if not re.fullmatch(r"[A-Za-z0-9._-]+", a.dest):
         ap.error("--dest is a folder name under the Spark login's home")
+    if a.via:
+        if a.via == a.host:
+            ap.error("--via is the other Spark")
+        if a.dry_run:
+            ap.error("--via runs on the other Spark: no --dry-run")
+        return relay(a)
     state = Path(a.state)
     items = plan(state, blobs=a.blobs, only=tuple(a.only), text_blobs=a.text_blobs)
     if a.dry_run:
@@ -355,6 +398,7 @@ def main(argv: list[str] | None = None) -> int:
             res = sync_rollback(state, r["rel"], a.host, a.dest, r["size"], wrapper_dir)
         return {**r, **res, "s": round(time.time() - t, 1)}
 
+    results: list[dict] = []
     try:
         stores = [r for r in items if r["kind"] != "file"]
         with ThreadPoolExecutor(max(1, a.jobs)) as pool:
@@ -366,7 +410,9 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"spark_state_sync[{a.host}] failed: {json.dumps(res)}",
                           file=sys.stderr, flush=True)
                 print(json.dumps(res), flush=True)
+                results.append(res)
             fr = files_job.result()
+            results.append({"rel": "<files>", **fr})
             if fr["state"] == "failed":
                 failed += 1
                 print(f"spark_state_sync[{a.host}] failed: {json.dumps({'rel': '<files>', **fr})}",
@@ -376,9 +422,67 @@ def main(argv: list[str] | None = None) -> int:
         for p in Path(wrapper_dir).iterdir():
             p.unlink(missing_ok=True)
         os.rmdir(wrapper_dir)
-    print(json.dumps({"summary": True, "host": a.host, "files": len(items), "failed": failed,
-                      "bytes": sum(r["size"] for r in items), "s": round(time.time() - started, 1)}))
+    summary = {"summary": True, "host": a.host, "files": len(items), "failed": failed,
+               "bytes": sum(r["size"] for r in items), "s": round(time.time() - started, 1),
+               **sent_summary(results)}
+    print(json.dumps(summary), flush=True)
+    # the journal keeps what was sent and by which stores (the unit drops stdout)
+    print(f"spark_state_sync[{a.host}] {json.dumps(summary)}", file=sys.stderr, flush=True)
     return 1 if failed else 0
+
+
+def sent_summary(results: list[dict]) -> dict:
+    """What a run sent (its tools' own counts, before ssh compression): the total, the
+    biggest stores, and how many results had no count (``sent_unknown``: a seed stream, a
+    failed copy), said, never counted as zero silently."""
+    known = [r for r in results if isinstance(r.get("sent"), int)]
+    top = sorted(known, key=lambda r: -r["sent"])[:8]
+    return {"sent_bytes": sum(r["sent"] for r in known),
+            "sent_top": [[r.get("rel"), r["sent"]] for r in top],
+            "sent_unknown": len(results) - len(known)}
+
+
+def relay_command(a: argparse.Namespace) -> str:
+    """The command run on ``a.via``: this script over its copy toward ``a.host``, with its LAN
+    ssh settings and its own sqlite3_rsync."""
+    args = ["--host", a.host, "--state", f"$HOME/{a.dest}", "--dest", a.dest,
+            "--jobs", str(a.jobs)]
+    args += ["--blobs"] if a.blobs else []
+    args += ["--text-blobs"] if a.text_blobs else []
+    for o in a.only:
+        args += ["--only", o]
+    quoted = " ".join('"$HOME/' + x[6:] + '"' if x.startswith("$HOME/") else shlex.quote(x)
+                      for x in args)
+    return ("set -e; test -r \"$HOME/" + RELAY_SSH_CONFIG + "\" || { echo 'no LAN relay settings "
+            "(~/" + RELAY_SSH_CONFIG + "): the copy is never sent from the box twice' >&2; "
+            "exit 2; }; PLX_SPARK_SSH_CONFIG=\"$HOME/" + RELAY_SSH_CONFIG + "\" "
+            "PLX_SQLITE3_RSYNC=\"$HOME/" + REMOTE_RSYNC_BIN + "\" exec python3 -I "
+            "\"$HOME/" + RELAY_SCRIPT + "\" " + quoted)
+
+
+def relay(a: argparse.Namespace) -> int:
+    """``--via``: put this script on ``a.via`` (checked by its sha256), then run it there
+    toward ``a.host`` over the LAN; its lines are printed as they come. The box sends the
+    script and commands, never the copy."""
+    body = Path(__file__).read_bytes()
+    digest = __import__("hashlib").sha256(body).hexdigest()
+    put = (f'mkdir -p "$(dirname "$HOME/{RELAY_SCRIPT}")" && cat > "$HOME/{RELAY_SCRIPT}.tmp" '
+           f'&& mv "$HOME/{RELAY_SCRIPT}.tmp" "$HOME/{RELAY_SCRIPT}" && sha256sum "$HOME/{RELAY_SCRIPT}"')
+    try:
+        got = subprocess.run(ssh_base() + [a.via, put], input=body, capture_output=True,
+                             timeout=300)
+    except subprocess.TimeoutExpired:
+        got = None
+    if got is None or got.returncode != 0 or digest not in got.stdout.decode(errors="replace"):
+        err = "timeout" if got is None else got.stderr.decode(errors="replace")[-300:]
+        print(f"spark_state_sync: relay script not put on {a.via}: {err}", file=sys.stderr)
+        return 2
+    try:
+        run = subprocess.run(ssh_base() + [a.via, relay_command(a)], timeout=8 * 3600)
+    except subprocess.TimeoutExpired:
+        print(f"spark_state_sync: relay {a.via} -> {a.host} timed out", file=sys.stderr)
+        return 1
+    return run.returncode
 
 
 if __name__ == "__main__":

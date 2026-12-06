@@ -227,7 +227,105 @@ def _narrowed(entry: dict[str, Any], most: int) -> dict[str, Any]:
 _ROW_CITE_RE = re.compile(r"#row=(\d+)$")
 
 
+EMPTY_KEY = "empty_cells"
+
+
+def _is_empty(cell: Any) -> bool:
+    """A cell with nothing in it: NULL, or the empty string (bare, or as the text envelope
+    of a source text)."""
+    if cell is None or cell == "":
+        return True
+    return isinstance(cell, Mapping) and cell.get("untrusted_text") == "" \
+        and not cell.get("truncated")
+
+
+def _withheld_columns(out: Mapping[str, Any]) -> tuple[bool, set[str]]:
+    """(whether the reader's door withheld cells of this result, the view column names its
+    ``withheld`` map names). A withheld cell reads NULL, like an empty one."""
+    prof = out.get("profile") if isinstance(out.get("profile"), Mapping) else {}
+    held = out.get("withheld") if isinstance(out.get("withheld"), Mapping) else {}
+    names = {str(c) for cols in held.values() if isinstance(cols, Mapping) for c in cols}
+    return bool(held or out.get("partial") or prof.get("nulls_include_withheld")), names
+
+
+def empties_line(out: Mapping[str, Any]) -> str | None:
+    """One exact line on which of the returned columns hold empty cells (NULL or the empty
+    string), counted over the rows ``out`` carries and no others: ``empty: requested_date
+    125/142, purchaser 120/142``. A result that is a page or sample of a bigger set says
+    the counts cover the returned rows only. None when nothing is to be said, or when the
+    rows are not columns of cells. Pure counting: no column is read for what it means.
+
+    A cell the reader may not read is NULL too, and is never called empty: a column the
+    result's ``withheld`` map names (exact name) is left out, and where cells were withheld
+    a NULL in any other column may be one of them (an alias is never matched by guess), so
+    those counts are said to possibly include withheld cells. Only what the result already
+    tells the model (``withheld``, ``profile.nulls_include_withheld``) is repeated."""
+    cols, rows = out.get("columns"), out.get("rows")
+    if not isinstance(cols, list) or not isinstance(rows, list) or not rows:
+        return None
+    nulls, blanks = [0] * len(cols), [0] * len(cols)
+    for row in rows:
+        cells = row.get("cells") if isinstance(row, Mapping) else None
+        if not isinstance(cells, list) or len(cells) != len(cols):
+            return None
+        for i, cell in enumerate(cells):
+            if cell is None:
+                nulls[i] += 1
+            elif _is_empty(cell):
+                blanks[i] += 1
+    n = len(rows)
+    withheld, hidden = _withheld_columns(out)
+    named, maybe = [], []
+    for c, nu, bl in zip(cols, nulls, blanks):
+        if not isinstance(c, str) or c in hidden:
+            continue
+        if not withheld:
+            if nu + bl:
+                named.append(f"{c} {nu + bl}/{n}")
+            continue
+        if bl:
+            named.append(f"{c} {bl}/{n}")
+        if nu:
+            maybe.append(f"{c} {nu}/{n}")
+    if not named and not maybe:
+        return None
+    prof = out.get("profile") if isinstance(out.get("profile"), Mapping) else {}
+    whole = out.get("total_rows") if isinstance(out.get("total_rows"), int) else prof.get("rows")
+    partial = bool(out.get("truncated")) or (isinstance(whole, int) and whole > n)
+    head = (f"empty (counted over the {n} rows returned"
+            + (f", not the {whole} of the whole result" if isinstance(whole, int) and whole > n
+               else ", not the whole result") + ")") if partial else "empty"
+    parts = []
+    if named:
+        parts.append(f"{head}: " + ", ".join(named))
+    if maybe:
+        parts.append(f"{head.replace('empty', 'NULL', 1) if not named else 'NULL'} (may include "
+                     "cells withheld from the reader, see withheld): " + ", ".join(maybe))
+    return "; ".join(parts)
+
+
+def with_empties(out: Mapping[str, Any]) -> dict[str, Any]:
+    """``out`` with its ``empty_cells`` line recomputed from the rows it now carries (and
+    none when there is nothing empty). For the model's reading only: the rows, their cites
+    and what is kept of the result are unchanged."""
+    got = {k: v for k, v in out.items() if k != EMPTY_KEY}
+    line = empties_line(got)
+    if line:
+        got[EMPTY_KEY] = line
+    return got
+
+
 def fit_sql_rows(
+    out: Mapping[str, Any],
+    fits: Any,
+) -> dict[str, Any] | None:
+    """``_fit_sql_rows`` with each candidate carrying its ``empty_cells`` line, counted over
+    the rows it carries and measured with it."""
+    got = _fit_sql_rows(out, lambda cand: fits(with_empties(cand)))
+    return None if got is None else with_empties(got)
+
+
+def _fit_sql_rows(
     out: Mapping[str, Any],
     fits: Any,
 ) -> dict[str, Any] | None:

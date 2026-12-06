@@ -49,7 +49,10 @@ json_build_object json_build_array json_object_agg json_strip_nulls
 int4range daterange numrange lower_inc upper_inc isempty
 corr covar_pop covar_samp regr_slope regr_intercept regr_r2 regr_count regr_avgx regr_avgy
 grouping
+record_keys
 """.split())
+# record_keys (12-06, migration 0111, ``plx_ops`` on the door's path): a link array's records
+# at any data version (``operating.record_handles``), IMMUTABLE and LEAKPROOF, index-served
 # words a "(" may follow that are SQL syntax, never a call
 SYNTAX = frozenset("""
 in exists any all some over filter within as on and or not from join using by where

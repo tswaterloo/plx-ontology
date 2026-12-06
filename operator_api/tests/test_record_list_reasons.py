@@ -17,9 +17,9 @@ from operator_api import page_sql
 
 
 class OpenOrdersNote(unittest.TestCase):
-    def test_pilot_orders_are_said_inside_the_open_count_never_added_to_it(self):
+    def test_pilot_orders_left_out_are_said_beside_the_open_count_never_added_to_it(self):
         self.assertEqual(page_sql._orders_note(5, 1, ["CAD 10.00"], 0, 5, pilot=2),
-                         "5 open, 1 late, including 2 BC pilot; worth CAD 10.00.")
+                         "5 open, 1 late, 2 BC pilot left out; worth CAD 10.00.")
         self.assertEqual(page_sql._orders_note(5, 0, [], 0, 5), "5 open.")
 
 

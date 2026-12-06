@@ -2641,6 +2641,48 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/instruct/files/{file_id}/report.html": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Instruct File Report Page
+         * @description A page the model designed (filled and checked when made, ``report_page``), read
+         *     through the file's own door, under its own content policy (``report_pages.CSP``).
+         */
+        get: operations["instruct_file_report_page_api_instruct_files__file_id__report_html_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/instruct/files/{file_id}/report.{fmt}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Instruct File Report As
+         * @description The designed page as a file of any kind: the A4 PDF of the page, the deck of its
+         *     slides, the Word file, or the workbook with every table whole.
+         */
+        get: operations["instruct_file_report_as_api_instruct_files__file_id__report__fmt__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/instruct/uploads/{upload_id}": {
         parameters: {
             query?: never;
@@ -5354,6 +5396,11 @@ export type components = {
          *     each check with its figures (for an Advanced reader).
          */
         AnswerInspect: {
+            /**
+             * Coverage
+             * @description The answer against its own ledger of what the question asks (``ask_ledger``), in one line: how many facts found for its parts are not stated, or that coverage was not recorded (no ledger, or one that could not be read). Empty: an answer from before the ledger.
+             */
+            coverage?: string;
             /** Detail */
             detail?: string[];
             /**
@@ -5361,6 +5408,11 @@ export type components = {
              * @description Figures (and codes) no read holds, each once; ``plain`` only counts them.
              */
             not_found?: string[];
+            /**
+             * Not Stated
+             * @description Each fact the ledger lists that the answer, its tables and the files it made do not state ("Found but not stated: ..."), and each form the ledger recorded that the answer does not keep.
+             */
+            not_stated?: string[];
             /** Plain */
             plain: string;
             /**
@@ -5536,6 +5588,8 @@ export type components = {
             proposals?: components["schemas"]["Proposal"][];
             /** Question */
             question: string;
+            /** @description Files read that a system keeps for itself, counted and not listed as sources (none when there were none). */
+            sources_left_out?: components["schemas"]["SourcesLeftOut"] | null;
             /**
              * State Cards
              * @description The purchase orders' lifecycles and production sections the answer read (plx.po_lifecycle, plx.production), shown as their own cards in the Cards view.
@@ -8501,7 +8555,7 @@ export type components = {
             premise?: components["schemas"]["AssistPremise"] | null;
             /**
              * Prepared Documents
-             * @description Proactively prepared reports, spreadsheets, or draft documents (file_id, name, kind, download_url, summary).
+             * @description Proactively prepared reports, spreadsheets, or draft documents (file_id, name, kind, download_url, summary; ask and made_on_open for a document designed when its person opens it).
              */
             prepared_documents?: {
                 [key: string]: unknown;
@@ -10308,6 +10362,16 @@ export type components = {
              */
             margin_missing_rate_usd: number;
             /**
+             * Margin Unknown Cost Cad
+             * @default 0
+             */
+            margin_unknown_cost_cad: number;
+            /**
+             * Margin Unknown Cost Usd
+             * @default 0
+             */
+            margin_unknown_cost_usd: number;
+            /**
              * Margin Usd
              * @default 0
              */
@@ -10823,10 +10887,10 @@ export type components = {
         DueDate: {
             /**
              * Basis
-             * @description requested: a requested-by date a record states; vendor_eta: the supplier's confirmed date (no record states one); lead_time: the order date plus the order's lead time. A default date is never a due date.
+             * @description requested: a requested-by date a record states; vendor_eta: the supplier's confirmed date (no record states one); lead_time: the order date plus the order's lead time; supplier_lead_time: expected from the supplier's lead time (the order date plus the lead time the supplier's item record states), the lowest trust. A default date is never a due date.
              * @enum {string}
              */
-            basis: "requested" | "vendor_eta" | "lead_time";
+            basis: "requested" | "vendor_eta" | "lead_time" | "supplier_lead_time";
             /**
              * Date
              * @description The due date (ISO).
@@ -11052,12 +11116,71 @@ export type components = {
             text: string;
         };
         /**
+         * EvidenceBack
+         * @description One sentence of an answer a source backs (``ask_backs``).
+         */
+        EvidenceBack: {
+            /**
+             * Figures
+             * @description Its figures and record numbers the source holds, as the answer writes them.
+             */
+            figures?: string[];
+            /**
+             * Sentence
+             * @description The sentence (or table row) as the answer's text writes it, so the app can mark it with the source's number.
+             */
+            sentence?: string | null;
+            /**
+             * Text
+             * @description The sentence as the answer reads.
+             */
+            text: string;
+        };
+        /**
+         * EvidenceFact
+         * @description One cell of a source the answer uses (``ask_backs._facts``).
+         */
+        EvidenceFact: {
+            /**
+             * Column
+             * @description The column it is in, as the result names it.
+             */
+            column: string;
+            /**
+             * Figure
+             * @description True when the answer quotes it as a figure.
+             * @default false
+             */
+            figure: boolean;
+            /**
+             * Label
+             * @description The row's first cell, for a result's rows that differ only by it (a grouped count); else empty.
+             * @default
+             */
+            label: string;
+            /**
+             * Phrase
+             * @description For a column the query named itself (an alias): the answer's own clause naming the figure, shown instead of the column's name.
+             */
+            phrase?: string | null;
+            /**
+             * Value
+             * @description Its value as the answer writes it (a figure), or as read.
+             */
+            value: string;
+        };
+        /**
          * EvidenceItem
          * @description One exact original item (email, Teams message, SharePoint file, calendar event,
          *     ERP record, or web page) read during an Ask session, with both an in-app viewer link
          *     and a direct link to open the original in its source system when available.
          */
         EvidenceItem: {
+            /**
+             * Backs
+             * @description The answer's sentences this source backs, each with the figures and record numbers in it the source holds (``ask_backs``); empty when the answer takes nothing from it.
+             */
+            backs?: components["schemas"]["EvidenceBack"][];
             /**
              * Copy Label
              * @description Plain label shown when opens_copy is True (e.g. 'Opens copy').
@@ -11078,6 +11201,11 @@ export type components = {
              * @description Direct https URL to open the original in Outlook, SharePoint, Teams, or Business Central.
              */
             external_url?: string | null;
+            /**
+             * Facts
+             * @description The source's own cells the answer uses, figures first (``ask_backs``): the app's one-line why.
+             */
+            facts?: components["schemas"]["EvidenceFact"][];
             /**
              * Handle
              * @description Exact citation handle or URL of the original source.
@@ -11109,10 +11237,20 @@ export type components = {
              */
             opens_copy?: boolean;
             /**
+             * Read In
+             * @description Positions in the answer's ``cited`` results whose rows are this source (where it was read, by which statement, as of when).
+             */
+            read_in?: number[];
+            /**
              * System
              * @enum {string}
              */
             system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query";
+            /**
+             * Thread
+             * @description An email's conversation (``emails.thread``, else its message id): the sources list says one thread once (``ask_backs.threads``).
+             */
+            thread?: string | null;
             /**
              * Title
              * @description Exact original subject, file name, record number/title, or page title.
@@ -13363,6 +13501,8 @@ export type components = {
             charts?: {
                 [key: string]: unknown;
             }[];
+            /** Deck Url */
+            deck_url?: string | null;
             /** Download Url */
             download_url: string;
             /** Figures */
@@ -13377,6 +13517,13 @@ export type components = {
             next_steps?: string[];
             /** Notes */
             notes?: components["schemas"]["ReportNote"][];
+            /**
+             * Page Url
+             * @description Where the designed report page is (``report.html``: no script, its own content policy), when the file was made from a layout; ``pdf_url`` and ``workbook_url`` are its PDF and its workbook with every table whole.
+             */
+            page_url?: string | null;
+            /** Pdf Url */
+            pdf_url?: string | null;
             /** Sections */
             sections?: components["schemas"]["ReportSection"][];
             /** Sources */
@@ -13398,6 +13545,10 @@ export type components = {
              * @default 1
              */
             version: number;
+            /** Word Url */
+            word_url?: string | null;
+            /** Workbook Url */
+            workbook_url?: string | null;
         };
         /** InstructStep */
         InstructStep: {
@@ -13832,11 +13983,11 @@ export type components = {
         };
         /** LatePo */
         LatePo: {
-            /** @description The order's total in its own currency, when this reader may open it. */
+            /** @description What is still to receive on the order (its open lines' own totals, prorated by the unreceived share), in their one currency, when this reader may open it. When amount_suspect is set it is the whole order's total instead, not what is still to receive. */
             amount?: components["schemas"]["Money"] | null;
             /**
              * Amount Suspect
-             * @description Why the total is suspect (shown as a check, never as fact).
+             * @description Why the amount is not the open value (shown as a check, never as fact).
              */
             amount_suspect?: string | null;
             /**
@@ -13844,6 +13995,11 @@ export type components = {
              * @description none_found: no supplier confirmation is linked to any copy of the order. found_unverified: one is linked, only as an unverified lead. needs_check: a lead names a number another order also holds, so it cannot be tied to this order. confirmed: a settled confirmation is linked. Null: the list's entry does not say (the order's page decides it).
              */
             confirmation?: ("none_found" | "found_unverified" | "needs_check" | "confirmed") | null;
+            /**
+             * Date Basis
+             * @description What due_date is: a stated date (requested, line expected, supplier promised) or an estimate (lead_time, supplier_lead_time: order date plus a lead time). An estimate is lower trust and is said so.
+             */
+            date_basis?: string | null;
             /** Days Late */
             days_late?: number | null;
             /** Due Date */
@@ -18904,6 +19060,11 @@ export type components = {
             /** Records Columns */
             records_columns?: string[];
             /**
+             * Records For
+             * @description The result's rows (their first cell) the records are of: the groups the answer's figures came from; empty when they are the whole result's.
+             */
+            records_for?: string[];
+            /**
              * Records Group
              * @description What the records' lines belong to (``invoice``), when they are lines of documents: the records are then one per document (``records_by_line`` false) with their line count, or one per line (true).
              */
@@ -19083,6 +19244,11 @@ export type components = {
              */
             copy_note?: string | null;
             /**
+             * Custody
+             * @description Its chain of custody in plain lines, oldest first (``ask_custody``): created and last changed in its system, sent and received (a mail), copied into Workbench and changed since; only what is on record.
+             */
+            custody?: string[];
+            /**
              * External Label
              * @description Action label for external_url (e.g. 'Open in SharePoint').
              */
@@ -19145,6 +19311,24 @@ export type components = {
         SourcesEvent: {
             /** Sources */
             sources: components["schemas"]["Source"][];
+        };
+        /**
+         * SourcesLeftOut
+         * @description The files an answer read that a system keeps for itself (a cache or hidden folder, a
+         *     database, a log or temp file: ``record_evidence.machine_file``, judged by file name and
+         *     folder): never listed as sources, always counted so the panel says so.
+         */
+        SourcesLeftOut: {
+            /**
+             * Count
+             * @description How many such files were read.
+             */
+            count: number;
+            /**
+             * Kinds
+             * @description What they were, each once.
+             */
+            kinds: ("cache" | "hidden" | "database" | "log" | "temp")[];
         };
         /**
          * SpreadsheetDocumentBlock
@@ -28596,6 +28780,116 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    instruct_file_report_page_api_instruct_files__file_id__report_html_get: {
+        parameters: {
+            query?: {
+                theme?: string;
+            };
+            header?: never;
+            path: {
+                file_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": string;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    instruct_file_report_as_api_instruct_files__file_id__report__fmt__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                file_id: string;
+                fmt: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };

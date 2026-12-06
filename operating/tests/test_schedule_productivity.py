@@ -27,13 +27,32 @@ class TestGuardedSchemaValidation(unittest.TestCase):
 
 
 class TestScheduleProductivityBuilder(unittest.TestCase):
+    def test_a_rate_is_applied_only_when_usable_and_attributed(self) -> None:
+        """The backlog converts what the currency audit converts (``fx_rate``): a usable rate
+        that states no source (or only blanks) is never applied, and nor is a zero rate."""
+        for source in (None, "", "   "):
+            ov = build_schedule_productivity_overview(
+                as_of=date(2026, 12, 2),
+                fx_rates=[{"currency": "USD", "exchange_rate": "1.25", "invoice_date": "2026-12-01",
+                           "source_systems": source}])
+            self.assertIsNone(ov.open_backlog.applied_usd_to_cad_rate, source)
+            self.assertEqual(ov.open_backlog.fx_rate_source, "not measured", source)
+        ov = build_schedule_productivity_overview(
+            as_of=date(2026, 12, 2),
+            fx_rates=[{"currency": "USD", "exchange_rate": "1.25", "invoice_date": "2026-12-01",
+                       "source_systems": " sage "}])
+        self.assertEqual(ov.open_backlog.applied_usd_to_cad_rate, "1.250000")
+        self.assertEqual(ov.open_backlog.fx_rate_as_of, "2026-12-01")
+
     def test_excludes_pilot_pos_and_pilot_fx_rates(self) -> None:
         as_of = date(2026, 12, 2)
         ov = build_schedule_productivity_overview(
             as_of=as_of,
             fx_rates=[
-                {"currency": "USD", "exchange_rate": "9.990000", "invoice_date": "2026-12-02", "pilot": True},
-                {"currency": "USD", "exchange_rate": "1.250000", "invoice_date": "2026-12-01", "pilot": False},
+                {"currency": "USD", "exchange_rate": "9.990000", "invoice_date": "2026-12-02",
+                 "source_systems": "sage", "pilot": True},
+                {"currency": "USD", "exchange_rate": "1.250000", "invoice_date": "2026-12-01",
+                 "source_systems": "sage", "pilot": False},
             ],
             purchase_orders=[
                 {
@@ -140,7 +159,8 @@ class TestScheduleProductivityBuilder(unittest.TestCase):
         ov_with_fx = build_schedule_productivity_overview(
             as_of=as_of,
             sales_orders=orders,
-            fx_rates=[{"currency": "USD", "exchange_rate": "1.25", "invoice_date": "2026-12-01"}],
+            fx_rates=[{"currency": "USD", "exchange_rate": "1.25", "invoice_date": "2026-12-01",
+                       "source_systems": "sage"}],
         )
         self.assertEqual(ov_with_fx.open_backlog.functional_cad_amount, "7500.00")
         self.assertEqual(ov_with_fx.open_backlog.applied_usd_to_cad_rate, "1.250000")

@@ -361,3 +361,50 @@ class Units(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WatchdogProgress(unittest.TestCase):
+    """``PROGRESS_SQL`` on a real server: a statement that keeps working moves the run (the
+    watchdog must not stop a long INSERT mid-way: its rollback was shipped WAL for nothing,
+    12-05); one waiting on a lock, or none, does not (a stuck run is still stopped)."""
+
+    def test_a_working_statement_moves_the_run_a_lock_wait_does_not(self):
+        import threading
+        import time
+        from operating.tests import pg_testdb
+        name, dsn = pg_testdb.create_db()
+        self.addCleanup(pg_testdb.drop_db, name)
+        import psycopg
+        app = f"plx-bv-watchdog-{os.getpid()}"
+        with psycopg.connect(dsn, autocommit=True) as probe, \
+                psycopg.connect(dsn, autocommit=True, application_name=app) as run, \
+                psycopg.connect(dsn, autocommit=True) as other:
+            other.execute("CREATE TABLE t (a int)")
+
+            def progress():
+                return probe.execute(vs.PROGRESS_SQL, (app,)).fetchone()[0]
+
+            def two_reads():
+                a = progress()
+                time.sleep(1.2)
+                return a, progress()
+
+            run.execute("SELECT 1")
+            a, b = two_reads()
+            self.assertEqual(a, b)                 # idle: nothing moves
+
+            work = threading.Thread(target=lambda: run.execute("SELECT pg_sleep(4)"))
+            work.start()
+            time.sleep(0.5)
+            a, b = two_reads()
+            work.join()
+            self.assertLess(a, b)                  # one statement, working: the clock moves
+
+            with other.transaction():
+                other.execute("LOCK TABLE t IN ACCESS EXCLUSIVE MODE")
+                blocked = threading.Thread(target=lambda: run.execute("SELECT count(*) FROM t"))
+                blocked.start()
+                time.sleep(0.5)
+                a, b = two_reads()
+            blocked.join()
+            self.assertEqual(a, b)                 # waiting on a lock: not moving, stopped

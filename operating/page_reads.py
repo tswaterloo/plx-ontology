@@ -31,7 +31,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from operating.measures import flagged_sql, where_sql
+from operating.measures import (bc_pilot_sql, exclusions_sql, flagged_sql, left_out_sql,
+                                pilot_or_test_sql, where_sql)
 from operating.po_pilot import bc_pilot_po_sql, bc_pilot_record_sql
 from operating.pg.order_state import legacy_late_sql
 
@@ -50,10 +51,11 @@ def _open_po_where(alias: str) -> str:
     return governed_where("open_purchase_orders", alias)
 
 
-def _placed_flagged(parameter: str) -> str:
-    """The rows ``purchase_orders_placed`` counts in and flags by ``parameter`` (on by
-    default): said beside its count, never subtracted from it."""
-    return next(sql for p, sql in flagged_sql("purchase_orders_placed") if p["id"] == parameter)
+def _bucket(measure: str, parameter: str) -> str:
+    """The rows of ``measure`` that its stated exclusion ``parameter`` sorts: left out (off
+    by default) or counted in and flagged (on): said beside the count, never added to it."""
+    return next(sql for p, sql in (*left_out_sql(measure), *flagged_sql(measure))
+                if p["id"] == parameter)
 LOCK_MS = 500          # the longest a page read waits for a table lock (then: not ready)
 LIVE_FALLBACK = frozenset({"record_page", "plan_section"})   # reads whose page has a live path
 PAGE_SECONDS = 15.0     # a page read's statement limit
@@ -83,17 +85,29 @@ _DAY = ("WITH d AS (SELECT a.day, date_trunc('year', a.day)::date AS start, "
         "(date_trunc('year', a.day) - interval '1 year')::date AS last_start, "
         "(a.day - interval '1 year')::date AS last_day FROM (SELECT %(as_of)s::date AS day) a) ")
 # this year to date, the same days a year before, and the whole of last year
-_YEARS = ("sum({amount}) FILTER (WHERE {day} BETWEEN d.start AND d.day) AS this_year, "
-          "count(*) FILTER (WHERE {day} BETWEEN d.start AND d.day AND {amount} IS NULL) "
-          "AS this_year_hidden, "
-          "sum({amount}) FILTER (WHERE {day} BETWEEN d.last_start AND d.last_day) "
-          "AS last_year_to_date, "
-          "count(*) FILTER (WHERE {day} BETWEEN d.last_start AND d.last_day AND {amount} "
-          "IS NULL) AS last_year_to_date_hidden, "
-          "sum({amount}) FILTER (WHERE {day} >= d.last_start AND {day} < d.start) "
-          "AS last_year, "
-          "count(*) FILTER (WHERE {day} >= d.last_start AND {day} < d.start AND {amount} "
-          "IS NULL) AS last_year_hidden")
+_YEARS_TEMPLATE = (
+    "sum({amount}) FILTER (WHERE {day} BETWEEN d.start AND d.day) AS this_year, "
+    "count(*) FILTER (WHERE {day} BETWEEN d.start AND d.day AND {hidden}) AS this_year_hidden, "
+    "count(*) FILTER (WHERE {day} BETWEEN d.start AND d.day AND {unpriced}) AS this_year_unpriced, "
+    "sum({amount}) FILTER (WHERE {day} BETWEEN d.last_start AND d.last_day) "
+    "AS last_year_to_date, "
+    "count(*) FILTER (WHERE {day} BETWEEN d.last_start AND d.last_day AND {hidden}) "
+    "AS last_year_to_date_hidden, "
+    "count(*) FILTER (WHERE {day} BETWEEN d.last_start AND d.last_day AND {unpriced}) "
+    "AS last_year_to_date_unpriced, "
+    "sum({amount}) FILTER (WHERE {day} >= d.last_start AND {day} < d.start) AS last_year, "
+    "count(*) FILTER (WHERE {day} >= d.last_start AND {day} < d.start AND {hidden}) "
+    "AS last_year_hidden, "
+    "count(*) FILTER (WHERE {day} >= d.last_start AND {day} < d.start AND {unpriced}) "
+    "AS last_year_unpriced")
+
+
+def _years_sql(day: str, amount: str, unpriced: str = "false") -> str:
+    """The yearly sums of ``amount`` by ``day`` with, per period, the rows whose amount the
+    reader may not read (``_hidden``: NULL and not ``unpriced``) and the ``unpriced`` ones (the
+    source states no price: NULL, said apart, never as unreadable and never as 0)."""
+    return _YEARS_TEMPLATE.format(day=day, amount=amount, unpriced=unpriced,
+                                  hidden=f"{amount} IS NULL AND NOT ({unpriced})")
 
 
 # a party's name as a key: case, punctuation and a trailing note (a parenthesis, "- EFT")
@@ -131,7 +145,7 @@ def _impact_top() -> "Query":
         "l.revenue_currency, l.quantity, l.revenue, l.margin, l.margin_basis, "
         f"l.invoice_date > current_date - {days} AS recent, {COST_LOOKS_WRONG_SQL} AS wrong "
         "FROM sales_invoice_lines l "
-        "WHERE l.pilot IS NOT TRUE AND l.quantity > 0 AND l.revenue > 0 AND "
+        "WHERE NOT " + pilot_or_test_sql("l") + " AND l.quantity > 0 AND l.revenue > 0 AND "
         f"l.invoice_date > current_date - {2 * days} AND l.invoice_date <= current_date "
         "AND l.customer_handle IN (SELECT handle FROM pairs) "
         "AND l.item_code IN (SELECT item_code FROM pairs)), "
@@ -181,7 +195,7 @@ def _pricing_review() -> "Query":
         + COST_LOOKS_WRONG_SQL.replace("l.", "r.") + " AS wrong "
         "FROM pairs p JOIN sales_invoice_lines r ON r.customer_handle = p.handle "
         "AND r.item_code = p.item_code AND r.item_code || '|' || r.quantity_unit || '|' || "
-        "r.revenue_currency = p.topic WHERE r.pilot IS NOT TRUE AND r.quantity > 0 AND "
+        "r.revenue_currency = p.topic WHERE NOT " + pilot_or_test_sql("r") + " AND r.quantity > 0 AND "
         "r.revenue > 0 AND r.invoice_date > current_date - " + str(2 * days) + " AND "
         "r.invoice_date <= current_date), "
         "s AS (SELECT handle, topic, max(cur) AS cur, "
@@ -470,15 +484,15 @@ def _find_sql() -> str:
          "v.status", "NULL::bigint",
          f"CASE WHEN {is_inv_kw} AND COALESCE(v.invoice_number, '') !~* '(TEST|UAT)' THEN 3 "
          f"ELSE LEAST({_rank(vx, vp)}, CASE WHEN {vcx} THEN 2 ELSE 9 END) END",
-         "coalesce(v.pilot, false)",
+         bc_pilot_sql("v"),
          f"((SELECT v.* FROM sales_invoices v, {_HEADS} "
          f"WHERE {_narrow(*_cols('v', 'sales_invoices'))}) "
          f"UNION ALL "
          f"(SELECT v.* FROM sales_invoices v WHERE {is_inv_kw} "
-         f"AND NOT COALESCE(v.pilot, false) AND COALESCE(v.invoice_number, '') !~* '(^SH[0-9]|TEST|UAT)' "
+         f"AND NOT {pilot_or_test_sql('v')} "
          f"ORDER BY v.invoice_date DESC NULLS LAST, v.invoice_number DESC LIMIT 20)) v"),
         ("supplier_invoice", "d.handle", "d.document_number", "d.po_number", "d.supplier",
-         "d.document_type", "NULL::bigint", _rank(dx, dp), "coalesce(d.pilot, false)",
+         "d.document_type", "NULL::bigint", _rank(dx, dp), bc_pilot_sql("d"),
          f"supplier_invoices d, {_HEADS} WHERE {_narrow(*_cols('d', 'supplier_invoices'))}"),
     ]
     for kind, type_ in NUMBERED_RECORDS.items():
@@ -566,8 +580,13 @@ STALE_CORE = (
     "c.status = 'closed' AND c.requested_date >= c.order_date) "
     "AND NOT EXISTS (SELECT 1 FROM record_links l WHERE l.link_type = 'Receipt.receives' "
     "AND l.to_handle = p.handle) "
-    "AND NOT EXISTS (SELECT 1 FROM records r WHERE r.handle = p.handle "
-    "AND r.changed_at IS DISTINCT FROM r.first_seen AND r.changed_at::timestamptz::date > p.requested_date)")
+    # the order's own records are fenced (OFFSET 0) to the handle first: over the guarded
+    # ``records`` view (security_barrier) the date cast is not leakproof, so unfenced Postgres
+    # turned this into an anti-join scanning all of ``records`` (30.8 s through the door,
+    # 12-06); fenced, each order reads its records by the handle index (21 ms)
+    "AND NOT EXISTS (SELECT 1 FROM (SELECT r.changed_at, r.first_seen FROM records r "
+    "WHERE r.handle = p.handle OFFSET 0) r WHERE r.changed_at IS DISTINCT FROM r.first_seen "
+    "AND r.changed_at::timestamptz::date > p.requested_date)")
 STALE = ("(" + LEGACY_PO + " OR (" + STALE_CORE + " AND NOT (p.handle = ANY(string_to_array(%(alive)s, E'\\n')))))")
 _NOT_CLOSED = CLOSED.replace("p.handle", "handle")   # an alert on a closed order is no open item
 _PO_FALLBACK_AMOUNT = (
@@ -588,7 +607,41 @@ _PO_FALLBACK_AMOUNT = (
     "FROM purchase_order_lines l WHERE l.po_handle = p.handle)) "
     "ELSE to_jsonb(p) ->> 'lines_total_currency' END AS lines_total_currency"
 )
+# What is still to receive, from the lines the guarded ``purchase_order_lines`` view shows (one
+# definition for the late list, Home and the Ask): a line is open when its ordered quantity
+# exceeds what is received (none received is 0). Its open value is its own stated ``line_total``
+# prorated by unreceived over ordered quantity (a line priced per lot, per tonne or per kilo
+# states its total in the same unit as its price, so this holds for any price basis); only a
+# line with no stated total (none or 0) falls back to unreceived quantity x unit price. Values
+# are in the line's own currency and summed only when every priced open line is in one currency;
+# an open line with neither total nor price is counted, never valued. ``open_basis_differs``
+# counts open lines whose ordered quantity x price differs from their stated total beyond
+# rounding (a price basis that is not per unit of quantity), so the figure says so instead of
+# silently choosing. ``line_dates`` are the open lines' own expected dates (a BC line), so a
+# header that differs from them is said.
+_OPEN = "l.ordered_quantity > COALESCE(l.received_quantity, 0)"
+_STATED = "l.line_total > 0 AND l.line_total_currency IS NOT NULL AND l.ordered_quantity > 0"
+_TO_RECEIVE = "(l.ordered_quantity - COALESCE(l.received_quantity, 0))"
+# a line the view does not trust (``amount_basis`` migrated_unverified) carries no unit price and
+# no line total there: it is unvalued here like any unpriced line, counted in ``open_unpriced``
+_LINE_VALUE = (f"CASE WHEN {_STATED} THEN l.line_total * {_TO_RECEIVE} / l.ordered_quantity "
+               f"WHEN l.unit_price > 0 THEN {_TO_RECEIVE} * l.unit_price END")
+_LINE_CURRENCY = f"CASE WHEN {_STATED} THEN l.line_total_currency ELSE l.unit_price_currency END"
+OPEN_LINES = (
+    f"(SELECT count(*) FILTER (WHERE {_OPEN}) AS open_lines, "
+    f"count(*) FILTER (WHERE {_OPEN} AND v.value IS NULL) AS open_unpriced, "
+    f"count(DISTINCT v.currency) FILTER (WHERE {_OPEN} AND v.value IS NOT NULL) AS open_currencies, "
+    f"min(v.currency) FILTER (WHERE {_OPEN} AND v.value IS NOT NULL) AS open_currency, "
+    f"round(sum(v.value) FILTER (WHERE {_OPEN} AND v.value IS NOT NULL), 2) AS open_value, "
+    f"count(*) FILTER (WHERE {_OPEN} AND {_STATED} AND l.unit_price > 0 AND "
+    "abs(l.ordered_quantity * l.unit_price - l.line_total) > greatest(0.01, 0.01 * l.line_total)) "
+    "AS open_basis_differs "
+    "FROM purchase_order_lines l CROSS JOIN LATERAL "
+    f"(SELECT {_LINE_VALUE} AS value, {_LINE_CURRENCY} AS currency) v "
+    "WHERE l.po_handle = p.handle) ol")
 LIST_COLS = ("p.po_number, p.supplier_po_number, p.supplier, p.days_late, p.promised_date, p.requested_date, "
+             "p.date_basis, p.header_requested_date, p.open_lines, p.open_unpriced, p.open_currencies, "
+             "p.open_currency, p.open_value, p.open_basis_differs, "
              "p.total, p.total_currency, p.lines_total, p.lines_total_currency, "
              "p.purchaser, p.line_count, p.handle, p.withheld")
 
@@ -605,9 +658,14 @@ def _late_family(prefix: str, frm: str, base: str) -> dict[str, "Query"]:
         "p.po_number, (to_jsonb(p) ->> 'supplier_po_number') AS supplier_po_number, "
         "p.supplier, p.days_late, p.promised_date, "
         f"p.requested_date, p.order_date, p.total, p.total_currency, {_PO_FALLBACK_AMOUNT}, "
+        # the columns a table built before them reads as none, never failing
+        "to_jsonb(p) ->> 'date_basis' AS date_basis, "
+        "(to_jsonb(p) ->> 'header_requested_date')::date AS header_requested_date, "
+        "ol.open_lines, ol.open_unpriced, ol.open_currencies, ol.open_currency, ol.open_value, ol.open_basis_differs, "
         "p.purchaser, p.line_count, p.handle, p.withheld"
     )
-    cte = f"WITH base AS MATERIALIZED (SELECT {base_cols} FROM {frm} WHERE {base} AND {CLOSED}) "
+    cte = (f"WITH base AS MATERIALIZED (SELECT {base_cols} FROM {frm} "
+           f"LEFT JOIN LATERAL {OPEN_LINES} ON true WHERE {base} AND {CLOSED}) ")
     order = " ORDER BY p.days_late DESC NULLS LAST, p.po_number, p.handle "
     page = "LIMIT %(limit)s OFFSET %(offset)s"
     return {
@@ -757,15 +815,14 @@ QUERIES: dict[str, Query] = {
         "ORDER BY COALESCE(so.of_record, false) DESC, so.handle LIMIT 1)) AS order_handle, "
         "total, total_currency, remaining, remaining_currency, handle, withheld "
         "FROM sales_invoices "
-        f"WHERE NOT COALESCE(pilot, false) AND COALESCE(invoice_number, '') !~* '^SH[0-9]' "
-        f"AND {_CUSTOMER} ORDER BY invoice_date DESC NULLS LAST, invoice_number DESC, handle "
+        f"WHERE NOT {pilot_or_test_sql('sales_invoices')} AND {_CUSTOMER} ORDER BY invoice_date DESC NULLS LAST, invoice_number DESC, handle "
         "LIMIT %(limit)s",
         ("handle", "chain", "limit"), MAX_ROWS),
     "customer_sales_years": Query(
-        "SELECT subtotal_currency AS currency, " + _YEARS.format(day="invoice_date",
-                                                                  amount="subtotal")
-        # the invoices the catalogue counts (``invoices_issued``: test (pilot) invoices out)
-        + f" FROM sales_invoices, d WHERE {where_sql('invoices_issued')} AND {_CUSTOMER} "
+        "SELECT subtotal_currency AS currency, " + _years_sql("invoice_date", "subtotal")
+        # the records the catalogue counts as invoices (``invoices_issued``: test and pilot out),
+        # credit notes too: sales net of them, though a credit note is no invoice issued
+        + f" FROM sales_invoices, d WHERE {exclusions_sql('invoices_issued')} AND {_CUSTOMER} "
         "AND invoice_date >= d.last_start GROUP BY 1 ORDER BY 1 NULLS LAST",
         ("handle", "chain", "as_of"), 64, with_day=True),
     # ---- the supplier's account page (``handle``)
@@ -773,8 +830,8 @@ QUERIES: dict[str, Query] = {
         "SELECT name, supplier_code, codes, currency, status, blocked, supplier_type, "
         "incoterms, lead_time_days, email, phone, website, source_systems, handle, withheld "
         "FROM suppliers WHERE handle = %(handle)s", ("handle",)),
-    # the open purchase orders as ``open_purchase_orders`` counts them: a BC pilot order is a
-    # real order (12-04), listed with its ``pilot`` flag, never left out by a filter of its own
+    # the open purchase orders as ``open_purchase_orders`` counts them: a BC pilot order is
+    # left out of the list and the totals unless asked for (the measure's stated exclusion)
     "supplier_open_pos": Query(
         "SELECT po_number, supplier, order_date, requested_date, promised_date, verdict, "
         "days_late, total, total_currency, purchaser, line_count, "
@@ -795,15 +852,17 @@ QUERIES: dict[str, Query] = {
         "WHERE s.handle <> %(handle)s AND me.k <> '' AND "
         + _NAME_KEY.format(col="s.name") + " = me.k ORDER BY s.name, s.handle LIMIT 10",
         ("handle",), 10),
-    # the open orders' totals and late count over the measures' own rows, the BC pilot
-    # orders counted in them said beside (``pilot``)
+    # the open orders' totals and late count over the measures' own rows; the BC pilot
+    # orders the measure leaves out are counted beside (``pilot``), never inside them
     "supplier_open_totals": Query(
-        "SELECT total_currency AS currency, count(*) AS orders, sum(total) AS value, "
-        "count(*) FILTER (WHERE total IS NULL) AS unvalued, "
+        "SELECT total_currency AS currency, count(*) FILTER (WHERE " + where_sql("open_purchase_orders")
+        + ") AS orders, sum(total) FILTER (WHERE " + where_sql("open_purchase_orders") + ") AS value, "
+        "count(*) FILTER (WHERE total IS NULL AND " + where_sql("open_purchase_orders") + ") AS unvalued, "
         "count(*) FILTER (WHERE " + where_sql("late_purchase_orders") + ") AS late, "
-        "count(*) FILTER (WHERE " + bc_pilot_po_sql() + ") AS pilot "
-        "FROM purchase_orders WHERE " + where_sql("open_purchase_orders")
-        + " AND supplier_handle = %(handle)s GROUP BY 1 ORDER BY 1 NULLS LAST", ("handle",), 64),
+        "count(*) FILTER (WHERE " + _bucket("open_purchase_orders", "bc_pilot") + ") AS pilot "
+        "FROM purchase_orders WHERE supplier_handle = %(handle)s AND ("
+        + where_sql("open_purchase_orders") + " OR " + _bucket("open_purchase_orders", "bc_pilot")
+        + ") GROUP BY 1 ORDER BY 1 NULLS LAST", ("handle",), 64),
     # every purchase order of the account as ``purchase_orders_placed`` counts them, the BC
     # pilot orders it counts in flagged beside (``pilot``) and its drafts beside, so a page
     # never counts the few its links listed
@@ -811,7 +870,7 @@ QUERIES: dict[str, Query] = {
         "SELECT count(DISTINCT handle) FILTER (WHERE " + where_sql("purchase_orders_placed")
         + ") AS placed, count(DISTINCT handle) FILTER (WHERE status = 'draft') AS drafts, "
         "count(DISTINCT handle) FILTER (WHERE "
-        + _placed_flagged("bc_pilot") + ") AS pilot, count(DISTINCT handle) AS orders, "
+        + _bucket("purchase_orders_placed", "bc_pilot") + ") AS pilot, count(DISTINCT handle) AS orders, "
         "max(order_date) AS last_order "
         "FROM purchase_orders WHERE supplier_handle = %(handle)s", ("handle",)),
     "supplier_owed": Query(
@@ -822,12 +881,13 @@ QUERIES: dict[str, Query] = {
     "supplier_invoices": Query(
         "SELECT document_number, document_type, document_date, due_date, po_number, "
         "original_amount, original_amount_currency, amount_due, amount_due_currency, paid, "
-        "handle, withheld FROM supplier_invoices WHERE NOT COALESCE(pilot, false) AND "
+        "handle, withheld FROM supplier_invoices WHERE NOT " + pilot_or_test_sql("supplier_invoices") + " AND "
         "supplier_handle = %(handle)s ORDER BY document_date DESC NULLS LAST, "
         "document_number DESC, handle LIMIT %(limit)s", ("handle", "limit"), MAX_ROWS),
     "supplier_buys_years": Query(
-        "SELECT total_currency AS currency, " + _YEARS.format(day="order_date",
-                                                               amount="total")
+        "SELECT total_currency AS currency, " + _years_sql(
+            "order_date", "total", "total IS NULL AND NOT "
+            "('total' = ANY(COALESCE(withheld, ARRAY[]::text[])))")
         + " FROM purchase_orders, d WHERE " + where_sql("purchases_ordered") + " AND "
         "supplier_handle = %(handle)s AND order_date >= d.last_start GROUP BY 1 "
         "ORDER BY 1 NULLS LAST", ("handle", "as_of"), 64, with_day=True),
@@ -840,14 +900,16 @@ QUERIES: dict[str, Query] = {
         "promised_date, status, status_reason, verdict, verdict_reason, days_late, total, "
         "total_currency, to_jsonb(p) ->> 'total_basis' AS total_basis, "
         "(to_jsonb(p) ->> 'lines_total')::numeric AS lines_total, "
-        "to_jsonb(p) ->> 'lines_total_currency' AS lines_total_currency, purchaser, "
+        "to_jsonb(p) ->> 'lines_total_currency' AS lines_total_currency, "
+        "(to_jsonb(p) ->> 'header_lines_differ')::boolean AS header_lines_differ, purchaser, "
         "line_count, supplier_handle, source_systems, copy_statuses, "
-        "(to_jsonb(p) ->> 'pilot')::boolean AS pilot, handle, withheld "
+        + bc_pilot_po_sql("p") + " AS pilot, handle, withheld "
         "FROM purchase_orders p WHERE handle = %(handle)s", ("handle",)),
     "purchase_order_lines": Query(
         "SELECT item_code, description, ordered_quantity, received_quantity, "
         "invoiced_quantity, uom, unit_price, unit_price_currency, line_total, "
-        "line_total_currency, expected_date, handle, withheld FROM purchase_order_lines "
+        "line_total_currency, to_jsonb(purchase_order_lines) ->> 'amount_basis' AS amount_basis, "
+        "expected_date, handle, withheld FROM purchase_order_lines "
         "WHERE po_handle = %(handle)s ORDER BY item_code NULLS LAST, description, handle "
         "LIMIT %(limit)s", ("handle", "limit"), MAX_ROWS),
     # ---- the precomputed page of a record (``operating.pg.record_pages``, the served store's
@@ -945,7 +1007,8 @@ QUERIES: dict[str, Query] = {
     "supplier_invoice": Query(
         "SELECT supplier, supplier_code, supplier_handle, document_number, document_type, "
         "document_date, due_date, original_amount, original_amount_currency, amount_due, "
-        "amount_due_currency, paid, po_number, description, vendor_group, payee_class, pilot, "
+        "amount_due_currency, paid, po_number, description, vendor_group, payee_class, "
+        + bc_pilot_sql("supplier_invoices") + " AS pilot, "
         "handle, withheld FROM supplier_invoices WHERE handle = %(handle)s", ("handle",)),
     # ---- the batch's page (``handle``)
     "batch": Query(
@@ -970,7 +1033,7 @@ QUERIES: dict[str, Query] = {
         "SELECT invoice_number, customer, customer_code, invoice_date, due_date, order_number, "
         "customer_po, status, subtotal, subtotal_currency, tax, tax_currency, total, total_currency, "
         "remaining, remaining_currency, source_systems, handle, withheld FROM sales_invoices "
-        "WHERE invoice_number = %(number)s ORDER BY COALESCE(pilot, false), handle LIMIT 2",
+        "WHERE invoice_number = %(number)s ORDER BY " + bc_pilot_sql("sales_invoices") + ", handle LIMIT 2",
         ("number",), 2),
     "sales_invoice_lines_by_number": Query(
         "SELECT item_code, item_name, description, line_type, quantity, quantity_unit, "
@@ -987,7 +1050,8 @@ QUERIES: dict[str, Query] = {
     "po_lines_by_number": Query(
         "SELECT po_number, item_code, description, ordered_quantity, received_quantity, "
         "invoiced_quantity, uom, unit_price, unit_price_currency, line_total, "
-        "line_total_currency, expected_date, po_handle, source_systems, handle, withheld "
+        "line_total_currency, to_jsonb(purchase_order_lines) ->> 'amount_basis' AS amount_basis, "
+        "expected_date, po_handle, source_systems, handle, withheld "
         "FROM purchase_order_lines WHERE po_number = %(number)s "
         "AND (%(po_handle)s = '' OR po_handle = %(po_handle)s) "
         "ORDER BY expected_date NULLS LAST, item_code NULLS LAST, handle LIMIT %(limit)s",
@@ -1022,11 +1086,12 @@ QUERIES: dict[str, Query] = {
         ("numbers",), 20),
     "purchase_orders_by_numbers": Query(
         "SELECT po_number, supplier_po_number, supplier, status, total, total_currency, "
-        "order_date, requested_date, promised_date, pilot, source_systems, handle, withheld "
+        "order_date, requested_date, promised_date, " + bc_pilot_po_sql() + " AS pilot, "
+        "source_systems, handle, withheld "
         "FROM purchase_orders "
         "WHERE upper(po_number) = ANY(string_to_array(%(numbers)s, ',')) "
         "OR upper(supplier_po_number) = ANY(string_to_array(%(numbers)s, ',')) "
-        "ORDER BY COALESCE(pilot, false), (status = 'open') DESC, "
+        "ORDER BY " + bc_pilot_po_sql() + ", (status = 'open') DESC, "
         "(total IS NOT NULL) DESC, po_number, handle LIMIT 20",
         ("numbers",), 20),
 }
@@ -1349,8 +1414,12 @@ class PageReads:
             seconds = _seconds()
 
             def work(pg: Any) -> dict[str, Any]:
+                from operating.pg import row_reads
                 got: dict[str, Any] = {}
                 server = None   # the server's own parallel workers, read once if needed
+                # whole-row reads resolved to their columns from this transaction's catalog
+                rels = row_reads.needed(q.text() for _n, q, _p in wanted)
+                catalog = row_reads.columns(pg, rels) if rels else {}
                 for name, q, params in wanted:
                     if q.workers is not None or server is not None:
                         if server is None:
@@ -1358,7 +1427,7 @@ class PageReads:
                                                    "'max_parallel_workers_per_gather')").fetchone()
                         pg.execute("SELECT set_config('max_parallel_workers_per_gather', %s, "
                                    "true)", (server if q.workers is None else str(q.workers),))
-                    cur = pg.execute(q.text(), params)
+                    cur = pg.execute(row_reads.resolve(q.text(), catalog), params)
                     cols = [d.name for d in cur.description or ()]
                     rows = cur.fetchmany(q.rows)
                     got[name] = {"columns": cols, "rows": [list(r) for r in rows]}
@@ -1453,18 +1522,25 @@ class PageReads:
     def _resolve(self, arguments: Mapping[str, Any], dsn: str | None = None
                  ) -> dict[str, Any]:
         """``{"resolve": {"view": v, "object_id": id}}``: the handle of ``v``'s row read
-        from that record (``handle`` None when there is none). Read from the lineage the
-        build keeps, outside the door: the handle is for the page's own read through the
-        door next, which shows the row only when the reader may read it; never returned to
-        a reader (a page that finds no row says "not found" either way)."""
+        from that record (``handle`` None when there is none); ``{"resolve": {"view": v,
+        "handle": h}}``: the handle of ``v``'s row naming the record ``h`` names, at the data
+        version it is now (``record_handles``: a saved link from before a reload). Read from
+        the lineage the build keeps, outside the door: the handle is for the page's own read
+        through the door next, which shows the row only when the reader may read it; never
+        returned to a reader (a page that finds no row says "not found" either way)."""
         from operating.pg import business_views as bv
+        from operating.record_handles import record_key_sql, same_record_sql
         ask = arguments.get("resolve")
+        by = next(iter(set(ask) - {"view"}), None) if isinstance(ask, Mapping) else None
         if set(arguments) != {"resolve"} or not isinstance(ask, Mapping) \
-                or set(ask) != {"view", "object_id"} or ask.get("view") not in RESOLVABLE \
-                or not isinstance(ask.get("object_id"), str) \
-                or not 0 < len(ask["object_id"]) <= 700:
+                or len(ask) != 2 or by not in ("object_id", "handle") \
+                or ask.get("view") not in RESOLVABLE \
+                or not isinstance(ask.get(by), str) \
+                or not 0 < len(ask[by]) <= (700 if by == "object_id" else 4096):
             raise PageReadError("invalid_request", "send {\"resolve\": {\"view\": one of "
-                                f"{sorted(RESOLVABLE)}, \"object_id\": ...}}}}")
+                                f"{sorted(RESOLVABLE)}, \"object_id\" or \"handle\": ...}}}}")
+        where = ("object_ids @> ARRAY[%s]::text[]" if by == "object_id" else
+                 same_record_sql("handle", "(SELECT k FROM asked)"))
         primary = dsn or self._dsn()
         target = _standby_target(primary)
         def _query_lineage(conn_dsn: str) -> Any:
@@ -1472,10 +1548,21 @@ class PageReads:
                 with pg.transaction():
                     pg.execute("SET TRANSACTION READ ONLY")
                     pg.execute(f"SET LOCAL statement_timeout = {int(PAGE_SECONDS * 1000)}")
-                    return pg.execute(
+                    if by == "object_id":
+                        return pg.execute(
+                            f"SELECT handle FROM {bv.SCHEMA}.lineage WHERE view = %s AND "
+                            f"{where} ORDER BY handle LIMIT 1",
+                            (ask["view"], ask["object_id"])).fetchone()
+                    rows = pg.execute(
+                        f"WITH asked AS (SELECT {record_key_sql('%s::text')} AS k) "
                         f"SELECT handle FROM {bv.SCHEMA}.lineage WHERE view = %s AND "
-                        "object_ids @> ARRAY[%s]::text[] ORDER BY handle LIMIT 1",
-                        (ask["view"], ask["object_id"])).fetchone()
+                        f"{where} ORDER BY handle LIMIT 2",
+                        (ask["handle"], ask["view"])).fetchall()
+                    # the row as asked, else the one row of that record; two versions of
+                    # one record in a view is no answer (never a guess between them)
+                    got = [r[0] for r in rows]
+                    return ((ask["handle"],) if ask["handle"] in got else
+                            (got[0],) if len(got) == 1 else None)
         if target != primary:
             try:
                 got = _query_lineage(target)

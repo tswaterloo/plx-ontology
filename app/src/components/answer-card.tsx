@@ -15,6 +15,7 @@ import type { Answer, Fact, ObjectRef, Source, Understanding } from "@/lib/types
 import { CheckedList, ConflictCard, conflictField, Disclosure, FactList, FreshnessLabel, HiddenNotice, isRealConflict, missingText, NotFoundSection, unconfirmed } from "./answer-parts";
 import { EvidenceTrailCard, trailNextAction, trailStepCount } from "./evidence-trail";
 import { deduplicateEvidence, EvidenceList } from "./evidence-list";
+import { orderSources } from "./answer-sources";
 import { Feedback } from "./feedback";
 import { AskDrafts, AttachmentNotes } from "./ask-drafts";
 import type { InstructAsk } from "./instruction-part";
@@ -380,7 +381,8 @@ function ThoughtProcess({ turn }: { turn: Turn }) {
   const measures = a.definitions ?? [];
   const stepLines = rawSteps.length > 0 ? rawSteps : derivedSteps;
   const tables = [...tableSet];
-  const evidenceCount = deduplicateEvidence(a.evidence ?? []).length;
+  // the sources as the answer's source list counts them (one per thread, one per set of like records)
+  const evidenceCount = orderSources(deduplicateEvidence(a.evidence ?? [])).length;
 
   if (stepLines.length === 0 && tables.length === 0 && objectLabels.length === 0 && measures.length === 0 && evidenceCount === 0) {
     return null;
@@ -403,7 +405,7 @@ function ThoughtProcess({ turn }: { turn: Turn }) {
     >
       <summary
         data-testid="thought-process-summary"
-        className="inline-flex h-7 max-w-full cursor-pointer list-none items-center gap-1.5 rounded-md px-1 text-[12.5px] text-muted select-none transition-colors hover:text-fg [&::-webkit-details-marker]:hidden"
+        className="-ml-1 inline-flex h-7 max-w-full cursor-pointer list-none items-center gap-1.5 rounded-md px-1 text-[12.5px] text-muted select-none transition-colors hover:text-fg [&::-webkit-details-marker]:hidden"
       >
         <span className="min-w-0 truncate tabular-nums">{summaryLine}</span>
         <ChevronRight

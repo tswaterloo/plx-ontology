@@ -179,6 +179,8 @@ ROUTES: dict[str, Budget] = {
     "/api/instruct/files/{file_id}": Budget("file", None),
     "/api/instruct/files/{file_id}/preview": Budget("file", None),
     "/api/instruct/files/{file_id}/report": Budget("file", None),
+    "/api/instruct/files/{file_id}/report.html": Budget("file", None),
+    "/api/instruct/files/{file_id}/report.{fmt}": Budget("file", None),
     "/api/files/original": Budget("file", None),
     "/api/instruct/uploads/{upload_id}": Budget("file", None),
     # another system calls it

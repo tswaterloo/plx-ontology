@@ -19,6 +19,7 @@ share, date, code or record fact is ever typed by the model. The grammar:
   or says the result holds none; an empty cell prints what it means in words
   (``empty_words``: withheld at the reader's access, the view's own definition of an empty
   value, else not recorded), never a placeholder; ``days_late`` of 0 or less: not late.
+  A number read as stored prints its own digits (up to 4 decimals), never padded (``stored``).
   Every value printed into the answer is ``inert`` (as stored, on one line, with no table
   cell boundary, markup, link, fence, block mark or reference), and is put in after the
   model's own words were polished, so no later pass over the answer rewrites it;
@@ -37,7 +38,8 @@ share, date, code or record fact is ever typed by the model. The grammar:
   row; ``table(sql://<id>[status=open]; ...)`` the matching ones) and
   ``{{record(sql://<id>[po_number=PO1])}}`` (the record's card, ``record_summary``). A
   stream flush prints a short placeholder for them (``STREAM_HOLD``); only the final
-  render, given a block printer, prints them.
+  render, given a block printer, prints them, after the paragraph when referenced inside
+  a sentence (``print_refs``).
 
 ``render`` resolves every reference against the results the session got (its events) and
 lists what it could not: a reference to a result, row or column that is not there, and
@@ -54,9 +56,9 @@ import re
 import unicodedata
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from typing import Any, Iterable, Mapping, Optional, Sequence
+from typing import Any, Collection, Iterable, Mapping, Optional, Sequence
 
-from operating import display_numbers
+from operating import display_numbers, figure_sums
 
 from .ask_dates import dated
 from .presentation import SPACED_PERCENT, counted_words, shown_words
@@ -136,11 +138,25 @@ _SIMPLE_COL = re.compile(r"^[A-Za-z0-9_?]+$")
 UNRESOLVED = "(not traced)"
 # what a stream flush prints for a block the final render prints whole (``ask_show``)
 STREAM_HOLD = {"table": "[table]", "record": "[record card]"}
+# what the words read where a block was referenced inside a sentence: the block itself is
+# printed after that paragraph, which stays whole (``print_refs``)
+BLOCK_POINTER = {"table": "the table below", "record": "the record card below"}
 
-# The marks of a block the host prints whole (``ask_show``): its caption line and the line
-# of notes under it; ``ask_show.placeholders`` reads an earlier answer's blocks by them.
+# The marks of a block the host prints whole (``ask_show``): its caption line, the line of
+# notes under it, and the rule row of every table it prints (``HOST_RULE``: ``|:--|:--|``,
+# which the app reads as a plain table rule and never shows; a rule row of the model's own
+# words never takes that form, ``print_refs``); ``ask_show.placeholders`` reads an earlier
+# answer's blocks by them.
 HOST_MARK = "Printed from the records:"
 NOTE_MARK = "About these rows:"
+HOST_RULE_CELL = ":--"
+HOST_RULE = re.compile(r"\|(?:%s\|)+" % re.escape(HOST_RULE_CELL))
+def not_host_rule(words: str) -> str:
+    """The model's words with any line that reads as the host's table rule (the test
+    ``ask_show.regions`` uses: the line stripped, then ``HOST_RULE`` whole) made an ordinary
+    rule, so no model table passes for a host block, whatever whitespace or line ending."""
+    return "\n".join(line.replace(HOST_RULE_CELL, "---") if HOST_RULE.fullmatch(line.strip())
+                     else line for line in words.split("\n"))
 # What a value printed into an answer must never carry (``inert``): a line break; the
 # app's table cell boundary; and, broken by a zero-width space so the value still reads and
 # copies as stored, a run the app reads as more than text (``app/src/lib/markdown.ts``,
@@ -230,6 +246,10 @@ FUNCS = frozenset({"count", "sum", "min", "max", "avg", "distinct", "nulls", "da
 
 class RefError(ValueError):
     pass
+
+
+class UnitsMixed(RefError):
+    """A quantity column in several units: no one unit to print, but its parts can be."""
 
 
 # ----------------------------------------------------------------------------- results
@@ -767,6 +787,8 @@ class Value:
     qty_unit: Optional[str] = None  # a quantity's unit of measure (its row's unit column)
     unit_note: Optional[str] = None  # a quantity whose unit is not known: why (printed)
     empty: bool = False             # an empty cell: ``text`` says what it means
+    parts: tuple["Value", ...] = ()  # a sum over several currencies or units: its parts, each
+                                     # a figure of its own (``figure_sums.split``), never one total
 
 
 # What an empty cell means, in words (never a placeholder): a cell the reader's door withheld
@@ -887,7 +909,7 @@ def cell_value(res: Result, cells: Sequence[Any], col: str) -> Value:
     name = _unquote_col(col).casefold()
     if name in _SMALL_MEANS and got.number <= 0:
         return Value(text=_SMALL_MEANS[name])
-    got = replace(got, money=_money_col(res, col, got.number),
+    got = replace(got, money=_money_col(res, col),
                   currency=_cell_currency(res, cells, col), unit=_infer_col_unit(col))
     if is_quantity(res, col):
         at = unit_column(res, col)
@@ -901,21 +923,15 @@ def cell_value(res: Result, cells: Sequence[Any], col: str) -> Value:
     return got
 
 
-def _money_col(res: Result, column: str, number: Optional[Decimal] = None) -> bool:
+def _money_col(res: Result, column: str) -> bool:
     """Whether the host's profile says the column is money (its source column's declared
-    kind, ``result_profile.roles``, or a currency-split computed fractional column whose
-    significant precision is cents): never guessed from a column name."""
+    kind, ``result_profile.roles``): never guessed from a column name or from a value's
+    digits (a share rounded to one decimal, 16.9, is no amount in cents)."""
     try:
         stat = res.stat(column)
     except RefError:
         return False
-    if stat.get("kind") == "money":
-        return True
-    if (number is not None and isinstance(stat.get("sum"), list)
-            and number != number.to_integral_value()
-            and number == number.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)):
-        return True
-    return False
+    return stat.get("kind") == "money"
 
 
 def _profile_unit(res: Result, col: str) -> tuple[Optional[str], Optional[str]]:
@@ -942,8 +958,8 @@ def _profile_unit(res: Result, col: str) -> tuple[Optional[str], Optional[str]]:
             units.append("more")
         missing = bool(stat.get("nulls"))
     if len(units) > 1:
-        raise RefError(f"those quantities are in several units ({', '.join(units)}): read "
-                       "each unit with a query or a key")
+        raise UnitsMixed(f"those quantities are in several units ({', '.join(units)}): read "
+                         "each unit with a query or a key")
     if units and not missing:
         return units[0], None
     return None, UNIT_NOT_RECORDED
@@ -1116,7 +1132,14 @@ class _Parser:
             if name in ("distinct", "nulls"):
                 raise RefError(f"{name}() reads the whole result: no key")
             return self._over_rows(name, res, rid, sel, col, currency)
-        return self._profiled(name, res, col, currency)
+        try:
+            return self._profiled(name, res, col, currency)
+        except UnitsMixed:
+            if name != "sum" or not res.held_all():
+                raise
+            # every row is shown: the sum per unit, each part its own figure
+            return self._figure(name, [cell_value(res, row, col) for row in res.rows.values()],
+                                col, currency)
 
     def _rows(self, res: Result, rid: str, sel: Selector) -> list[int]:
         rows = res.matching(sel, rid, whole=True)
@@ -1128,8 +1151,15 @@ class _Parser:
     def _over_rows(self, name: str, res: Result, rid: str, sel: Selector, col: str,
                    currency: Optional[str]) -> Value:
         """sum/min/max/avg of ``col`` over the rows ``sel`` names (every row shown)."""
-        vals = [v for v in (cell_value(res, res.rows[n], col) for n in self._rows(res, rid, sel))
-                if not v.empty]
+        return self._figure(name, [cell_value(res, res.rows[n], col)
+                                   for n in self._rows(res, rid, sel)], col, currency)
+
+    def _figure(self, name: str, cells: Sequence[Value], col: str,
+                currency: Optional[str]) -> Value:
+        """sum/min/max/avg of the cells of ``col`` of rows every one of which was shown: a
+        sum over several currencies or units is its parts (``_split_sum``), any other figure
+        across them is refused with why."""
+        vals = [v for v in cells if not v.empty]
         if not vals:
             raise RefError(f"every {_unquote_col(col)} of those rows is empty")
         if name in ("min", "max") and all(v.date is not None for v in vals):
@@ -1137,18 +1167,21 @@ class _Parser:
             return Value(date=pick(v.date for v in vals))
         if any(v.number is None for v in vals):
             raise RefError(f"{name}() takes a number column")
-        codes = sorted({v.currency or "" for v in vals})
         if currency is not None:
             vals = [v for v in vals if v.currency == currency]
             if not vals:
                 raise RefError(f"no {currency} amounts in those rows")
-        elif len(codes) > 1:
-            raise RefError("those amounts are in several currencies (" + ", ".join(
-                c or "none stated" for c in codes) + "): name one, sum(sql://<id>[...].<column>, CAD)")
+        # one rule for every renderer (operating.figure_sums): rows in several currencies or
+        # units, or with a currency or unit beside rows without one, are never one number
+        quantities = any(v.qty_unit or v.unit_note for v in vals)
+        split = figure_sums.split((v.number, v.currency, v.qty_unit) for v in vals)
+        why = figure_sums.refusal(split, "quantities" if quantities else "amounts")
+        if why is not None:
+            if name != "sum":   # a smallest, largest or mean across currencies or units has no split
+                raise RefError(why + (": name one with a key" if quantities else
+                                      ": name one, sum(sql://<id>[...].<column>, CAD)"))
+            return _split_sum(vals, split, quantities)
         units = sorted({v.qty_unit for v in vals if v.qty_unit})
-        if len(units) > 1:
-            raise RefError(f"those quantities are in several units ({', '.join(units)}): "
-                           "name one with a key")
         nums = [v.number for v in vals]
         total = sum(nums, Decimal(0))
         number = {"sum": total, "min": min(nums), "max": max(nums),
@@ -1187,6 +1220,11 @@ class _Parser:
                 by = {str(_plain(x.get("currency"))): x.get("sum") for x in raw
                       if isinstance(x, Mapping)}
                 if currency is None:
+                    if len(by) > 1 and name == "sum":
+                        # the whole result's sum per currency, each part its own figure
+                        return Value(parts=tuple(
+                            replace(_cell_value(v), money=_money_col(res, col_name), currency=ccy)
+                            for ccy, v in sorted(by.items())))
                     if len(by) != 1:
                         raise RefError("that sum is per currency (" + ", ".join(sorted(by))
                                        + "): name one, sum(sql://<id>.<column>, CAD)")
@@ -1229,8 +1267,24 @@ class _Parser:
         qty_unit = unit_note = None
         if is_quantity(res, col_name):
             qty_unit, unit_note = _profile_unit(res, col_name)
-        return replace(cell, money=_money_col(res, col_name, cell.number), currency=picked_ccy,
+        return replace(cell, money=_money_col(res, col_name), currency=picked_ccy,
                        unit=_infer_col_unit(col_name), qty_unit=qty_unit, unit_note=unit_note)
+
+
+def _split_sum(vals: Sequence[Value], split: Mapping[figure_sums.Key, Decimal],
+               quantities: bool) -> Value:
+    """A sum over several currencies or units as its parts, each stated with its own currency
+    or unit and the rows with none stated as a part of their own: the reader gets every number
+    and never one false total (``figure_sums``; ``show`` prints "12,400 CAD + 3,100 USD")."""
+    parts = []
+    for (currency, unit), total in sorted(
+            split.items(), key=lambda kv: (kv[0][0] is None, kv[0][1] is None, kv[0])):
+        group = [v for v in vals if ((v.currency or "").strip().upper() or None) == currency
+                 and ((v.qty_unit or "").strip() or None) == unit]
+        parts.append(Value(number=total, money=any(v.money for v in group), currency=currency,
+                           qty_unit=unit, unit_note=None if (unit or currency) else
+                           ("with no unit recorded" if quantities else "with no currency recorded")))
+    return Value(parts=tuple(parts))
 
 
 def _is_scalar_factor(v: Value) -> bool:
@@ -1240,6 +1294,9 @@ def _is_scalar_factor(v: Value) -> bool:
 
 
 def _arith(a: Value, b: Value, op: str) -> Value:
+    if a.parts or b.parts:
+        raise RefError("that sum is in several currencies or units, printed by its parts: "
+                       "no arithmetic on it")
     if a.number is None or b.number is None:
         empty = next((v for v in (a, b) if v.empty), None)
         if empty is not None:
@@ -1319,30 +1376,65 @@ def _grouped(number: Decimal) -> str:
     return sign + whole + (("." + frac) if frac else "")
 
 
+def _without_zeros(n: Decimal, keep: int) -> Decimal:
+    """``n`` with no trailing zero of its fraction past ``keep`` decimals and no fraction
+    of zeros only; its other digits as they are (no context rounding)."""
+    sign, digits, exp = n.as_tuple()
+    if not isinstance(exp, int) or exp >= 0:
+        return n
+    kept = list(digits)
+    if not any(kept[exp:]):                      # 26.0000000000000000 is 26
+        return Decimal((sign, tuple(kept[:exp]) or (0,), 0))
+    while exp < -keep and kept[-1] == 0:
+        kept.pop()
+        exp += 1
+    return Decimal((sign, tuple(kept), exp))
+
+
+def stored(n: Decimal, money: bool = False) -> Decimal:
+    """A number read as stored (a cell, a count, a profile's sum, min or max) as printed:
+    its own digits up to 4 decimals, never padded (16.9 is 16.9, 1168912.90 keeps its
+    .90), but for a binary float's artefact, printed as the figure it stands for
+    (``display_numbers``: 116.25000000000001 is 116.25); trailing zeros past the second
+    decimal, a numeric's scale rather than a figure's (avg()'s 26.0000000000000000 is 26,
+    12.500 is 12.50); and a longer fraction rounded to 4 decimals, its trailing zeros
+    stripped (114.21044689095 is 114.2104), which claims no digit the record lacks. A
+    column the profile declares money (``money``) is kept in cents by its source: one with
+    fewer decimals is printed in cents (80 is 80.00)."""
+    if not n.is_finite():
+        return n
+    cleaned = display_numbers.display_number(n)
+    if cleaned is not None and Decimal(cleaned) != n:   # an artefact: the figure's own digits
+        n = _without_zeros(Decimal(cleaned), 0)
+    else:
+        n = _without_zeros(n, 2)
+    exp = n.as_tuple().exponent
+    if isinstance(exp, int) and exp < -4:   # a long fraction: 4 decimals at most
+        n = _without_zeros(n.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP), 0)
+        exp = n.as_tuple().exponent
+    if money and isinstance(exp, int) and exp > -2:
+        n = n.quantize(Decimal("0.01"))
+    return n
+
+
 def show(value: Value, places: Optional[int]) -> str:
-    """A value as the answer prints it: a number with thousands separators at its own
-    scale (a cell, a count, a sum) or rounded to ``places`` (computed: 2 by default when
-    not whole), a quantity followed by its unit (or why it has none); a date as the app
-    writes it; text as stored (an empty cell: what it means)."""
+    """A value as the answer prints it: a number with thousands separators, as stored when
+    it is read as stored (``stored``), rounded to ``places`` when the reference asks, else,
+    computed, to 2 decimals (money, or not whole); a quantity followed by its unit (or why
+    it has none); a date as the app writes it; text as stored (an empty cell: what it
+    means). A sum over several currencies or units prints its parts joined by " + "."""
+    if value.parts:
+        return " + ".join(show(p, places) + (f" {p.currency}" if p.currency else "")
+                          for p in value.parts)
     if value.number is not None:
         n = value.number
         if places is not None:
             n = n.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
-        elif value.money:
-            n = n.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)   # money: 2 decimals
         elif value.exact:
-            # another stored number: clean binary float artefacts (e.g. 116.25000000000001 -> 116.25)
-            # and print at most 4 decimals without trailing zeros (26.0000000000000000 -> 26)
-            if n != n.to_integral_value():
-                cleaned = display_numbers.display_number(n)
-                if cleaned is not None and cleaned != str(n):
-                    n = Decimal(cleaned)
-                else:
-                    n = n.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
-            n = n.normalize() if n != n.to_integral_value() else n.to_integral_value()
-        elif not value.exact and n != n.to_integral_value():
+            n = stored(n, value.money)
+        elif value.money or n != n.to_integral_value():
             n = n.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        elif not value.exact:
+        else:
             n = n.to_integral_value()
         unit = value.qty_unit or value.unit_note
         return _grouped(n) + (f" {unit}" if unit else "")
@@ -1374,8 +1466,72 @@ def source_mark(body: str) -> Optional[list[str]]:
 def evaluate(body: str, found: Mapping[str, Result], today: dt.date) -> str:
     """One reference's text (between the braces) as the host prints it (a source mark:
     nothing)."""
+    return evaluated(body, found, today)[0]
+
+
+def evaluated(body: str, found: Mapping[str, Result], today: dt.date, *,
+              bare: bool = False) -> tuple[str, Optional[str]]:
+    """(one reference printed, the unit of measure printed after its quantity or None);
+    ``bare``: a quantity without its unit (the words beside it print the unit already:
+    ``unit_beside``). A source mark prints nothing."""
     if source_mark(body) is not None:
-        return ""
+        return "", None
+    value, places = value_of(body, found, today)
+    unit = value.qty_unit if value.number is not None else None
+    if bare and unit:
+        value = replace(value, qty_unit=None)
+    try:
+        return show(value, places), (None if bare else unit)
+    except InvalidOperation:
+        raise RefError("that figure is too large to print at those decimals") from None
+
+
+_SIMPLE_CELL = re.compile(rf'^\s*(?P<rid>{_RID})#row=(?P<row>[0-9]{{1,5}})\.(?P<col>{_COL})\s*$')
+
+
+def unit_beside(bodies: Sequence[str], found: Mapping[str, Result]) -> set[str]:
+    """Of the references in one line of a page (a table row's cells: ``bodies``), each
+    quantity cell whose own row's unit column is referenced there too (``{{..#row=0.qty}}``
+    beside ``{{..#row=0.uom}}``): printed bare, so the unit is said once, by its own cell
+    (live 12-06: "2 CSE" under Qty beside "CSE" under Unit). Read from the result's own
+    columns (``is_quantity``, ``unit_column``), never from the words."""
+    cells = []
+    for body in bodies:
+        m = _SIMPLE_CELL.match(body)
+        res = lookup(m.group("rid"), found) if m is not None else None
+        if m is not None and res is not None:
+            cells.append((body, res, int(m.group("row")), _unquote_col(m.group("col"))))
+    out: set[str] = set()
+    for body, res, row, col in cells:
+        if not is_quantity(res, col):
+            continue
+        at = unit_column(res, col)
+        if at is None:
+            continue
+        unit = res.columns[at].casefold()
+        if any(r is res and n == row and c.casefold() == unit for _, r, n, c in cells):
+            out.add(" ".join(body.split()))
+    return out
+
+
+def _unit_follows(after: str, unit: str, found: Mapping[str, Result], today: dt.date) -> bool:
+    """Whether the words right after a printed quantity say its unit already (the model's
+    own word, or a reference printing it): "{{qty}} {{uom}}" or "{{qty}} CSE"."""
+    m = re.match(r"[ \t]*\{\{(.*?)\}\}", after, re.S)
+    if m is not None:
+        try:
+            got, _ = value_of(m.group(1), found, today)
+        except RefError:
+            return False
+        return got.text is not None and _norm(got.text) == _norm(unit)
+    return re.match(r"[ \t]+" + re.escape(unit) + r"(?![\w])", after, re.I) is not None
+
+
+def value_of(body: str, found: Mapping[str, Result], today: dt.date
+             ) -> tuple[Value, Optional[int]]:
+    """One reference's value as the host computes it (a number with its currency and
+    whether it is money, a date or text) and the decimal places it asks for (``| N``),
+    unprinted: ``evaluate`` prints it into words, a made report places it (``report_layout``)."""
     expr, places = body, None
     # Markdown tables often escape the pipe inside ``{{expr \| 1}}``; accept both ``| N`` and ``\| N``.
     m = re.search(r"\\?\|\s*([0-9])\s*$", body)
@@ -1387,10 +1543,12 @@ def evaluate(body: str, found: Mapping[str, Result], today: dt.date) -> str:
         raise RefError(f"cannot read {p.toks[p.i][1].group(0).strip()!r}")
     if value.text is not None and places is not None:
         raise RefError("decimal places go with a number")
-    try:
-        return show(value, places)
-    except InvalidOperation:
-        raise RefError("that figure is too large to print at those decimals") from None
+    return value, places
+
+
+def results_named(body: str) -> list[str]:
+    """The results (``sql://<id>``, ``doc://<id>``) a reference reads, in order, once each."""
+    return list(dict.fromkeys(re.findall(_RID, str(body or ""))))
 
 
 # A block the host prints whole (``ask_show``): every row of a result (or the rows a key
@@ -1549,138 +1707,6 @@ def source_of(body: str, found: Mapping[str, "Result"], events: Sequence[Mapping
     return "; ".join(out) or "the numbers written in the expression"
 
 
-_ONE_DECIMAL = re.compile(r"-?[0-9]+(?:,[0-9]{3})*\.[0-9]$")
-_OVER_TWO_DECIMALS = re.compile(r"-?[0-9]+(?:,[0-9]{3})*\.[0-9]{3,}$")
-_CURR_AFTER = re.compile(r"^[ \t]*(?:CAD|USD|EUR|GBP|AUD|CHF)\b")
-_CURR_BEFORE = re.compile(r"(?:\$|(?:\b(?:CAD|USD|EUR|GBP|AUD|CHF))[ \t]+)$")
-_UNIT_PRICE_AFTER = re.compile(
-    r"^[ \t]*(?:(?:CAD|USD|EUR|GBP|AUD|CHF)[ \t]*)?"
-    r"(?:"
-    r"(?:/[ \t]*|per[ \t]+)"
-    r"(?:1,?000|kg|g|mg|lb|lbs|oz|l|ml|litre|liter|gal|ea|each|unit|units|pc|pcs|piece|pieces|"
-    r"case|cases|carton|cartons|bag|bags|box|boxes|drum|drums|pail|pails|bottle|bottles|"
-    r"bar|bars|tube|tubes|jar|jars|pack|packs|pallet|pallets|roll|rolls|cap|caps|pump|pumps|"
-    r"label|labels|m|cm|mm|ft|in)\b"
-    r"|"
-    r"[ \t]+(?:(?:1,?000|ea|each|pc|pcs|piece|pieces|unit|units|carton|cartons|bag|bags|"
-    r"kg|lb|lbs|case|cases|box|boxes|drum|drums|pail|pails|bottle|bottles|bar|bars|"
-    r"tube|tubes|jar|jars|pallet|pallets)\b|(?-i:M)\b)"
-    r")",
-    re.I,
-)
-_UNIT_PRICE_BEFORE = re.compile(
-    r"\b(?:unit[ _-]?price|unit[ _-]?cost|price[ _-]?per|cost[ _-]?per|per[ _-]?unit|"
-    r"per[ _-]?kg|per[ _-]?lb|per[ _-]?piece|per[ _-]?bottle|exchange[ _-]?rate|fx[ _-]?rate)\b",
-    re.I,
-)
-_FX_BEFORE = re.compile(
-    r"(?:\bFX\b[ \t]*:?|\b(?:CAD|USD|EUR|GBP|AUD|CHF)[ \t]*/[ \t]*(?:CAD|USD|EUR|GBP|AUD|CHF)\b"
-    r"|\b1(?:\.0+)?[ \t]+(?:CAD|USD|EUR|GBP|AUD|CHF)[ \t]*=)[^.\n]{0,20}$",
-    re.I,
-)
-_UNIT_PRICE_COL = re.compile(
-    r"(?:unit_?price|unit_?cost|price_?per|cost_?per|fx_?rate|exchange_?rate)",
-    re.I,
-)
-_UNIT_PRICE_HEADER = re.compile(
-    r"(?<!\btotal )(?<!\bextended )(?<!\bext\. )"
-    r"\b(?:unit[ _-]?price|unit[ _-]?cost|price|rate|fx)\b",
-    re.I,
-)
-_TOTAL_CONTEXT_BODY = re.compile(
-    r"(?:\bsum\s*\(|\btotal|balance|amount_?due|revenue|subtotal|owed|payable|receivable|spend)\b",
-    re.I,
-)
-_TOTAL_CONTEXT_BEFORE = re.compile(
-    r"\b(?:total|sum|balance|owed|due|subtotal|revenue|spend|payable|receivable|net|gross)\b[^.\n]{0,24}$",
-    re.I,
-)
-_EXPLICIT_PRECISION = re.compile(r"\\?\|\s*[0-9]\s*$")
-
-
-def _split_table_cells(line: str) -> list[str]:
-    """Split a markdown table row into cell strings, ignoring ``|`` inside ``{{...}}`` or ``\\|``."""
-    masked = _REF.sub(lambda m: m.group(0).replace("|", "\x00"), line)
-    masked = masked.replace(r"\|", "\x01")
-    stripped = masked.strip()
-    if stripped.startswith("|"):
-        stripped = stripped[1:]
-    if stripped.endswith("|"):
-        stripped = stripped[:-1]
-    return [c.replace("\x00", "|").replace("\x01", r"\|").strip() for c in stripped.split("|")]
-
-
-def _in_unit_price_table_cell(before: str) -> bool:
-    """True when the current offset sits inside a markdown table column whose header names
-    a unit price, unit cost, price, or FX/rate column."""
-    lines = before.splitlines()
-    if not lines or before.endswith("\n"):
-        return False
-    cur = lines[-1]
-    if not cur.lstrip().startswith("|"):
-        return False
-    # Count unescaped table-cell separator pipes before the current offset.
-    masked_cur = _REF.sub("", cur).replace(r"\|", "")
-    col_idx = masked_cur.count("|") - 1
-    if col_idx < 0:
-        return False
-    # Walk backwards to find the table's header row.
-    header_idx = len(lines) - 1
-    while header_idx > 0 and lines[header_idx - 1].lstrip().startswith("|"):
-        header_idx -= 1
-    if header_idx == len(lines) - 1:
-        return False   # currently on the header row itself
-    headers = _split_table_cells(lines[header_idx])
-    if col_idx >= len(headers):
-        return False
-    h = headers[col_idx]
-    if re.search(r"\b(?:total|extended|ext\.?)\s+price\b", h, re.I):
-        return False
-    return bool(_UNIT_PRICE_HEADER.search(h))
-
-
-def _is_unit_price_context(body: str, before: str, after: str) -> bool:
-    """True when a rendered currency figure is a unit price or FX rate that legitimately
-    needs 3-4 decimal places (never rounded to 2 decimals)."""
-    if body and _UNIT_PRICE_COL.search(body):
-        return True
-    if _UNIT_PRICE_AFTER.match(after):
-        return True
-    tail = before[-64:] if len(before) > 64 else before
-    if _UNIT_PRICE_BEFORE.search(tail[-48:]) or _FX_BEFORE.search(tail):
-        return True
-    if _in_unit_price_table_cell(before):
-        return True
-    return False
-
-
-def _pad_currency_cents(shown: str, body: str, before: str, after: str) -> str:
-    """Format a currency-adjacent rendered amount to two decimal places:
-    - pads 1-decimal amounts (e.g. '1,160,132.1' beside 'CAD' or '$') to '1,160,132.10';
-    - rounds 3-4 decimal money totals (e.g. 'CA$67,898.7677' -> 'CA$67,898.77') unless
-      the reference explicitly asked for ``| N``, sits in a unit-price / FX-rate context,
-      or is a sub-dollar (< 1) figure without an explicit sum/total signal."""
-    if _EXPLICIT_PRECISION.search(body):
-        return shown
-    if not (_CURR_AFTER.match(after) or _CURR_BEFORE.search(before)):
-        return shown
-    if _ONE_DECIMAL.fullmatch(shown):
-        return shown + "0"
-    if _OVER_TWO_DECIMALS.fullmatch(shown) and not _is_unit_price_context(body, before, after):
-        try:
-            val = Decimal(shown.replace(",", ""))
-            if abs(val) < Decimal(1) and not (
-                _TOTAL_CONTEXT_BODY.search(body)
-                or _TOTAL_CONTEXT_BEFORE.search(before[-48:])
-            ):
-                return shown
-            rounded = val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            return _grouped(rounded)
-        except InvalidOperation:
-            return shown
-    return shown
-
-
 def print_refs(text: str, events: Sequence[Mapping[str, Any]],
                today: Optional[dt.date] = None, *, partial: bool = False,
                results_only: bool = False,
@@ -1689,7 +1715,8 @@ def print_refs(text: str, events: Sequence[Mapping[str, Any]],
                blocks: Optional[Any] = None,
                shown_blocks: Optional[list[dict[str, Any]]] = None,
                stream: bool = False, answer: bool = False,
-               polish: bool = False) -> tuple[str, list[str]]:
+               polish: bool = False,
+               bare: Collection[str] = ()) -> tuple[str, list[str]]:
     """(``text`` with every reference printed from the session's results, the references
     that did not resolve with why): the one renderer of every session given the Ask's
     prompt (the Ask, autopilot drafts, jobs and the assistant, made documents).
@@ -1702,8 +1729,11 @@ def print_refs(text: str, events: Sequence[Mapping[str, Any]],
     each table and record card on lines of its own, its payload added to ``shown_blocks``;
     without it a ``stream`` flush prints each block's ``STREAM_HOLD`` (the final render
     prints it) and any other text lists it as a reference that does not resolve, never a
-    hole. ``answer`` (the Ask's answer: markdown the app renders and the next turn reads
-    back): the model's own words are polished first, piece by piece (``own``: the app's
+    hole. A block referenced inside a sentence (the words after it on its line carry the
+    sentence on, ``_in_sentence``) never splits it: the words read ``BLOCK_POINTER`` there
+    and the block is printed after the paragraph, several in the order referenced; one
+    referenced at a sentence's or a line's end stands where it is. ``answer`` (the Ask's
+    answer: markdown the app renders and the next turn reads back): the model's own words are polished first, piece by piece (``own``: the app's
     date style, ``presentation.shown_words``), and only then are the host's values put
     between them, each ``inert``: no pass over the whole answer ever runs after a value is
     in it, so no value, alone or with the words around it, is rewritten or decoded into
@@ -1720,6 +1750,7 @@ def print_refs(text: str, events: Sequence[Mapping[str, Any]],
     pieces: list[str] = []
     after_block = False
     value: Optional[str] = None   # the value printed just before the words that follow
+    pending: list[str] = []       # blocks referenced inside a sentence: after its paragraph
 
     def own(words: str, fenced: bool = False) -> str:
         """The model's own words as printed (an answer's or a ``polish`` argument's:
@@ -1733,6 +1764,8 @@ def print_refs(text: str, events: Sequence[Mapping[str, Any]],
         if not (answer or polish):
             return words
         words = _after_value(before, words) if before else words
+        if answer:   # a table rule of the model's is never the host's block mark
+            words = not_host_rule(words)
         return shown_words(dated(words) if answer else words)
 
     def put(chunk: str) -> None:
@@ -1745,13 +1778,35 @@ def print_refs(text: str, events: Sequence[Mapping[str, Any]],
             chunk, after_block = "\n\n" + rest, False
         pieces.append(chunk)
 
+    def place(*shown: str) -> None:
+        """Blocks on lines of their own after what is printed so far, the blocks waiting
+        for their paragraph's end (``pending``) first."""
+        nonlocal after_block
+        for one in (*pending, *shown):
+            before = "".join(pieces).rstrip(" \t")
+            gap = "" if not before or before.endswith("\n\n") else (
+                "\n" if before.endswith("\n") else "\n\n")
+            pieces[:] = [before + gap, one]
+            after_block = True
+        pending.clear()
+
+    def words(chunk: str) -> None:
+        """The model's words printed; a paragraph's end in them first prints the blocks
+        referenced inside its sentences."""
+        end = _PARAGRAPH_END.search(chunk) if pending else None
+        if end is not None:
+            put(own(chunk[:end.start()]))
+            place()
+            chunk = chunk[end.start():]
+        put(own(chunk))
+
     for n, part in enumerate(_FENCE.split(text)):
         if n % 2:   # a fenced block (a chart's spec): left as written
             put(own(part, fenced=True))
             continue
         last = 0
         for m in _REF.finditer(part):
-            put(own(part[last:m.start()]))
+            words(part[last:m.start()])
             last = m.end()
             if results_only and not re.search(r"(?:sql|doc)://", m.group(1)):
                 put(m.group(0))   # a template's own field: left as written, never polished
@@ -1776,12 +1831,11 @@ def print_refs(text: str, events: Sequence[Mapping[str, Any]],
                         put(STREAM_HOLD[held.kind])
                         continue
                     shown, payload = blocks.render(held)
-                    # a block stands on lines of its own
-                    before = "".join(pieces).rstrip(" \t")
-                    gap = "" if not before or before.endswith("\n\n") else (
-                        "\n" if before.endswith("\n") else "\n\n")
-                    pieces[:] = [before + gap, shown]
-                    after_block = True
+                    if _in_sentence(part[m.end():]):
+                        put(BLOCK_POINTER[held.kind])
+                        pending.append(shown)
+                    else:   # a block stands on lines of its own
+                        place(shown)
                     if shown_blocks is not None:
                         shown_blocks.append(payload)
                     if working is not None:
@@ -1790,8 +1844,12 @@ def print_refs(text: str, events: Sequence[Mapping[str, Any]],
                         if line not in working:
                             working.append(line)
                     continue
-                shown = evaluate(m.group(1), found, today)
-                shown = _pad_currency_cents(shown, m.group(1), part[:m.start()], part[m.end():])
+                body = " ".join(m.group(1).split())
+                shown, unit = evaluated(m.group(1), found, today, bare=body in bare)
+                if unit and _unit_follows(part[m.end():], unit, found, today):
+                    # the unit said once: the words beside it print it (live 12-06:
+                    # "2 CSE CSE" from "{{qty}} {{quantity_unit}}")
+                    shown = evaluated(m.group(1), found, today, bare=True)[0]
                 if answer:
                     shown = inert(shown)
                 put(shown)
@@ -1804,10 +1862,30 @@ def print_refs(text: str, events: Sequence[Mapping[str, Any]],
             except RefError as exc:
                 bad.append(f"{{{{{m.group(1).strip()}}}}}: {exc}")
                 put(UNRESOLVED)
-        put(own(part[last:]))
+        words(part[last:])
+        place()   # the text's end (or a fence) ends the paragraph
     if after_block:
         pieces.append("\n")
     return "".join(pieces), bad
+
+
+_PARAGRAPH_END = re.compile(r"\n[ \t]*\n")
+# what carries a sentence on right after a reference on its line: closing or joining
+# punctuation, a table cell's boundary, emphasis closing, or a word in lower case
+_CARRIES_ON = re.compile(r"[ \t]*(?:[)\],;:.!?|*_\u2013\u2014-]|[a-z])")
+_LEADING_REF = re.compile(r"[ \t]*\{\{(.*?)\}\}", re.S)
+
+
+def _in_sentence(after: str) -> bool:
+    """Whether the words right after a block's reference (``after``: the model's text from
+    its end) carry its sentence on, on the same line, a source mark between them skipped:
+    "(see {{table(...)}}): 63 are late". At a line's end, or before a new sentence, it is
+    not."""
+    m = _LEADING_REF.match(after)
+    while m is not None and source_mark(m.group(1)) is not None:
+        after = after[m.end():]
+        m = _LEADING_REF.match(after)
+    return bool(_CARRIES_ON.match(after))
 
 
 def _after_value(value: str, words: str) -> str:
@@ -1871,6 +1949,10 @@ UNTRACED = "Not traced to a record:"
 # ----------------------------------------------------------------------------- tools
 
 REF_REFUSED = "unresolved_reference"
+# the key under which ``rendering`` hands a document tool the session's own results (never
+# taken from the model's arguments: it is replaced or removed on every call)
+SESSION_RESULTS = "_plx_session_results"
+REPORT_ARGS = ("layout", "page", "slides")   # filled by the document tool itself
 
 
 # The tool arguments a person reads as prose (a message's subject and body, a change's
@@ -1916,7 +1998,23 @@ def rendering(tool: Any) -> Any:
 
     def call(arguments: dict[str, Any], seen: Sequence[Mapping[str, Any]] = ()) -> Any:
         bad: list[str] = []
-        printed = _printed_args(arguments, results(seen), bad)   # the results read once
+        found = results(seen)   # the results read once
+        if isinstance(arguments, Mapping) and any(k in arguments for k in REPORT_ARGS):
+            # a report's layout or designed page is filled by the tool from the same
+            # results, its words and figures kept as references until then
+            # (``report_layout``, ``report_page``); the session's results go with it under a
+            # key only the host sets
+            rest = {k: v for k, v in arguments.items()
+                    if k not in (*REPORT_ARGS, SESSION_RESULTS)}
+            printed = {**_printed_args(rest, found, bad),
+                       **{k: arguments[k] for k in REPORT_ARGS if k in arguments},
+                       SESSION_RESULTS: list(seen)}
+        else:
+            printed = _printed_args(arguments, found, bad)
+            if isinstance(printed, dict):
+                printed.pop(SESSION_RESULTS, None)
+                if str((getattr(tool, "spec", None) or {}).get("name") or "") == "plx.make_document":
+                    printed[SESSION_RESULTS] = list(seen)   # the document tool knows it is Ask's
         if bad:
             return {"ok": False, "error": REF_REFUSED, "references": bad,
                     "message": "these references do not resolve: write each from a result "

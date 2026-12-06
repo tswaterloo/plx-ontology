@@ -40,8 +40,8 @@ class EveryStatementSelectsWithTheMeasure(unittest.TestCase):
     def test_party_brief_and_purchase_order_package(self) -> None:
         self.assert_uses(pkg.party_open_orders_sql(), OPEN_SO)
         self.assert_uses(pkg.party_open_order_rows_sql(), OPEN_SO)
-        self.assertEqual(pkg.po_open_sql(True), ms.where_sql(OPEN_PO))
-        self.assertEqual(pkg.po_open_sql(False), ms.counted_where(OPEN_PO, {"bc_pilot": False}))
+        self.assertEqual(pkg.po_open_sql(False), ms.where_sql(OPEN_PO))
+        self.assertEqual(pkg.po_open_sql(True), ms.counted_where(OPEN_PO, {"bc_pilot": True}))
 
     def test_schedule_loader(self) -> None:
         self.assert_uses(sp.open_orders_sql("biz_sql"), OPEN_SO, LATE_SO)
@@ -70,28 +70,29 @@ class EveryStatementSelectsWithTheMeasure(unittest.TestCase):
         self.assertEqual(said["definition"], ms.measures()[OPEN_SO]["definition"])
         self.assertEqual({x["parameter"]: x["count"] for x in said["left_out"]},
                          {"copy_of_record": 3, "order_entry_forms": 0, "not_live": 214,
-                          "test_records": 1})
+                          "test_records": 1, "bc_pilot": 2})
         self.assertTrue(all(x["what"] for x in said["left_out"]))
-        # an undated live order and a BC pilot order are counted, and said beside
-        # (undated, record_class: 12-05)
+        # an undated live order is counted and said beside; a BC pilot order is left out and
+        # said (one default for every measure, 12-05)
         self.assertEqual([(x["parameter"], x["count"]) for x in said["flagged"]],
-                         [("undated", 40), ("bc_pilot", 2)])
-        # 12-04 convention: a BC pilot purchase order is a real order, counted in and flagged
-        # as pilot, never said as left out; switched off, it is left out with its count
+                         [("undated", 40)])
+        # a BC pilot purchase order is left out like any other measure's, said with its count;
+        # switched on, it is counted in and flagged as pilot
         for name in (OPEN_PO, LATE_PO):
             cols = ms.count_columns(name, "n")
             self.assertIn(f"FILTER (WHERE {ms.where_sql(name)}) AS n", cols)
-            self.assertIn(f"FILTER (WHERE ({ms.where_sql(name)} AND (pilot))) AS n__bc_pilot", cols)
+            for pp, cond in ms.left_out_sql(name):
+                self.assertIn(f"FILTER (WHERE {cond}) AS n__{pp['id']}", cols)
             got = ms.counted_as(name, {"n__bc_pilot": 2, "n__test_records": 1}, "n")
-            self.assertEqual(([(x["parameter"], x["count"]) for x in got["left_out"]],
-                              [(x["parameter"], x["count"]) for x in got["flagged"]]),
-                             ([("test_records", 1)], [("bc_pilot", 2)]))
-            off = ms.counted_as(name, {"n__bc_pilot": 2, "n__test_records": 1}, "n",
-                                on={"bc_pilot": False})
-            self.assertEqual(([(x["parameter"], x["count"]) for x in off["left_out"]], off["flagged"]),
+            self.assertEqual(([(x["parameter"], x["count"]) for x in got["left_out"]], got["flagged"]),
                              ([("bc_pilot", 2), ("test_records", 1)], []))
+            on = ms.counted_as(name, {"n__bc_pilot": 2, "n__test_records": 1}, "n",
+                               on={"bc_pilot": True})
+            self.assertEqual(([(x["parameter"], x["count"]) for x in on["left_out"]],
+                              [(x["parameter"], x["count"]) for x in on["flagged"]]),
+                             ([("test_records", 1)], [("bc_pilot", 2)]))
         # unread counts are None, never 0
-        self.assertEqual([x["count"] for x in ms.counted_as(LATE_PO)["flagged"]], [None])
+        self.assertEqual([x["count"] for x in ms.counted_as(LATE_PO)["left_out"]], [None, None])
 
     def test_open_and_late_orders_leave_out_the_same_buckets_in_the_same_order(self) -> None:
         """late_orders leaves copies of an order of record out as open_orders does (it had
@@ -113,12 +114,15 @@ class EveryStatementSelectsWithTheMeasure(unittest.TestCase):
                           for p in ms.parameters_of(m)],
                          [(p["id"], p["excludes_where"], p["default"])
                           for p in ms.parameters_of(ms.measures()[LATE_PO])])
-        # a BC pilot order counts (the parameter is on by default): no pilot filter; a
-        # test order is left out by the one record class (12-05)
+        # a BC pilot order and a test order are both left out by default (the one record
+        # class, one default for every measure)
         test = {q["id"]: q for q in ms.parameters_of(m)}["test_records"]["excludes_where"]
-        self.assertEqual(ms.where_sql(OPEN_PO), f"((status = 'open') AND ({test}) IS NOT TRUE)")
+        pilot = {q["id"]: q for q in ms.parameters_of(m)}["bc_pilot"]["excludes_where"]
+        self.assertEqual(pilot, f"{ms.record_class_sql('purchase_orders')} = 'pilot'")
+        self.assertEqual(ms.where_sql(OPEN_PO),
+                         f"((status = 'open') AND ({pilot}) IS NOT TRUE AND ({test}) IS NOT TRUE)")
         self.assertEqual(test, f"{ms.record_class_sql('purchase_orders', 'test')} = 'test'")
-        self.assertTrue(all(p["default"] for p in ms.parameters_of(m) if p["id"] == "bc_pilot"))
+        self.assertFalse(any(p["default"] for p in ms.parameters_of(m) if p["id"] == "bc_pilot"))
         self.assertEqual(ms.version(m), m["version"])
         self.assertTrue(ms.defined_on(m))
 
@@ -135,6 +139,12 @@ SCANNED = (
     "operating/pg/alerts.py",
     "operating/numbers_checks.py",
     "evals/watch/surface_truth.py",
+    # 12-06: a BC pilot record of any kind (invoice, line, receipt, shipment) is its record class,
+    # never the row's raw flag
+    "operating/briefs.py",
+    "operating/quote_evidence.py",
+    "operating/purchasing_loop.py",
+    "operating/ops_alarms_invoices.py",
 )
 WINDOW = 4   # lines either side a combined predicate is looked for in
 
@@ -156,6 +166,10 @@ COPIES = (
         r"NOT\s*\"?\s*\+?\s*bc_pilot_po_sql|NOT\s+(coalesce\(\s*)?(\w+\.)?pilot\b"
         r"|\bpilot\s+IS\s+NOT\s+TRUE", re.I),
      re.compile(r"purchase_orders", re.I)),
+    # any read that leaves a record out by the row's raw pilot flag instead of its record class
+    ("record_pilot_flag", re.compile(
+        r"coalesce\(\s*(\w+\.)?pilot\s*,\s*false\s*\)|\b(\w+\.)?pilot\s+IS\s+(NOT\s+)?TRUE"
+        r"|\b(?-i:NOT)\s+(\w+\.)?pilot\b(?!_)|\b(?-i:AND)\s+(\w+\.)?pilot\s*(,|\))", re.I), None),
 )
 
 # (file, copy id, text on the line, why it stays)
@@ -179,6 +193,8 @@ ALLOWED = (
      "app's figures against, never the app's definition"),
     ("operating/numbers_checks.py", "open_state_live", "ORDER_LIVE = \"coalesce(open_state, 'live')",
      "the numbers check's own words for a live order (the independent side of its comparison)"),
+    ("evals/watch/surface_truth.py", "record_pilot_flag", "AND coalesce(p.pilot, false)",
+     "eval ground truth: the audit's own reading of the stored flag, compared against the app"),
 )
 
 
@@ -220,6 +236,7 @@ class NoSecondDefinition(unittest.TestCase):
             "of_record_filter": "        \"WHERE coalesce(of_record, true) \"",
             "open_state_live": "        \"AND lower(coalesce(open_state, 'live')) = 'live'\"",
             "open_po_pilot_default": "    clauses = [\"pilot IS NOT TRUE\", \"status = 'open'\"]",
+            "record_pilot_flag": "        \"FROM biz.sales_invoices WHERE NOT pilot AND document_kind = 'invoice'\"",
             "po_pilot_guard": "        \"FROM purchase_orders WHERE status = 'open' AND NOT \" + bc_pilot_po_sql() + \" \"",
         }
         for cid, line in planted.items():
@@ -234,16 +251,17 @@ class NoSecondDefinition(unittest.TestCase):
         late = ms.measures()[LATE_PO]
         self.assertEqual(late["where"], "verdict = 'late'")
         self.assertEqual([(p["id"], p["excludes_where"]) for p in ms.parameters_of(late)],
-                         [("bc_pilot", "pilot"),
+                         [("bc_pilot", f"{ms.record_class_sql('purchase_orders')} = 'pilot'"),
                           ("test_records",
                            f"{ms.record_class_sql('purchase_orders', 'test')} = 'test'")])
-        self.assertEqual([p["default"] for p in ms.parameters_of(late)], [True, False])
+        self.assertEqual([p["default"] for p in ms.parameters_of(late)], [False, False])
         self.assertTrue(gt.is_po_governed_late({"status": "open", "verdict": "late"}))
-        # the mirror has no pilot guard of its own: a pilot order counts, as the measure says
-        self.assertTrue(gt.is_po_governed_late({"status": "open", "verdict": "late",
-                                                "pilot": True}))
-        self.assertTrue(gt.is_po_governed_late({"status": "open", "verdict": "late",
-                                                "record_class": "pilot"}))
+        # the mirror has no pilot guard of its own: the measure's default leaves a pilot
+        # order out, as it does every other measure's
+        self.assertFalse(gt.is_po_governed_late({"status": "open", "verdict": "late",
+                                                 "pilot": True}))
+        self.assertFalse(gt.is_po_governed_late({"status": "open", "verdict": "late",
+                                                 "record_class": "pilot"}))
         # a test order is left out, as the measure's test_records parameter says
         self.assertFalse(gt.is_po_governed_late({"status": "open", "verdict": "late",
                                                  "pilot": True, "record_class": "test"}))

@@ -193,6 +193,25 @@ class CollapsingMirror(P.MirrorCaptures):
             return own
         return mark
 
+    def content_watermark(self) -> list[Any] | None:
+        """A watermark of what the last :meth:`records` read by its records, not its file:
+        the relation marks of the relations read (``MirrorCaptures.relation_marks``:
+        change counters moved by triggers on every write a projection reads; equal marks,
+        equal records), when the generation this source was opened with is still the
+        snapshot's. The file marks (``watermark``) name nothing while the Portal capture
+        writes the mirror every few seconds (the 12-05 staff-costs layer: every unit on one
+        core, ``source_watermark_unknown``); a write to another relation leaves these
+        equal. None when the file has no counters it can vouch for or the generation moved."""
+        if not self._snapshot:
+            raise P.ProjectionError("capture_snapshot_closed", "content_watermark")
+        marks = self.relation_marks(self._read) if self._read else None
+        row = self._conn.execute(
+            "SELECT value FROM main.mirror_meta WHERE name = 'generation'").fetchone()
+        if marks is None or row is None or row[0] != self.generation:
+            return None
+        kind = type(self)
+        return [f"{kind.__module__}.{kind.__qualname__}", "relation_marks", marks]
+
 
 KEPT_FORMAT = "plx-kept-copies/v1"
 
@@ -1150,6 +1169,12 @@ def parallel_units(projector: P.Projector, builder: Any, serial_into: Any, *,
                 shared.append(inner)
             records = source.records(sorted(relations))   # its snapshot, pinned
             mark = source.watermark() if callable(getattr(source, "watermark", None)) else None
+            mirror = isinstance(inner, CollapsingMirror) and inner.opened_with is not None
+            if mark is None and mirror:
+                # a live mirror written while it opened: pinned by its records' marks
+                mark = inner.content_watermark()
+                if mark is not None and name not in stats.setdefault("content_marks", []):
+                    stats["content_marks"].append(name)
             if collapsing and inner.opened_with is not None and set(relations) & set(inner.collapse):
                 # every worker loads this very file and never computes it; and reads the
                 # parent's records while its relation marks are the parent's
@@ -1158,6 +1183,12 @@ def parallel_units(projector: P.Projector, builder: Any, serial_into: Any, *,
                 kwargs = {k: v for k, v in inner.opened_with[1].items() if k != "kept_dir"}
                 inner.opened_with = (inner.opened_with[0], {
                     **kwargs, "kept_file": str(inner.kept_path),
+                    "pinned": [mark, inner.relation_marks(sorted(relations))]})
+            elif mirror and mark is not None:
+                # a worker reads the parent's records while its relation marks are the
+                # parent's, whatever else the capture wrote since (``watermark``)
+                inner.opened_with = (inner.opened_with[0], {
+                    **inner.opened_with[1],
                     "pinned": [mark, inner.relation_marks(sorted(relations))]})
             marks[name] = {"mark": P.canonical(mark) if mark is not None else None}
             sources[name] = pi._Pinned(source, records)

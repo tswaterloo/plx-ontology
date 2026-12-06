@@ -35,14 +35,43 @@
 	}
 }
 
+(plx_api_proxy) {
+	reverse_proxy {$PLX_API_UPSTREAM:127.0.0.1:8780} {$PLX_API_STANDBY:unix//run/plx-api-standby/api.sock} {
+		lb_policy first
+		lb_try_duration 15s
+		lb_try_interval 50ms
+		fail_duration 2s
+		flush_interval -1
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 120s
+		}
+	}
+}
+
 (plx_workbench) {
 	header {
 		Strict-Transport-Security "max-age=31536000"
 		X-Content-Type-Options "nosniff"
 		Referrer-Policy "same-origin"
-		X-Frame-Options "DENY"
 		Permissions-Policy "camera=(), microphone=(), geolocation=()"
 		-Server
+	}
+
+	# A designed report page (operator_api: /api/instruct/files/<id>/report.html), framed
+	# by the app's own report page in a sandbox without scripts: it may hold inline styles
+	# and its embedded font, nothing else loads or runs, and only this site may frame it.
+	# Before the /api/* block so its stricter policy does not apply to this one path.
+	# X-Frame-Options is set once per path (DENY everywhere else, SAMEORIGIN here): a
+	# site-wide deferred DENY would overwrite this route's own (both deferred: the outer
+	# block writes last).
+	@report_page path_regexp report_page ^/api/instruct/files/f_[0-9a-f]{24}/report\.html$
+	@not_report_page not path_regexp ^/api/instruct/files/f_[0-9a-f]{24}/report\.html$
+	header @not_report_page >X-Frame-Options "DENY"
+	handle @report_page {
+		header >Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; font-src data:; img-src data:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"
+		header >X-Frame-Options "SAMEORIGIN"
+		import plx_api_proxy
 	}
 
 	# The API, including the /api/ask answer stream (text/event-stream).
@@ -82,17 +111,7 @@
 		# the other (nothing was sent yet, so any request may go again); one that refused is
 		# passed over for 2 s. Caddy is never reloaded for it: a reload drops requests under
 		# way (measured: 6-12 in 30 reloads at ~350 requests/s).
-		reverse_proxy {$PLX_API_UPSTREAM:127.0.0.1:8780} {$PLX_API_STANDBY:unix//run/plx-api-standby/api.sock} {
-			lb_policy first
-			lb_try_duration 15s
-			lb_try_interval 50ms
-			fail_duration 2s
-			flush_interval -1
-			transport http {
-				dial_timeout 5s
-				response_header_timeout 120s
-			}
-		}
+		import plx_api_proxy
 	}
 
 	# The desktop app's update feed (desktop/README.md "Updates"): installers and the

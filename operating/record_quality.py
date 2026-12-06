@@ -57,6 +57,15 @@ PAGE_DOCUMENTS = 20
 CENT = Decimal("0.01")
 DOC_TYPES = ["Email", "Attachment", "SharePointFile"]
 
+# orders whose stated header and priced lines disagree (``Kind.differs``): the whole view's
+# count, said as ONE item beside the sample's score (``disagreement`` / ``line``), never one
+# failure per order. Real, non-draft orders; of = those with both sides stated.
+DIFFERS_SQL = ("SELECT count(*) FILTER (WHERE {c} IS TRUE), count(*) FILTER (WHERE {c} IS NOT "
+               "NULL) FROM biz.{view} WHERE record_class = 'real' AND status IS DISTINCT FROM "
+               "'draft'")
+# the column is made by the view's rebuild: a deploy before it reads none (the check goes on)
+HAS_COLUMN_SQL = ("SELECT 1 FROM information_schema.columns WHERE table_schema = 'biz' AND "
+                  "table_name = %(view)s AND column_name = %(column)s")
 SAMPLE_SQL = "SELECT * FROM biz.{view} ORDER BY md5(handle || %(seed)s) LIMIT %(n)s"
 LINES_SQL = ("SELECT count(*), count({amount}), sum({amount}) FROM biz.{view} "
              "WHERE {key} = %(h)s")
@@ -115,6 +124,10 @@ def _totals(pg: Any, kind: str, row: Mapping[str, Any]) -> tuple[Optional[bool],
         return (header is not None, "no lines; header " + ("stated" if header is not None
                                                            else "missing"))
     if (header is None or header == 0) and lines not in (None, Decimal(0)):
+        if priced < n:
+            # a line with no trusted price (``line_total`` NULL: none stated, or a migrated line
+            # no origin line checks) makes the sum partial: it says nothing of a missing header
+            return None, f"{n - priced} of {n} lines have no trusted price: no sum to compare"
         return (basis not in ("", "header"),
                 f"header {header} with lines {lines}: " + (f"computed ({basis})" if basis
                                                            not in ("", "header")
@@ -205,6 +218,17 @@ def score(pg: Any, *, n: int = SAMPLE, seed: str, today: date,
                        "failed": {k: r["notes"].get(k) for k, v in r["rules"].items()
                                   if v is False}}
                       for r in scored if any(v is False for v in r["rules"].values())]}
+    out["disagreements"] = {}
+    for kind in kinds:
+        spec = ri.KINDS[kind]
+        if not spec.differs:
+            continue
+        shown = {"noun": spec.noun, "count": None, "of": None, "share_pct": None}
+        out["disagreements"][kind] = shown
+        if pg.execute(HAS_COLUMN_SQL, {"view": spec.view, "column": spec.differs}).fetchone():
+            count, of = pg.execute(DIFFERS_SQL.format(c=spec.differs, view=spec.view)).fetchone()
+            shown.update(count=int(count or 0), of=int(of or 0),
+                         share_pct=round(100.0 * count / of, 1) if of else None)
     every = [k for k in out["kinds"].values() if k["n"]]
     passed = sum(k["pass"] for k in every)
     total = sum(k["n"] for k in every)
@@ -214,21 +238,51 @@ def score(pg: Any, *, n: int = SAMPLE, seed: str, today: date,
 
 
 def line(result: Mapping[str, Any]) -> str:
-    """One line: the share passing per type and in all."""
+    """One line: the share passing per type and in all, then one clause per kind whose header
+    and lines disagree (the count, its share and the change since the last run)."""
     parts = [f"{k} {v['pct']}%" for k, v in (result.get("kinds") or {}).items()
              if v.get("pct") is not None]
     allp = (result.get("all") or {}).get("pct")
+    said = [f"{d['count']} of {d['of']} {d['noun']}s ({d['share_pct']}%) state a total and "
+            "lines that disagree" + ("" if d.get("change") is None else
+                                     f" ({d['change']:+d} since the last run" + (
+                                         "" if d.get("share_change") is None else
+                                         f", its share {d['share_change']:+.1f} points") + ")")
+            for d in (result.get("disagreements") or {}).values() if d.get("count")]
     return (f"records passing {allp}% of {(result.get('all') or {}).get('n')}"
-            + (f" ({', '.join(parts)})" if parts else ""))
+            + (f" ({', '.join(parts)})" if parts else "") + "".join(f"; {t}" for t in said))
 
 
-def write_status(state: Path, result: Mapping[str, Any]) -> Path:
+def _baseline(prior: Mapping[str, Any], kind: str, day: str) -> Optional[dict[str, Any]]:
+    """What a run on ``day`` is compared with: the last run of an earlier day. A status already
+    written today passes on its own baseline, so a second run in a day does not reset the
+    change to nothing; None when there is no earlier run or it read no count."""
+    was = (prior.get("disagreements") or {}).get(kind) or {}
+    seen = str(prior.get("checked_at") or "")[:10]
+    if seen < day:
+        if isinstance(was.get("count"), int) and isinstance(was.get("of"), int):
+            return {"day": seen, "count": was["count"], "of": was["of"]}
+        return None
+    return was.get("baseline")
+
+
+def write_status(state: Path, result: Mapping[str, Any], now: Optional[datetime] = None) -> Path:
     home = state / HOME
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = home / STATUS
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"schema": SCHEMA, "checked_at": datetime.now(
-        timezone.utc).isoformat(), "line": line(result), **result}, default=str))
+    now = now or datetime.now(timezone.utc)
+    prior = read_status(state) or {}
+    for kind, d in (result.get("disagreements") or {}).items():
+        base = _baseline(prior, kind, now.date().isoformat())
+        read = isinstance(d.get("count"), int) and isinstance(d.get("of"), int)
+        d["baseline"] = base
+        d["change"] = d["count"] - base["count"] if base and read else None
+        # the share, not the count: a count that rises with the table is no worsening
+        d["share_change"] = round(100.0 * (d["count"] / d["of"] - base["count"] / base["of"]), 4) \
+            if base and read and d["of"] > 0 and base["of"] > 0 else None
+    tmp.write_text(json.dumps({"schema": SCHEMA, "checked_at": now.isoformat(),
+                               "line": line(result), **result}, default=str))
     os.chmod(tmp, 0o600)
     tmp.replace(path)
     return path

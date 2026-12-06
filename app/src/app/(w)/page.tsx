@@ -19,7 +19,7 @@ import { plainError } from "@/lib/errors";
 import { getAssistJobs, getAssistWorkflows, getAutopilotDrafts, invalidateAssistCaches, requestDraft, getInsight, getInsights, getLateList, getObjectCore, getSource, readPath, runAssistWorkflow, suggest } from "@/lib/api";
 import { ApiError } from "@/lib/errors";
 import { rateSourceCaption } from "@/components/ui/currency-audit-strip";
-import { combinedFieldOf, combinedMonth, combinedParts, useCombinedAudit, type CombinedField, type CombinedMonth } from "@/lib/combined-money";
+import { combinedFieldOf, combinedMonth, combinedParts, rateStatement, useCombinedAudit, type CombinedField, type CombinedMonth } from "@/lib/combined-money";
 import { assistItemPortPayload, meetingPortPayload, portToAsk } from "@/lib/ask-port";
 import { onViewingAs, viewingAs, type ViewingAs } from "@/lib/view-as";
 import { MC_TASKS, readableFields } from "../_core/records";
@@ -50,7 +50,7 @@ import { isEmptyPreparedShell, itemTitle, jobTitle, readyCount, stripPreparedLea
 import { nextStep, useItem, useNeedActions } from "../_core/run";
 import { startJob } from "../_core/search";
 import { useUrlState } from "../_core/url";
-import { FILLING_MAX_RETRIES, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiCompareText, kpiCompareTone, kpiDeltas, latePoBadgeState, MONEY_COL, totalsPerCurrency, monthFigure, orderInsightListRows, pickInsightListColumns, pickKpiFallbackId, viewAsHomeMods, MODULES, NEEDS_ORDER, PRESET_LABEL, PRESETS, presetFor, SECTION_LABEL, SECTIONS, SIZE_LABEL, SPAN, useHomeLayout, type Mod, type ModType, type Preset, type KpiDelta, type Section, type Size } from "./home-modules";
+import { FILLING_MAX_RETRIES, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiCompareText, kpiCompareTone, kpiDeltas, latePoBadgeState, MONEY_COL, shownOfTotal, totalsPerCurrency, monthFigure, orderInsightListRows, replyUnknownNote, pickInsightListColumns, pickKpiFallbackId, viewAsHomeMods, MODULES, NEEDS_ORDER, needsOrder, PRESET_LABEL, PRESETS, presetFor, SECTION_LABEL, SECTIONS, SIZE_LABEL, SPAN, useHomeLayout, type Mod, type ModType, type Preset, type KpiDelta, type Section, type Size } from "./home-modules";
 import { cleanLeadingHandle, decodeEscapes, fieldLabel, fieldValue, formatPersonName, isInternalField, isUnsetDate, safeHref, typeLabel } from "@/lib/format";
 import { externalOpenLabel, Inline, messageHeading, Rich, smooth } from "./parts-text";
 import { Avatar, publishHomeDecisions, useW, Who } from "./shell";
@@ -306,12 +306,13 @@ function Desk() {
     const hasManualGrid = nonAsk.some((m) => Boolean(m.cols || m.h));
     if (!hasManualGrid && nonAsk.length > 0 && nonAsk.length <= 4) {
       const needsMod = nonAsk.find((m) => m.type === "needs");
-      const secOrder = needsMod?.sections ?? SECTIONS;
+      const secOrder = needsOrder(needsMod?.sections);
       const needsGroups: Record<Section, HomeNeedItem[]> = {
         decisions: h.groups.you,
         holds: h.groups.quality,
         customers: h.groups.customers,
         waiting: h.groups.waiting,
+        other: h.groups.other,
       };
       const needsEmpty = !h.needs.loading && !h.needs.error && secOrder.reduce((n, s) => n + needsGroups[s].length, 0) === 0;
       const balanced = nonAsk.map((m, idx): Mod => {
@@ -334,12 +335,13 @@ function Desk() {
     if (h.needs.loading || h.needs.error) return base;
     const needsMod = base.find((m) => m.type === "needs");
     if (!needsMod || needsMod.cols || needsMod.h) return base;
-    const secOrder = needsMod.sections ?? SECTIONS;
+    const secOrder = needsOrder(needsMod.sections);
     const needsGroups: Record<Section, HomeNeedItem[]> = {
       decisions: h.groups.you,
       holds: h.groups.quality,
       customers: h.groups.customers,
       waiting: h.groups.waiting,
+      other: h.groups.other,
     };
     const openCount = secOrder.reduce((n, s) => n + needsGroups[s].length, 0);
     if (openCount > 0) return base;
@@ -377,7 +379,7 @@ function Desk() {
       out[pulseIdx] = { ...out[pulseIdx], size: "m", cols: 6 };
     }
     return out;
-  }, [va, fitted, catalog, lay.l.mods, editing, hiddenKpiKeys, h.needs.loading, h.needs.error, h.groups.you, h.groups.quality, h.groups.customers, h.groups.waiting]);
+  }, [va, fitted, catalog, lay.l.mods, editing, hiddenKpiKeys, h.needs.loading, h.needs.error, h.groups.you, h.groups.quality, h.groups.customers, h.groups.waiting, h.groups.other]);
   const kpiSiblingsByKey = useMemo(() => {
     const kpiMods = visibleMods.filter((m) => m.type === "kpi");
     const map = new Map<string, string[]>();
@@ -1063,7 +1065,8 @@ function Inbox({ h, m, lay, editing, compact, va }: { h: HomeData; m: Mod; lay: 
     setPartialDismissed(true);
     try { sessionStorage.setItem("workbench.home.partial_dismissed", "1"); } catch { /* ignore */ }
   };
-  const order = m.sections ?? SECTIONS;
+  const picked = m.sections ?? SECTIONS;
+  const order = needsOrder(m.sections);
   const customersSorted = useMemo(
     () => [...h.groups.customers].sort((a, b) => customerImpactOf(b) - customerImpactOf(a)),
     [h.groups.customers],
@@ -1071,9 +1074,10 @@ function Inbox({ h, m, lay, editing, compact, va }: { h: HomeData; m: Mod; lay: 
   // the server's order: what this person acts on first, learned from what they actually reply to
   // (operating/needs_rank.py); what has gone quiet sits under "Older, maybe done" below, never dropped
   const decisionsSorted = h.groups.you;
-  const groups: Record<Section, HomeNeedItem[]> = { decisions: decisionsSorted, holds: h.groups.quality, customers: customersSorted, waiting: h.groups.waiting };
+  const groups: Record<Section, HomeNeedItem[]> = { decisions: decisionsSorted, holds: h.groups.quality, customers: customersSorted, waiting: h.groups.waiting, other: h.groups.other };
   const finish = (i: HomeNeedItem) => { if (readOnly) return; setDone((s) => new Set(s).add(i.id)); setTimeout(() => void act.close(i), 420); };
-  const total = order.reduce((n, s) => n + groups[s].length, 0);
+  // distinct items: a task on a batch sits in two groups but is one open item
+  const total = new Set(order.flatMap((s) => groups[s].map((i) => i.id))).size;
   const byId = useMemo(() => new Map(order.flatMap((s) => groups[s]).map((i) => [i.id, i])), [order, groups]); // eslint-disable-line react-hooks/exhaustive-deps
   const openNeedInAsk = (i: HomeNeedItem) => {
     const p = present(i);
@@ -1132,7 +1136,7 @@ function Inbox({ h, m, lay, editing, compact, va }: { h: HomeData; m: Mod; lay: 
       {editing && (
         <div className="flex flex-wrap items-center gap-2 px-6 pt-2 pb-1">
           {SECTIONS.map((s) => {
-            const onS = order.includes(s);
+            const onS = picked.includes(s);
             return (
               <button
                 key={s}
@@ -1140,7 +1144,7 @@ function Inbox({ h, m, lay, editing, compact, va }: { h: HomeData; m: Mod; lay: 
                 aria-pressed={onS}
                 className={`pick ${onS ? "on" : ""}`}
                 onClick={() => {
-                  const nextSet = new Set(onS ? order.filter((x) => x !== s) : [...order, s]);
+                  const nextSet = new Set(onS ? picked.filter((x) => x !== s) : [...picked, s]);
                   lay.update(m.key, { sections: SECTIONS.filter((x) => nextSet.has(x)) });
                 }}
               >
@@ -1153,13 +1157,14 @@ function Inbox({ h, m, lay, editing, compact, va }: { h: HomeData; m: Mod; lay: 
           <SlideSeg small label="Density" value={lay.l.density} onChange={lay.density} options={[["comfortable", "Comfortable"], ["compact", "Compact"]] as const} />
         </div>
       )}
-      {!h.needs.loading && !h.needs.error && h.needs.data?.status === "partial" && !partialDismissed && (() => {
-        const why = h.needs.data.why && !/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(h.needs.data.why) ? h.needs.data.why.trim() : "";
-        const alertsUnavailable = total === 0 || /unavailable|could not|failed|offline/i.test(why);
-        if (!alertsUnavailable) return null;
+      {!h.needs.loading && !h.needs.error && h.needs.data && !partialDismissed && (() => {
+        // the server's own words: still reading, or why part of the list is behind or missing
+        const d = h.needs.data;
+        const why = d.reading ? "Your list is still being read; it will update shortly." : d.status === "ok" ? "" : (d.why ?? "").trim();
+        if (!why) return null;
         return (
           <div role="status" data-testid="needs-partial-note" className="mx-5 mt-2 flex items-center justify-between gap-2 rounded-[10px] bg-[var(--w-well)] px-3 py-2 text-[13px] leading-[18px] text-[var(--w-ink-2)]">
-            <span className="min-w-0 flex-1">{why || "Alert checks are still loading, so this list will update shortly."}</span>
+            <span className="min-w-0 flex-1">{why}</span>
             <button
               type="button"
               onClick={dismissPartial}
@@ -1420,7 +1425,7 @@ function Today({ h, wide, title, va }: { h: HomeData; wide: boolean; title?: str
           onClick={() => setFullWeekOpen(true)}
           className="inline-flex cursor-pointer items-center gap-1 text-[12.5px] font-medium text-[var(--w-ink-3)] transition-colors hover:text-[var(--w-ink)]"
         >
-          <span>{weekMeetings.length > 0 ? `${weekMeetings.length} this week` : "7-day schedule"}</span>
+          <span>{weekMeetings.length > 0 ? `${weekMeetings.length} in the next 7 days` : "7-day schedule"}</span>
           <ChevronRight className="size-3.5" aria-hidden />
         </button>
       </div>
@@ -1666,7 +1671,7 @@ function withCombined(f: Fig, field: CombinedField, months: readonly CurrencyAud
   const c = combinedMonth(field, months, f.month, f.prevMonth ?? null, sayMoney);
   if (!c) return none("The combined total in CAD is not available for this month; each currency is shown on its own.");
   const sofar = f.sofar?.month
-    ? (() => { const s = combinedMonth(field, months, f.sofar!.month!, null, sayMoney); return s ? { ...f.sofar!, parts: [{ currency: "CAD", value: s.total }] } : f.sofar; })()
+    ? (() => { const s = combinedMonth(field, months, f.sofar!.month!, null, sayMoney); return s ? { ...f.sofar!, parts: s.parts.map((x) => ({ currency: x.currency, value: x.value })) } : f.sofar; })()
     : f.sofar;
   return {
     ...f, value: c.total, currency: "CAD", combined: c, others: [], series: c.series.length > 1 ? c.series : f.series, sofar,
@@ -1954,6 +1959,7 @@ function MeasureKpi({ m, lay, editing, catalog, measures, onSetAlert, siblingKpi
   // one runs, the month under way while a finished one is shown; the full sum with each currency's
   // change and the rate it was converted at is the line's hover text
   const split = f?.combined ? f.combined.parts.map((x) => sayMoney(x.value, x.currency)).join(" + ") : f && f.others.length ? `Also ${f.others.map((o) => fmt(o.value, o.currency, true)).join(" · ")}` : null;
+  const rateLine = f?.combined ? rateStatement(f.combined, rateSourceCaption) : null;   // visible, not only on hover
   const before = f?.prev && f.running ? `${f.prev.period} ${[fmt(f.prev.value, f.currency, hasDualCur, !!f.isPercent), ...f.others.filter((o) => o.prev != null).map((o) => fmt(o.prev!.value, o.currency, true))].join(" · ")}` : null;
   const sofar = f?.sofar && !before ? `${f.sofar.period} so far ${f.sofar.parts.map((x) => fmt(x.value, x.currency, hasDualCur, !!f.isPercent)).join(" · ")}` : null;
   // what the measure leaves out of this figure, in its own words and counts (as the Schedule says it)
@@ -1976,7 +1982,7 @@ function MeasureKpi({ m, lay, editing, catalog, measures, onSetAlert, siblingKpi
       title={displayTitle} loading={((r.loading || updating) && !f && !stuck) || waiting}
       figure={f ? fmt(f.value, f.currency, hasDualCur, !!f.isPercent) : "–"}
       deltas={deltas} series={f?.series ?? []} period={period}
-      detail={[split, before ?? sofar].filter(Boolean).join(" · ") || null} detailTitle={detailTitle} note={scopeShort} noteTitle={scope ?? undefined} />
+      detail={[split, rateLine, before ?? sofar].filter(Boolean).join(" · ") || null} detailTitle={detailTitle} note={scopeShort} noteTitle={scope ?? undefined} />
   );
 }
 /** "As of 12:24 a.m." (today) or "As of Dec 4, 11:02 p.m.": when a figure that stands now was
@@ -2243,11 +2249,13 @@ function MetricRow({ item, catalog, measures, tile, allowHideRedacted = false }:
         ...f.others.filter((o) => o.prev != null).map((o) => fmt(o.prev!.value, o.currency, true)),
       ].join(" · ")
     : f?.sofar ? `${f.sofar.period} so far: ${f.sofar.parts.map((x) => fmt(x.value, x.currency, hasDualCur, !!f.isPercent)).join(" · ")}` : null;
+  const excluded = (r.data as { excluded?: LeftOut[] } | null)?.excluded;
+  const leftOutNote = f ? leftOutShort(excluded) : null;
   const sub = f ? [f.period ? (f.running ? `So far in ${f.period}` : f.period) : null, prevSummary].filter(Boolean).join(" · ") || asOfWords(r.data?.as_of) : stuck ? "Not available now: still being prepared" : updating ? "Updating, it fills in shortly" : r.loading ? "Reading..." : r.error ? "Not available now" : "Open metric";
   return (
     <li>
       <Link href={`/insights?i=${encodeURIComponent(item.id)}`} className={`row -mx-2 grid items-center gap-x-3 px-2 py-2.5 ${tile ? "grid-cols-[minmax(0,1fr)_auto]" : "grid-cols-[minmax(0,1fr)_auto]"}`}>
-        <span className="min-w-0"><span className="line-clamp-2 text-[15px] leading-5 font-semibold">{short(item.title)}</span><span className="mt-0.5 block text-[13px] leading-[18px] text-[var(--w-ink-3)]">{sub}</span></span>
+        <span className="min-w-0"><span className="line-clamp-2 text-[15px] leading-5 font-semibold">{short(item.title)}</span><span className="mt-0.5 block text-[13px] leading-[18px] text-[var(--w-ink-3)]">{sub}</span>{leftOutNote && <span className="block text-[12px] leading-[16px] text-[var(--w-ink-3)]" data-testid="pulse-left-out" title={leftOutLines(excluded).join("\n")}>{leftOutNote}</span>}</span>
         <span className="flex flex-col items-end gap-0.5">
           <span className="num text-[16px] font-bold">{f ? fmt(f.value, f.currency, hasDualCur, !!f.isPercent) : "–"}</span>
           {f && f.others.map((o) => (
@@ -2289,6 +2297,9 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
       throw e;
     }
   }, [resolvedId, vaKey, catalog.length > 0 && !item]);
+  const unknownId = resolvedId === "customers_waiting" && catalog.some((x) => x.id === "customers_reply_unknown") ? "customers_reply_unknown" : null;
+  const unknownRead = useLoad(async (s) => (unknownId ? getInsight(unknownId, s) : null), [unknownId, vaKey]);
+  const unknownNote = unknownId && unknownRead.data ? replyUnknownNote(unknownRead.data.columns ?? [], unknownRead.data.rows ?? []) : null;
   const retryList = r.retry;
   const askingList = filling > 0 && filling <= FILLING_MAX_RETRIES && !r.data;
   useEffect(() => {
@@ -2360,6 +2371,11 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
       {listUpdating && !askingList && <p className="text-[15px] text-[var(--w-ink-2)]">Updating, it fills in shortly. <button className="font-semibold text-[var(--w-accent)] hover:underline" onClick={r.retry}>Try again</button></p>}
       {r.error && <p className="text-[15px] text-[var(--w-ink-2)]">This list is still loading on the server. <button className="font-semibold text-[var(--w-accent)] hover:underline" onClick={r.retry}>Try again</button></p>}
       {!r.loading && !listUpdating && !r.error && rows.length === 0 && <p className="text-[15px] text-[var(--w-ink-2)]">Nothing in this list right now.</p>}
+      {unknownNote && (
+        <p className="mb-2 text-[13px] text-[var(--w-ink-3)]" data-testid="reply-unknown-note">
+          <Link href={`/insights?i=${unknownId}`} className="font-semibold hover:underline">{unknownNote.text}</Link>
+        </p>
+      )}
       {!r.loading && !r.error && rows.length > 0 && (
         <div key={chartKind} className={`chart-view-swap ${activeDrawn ? "min-h-[220px]" : ""}`}>
           {activeDrawn ? (
@@ -2466,17 +2482,19 @@ function Late({ wide, title, onSetAlert }: { wide: boolean; title?: string; onSe
   const late = useLate();
   const rows = late.rows;
   const displayTitle = title?.trim() || "Late purchase orders";
+  const shownRows = rows.slice(0, wide ? 8 : 5);
+  const total = Math.max(late.total, rows.length);
   return (
     <div aria-label={displayTitle}>
       <Head title={displayTitle} tone="purchasing" icon={PhCart}>
         <ModuleQuickActions title={displayTitle} onSetAlert={onSetAlert} />
-        <More href="/?show=late">All</More>
+        <More href="/?show=late">{shownOfTotal(shownRows.length, total) ? `${shownOfTotal(shownRows.length, total)}, see all` : "All"}</More>
       </Head>
       {(late.loading || late.reading) && <div className="space-y-2" aria-label="Reading late purchase orders">{[0, 1, 2].map((k) => <div key={k} className="h-10 rounded-[10px] bg-[var(--w-well)]" />)}</div>}
       {late.error && <p className="text-[15px] text-[var(--w-ink-2)]">Late orders are still loading on the server. <button className="font-semibold text-[var(--w-accent)] hover:underline" onClick={late.retry}>Try again</button></p>}
       {!late.loading && !late.reading && !late.error && rows.length === 0 && <p className="text-[15px] text-[var(--w-ink-2)]">{(late.dating?.undated ?? 0) > 0 ? "None of the dated purchase orders are late." : "No purchase orders are late."}</p>}
       <ul className="divide-y divide-[var(--w-line)]">
-        {rows.slice(0, wide ? 8 : 5).map((p) => {
+        {shownRows.map((p) => {
           const cleanPoLabel = p.label.replace(/^PO(?=\d)/i, "PO ");
           const amtCur = (p.amount?.currency || "CAD").toUpperCase();
           const amtText = p.amount?.amount != null && Number.isFinite(Number(p.amount.amount))
@@ -2491,7 +2509,7 @@ function Late({ wide, title, onSetAlert }: { wide: boolean; title?: string; onSe
                   <span className="row-sub">{p.supplier ?? p.reason}</span>
                 </span>
                 <span className="flex shrink-0 flex-col items-end gap-0.5 text-right">
-                  {amtText && <span className="num text-[13px] font-semibold text-[var(--w-ink)]" data-testid="late-po-amount">{amtText}</span>}
+                  {amtText && <span className="num text-[13px] font-semibold text-[var(--w-ink)]" data-testid="late-po-amount" title={p.amount_suspect ?? (p.open_lines ? `Still to receive on ${p.open_lines} unreceived ${p.open_lines === 1 ? "line" : "lines"}` : undefined)}>{p.amount_suspect ? `${amtText} (whole order)` : amtText}</span>}
                   {(() => {
                     const badge = latePoBadgeState(p);
                     if (!badge) return null;
@@ -2530,7 +2548,7 @@ function AssistMod({ h, title, va }: { h: HomeData; title?: string; va: ViewingA
   const vaPossessive = vaFirst ? (/s$/i.test(vaFirst) ? `${vaFirst}'` : `${vaFirst}'s`) : "your";
   return (
     <div aria-label={displayTitle}>
-      <Head title={displayTitle} tone="assist" icon={PhTray}><More href="/assist">{h.ready.length > 3 ? `All ${h.ready.length}` : "Open"}</More></Head>
+      <Head title={displayTitle} tone="assist" icon={PhTray}><More href="/assist">{h.ready.length > 3 ? `All ${h.ready.length} jobs` : "Open"}</More></Head>
       {!h.jobs.loading && h.ready.length === 0 && working.length === 0 && <p className="text-[15px] text-[var(--w-ink-2)]">Nothing waiting for {vaPossessive} approval.</p>}
       <ul className="divide-y divide-[var(--w-line)]">
         {h.ready.slice(0, 3).map((j) => (
@@ -2539,7 +2557,7 @@ function AssistMod({ h, title, va }: { h: HomeData; title?: string; va: ViewingA
                 and one action; how many wait only when more than one does (12-05 owner walk) */}
             <button type="button" onClick={() => setPeek(j.job_id)} className="row -mx-2 flex w-[calc(100%+16px)] items-center gap-3 px-2 py-2 text-left" title={jobTitle(j.text)} data-testid="assist-mod-row">
               <span className="row-title min-w-0 flex-1 truncate">{j.pieces.length === 1 && j.pieces[0].title?.trim() ? j.pieces[0].title : jobTitle(j.text)}</span>
-              {readyCount(j) > 1 && <span className="num shrink-0 text-[13px] text-[var(--w-ink-3)]">{readyCount(j)} to approve</span>}
+              {readyCount(j) > 1 && <span className="num shrink-0 text-[13px] text-[var(--w-ink-3)]">{readyCount(j)} pieces to approve</span>}
               <span className="more-link shrink-0">Review</span>
             </button>
           </li>

@@ -542,6 +542,8 @@ class SqlTool:
                                "columns": kept["columns"], "rows": shown,
                                "row_count": len(shown), "profile": profile,
                                "truncated": is_truncated,
+                               **({"partial": True, "withheld": kept["withheld"]}
+                                  if kept.get("withheld") else {}),
                                **({"total_rows": total_rows, "shown_rows": len(shown)}
                                   if is_truncated else {}),
                                "views": kept.get("views", [])}
@@ -566,7 +568,9 @@ class SqlTool:
         value = kept["rows"][row][column]
         if value is None:
             return {"result": result, "cite": f"{result}#row={row}", "column": cols[column],
-                    "cell": None, "chars": 0, "from": 0, "next": None}
+                    "cell": None, "chars": 0, "from": 0, "next": None,
+                    **({"partial": True, "withheld": kept["withheld"]}
+                       if kept.get("withheld") else {})}
         text = cell_text(value)
         if start > len(text):
             raise ToolError("invalid_request", f"the cell holds {len(text)} characters")
@@ -2826,14 +2830,15 @@ class SqlTool:
         # the host holds every row of the result under its id: the
         # rest of a result is read by paging it ({"page": result, "offset": n}), and the
         # answer's references resolve against it
+        if withheld:
+            # a cell the reader may not read is NULL in every row: its nulls count it too
+            # (held with the result, so every page of it says so)
+            profile = {**profile, "nulls_include_withheld": True}
         RESULTS.put(rid, {"actor": _actor_key(actor), "sql": sql, "columns": cols,
-                          "rows": rows,
+                          "rows": rows, "withheld": withheld,
                           "complete": not truncated and not withheld, "views": views,
                           "built": built, "sources": sources, "profile": profile})
         profile = {**profile, "shown": len(shown)}
-        if withheld:
-            # a cell the reader may not read is NULL in every row: its nulls count it too
-            profile["nulls_include_withheld"] = True
         if len(shown) < len(rows):
             profile["page"] = (f"rows {len(shown)} to {len(rows) - 1} are held: read them "
                                f'with {{"page": "{result}", "offset": {len(shown)}}}')

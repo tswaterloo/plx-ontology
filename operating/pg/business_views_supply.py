@@ -11,7 +11,7 @@ import logging
 import json
 import re
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field as dc_field, replace as dc_replace
+from dataclasses import dataclass, field as dc_field
 from decimal import Decimal
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
@@ -23,6 +23,8 @@ from operating.pg.business_views import (
     numbers_copy, unique_things, view)
 from operating.pg import business_views as _bv
 from operating.pg import party_keys, payee_class
+from operating.pg.business_views_supply_pricing import (
+    MIGRATED_UNVERIFIED, cell_dec, line_money, origin_price, settle_total)
 from operating.pg.business_views_links import (
     build_unique_index, extract_ref_tokens, norm_upper, resolve_solid_then_lead,
     set_col_handle, set_col_handles, single_linked_with_marks,
@@ -673,8 +675,8 @@ def mail_etas(rd: Reader, recs: Mapping[str, Rec]
     """(PO record id -> the supplier's delivery (arrive) dates its mail states, as ``po_status.promise``
     reads a confirmation: ``(day said, date, item)``, the item the message's own record (its
     audience and markings join the columns read from it, as a confirmation document's do).
-    The steps name a business row by its handle: each is the order's every record holding
-    that handle. No ``assist.po_events`` on this server: none, said in the log (the order is
+    The steps name a business row by its handle when read: each is the order's every record
+    holding that handle's record, whatever version it is now (``record_key``). No ``assist.po_events`` on this server: none, said in the log (the order is
     then dated by its records and confirmations only).
 
     Second: PO record id -> the messages saying the goods were delivered (``delivered``
@@ -684,11 +686,14 @@ def mail_etas(rd: Reader, recs: Mapping[str, Rec]
     Third: PO record id -> the ship and ready dates its mail states (``DELIVERY_MEANS``: never
     a due date; ``supplier_date_note`` says them), each item with its ``means``."""
     from operating import po_status
+    from operating.purchasing_events import record_key
     rows = _mail_eta_rows(rd)
+    # a step names its order by the handle it was read against, whose version has since
+    # moved (a Portal load moves every Portal handle): matched by record (``record_key``)
     by_handle: dict[str, list[str]] = defaultdict(list)
     for oid, rec in recs.items():
-        for handle in rec.handles:
-            by_handle[handle].append(oid)
+        for key in dict.fromkeys(record_key(h) for h in rec.handles):
+            by_handle[key].append(oid)
     out: dict[str, list[tuple[Any, Any, Any]]] = defaultdict(list)
     delivered: dict[str, list[dict[str, Any]]] = defaultdict(list)
     leaving: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -701,7 +706,7 @@ def mail_etas(rd: Reader, recs: Mapping[str, Rec]
                 "value": stated.isoformat() if stated else None, "means": means or "",
                 "said": po_status.day_of(said),
                 "property": f"supplier_{kind}_in_mail", "field_path": "", "markings": "[]"}
-        for oid in by_handle.get(po, ()):
+        for oid in by_handle.get(record_key(po), ()):
             if kind == "delivered":
                 delivered[oid].append(item)
             elif stated is None:
@@ -839,6 +844,9 @@ def _purchase_model(rd: Reader, as_of: dt.date) -> dict[str, Any]:
             if po.need is not None and po.need.basis != "vendor_eta":
                 n = po.need
                 reads.add([*n.governing, *n.others, *n.unparseable, *n.undated, *n.defaulted])
+                # the links a labelled due date is read through (the supplier's lead time:
+                # the line's item, the order's supplier, the supplier item's two links)
+                reads.links |= {m for m in n.marks if isinstance(m, str) and m}
         cols = {"promised_date": promised}
         if any(po.need is not None and po.need.basis == "vendor_eta" for po in found):
             # the requested-by date itself is the supplier's promise
@@ -869,7 +877,7 @@ def _purchase_model(rd: Reader, as_of: dt.date) -> dict[str, Any]:
                             sorted(src.lines_of.get(carrier, ())) if carrier else [],
                             reads, cols, rnote, carrier, pilot, note,
                             {m: sorted(src.lines_of.get(m, ())) for m in members})
-    return {"orders": out}
+    return {"orders": out, "source": src}
 
 
 def _stated_order_date(row: Row, thing: Thing) -> None:
@@ -882,23 +890,24 @@ def _stated_order_date(row: Row, thing: Thing) -> None:
     Portal's copy then dated 404 orders by its 2026-09-30 load). The cell it is read from is
     the row's citation for the column (its handle and system in the row's lineage)."""
     from operating import po_status
-    from operating.source_defaults import placeholder_day
-    best = None
-    for rec in thing.members:
+
+    def cited(rec: Rec) -> tuple[dt.date, list] | None:
         found = po_status.order_day(rec.rows(po_status.ORDER_DAY_PROPS))
-        if found is None:
-            continue
-        day, rows = found
-        cell = next((c for c in rec.cells.get(rows[0]["property"], ())
-                     if c.handle == rows[0]["l1_handle"]), None)
-        if cell is None or placeholder_day(day):
-            continue
-        if best is None or day < best[0]:
-            best = (day, cell, rec)
+        if found is None or _order_cell(rec, found[1]) is None:
+            return None
+        return found
+    best = po_status.first_order_day((rec, cited(rec)) for rec in thing.members)
     if best is None:
         row.read(None, "order_date", None, rec=None)
     else:
-        row.read(best[1], "order_date", best[0], rec=best[2])
+        day, rows, rec = best
+        row.read(_order_cell(rec, rows), "order_date", day, rec=rec)
+
+
+def _order_cell(rec: Rec, rows: Sequence[Mapping[str, Any]]) -> Cell | None:
+    """The cell an order-day row was read from (its handle), the column's citation."""
+    return next((c for c in rec.cells.get(rows[0]["property"], ())
+                 if c.handle == rows[0]["l1_handle"]), None)
 
 
 RECEIPT_FIELDS = ("receipt_state", "received_quantity")
@@ -1066,6 +1075,20 @@ def receipt_note(found: Sequence[Any]) -> tuple[str | None, "Sources"]:
         "lateness.precedence), else the earliest open BC line's bc_expected_receipt_date; "
         "a day a source stamps on many orders at once (a migration or bulk default) or a "
         "placeholder day is no date"),
+       ("header_requested_date", "date", "the order header's own requested-by date, only when "
+        "an open line's own expected date governs requested_date and differs from it: header "
+        "and lines disagree, said here and never silently chosen between"),
+       ("date_basis", "text", "which date requested_date is, most trusted first: "
+        "line_expected_date (the earliest "
+        "unreceived line's own expected date: a line is judged against its own date, else the "
+        "header's, and the order is late once any unreceived line is), header_requested_date, "
+        "supplier_promised_date (no record states a requested-by date), lead_time (the order "
+        "date plus the order's own lead time: no record or supplier states a date) or "
+        "supplier_lead_time (expected from the supplier's lead time: the order date plus the "
+        "lead time the supplier's item record states for each unreceived line, the earliest; "
+        "the lowest trust, used only when nothing above dates the order). NULL: nothing "
+        "dates it (verdict_reason no_requested_date). Say the basis with any date or days "
+        "late that is not a stated requested-by date"),
        ("promised_date", "date", "the supplier's latest promised date (SupplierConfirmation "
         "delivery_date by document date, or its invoice, or the delivery (arrive) date its mail "
         "states: assist.po_events eta steps, the latest message's): at_risk when it passes the "
@@ -1104,18 +1127,43 @@ def receipt_note(found: Sequence[Any]) -> tuple[str | None, "Sources"]:
         "neither for an open order not yet due); requested_date, days_late and the verdict "
         "do when the requested-by date is the supplier's promise (no record states one)"),
        ("days_late", "integer", "as_of - requested_date in days, late POs only (a joined "
-        "order: its latest late copy); requested_date's column marks"),
-       ("total", "money", "PO total resolved from the carrier copy first (the carrier's "
-        "non-zero header total_cost, else the carrier's own priced lines_total > 0 with "
-        "total_basis 'lines'); only when the carrier has neither a non-zero header nor "
-        "priced lines does a non-carrier copy's header total_cost apply"),
+        "order: its latest late copy); requested_date's column marks. Its basis is "
+        "date_basis: late by a lead time (lead_time, supplier_lead_time) is late against an "
+        "expected date, never a date anyone requested"),
+       ("total", "money", "THE one PO value: sum it and list it. The order's own stated total "
+        "(header): the issuing system states it for the whole order, with tax, freight and "
+        "charges. It is read from the carrier copy first (a non-carrier copy's draft or stale "
+        "header never overwrites it). Only when the carrier states none (0 or absent) and every "
+        "one of its lines is trusted and priced is it the sum of those lines (total_basis "
+        "'lines'). The header is kept "
+        "over the lines because the Portal's migrated lines are priced wrongly for many "
+        "orders (see purchase_order_lines.line_total): measured on the live mirror, the "
+        "header equals the origin FileMaker lines' cost x quantity (with 13% tax or without) "
+        "on the orders whose Portal lines disagree with it. Where the lines still disagree "
+        "(header_lines_differ) the value is in dispute and the row says so. NULL (never 0) "
+        "when the source states 0 and no line is priced: no price is on record, and a sum "
+        "counts such a row as unread, not as free. Also NULL when the lines are the only source "
+        "and some line is unverified (total_basis lines_unverified)"),
        ("total_basis", "text", "header (a copy's stated total) or lines (carrier header "
-        "zero/absent and carrier lines priced > 0: the sum of the lines, before tax and "
-        "charges); none without a total"),
+        "zero/absent and every carrier line priced and trusted: the sum of the lines, before "
+        "tax and charges); lines_unverified without a total when the lines would be its only "
+        "source and some line is unverified; NULL without a total (no price on record)"),
        ("lines_total", "money", "the sum of the PO's lines' line_total (the lines "
         "purchase_order_lines shows, a FileMaker line's quantity x item cost), when every "
-        "line has one in one currency; it may "
-        "differ from a header total (tax, freight). COLUMN CLASS: read from the lines"),
+        "line has one trusted amount in one currency; NULL when any line is unverified or "
+        "unpriced (never a partial sum); it may differ from a header total (tax, freight): the "
+        "other side of header_lines_differ. COLUMN CLASS: read from the lines"),
+       ("lines_basis", "text", "verified beside a lines_total (every line's amount is stated or "
+        "priced by its origin system's own line); unverified when any line is a migrated copy "
+        "no origin line checks (purchase_order_lines.amount_basis migrated_unverified: its "
+        "figure may be an extended amount multiplied again), then lines_total is NULL and "
+        "header_lines_differ unknown; NULL when the lines state no amount"),
+       ("header_lines_differ", "boolean", "true when the stated header total and the priced "
+        "lines' sum are both known and the lines fall outside 80%-120% of the header (or are "
+        "in another currency): the order's value is in dispute between its two sources, total "
+        "is the header and this says so, never a silent choice (the data check lists these "
+        "orders); false when they agree; NULL (unknown) when either side is not stated or "
+        "trusted, never false for a total no line checks"),
        ("purchaser", "text", "purchaser code"),
        ("line_count", "integer", "PO lines (of the copy that holds them: the issuing "
         "system's, a BC posting's only when no other copy holds lines)"),
@@ -1123,22 +1171,22 @@ def receipt_note(found: Sequence[Any]) -> tuple[str | None, "Sources"]:
        handle_col("supplier", "the PO's PurchaseOrder.ordered_from link")],
        reads=("PurchaseOrder", "PurchaseOrderLine", "SupplierConfirmation", "SupplierInvoice",
               "Supplier", "RelSilverPurchaseOrders", "Receipt", "Product"),
-       memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products"), version=10,
+       memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products"), version=13,
        classed=True)
 def _purchase_orders(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     model = purchase_model(rd, as_of)
     suppliers, things = supplier_things(rd)
-    ordered_from, num_fallbacks, lines, held, numbers = _po_shared(rd, model, suppliers)
+    ordered_from, num_fallbacks, lines, held, numbers, prices = _po_shared(rd, model, suppliers)
     for top, po in model["orders"].items():
         yield _po_row(po, things, ordered_from, as_of, lines, held,
-                      num_fallbacks=num_fallbacks, numbers=numbers, rd=rd)
+                      num_fallbacks=num_fallbacks, numbers=numbers, prices=prices, rd=rd)
 
 
 def _po_shared(
     rd: Reader, model: Mapping[str, Any], suppliers: Mapping[str, Rec]
 ) -> tuple[dict[str, list[tuple[str, str]]],
            tuple[dict[str, Rec], dict[str, list[tuple[Rec, str]]]],
-           dict[str, Rec], Counter, dict[str, tuple[Rec, str]]]:
+           dict[str, Rec], Counter, dict[str, tuple[Rec, str]], dict[str, Rec]]:
     """Shared PO links, fallback numbers, held lines and the lines' number records
     (``_line_numbers``) memoised across ``purchase_orders`` and ``purchase_order_lines`` when
     co-located."""
@@ -1147,17 +1195,22 @@ def _po_shared(
         ordered_from = rd.linked("PurchaseOrder.ordered_from", found, suppliers)
         num_fallbacks = _po_number_fallbacks(rd, found)
         lines, held = _held_lines(rd, model)
-        return ordered_from, num_fallbacks, lines, held, _line_numbers(rd, model, lines)
+        return (ordered_from, num_fallbacks, lines, held, *_line_numbers(rd, model, lines))
     return rd.memo("purchase_orders_shared", make)
 
 
 def _line_numbers(rd: Reader, model: Mapping[str, Any], lines: Mapping[str, Rec]
-                  ) -> dict[str, tuple[Rec, str]]:
+                  ) -> tuple[dict[str, tuple[Rec, str]], dict[str, Rec]]:
     """Shown line id -> the twin line its numbers are read from (``numbers_copy``) and that
     twin's ``line_of`` link markings, for the lines whose own numbers do not stand. A line's
     twin is the line of the same product (``PurchaseOrderLine.for_item`` to one product)
     in another copy of the same order; a product two lines of one copy hold pairs nothing
-    (never a guess which is which)."""
+    (never a guess which is which).
+
+    Also ``prices``: shown line id -> the origin system's twin line whose item cost and
+    quantity price it (``origin_price``), for a migrated copy's line the migration priced
+    wrongly or not at all; the same pairing, a line two lines of one product make pairs
+    nothing."""
     products, pthings = product_things(rd)
     for_item = rd.linked("PurchaseOrderLine.for_item", lines, products)
 
@@ -1165,6 +1218,7 @@ def _line_numbers(rd: Reader, model: Mapping[str, Any], lines: Mapping[str, Rec]
         got = {id(pthings[p]) for p, _m in for_item.get(ln, ()) if p in pthings}
         return got.pop() if len(got) == 1 else None
     out: dict[str, tuple[Rec, str]] = {}
+    prices: dict[str, Rec] = {}
     for po in model["orders"].values():
         if not po.lines or len(po.copy_lines) < 2:
             continue
@@ -1186,11 +1240,18 @@ def _line_numbers(rd: Reader, model: Mapping[str, Any], lines: Mapping[str, Rec]
             chosen = numbers_copy(lines[ln], twins)
             if chosen is not None:
                 out[ln] = chosen
+            else:
+                priced = origin_price(lines[ln], [rec for rec, _m in twins])
+                if priced is not None:
+                    prices[ln] = priced
     n = len(out)
     if n:
         log.info("purchase_order_lines: %d migrated lines read their numbers from the "
                  "origin system's line (the migration's 0 or empty never stands)", n)
-    return out
+    if prices:
+        log.info("purchase_order_lines: %d migrated lines are priced by the origin system's "
+                 "own item cost x quantity", len(prices))
+    return out, prices
 
 
 _SILVER_ID_RE = re.compile(r'"id"\s*:\s*"?(\d+)"?')
@@ -1232,10 +1293,10 @@ def _held_lines(rd: Reader, model: Mapping[str, Any]) -> tuple[dict[str, Rec], C
 
 
 def _shown_lines(po: Purchase, lines: Mapping[str, Rec], held: Counter,
-                 numbers: Mapping[str, tuple[Rec, str]]) -> list[tuple[Rec, str]]:
-    """The lines ``purchase_order_lines`` shows for ``po``: the record each one's numbers
-    are read from (its own, else ``numbers``' twin) and that record's link markings."""
-    return [numbers.get(ln, (lines[ln], marks)) for ln, marks in po.lines
+                 numbers: Mapping[str, tuple[Rec, str]]) -> list[tuple[str, Rec, str]]:
+    """The lines ``purchase_order_lines`` shows for ``po``: (line, the record its numbers
+    are read from (its own, else ``numbers``' twin), that record's link markings)."""
+    return [(ln, *numbers.get(ln, (lines[ln], marks))) for ln, marks in po.lines
             if ln in lines and held[ln] == 1]
 
 
@@ -1245,102 +1306,6 @@ def _carrier(po: Purchase, lines: Mapping[str, Rec]) -> Rec:
                 record_first(po.thing, po.pilot)[0])
 
 
-def _cell_dec(cell: Cell | None) -> Decimal | None:
-    if cell is None:
-        return None
-    return to_decimal(cell.num if cell.num is not None else cell.value)
-
-
-# a PO line's unit price, in the order each system states it (Portal, BC, FileMaker)
-UNIT_PRICE_PROPS = ("unit_price", "bc_direct_unit_cost", "fm_item_cost")
-
-
-def _stated(rec: Rec, *props: str) -> Cell | None:
-    """The first of ``props`` the record states (``pick``'s rule: a blank is stated by none)."""
-    return next((c for c in (pick(Thing([rec]), p)[0] for p in props) if c is not None), None)
-
-
-def _unit_price_cell(rec: Rec) -> Cell | None:
-    return _stated(rec, *UNIT_PRICE_PROPS)
-
-
-def _line_total_cell(rec: Rec) -> Cell | None:
-    """A line's total: its own stated one (``line_total``, else BC's amount excluding tax);
-    for a system that states none (FileMaker's lines hold a quantity and an item cost only),
-    its ordered quantity x its unit price to the cent, in the unit price's currency, cited
-    to the unit price's cell; None when either is missing (never a guess)."""
-    cell = _stated(rec, "line_total", "bc_amount_excluding_tax")
-    if cell is not None:
-        return cell
-    qty, price_cell = _cell_dec(_stated(rec, "ordered_quantity")), _unit_price_cell(rec)
-    price = _cell_dec(price_cell)
-    if qty is None or price is None or price_cell is None:
-        return None
-    amount = cents(qty * price)
-    return dc_replace(price_cell, num=amount, value=str(amount))
-
-
-def _portal_lines_double_multiplied(
-    shown: Sequence[tuple[Rec, str]],
-    header_total: Decimal | None,
-    *,
-    header_currency: str | None = None,
-    order_currency: str | None = None,
-) -> bool:
-    """True when Portal ETL stored each line's extended cost in ``unit_price`` and then
-    multiplied ``unit_price * ordered_quantity`` a second time into ``line_total``.
-
-    Requires a positive header total, no negative credit/discount lines, every priced line
-    from ``portal.app_purchase_order_line`` in the same currency as the header (when both
-    are known) with ``line_total == unit_price * ordered_quantity`` (within rounding) on
-    multi-unit lines, ``sum(line_total) > 5 * header_total``, and ``sum(unit_price)``
-    reconciling to ``header_total`` within tax/freight tolerance (0.5x to 1.25x)."""
-    if header_total is None or header_total <= 0 or not shown:
-        return False
-    hdr_cur = to_currency(header_currency)
-    ord_cur = to_currency(order_currency)
-    sum_lt = Decimal(0)
-    sum_up = Decimal(0)
-    has_multi_qty = False
-    priced = 0
-    for rec, _lm in shown:
-        up_cell = rec.cell("unit_price")
-        lt_cell = rec.cell("line_total")
-        up = _cell_dec(up_cell)
-        lt = _cell_dec(lt_cell)
-        if (up is not None and up < 0) or (lt is not None and lt < 0):
-            return False
-        if up is None or lt is None or up <= 0 or lt <= 0:
-            continue
-        if rec.binding != "portal.app_purchase_order_line":
-            return False
-        line_cur = (
-            (to_currency(up_cell.currency) if up_cell is not None else None)
-            or (to_currency(lt_cell.currency) if lt_cell is not None else None)
-            or ord_cur
-        )
-        if hdr_cur and line_cur and line_cur != hdr_cur:
-            return False
-        qty = _cell_dec(rec.cell("ordered_quantity"))
-        if qty is None or qty <= 0:
-            return False
-        priced += 1
-        if qty > 1:
-            has_multi_qty = True
-            expected_lt = up * qty
-            tol = max(Decimal("0.05"), abs(lt) * Decimal("0.01"))
-            if abs(lt - expected_lt) > tol:
-                return False
-        sum_lt += lt
-        sum_up += up
-    if not priced or not has_multi_qty:
-        return False
-    return (
-        sum_lt > header_total * Decimal("5")
-        and header_total * Decimal("0.5") <= sum_up <= header_total * Decimal("1.25")
-    )
-
-
 def _lines_total(
     row: Row,
     po: Purchase,
@@ -1348,54 +1313,44 @@ def _lines_total(
     held: Counter,
     *,
     numbers: Mapping[str, tuple[Rec, str]] | None = None,
-    header_total: Decimal | None = None,
-    header_currency: str | None = None,
+    prices: Mapping[str, Rec] | None = None,
 ) -> None:
-    """``lines_total``: the shown lines' line totals summed, when every one states an
-    amount in one currency (the line's own, else the order's, as the lines view reads it);
-    else none. Reconciles double-multiplied Portal ETL lines when confirmed against the
-    header total. Read from the lines: their records, cells and link markings are the
-    column's class, never the whole row's."""
+    """``lines_total``: the shown lines' line totals summed (each as ``line_money`` reads it),
+    when every one is trusted and states an amount in one currency (the line's own, else the
+    order's, as the lines view reads it); else none. A migrated line no origin line checks
+    (``MIGRATED_UNVERIFIED``) is no trusted amount: ``lines_basis`` says ``unverified`` and
+    there is no sum (a total built from lines is stated only when every line is trusted);
+    ``verified`` beside a sum. Read from the lines: their records, cells and link markings are
+    the column's class, never the whole row's."""
     shown = _shown_lines(po, lines, held, numbers or {})
     row.values["lines_total"] = row.values["lines_total_currency"] = None
+    row.values["lines_basis"] = None
     if not shown:
         return
     carrier = _carrier(po, lines)
     order_cur = to_currency(_text(getattr(carrier.cell("currency"), "value", None)))
-    reconciled = _portal_lines_double_multiplied(
-        shown, header_total, header_currency=header_currency, order_currency=order_cur,
-    )
-    amount, codes, used = Decimal(0), set(), []
-    for rec, link_marks in shown:
-        up_cell = rec.cell("unit_price")
-        lt_cell = _line_total_cell(rec)
-        if reconciled and up_cell is not None and lt_cell is not None:
-            up_val = _cell_dec(up_cell)
-            lt_val = _cell_dec(lt_cell)
-            qty_val = _cell_dec(rec.cell("ordered_quantity"))
-            cell = (
-                up_cell
-                if (
-                    up_val is not None and up_val > 0
-                    and lt_val is not None and lt_val > 0
-                    and qty_val is not None and qty_val > 1
-                )
-                else lt_cell
-            )
-        else:
-            cell = lt_cell
-        got = _cell_dec(cell)
-        code = (to_currency(cell.currency) if cell is not None else None) or order_cur
-        if got is None or code is None:
+    read = [(rec, link_marks, *line_money(rec, (prices or {}).get(ln)))
+            for ln, rec, link_marks in shown]
+    unverified = [(rec, up if lt is None else lt, link_marks)
+                  for rec, link_marks, up, lt, basis in read if basis == MIGRATED_UNVERIFIED]
+    amount, codes = Decimal(0), set()
+    used = unverified
+    if not unverified:
+        used = [(rec, lt, link_marks) for rec, link_marks, _up, lt, _basis in read]
+        for _rec, cell, _marks in used:
+            code = (to_currency(cell.currency) if cell is not None else None) or order_cur
+            if cell_dec(cell) is None or code is None:
+                return
+            amount += cell_dec(cell)
+            codes.add(code)
+        if len(codes) != 1:
             return
-        amount += got
-        codes.add(code)
-        used.append((rec, cell, link_marks))
-    if len(codes) != 1:
-        return
-    row.values["lines_total"], row.values["lines_total_currency"] = cents(amount), codes.pop()
+        row.values["lines_total"], row.values["lines_total_currency"] = cents(amount), codes.pop()
+    row.values["lines_basis"] = "unverified" if unverified else "verified"
     first = used[0][1]
-    for col in ("lines_total", "lines_total_currency"):
+    for col in ("lines_total", "lines_total_currency", "lines_basis"):
+        if row.values[col] is None:
+            continue
         row.cites[col] = [first.handle, first.field_path]
         for rec, cell, link_marks in used:
             row.read_record(rec.object_id, cell.handle, column=col)
@@ -1424,7 +1379,8 @@ def _is_fm_migrated_portal_po(rec: Rec) -> bool:
 def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str, list],
             as_of: dt.date, lines: Mapping[str, Rec], held: Counter,
             num_fallbacks: tuple[dict[str, Rec], dict[str, list[tuple[Rec, str]]]] | None = None,
-            numbers: Mapping[str, tuple[Rec, str]] | None = None, rd: Any = None) -> Row:
+            numbers: Mapping[str, tuple[Rec, str]] | None = None,
+            prices: Mapping[str, Rec] | None = None, rd: Any = None) -> Row:
     thing = po.thing
     numbers = numbers or {}
     row = Row(thing)
@@ -1501,6 +1457,11 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
     need = read.need
     row.values["requested_date"] = (need.hi or need.lo) if need is not None else None
     row.values["promised_date"] = read.promise.latest if read.promise is not None else None
+    from operating import po_status
+    row.values["date_basis"] = po_status.date_basis(need)
+    row.values["header_requested_date"] = (
+        need.header_hi if need is not None and need.source == "line"
+        and need.header_hi not in (None, need.hi or need.lo) else None)
     row.values["status"] = read.status.cls
     row.values["status_reason"] = read.status.reason or CLOSED_BY.get(read.status.code or "") \
         if read.status.cls == "closed" else read.status.reason
@@ -1538,11 +1499,7 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
         return False
 
     carrier_has_header = _try_header_total(carrier)
-    _lines_total(
-        row, po, lines, held, numbers=numbers,
-        header_total=row.values.get("total") if carrier_has_header else None,
-        header_currency=row.values.get("total_currency") if carrier_has_header else None,
-    )
+    _lines_total(row, po, lines, held, numbers=numbers, prices=prices)
     if not carrier_has_header:
         lt = row.values.get("lines_total")
         if lt is not None and lt > 0:
@@ -1563,6 +1520,7 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
                     break
             else:
                 money_of(row, ordered, "total", "total_cost")
+    settle_total(row)
     row.values.setdefault("total_basis", "header" if row.values.get("total") is not None
                           else None)
     if fill(row, thing, "purchaser", "purchaser_code") is None:
@@ -1598,10 +1556,40 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
        ("invoiced_quantity", "numeric", "quantity invoiced (the same copy as ordered_quantity)"),
        ("uom", "text", "unit of measure (of the copy ordered_quantity is read from; none when "
         "that copy states none)"),
-       ("unit_price", "money", "unit price"), ("line_total", "money", "line total: the "
-        "copy's own stated total; a system that states none (FileMaker's lines: a quantity and "
-        "an item cost) is ordered_quantity x unit_price to the cent"),
-       ("expected_date", "date", "expected receipt date (BC)"),
+       ("unit_price", "money", "unit price, per unit of ordered_quantity (amount_basis says how "
+        "it was read); NULL on a migrated_unverified line (stated_unit_price)"),
+       ("line_total", "money", "line total: the copy's own stated total; a system that states "
+        "none (FileMaker's lines: a quantity and an item cost) is ordered_quantity x "
+        "unit_price to the cent. A line the Portal migrated from FileMaker is priced by the "
+        "FileMaker line of the same product in the same order (its item cost, and that cost x "
+        "quantity): the migration copied the cost into unit_price for some orders and cost x "
+        "quantity for others, then multiplied by the quantity again into line_total. The "
+        "pairing needs the same product, the same stated quantity and, when both state one, the "
+        "same unit; the line's own currency is kept when it states one. A Portal price edited "
+        "after the migration at the same quantity is overwritten by the FileMaker cost (the "
+        "Portal line holds no edit time of its own). Without that line the line is "
+        "migrated_unverified and line_total is NULL (stated_line_total): it is unpriced for "
+        "every reader, never a trusted wrong figure"),
+       ("amount_basis", "text", "how unit_price and line_total were read: stated (the line's "
+        "own), origin_item_cost (the origin system's own item cost x quantity, the migration's "
+        "figures set aside) or migrated_unverified (a migrated copy of more than one unit with "
+        "no single origin line to check it, or one that states no quantity: unit_price may hold "
+        "the extended amount, so unit_price and line_total are NULL and stated_* hold the "
+        "source's figures)"),
+       ("stated_unit_price", "money", "the SOURCE'S OWN unit price of a migrated_unverified "
+        "line, NOT VERIFIED (it may be the extended amount): kept apart so no sum or price "
+        "reads it; NULL on every other line"),
+       ("stated_line_total", "money", "the SOURCE'S OWN line total of a migrated_unverified "
+        "line, NOT VERIFIED (the migration may have multiplied it by the quantity twice): kept "
+        "apart so no sum reads it; NULL on every other line"),
+       ("expected_date", "date", "the line's expected receipt date: BC's own "
+        "(expected_basis bc_expected_receipt_date), else, for an unreceived line of an order "
+        "no record or supplier dates (purchase_orders.date_basis supplier_lead_time or NULL), "
+        "the order date plus the lead time the supplier's item record states for this "
+        "line's item (expected_basis supplier_lead_time: expected from the supplier's lead "
+        "time, the lowest trust)"),
+       ("expected_basis", "text", "where expected_date comes from: bc_expected_receipt_date or "
+        "supplier_lead_time; NULL without one"),
        ("po_handle", "text", "the purchase_orders row it is a line of (join "
         "purchase_orders on handle)"),
        ("product_handle", "text", "handle of linked item (PurchaseOrderLine.for_item; join "
@@ -1609,13 +1597,14 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
        handle_col("supplier", "its PO's PurchaseOrder.ordered_from link (the PO's "
                   "supplier_handle)")],
       reads=("PurchaseOrderLine", "PurchaseOrder", "SupplierConfirmation", "SupplierInvoice",
-             "Supplier", "Product", "RelSilverPurchaseOrders", "Receipt"),
-      memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products"), version=11,
+             "Supplier", "Product", "RelSilverPurchaseOrders", "Receipt", "SupplierItem"),
+      memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products"), version=13,
       classed=True)
 def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
+    from operating import po_status
     model = purchase_model(rd, as_of)
     suppliers, things = supplier_things(rd)
-    ordered_from, num_fallbacks, lines, held, numbers = _po_shared(rd, model, suppliers)
+    ordered_from, num_fallbacks, lines, held, numbers, prices = _po_shared(rd, model, suppliers)
     products, pthings = product_things(rd)
     for_item = rd.linked("PurchaseOrderLine.for_item", lines, products)
     for_item_lead = rd.linked("PurchaseOrderLine.for_item", lines, products, ("lead",))
@@ -1623,17 +1612,8 @@ def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         if not po.lines:
             continue
         head = _po_row(po, things, ordered_from, as_of, lines, held,
-                       num_fallbacks=num_fallbacks, numbers=numbers, rd=rd)
+                       num_fallbacks=num_fallbacks, numbers=numbers, prices=prices, rd=rd)
         carrier = _carrier(po, lines)
-        order_cur = to_currency(_text(getattr(carrier.cell("currency"), "value", None)))
-        shown_lines = _shown_lines(po, lines, held, numbers)
-        head_is_header = head.values.get("total_basis") == "header"
-        reconciled_costs = _portal_lines_double_multiplied(
-            shown_lines,
-            head.values.get("total") if head_is_header else None,
-            header_currency=head.values.get("total_currency") if head_is_header else None,
-            order_currency=order_cur,
-        )
         for ln, link_marks in po.lines:
             rec = lines.get(ln)
             if rec is None or held[ln] != 1:
@@ -1679,26 +1659,53 @@ def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                     row.read(qcell, "uom", unit_val.upper(), rec=qrec)
             cur = (ncopy.cell("currency"), ncopy)
             nrec = nthing.members[0]
-            up_cell = _unit_price_cell(nrec)
-            lt_cell = _line_total_cell(nrec)
-            up_rec = lt_rec = nrec
-            if reconciled_costs and up_cell is not None and lt_cell is not None:
-                raw_up = _cell_dec(up_cell)
-                raw_lt = _cell_dec(lt_cell)
-                qty_val = row.values.get("ordered_quantity")
-                if (
-                    raw_up is not None and raw_up > 0
-                    and raw_lt is not None and raw_lt > 0
-                    and isinstance(qty_val, Decimal) and qty_val > 1
-                ):
-                    true_up = (raw_up / qty_val).quantize(Decimal("0.0001"))
-                    true_lt = cents(raw_up)
-                    up_cell = dc_replace(up_cell, num=true_up, value=str(true_up))
-                    lt_cell = dc_replace(lt_cell, num=true_lt, value=str(true_lt))
-            money(row, "unit_price", up_cell, up_rec, cur)
-            money(row, "line_total", lt_cell, lt_rec, cur)
-            fill(row, lthing, "expected_date", "bc_expected_receipt_date", to_date)
+            origin = prices.get(ln)
+            up_cell, lt_cell, basis = line_money(nrec, origin)
+            if origin is not None:
+                row.add_thing(Thing([origin]))   # its values are read from the origin's line
+                nrec = origin
+            # an unverified line carries no price: its source's figures are kept apart
+            unpriced = basis == MIGRATED_UNVERIFIED
+            for col, cell in (("unit_price", up_cell), ("line_total", lt_cell)):
+                money(row, f"stated_{col}" if unpriced else col, cell, nrec, cur)
+                money(row, col if unpriced else f"stated_{col}", None, None, cur)
+            row.values["amount_basis"] = basis
+            if fill(row, lthing, "expected_date", "bc_expected_receipt_date",
+                    to_date) is not None:
+                row.values["expected_basis"] = "bc_expected_receipt_date"
+            elif head.values.get("date_basis") in (None, po_status.SUPPLIER_LEAD):
+                _supplier_lead_line(row, model.get("source"), po, ln, link_marks)
+            row.values.setdefault("expected_basis", None)
             yield row
+
+
+def _supplier_lead_line(row: Row, src: Any, po: "Purchase", line: str,
+                        link_marks: str | None) -> None:
+    """An unreceived line of an order nothing else dates: its expected date is the order
+    date plus the supplier's lead time for its item (``po_status.line_supplier_lead``),
+    cited to the supplier item's lead time and read from it, the order-day rows and the
+    links it went through (the row's class)."""
+    from operating import po_status
+    if src is None or not hasattr(src, "line_supplier_lead") or po.carrier is None:
+        return
+    if row.values.get("ordered_quantity") is not None and not po_status.line_open(
+            row.values.get("ordered_quantity"), row.values.get("received_quantity")):
+        return
+    start = src.order_start([m.object_id for m in po.thing.members])
+    found = src.line_supplier_lead(start, po.carrier, line, link_marks or "[]")
+    if found is None or found[0] is None:
+        return
+    due, items, marks = found
+    row.values["expected_date"] = due
+    row.values["expected_basis"] = po_status.SUPPLIER_LEAD
+    lead = next((i for i in items if isinstance(i, Mapping)
+                 and i.get("property") == po_status.LEAD_TIME and i.get("l1_handle")), None)
+    if lead is not None:
+        row.cites["expected_date"] = [lead["l1_handle"], lead.get("field_path") or
+                                      po_status.LEAD_TIME]
+    read = Sources().add(items)
+    read.links |= {m for m in marks if isinstance(m, str) and m}
+    read.into(row)
 
 
 AP_OPEN = "RelSageApOpenDocument"

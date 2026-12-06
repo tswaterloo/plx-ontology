@@ -203,7 +203,7 @@ def caddy_snippets() -> str:
     each from its "(name) {" line to the first "}" line at the start of a line."""
     lines = (DEPLOY / "Caddyfile").read_text().splitlines()
     out = []
-    for name in ("plx_workbench",):
+    for name in ("plx_api_proxy", "plx_workbench"):
         start = lines.index(f"({name}) {{")
         end = lines.index("}", start)
         out.append("\n".join(lines[start:end + 1]))

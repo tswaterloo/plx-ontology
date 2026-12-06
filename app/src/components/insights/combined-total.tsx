@@ -2,7 +2,7 @@
 
 import { kpiCompareText, kpiCompareTone, monthFigure } from "@/app/(w)/home-modules";
 import { rateSourceCaption } from "@/components/ui/currency-audit-strip";
-import { combinedFieldOf, combinedMonth, combinedParts, useCombinedAudit } from "@/lib/combined-money";
+import { combinedFieldOf, combinedMonth, combinedParts, rateStatement, useCombinedAudit } from "@/lib/combined-money";
 import type { InsightInfo, InsightResult } from "@/lib/types";
 
 const TORONTO_MONTH = () => new Intl.DateTimeFormat("en-CA", { year: "numeric", month: "2-digit", timeZone: "America/Toronto" }).format(new Date()).slice(0, 7);
@@ -42,10 +42,11 @@ export function CombinedTotal({ item, data }: { item: InsightInfo; data: Insight
   }
   const pct = mf.running || c.pct == null ? null : c.pct;
   const deltas = pct != null && c.prevMonth ? [{ pct, cur: null, vs: `vs ${monthWord(c.prevMonth)}` }] : [];
+  const rate = rateStatement(c, rateSourceCaption);
   const compare = kpiCompareText(deltas);
   const tone = kpiCompareTone(deltas);
   // one number, one plain comparison, then what it is made of in one short line; the full sum with
-  // each currency's own change and the rate it was converted at is that line's hover text
+  // each currency's own change is that line's hover text; the rate and its source are said on the page
   return (
     <div className="space-y-0.5" data-testid="combined-total">
       <p className="num text-[28px] leading-[34px] font-semibold tracking-[-0.02em]">{say(c.total, "CAD")}</p>
@@ -58,6 +59,7 @@ export function CombinedTotal({ item, data }: { item: InsightInfo; data: Insight
       <p className="num text-[12.5px] leading-[17px] text-muted" data-testid="combined-total-parts" title={combinedParts(c, say, rateSourceCaption)}>
         {c.parts.map((x) => say(x.value, x.currency)).join(" + ")}
       </p>
+      {rate && <p className="text-[12.5px] leading-[17px] text-muted" data-testid="combined-total-rate">{rate}</p>}
       {c.leftOut.map((w) => <p key={w} className="text-[12.5px] leading-[17px] text-muted">{w}</p>)}
     </div>
   );

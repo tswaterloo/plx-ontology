@@ -11,7 +11,8 @@ import { useAuth } from "@/components/auth";
 import { isOpsReader } from "@/components/shell-access";
 import { getSource } from "@/lib/api";
 import { plainError } from "@/lib/errors";
-import { fieldLabel, formatDateTime, safeHref } from "@/lib/format";
+import { formatDateTime, safeHref } from "@/lib/format";
+import { colLabel, formatCellValue } from "./answer-format";
 import type { SourceView } from "@/lib/types";
 import { ErrorNotice } from "./ui/notice";
 
@@ -25,13 +26,30 @@ const counted = (n: number, word: string) => `${n.toLocaleString()} ${word}${n =
 
 const HIDDEN = new Set(["handle", "cite", "row_count", "unread_cells"]);
 
+/** A cell as people read it: no control characters, yes/no for a flag, dates as "5 Dec 2026",
+ * numbers grouped, money with the currency its row holds for it (``<column>_currency``). */
+export function shownCell(raw: string | null | undefined, column: string, row: readonly (string | null | undefined)[], columns: readonly string[]): string {
+  const s = String(raw ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  if (!s) return "";
+  const flag = s.toLowerCase();
+  if (flag === "true" || flag === "t") return "Yes";
+  if (flag === "false" || flag === "f") return "No";
+  const shown = formatCellValue(s, column);
+  const at = columns.indexOf(`${column}_currency`);
+  const ccy = at >= 0 ? String(row[at] ?? "").trim() : "";
+  return ccy && /^-?[\d,]+(?:\.\d+)?$/.test(shown) ? `${shown} ${ccy}` : shown;
+}
+
+/** A currency column beside its amount says nothing on its own: shown with the amount. */
+const currencyOf = (name: string, columns: readonly string[]) => name.endsWith("_currency") && columns.includes(name.slice(0, -"_currency".length));
+
 /** Pure: the columns of a result a reader is shown (handles and bookkeeping left out), with
  * their positions in the row. */
 export function shownColumns(columns: readonly string[]): { name: string; at: number }[] {
-  return columns.map((name, at) => ({ name, at })).filter((c) => !HIDDEN.has(c.name) && !c.name.endsWith("_handle"));
+  return columns.map((name, at) => ({ name, at })).filter((c) => !HIDDEN.has(c.name) && !c.name.endsWith("_handle") && !currencyOf(c.name, columns));
 }
 
-export function QuerySource({ view, headingLevel = 1, titleId }: { view: SourceView; headingLevel?: 1 | 2; titleId?: string }) {
+export function QuerySource({ view, headingLevel = 1, titleId, below }: { view: SourceView; headingLevel?: 1 | 2; titleId?: string; below?: React.ReactNode }) {
   const q = view.query as Query;
   const { state } = useAuth();
   const advanced = state.status === "signed-in" && isOpsReader(state.me);
@@ -83,14 +101,17 @@ export function QuerySource({ view, headingLevel = 1, titleId }: { view: SourceV
 
   const total = shown.records_total;
   const lineTotal = shown.records_lines;
+  // the records of the result's rows the answer's figures came from, when the link says so
+  const forRows = (shown.records_for ?? []).map((r) => r.replace(/_/g, " ")).filter(Boolean);
+  const behind = forRows.length > 0 ? `Records behind ${forRows.join(" and ")}` : "Records behind it";
   const heading =
     total == null
-      ? "Records behind it"
+      ? behind
       : group && !byLine && lineTotal != null
-        ? `Records behind it (${counted(total, group)}, ${counted(lineTotal, "line")})`
+        ? `${behind} (${counted(total, group)}, ${counted(lineTotal, "line")})`
         : group
-          ? `Records behind it (${counted(total, "line")})`
-          : `Records behind it (${total.toLocaleString()})`;
+          ? `${behind} (${counted(total, "line")})`
+          : `${behind} (${total.toLocaleString()})`;
 
   return (
     <article className="mx-auto w-full max-w-[760px] space-y-6 px-5 pt-9 pb-10 sm:px-10" data-testid="query-source">
@@ -122,7 +143,7 @@ export function QuerySource({ view, headingLevel = 1, titleId }: { view: SourceV
         {(q.grouped_by ?? []).length > 0 && (
           <p>
             <span className="text-muted">Totals for each: </span>
-            {(q.grouped_by ?? []).join(", ")}
+            {(q.grouped_by ?? []).map((g) => colLabel(g.trim().replace(/\s+/g, "_"))).join(", ")}
           </p>
         )}
         {q.measure && (
@@ -137,12 +158,12 @@ export function QuerySource({ view, headingLevel = 1, titleId }: { view: SourceV
         <h3 className="text-[13px] font-semibold text-fg">Result</h3>
         {q.rows_note && <p className="mt-1 text-[12.5px] text-muted">{q.rows_note}</p>}
         <div className="mt-2 overflow-x-auto border-y border-border">
-          <table className="w-full text-[12.5px]">
+          <table className="w-full text-[14px]">
             <thead>
               <tr className="text-left text-muted">
                 {cols.map((c) => (
                   <th key={c.at} className="px-2 py-1.5 font-medium">
-                    {fieldLabel(c.name)}
+                    {colLabel(c.name)}
                   </th>
                 ))}
               </tr>
@@ -154,8 +175,8 @@ export function QuerySource({ view, headingLevel = 1, titleId }: { view: SourceV
                     <td key={c.at} className="px-2 py-1.5 tabular-nums">
                       {/* a group the result totals with no value says so ("No department") */}
                       {(r[c.at] ?? "") === "" && c === cols[0] && (q.grouped_by ?? []).length > 0
-                        ? <span className="text-muted">No {fieldLabel(c.name).toLowerCase()}</span>
-                        : r[c.at] ?? ""}
+                        ? <span className="text-muted">No {colLabel(c.name).toLowerCase()}</span>
+                        : shownCell(r[c.at], c.name, r, q.columns)}
                     </td>
                   ))}
                 </tr>
@@ -185,12 +206,12 @@ export function QuerySource({ view, headingLevel = 1, titleId }: { view: SourceV
         ) : (
           <>
             <div className="mt-2 overflow-x-auto border-y border-border">
-              <table className="w-full text-[12.5px]">
+              <table className="w-full text-[14px]">
                 <thead>
                   <tr className="text-left text-muted">
-                    {recordCols.map((c) => (
+                    {recordCols.map((c) => currencyOf(c, recordCols) ? null : (
                       <th key={c} className="px-2 py-1.5 font-medium">
-                        {fieldLabel(c)}
+                        {colLabel(c)}
                       </th>
                     ))}
                     <th className="px-2 py-1.5 font-medium">
@@ -204,18 +225,18 @@ export function QuerySource({ view, headingLevel = 1, titleId }: { view: SourceV
                     const extHref = safeHref(r.external_url);
                     return (
                       <tr key={r.handle} className="border-t border-border/60" data-testid="query-record">
-                        {recordCols.map((c, i) => (
+                        {recordCols.map((c, i) => currencyOf(c, recordCols) ? null : (
                           <td key={c} className="px-2 py-1.5 tabular-nums">
                             {i === 0 ? (
                               openHref ? (
                                 <Link href={openHref} className="text-accent hover:underline">
-                                  {r.cells[0] ?? r.label}
+                                  {shownCell(r.cells[0] ?? r.label, c, r.cells, recordCols) || "(no number)"}
                                 </Link>
                               ) : (
-                                (r.cells[0] ?? r.label)
+                                shownCell(r.cells[0] ?? r.label, c, r.cells, recordCols)
                               )
                             ) : (
-                              (r.cells[i] ?? "")
+                              shownCell(r.cells[i], c, r.cells, recordCols)
                             )}
                           </td>
                         ))}
@@ -254,6 +275,7 @@ export function QuerySource({ view, headingLevel = 1, titleId }: { view: SourceV
           <pre className="mt-2 overflow-x-auto rounded-md bg-surface-2 p-2 text-[11.5px] leading-4 whitespace-pre-wrap">{q.statement}</pre>
         </details>
       )}
+      {below}
     </article>
   );
 }

@@ -10,7 +10,7 @@ from decimal import Decimal
 import unittest
 from unittest import mock
 
-from operating import page_reads
+from operating import page_reads, record_lists
 from operator_api import backend as bmod
 from operator_api import home_needs, models as m, page_parts, page_sql, presentation, proposals, suggest, view_as as va
 from operator_api.backend_serving import ServingMixin
@@ -185,11 +185,31 @@ class Bug1LatePoValueAndChaseDraftTests(unittest.TestCase):
 
 
 class Bug2SalesInvoiceAndCustomerLastInvoicesTests(unittest.TestCase):
-    def test_customer_invoices_query_filters_out_shipments(self):
-        sql = page_reads.QUERIES["customer_invoices"].sql
-        self.assertIn("!~* '^SH[0-9]'", sql)
+    def test_a_list_says_what_its_default_scope_leaves_out_beside_the_count(self):
+        note = record_lists.left_out_note(75138, [("quotes", 1500), ("pilot", 142), ("test", 40)], True)
+        self.assertEqual(note, "75,138 shown; 1,500 quotes, 142 pilot, 40 test not shown "
+                               "(the Show filter includes them).")
+        self.assertIsNone(record_lists.left_out_note(5, [], True))
+        self.assertTrue(record_lists.left_out_note(0, [], False).startswith("Nothing on record"))
 
-    def test_customer_account_defensively_filters_sh_shipments(self):
+    def test_still_owed_blank_for_a_reader_who_cannot_read_it_says_unknown_not_zero(self):
+        shown = record_lists.invoices_note([{"remaining": Decimal("0")}, {"remaining": Decimal("5")}])
+        self.assertNotIn("not 0", shown)
+        hidden = record_lists.invoices_note([{"remaining": Decimal("0")}, {"remaining": None}])
+        self.assertIn("Blank where it is not known (no receivable held, or you may not read it): not 0.", hidden)
+        self.assertEqual(record_lists.invoices_note([]), "No invoices.")
+
+    def test_the_invoice_page_read_carries_remaining(self):
+        sql = page_reads.QUERIES["sales_invoice_by_number"].sql
+        self.assertIn("remaining, remaining_currency", sql)
+
+    def test_customer_invoices_query_has_no_number_pattern(self):
+        # an SH-numbered invoice is a real Sage invoice (it is in AR with its balance): no prefix rule
+        sql = page_reads.QUERIES["customer_invoices"].sql
+        self.assertNotIn("SH[0-9]", sql)
+        self.assertIn("remaining, remaining_currency", sql)   # the view carries it per invoice
+
+    def test_customer_account_shows_sh_numbered_invoice(self):
         fake_rows = {
             "customer_accounts": [{"name": "Three Ships", "customer_code": "TS01", "handle": "h:c1", "withheld": []}],
             "customer_chain_size": [{"accounts": 1}],
@@ -208,8 +228,7 @@ class Bug2SalesInvoiceAndCustomerLastInvoicesTests(unittest.TestCase):
             page = page_sql.account(_FakeBackend(), object(), "customer", handle="h:c1")
         inv_sec = next(s for s in page.sections if s.key == "invoices")
         nums = [r[0].text for r in inv_sec.rows]
-        self.assertEqual(nums, ["IN1000180904"])
-        self.assertNotIn("SH1000086136", nums)
+        self.assertEqual(nums, ["SH1000086136", "IN1000180904"])
 
     def test_sales_invoice_renders_lines_related_labels_and_ar_status(self):
         inv_oid = "SalesInvoice:sage.oe_invoice_header:IN1000180904"

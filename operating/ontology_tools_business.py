@@ -232,14 +232,14 @@ def overview_requests(text: str, today: Any) -> list[tuple[str, dict[str, Any]]]
                            "measures": [{"fn": "sum", "field": "amount_due"},
                                         {"fn": "count"}]}),
         ("invoiced_last_90_days", {"view": "sales_invoices", "where": [
-            party(), {"field": "invoice_date", "op": "between",
+            party(), {"field": "document_kind", "op": "=", "value": "invoice"}, {"field": "invoice_date", "op": "between",
                       "value": [start.isoformat(), today.isoformat()]}],
             "measures": [{"fn": "sum", "field": "subtotal"}, {"fn": "count"}]}),
         ("invoiced_same_days_last_year", {"view": "sales_invoices", "where": [
-            party(), {"field": "invoice_date", "op": "between",
+            party(), {"field": "document_kind", "op": "=", "value": "invoice"}, {"field": "invoice_date", "op": "between",
                       "value": [ly_start.isoformat(), ly_end.isoformat()]}],
             "measures": [{"fn": "sum", "field": "subtotal"}, {"fn": "count"}]}),
-        ("latest_invoice", {"view": "sales_invoices", "where": [party()],
+        ("latest_invoice", {"view": "sales_invoices", "where": [party(), {"field": "document_kind", "op": "=", "value": "invoice"}],
                             "measures": [{"fn": "max", "field": "invoice_date"},
                                          {"fn": "count"}]}),
         ("latest_order", {"view": "sales_orders", "where": [party()],

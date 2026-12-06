@@ -332,7 +332,7 @@ class StockAndChaseTiles(unittest.TestCase):
         # every open line of record counted once: 4 mapped + 5 unmapped
         self.assertEqual(sum(v["open_lines"] for v in rows.values()), 9)
 
-    def test_chase_nets_credits_and_quiet_customers_are_the_ones_gone_90_days(self):
+    def test_chase_counts_overdue_invoices_and_shows_credits_apart_and_quiet_customers_are_the_ones_gone_90_days(self):
         import datetime as dt
         from decimal import Decimal
 
@@ -351,8 +351,9 @@ class StockAndChaseTiles(unittest.TestCase):
             for row in (("A", "a", "CAD", 1000, 75), ("A", "a", "CAD", -200, 10),
                         ("A", "a", "CAD", 500, 0), ("B", "b", "CAD", 300, 5),
                         ("B", "b", "USD", 50, 0), ("C", "c", "CAD", 900, 0)):
-                pg.execute("INSERT INTO customer_balances VALUES (%s, %s, %s, %s, %s, 'inv', "
-                           "%s)", (*row, today - dt.timedelta(days=row[4])))
+                pg.execute("INSERT INTO customer_balances VALUES (%s, %s, %s, %s, %s, %s, "
+                           "%s)", (*row, "invoice" if row[3] > 0 else "credit note",
+                                   today - dt.timedelta(days=row[4])))
             pg.execute("ALTER TABLE customers ADD COLUMN name text, ADD COLUMN handle text")
             # one code on three customer rows (live 11-21: PETSUP10): one row per balance,
             # the contact of the row with the balance's own name, never another's
@@ -365,25 +366,33 @@ class StockAndChaseTiles(unittest.TestCase):
             cur = pg.execute(by_id["receivables_to_chase"].sql)
             cols = [c.name for c in cur.description]
             chase = [dict(zip(cols, r)) for r in cur.fetchall()]
+            # overdue is the customer's overdue open invoices, gross: its unapplied credit (-200)
+            # is a line of its own and is never taken off the 1,000 (nor off B's 300)
             self.assertEqual([(r["customer"], r["currency"], r["overdue"]) for r in chase],
-                             [("A", "CAD", Decimal("800.00")), ("B", "CAD", Decimal("300.00"))])
+                             [("A", "CAD", Decimal("1000.00")), ("B", "CAD", Decimal("300.00"))])
             self.assertEqual((chase[0]["overdue_over_60"], chase[0]["oldest_days_overdue"],
                               chase[0]["overdue_documents"], chase[0]["owed_in_total"],
-                              chase[0]["email"]),
-                             (Decimal("800.00"), 75, 1, Decimal("1300.00"), "ann@a.example"))
+                              chase[0]["unapplied_credits"], chase[0]["email"]),
+                             (Decimal("1000.00"), 75, 1, Decimal("1300.00"), Decimal("-200.00"),
+                              "ann@a.example"))
+            self.assertEqual(chase[1]["unapplied_credits"], Decimal("0.00"))
             # a shared code with no row of the balance's name: no contact at all
             self.assertIsNone(chase[1]["email"])
 
             pg.execute("CREATE TABLE sales_invoice_lines (customer text, customer_chain text, "
                        "revenue_currency text, invoice_date date, revenue numeric, "
-                       "pilot boolean)")
+                       "pilot boolean, document_kind text)")
             for row in (("Quiet", "Ch", "CAD", 120, 100), ("Quiet", "Ch", "CAD", 200, 50),
                         ("Quiet", "Ch", "USD", 300, 7), ("Busy", "Ch", "CAD", 10, 5),
                         ("Busy", "Ch", "CAD", 200, 5), ("Gone", None, "CAD", 500, 99),
-                        ("Pilot", None, "CAD", 120, 1)):
-                pg.execute("INSERT INTO sales_invoice_lines VALUES (%s, %s, %s, %s, %s, %s)",
-                           (row[0], row[1], row[2], today - dt.timedelta(days=row[3]), row[4],
-                            row[0] == "Pilot"))
+                        ("Pilot", None, "CAD", 120, 1), ("Old Co (DO NOT USE)", None, "CAD", 300, 80),
+                        ("Idle Inactive Ltd", None, "CAD", 300, 70)):
+                pg.execute("INSERT INTO sales_invoice_lines VALUES (%s, %s, %s, %s, %s, %s, "
+                           "'invoice')", (row[0], row[1], row[2], today - dt.timedelta(days=row[3]),
+                                          row[4], row[0] == "Pilot"))
+            # a credit note posted yesterday is no activity: Quiet is still quiet, its year unchanged
+            pg.execute("INSERT INTO sales_invoice_lines VALUES ('Quiet', 'Ch', 'CAD', %s, -20, "
+                       "false, 'credit_note')", (today - dt.timedelta(days=1),))
             cur = pg.execute(by_id["customers_lost"].sql)
             cols = [c.name for c in cur.description]
             lost = [dict(zip(cols, r)) for r in cur.fetchall()]
@@ -392,6 +401,21 @@ class StockAndChaseTiles(unittest.TestCase):
                           for r in lost],
                          [("Quiet", "CAD", Decimal("150.00"), 120, True),
                           ("Quiet", "USD", Decimal("7.00"), 120, True)])
+
+    def test_the_retired_name_test_in_sql_is_the_python_one(self):
+        """``measures.not_retired_sql`` is derived from ``document_tables.RETIRED``: the
+        party index, the autopilot and the tiles agree name by name."""
+        import psycopg
+        from operating import document_tables, measures
+        names = ["Old Co (DO NOT USE)", "HOT WAX- DO NOT use, use HOTW12", "Don't Use Me", "Inactive Ltd",
+                 "obsolete parts", "Acme Inc", "Donut Use Cafe", "Interactive Media", "O'Brien Supply", None]
+        db, dsn = pg_testdb.create_db()
+        self.addCleanup(pg_testdb.drop_db, db)
+        with psycopg.connect(dsn, autocommit=True) as pg:
+            for name in names:
+                sql_says = pg.execute("SELECT " + measures.not_retired_sql("%s::text"), (name,)).fetchone()[0]
+                self.assertEqual(sql_says, not document_tables.is_retired(name), name)
+        self.assertIn(measures.not_retired_sql("c.name"), measures.fill("{not_retired:c.name}"))
 
 
 class OutlookClock(unittest.TestCase):
