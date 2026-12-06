@@ -25,6 +25,7 @@ import re
 from typing import Any, Mapping, Optional, Union
 
 from operating import fx_rate as _fx
+from operating.pg import row_reads
 
 CENT = Decimal("0.01")
 UNIT_PRECISION = Decimal("0.0001")
@@ -1270,7 +1271,7 @@ def _build_report_from_aggregates(
 
 
 def _fetch_audit_dicts(pg: Any, sql: str, params: Mapping[str, Any]) -> list[dict[str, Any]]:
-    cur = pg.execute(sql, params)
+    cur = pg.execute(row_reads.resolve_on(pg, sql), params)
     cols = [d.name for d in (cur.description or ())]
     rows = cur.fetchall()
     out: list[dict[str, Any]] = []

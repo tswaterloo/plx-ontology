@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { clean, DATA_CHECK, shownOfTotal, FILLING_MAX_RETRIES, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiCompareText, kpiCompareTone, kpiDeltas, latePoBadgeState, totalsPerCurrency, monthFigure, NEEDS_ORDER, needsOrder, SECTIONS, orderInsightListRows, replyUnknownNote, pickInsightListColumns, pickKpiFallbackId, presetFor, presetLayout, viewAsHomeMods } from "./home-modules";
+import { clean, DATA_CHECK, HEAD_TITLE_CLASS, shownOfTotal, FILLING_MAX_RETRIES, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiCompareText, kpiCompareTone, kpiDeltas, latePoBadgeState, totalsPerCurrency, monthFigure, NEEDS_ORDER, needsOrder, SECTIONS, orderInsightListRows, replyUnknownNote, pickInsightListColumns, pickKpiFallbackId, presetFor, presetLayout, viewAsHomeMods } from "./home-modules";
 import { isPercentageMetric } from "@/components/insights/bento-layout";
 import { leftOutLines } from "@/lib/left-out";
 import { isDecision, isPricingAlert } from "../_core/data";
@@ -551,5 +551,13 @@ describe("replyUnknownNote (Customers waiting on us: conversations whose answer 
     expect(replyUnknownNote(cols, [["A", 1, 3, "x", why]])?.text).toContain("1 more conversation not");
     expect(replyUnknownNote(cols, [])).toBeNull();
     expect(replyUnknownNote(["customer"], [["A"]])).toBeNull();
+  });
+});
+
+describe("Home card headings", () => {
+  it("wrap beside the card's link instead of being cut to a stub (12-06: 'Late purchase …')", () => {
+    expect(HEAD_TITLE_CLASS).not.toMatch(/\btruncate\b/);
+    expect(HEAD_TITLE_CLASS).toMatch(/\bline-clamp-2\b/);
+    expect(HEAD_TITLE_CLASS).toMatch(/\bbreak-words\b/);
   });
 });

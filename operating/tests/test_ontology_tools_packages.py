@@ -41,6 +41,8 @@ class _FakePG:
         self.calls: list[tuple[str, object]] = []
 
     def execute(self, sql, params=None):
+        if "pg_catalog.pg_class" in sql:   # the catalog of a whole-row read: none held
+            return _FakeCursor(["relname", "attname", "format_type"], [])
         self.calls.append((sql, params))
         if sql.startswith("SELECT to_regclass('email_copies') IS NULL"):
             return _FakeCursor(["old"], [(self.old_layout,)])   # which view holds the copies

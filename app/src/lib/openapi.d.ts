@@ -5388,6 +5388,32 @@ export type components = {
             why: string | null;
         };
         /**
+         * AnswerExtras
+         * @description What the host prints under an answer from its own ledger (``ask_extras``), no model
+         *     call: the basis and options of a decision-shaped question, and facts found but not
+         *     stated in the answer.
+         */
+        AnswerExtras: {
+            /**
+             * Also Found
+             * @description Facts the reads found and the answer does not state, at most a few.
+             */
+            also_found?: string[];
+            /**
+             * Also Found More
+             * @description How many more such facts are in the answer's "Needs review" panel, not listed.
+             * @default 0
+             */
+            also_found_more: number;
+            /** Options */
+            options?: components["schemas"]["AnswerOption"][];
+            /**
+             * Why
+             * @description The facts the decision rests on.
+             */
+            why?: string[];
+        };
+        /**
          * AnswerInspect
          * @description The answer's figures read again with no model call (``ask_inspect``, as Genie's
          *     Inspect): each named measure re-derived a second way from another view of the same facts
@@ -5430,6 +5456,21 @@ export type components = {
              * @description Figures the answer worked out from two of its own figures the rows read hold (a sum or difference, a share for a percentage), each once with how ("91 = 150 − 59"); ``plain`` only counts them.
              */
             worked_out?: string[];
+        };
+        /**
+         * AnswerOption
+         * @description One way to go, as the session worded it, its figures printed from the reads.
+         */
+        AnswerOption: {
+            /**
+             * Figures
+             * @description Each figure the option rests on, printed from the records.
+             */
+            figures?: string[];
+            /** Option */
+            option: string;
+            /** Tradeoff */
+            tradeoff?: string;
         };
         /**
          * AnswerPart
@@ -5547,6 +5588,8 @@ export type components = {
              * @description Exact original items (emails, Teams messages, SharePoint files, calendar events, ERP records, web pages) read during this Ask turn, with direct links to open each original in its source system.
              */
             evidence?: components["schemas"]["EvidenceItem"][];
+            /** @description Why and Options (a decision-shaped question) and Also found, printed from the answer's own ledger (``ask_extras``). */
+            extras?: components["schemas"]["AnswerExtras"] | null;
             /** Facts */
             facts?: components["schemas"]["Fact"][];
             /**
@@ -13923,6 +13966,29 @@ export type components = {
             /** Sources */
             sources?: components["schemas"]["Source"][];
         };
+        /** LateBucket */
+        LateBucket: {
+            /** Count */
+            count: number;
+            /**
+             * Id
+             * @description The date basis the orders are late against (date_basis), 'stale' for the no-sign-of-life group, or the id of a stated exclusion.
+             */
+            id: string;
+            /**
+             * Kind
+             * @description listed: in the list's total and paged by it; no_sign_of_life: the stale=true list; left_out: counted and said, not listed by default.
+             * @enum {string}
+             */
+            kind: "listed" | "no_sign_of_life" | "left_out";
+            /** Label */
+            label: string;
+            /**
+             * Note
+             * @description What a left-out group is, in the measure's words.
+             */
+            note?: string | null;
+        };
         /** LateLine */
         LateLine: {
             /** Days Late */
@@ -13946,6 +14012,11 @@ export type components = {
         LateList: {
             /** As Of */
             as_of?: string | null;
+            /**
+             * Buckets
+             * @description Every group the late orders fall into, read with the total in one transaction: the listed groups add up to total, the no-sign-of-life group is stale_total, and what the measure leaves out by default is counted.
+             */
+            buckets?: components["schemas"]["LateBucket"][];
             /** @description The first page's coverage: how many open orders the late count can judge at all (null on later pages and the stale group). */
             dating?: components["schemas"]["PoDating"] | null;
             /** Items */

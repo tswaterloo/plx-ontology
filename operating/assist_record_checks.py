@@ -423,9 +423,10 @@ def read_findings(pg: Any, *, today: Optional[dt.date] = None
     handles = [i.po_handle for i in report.items]
     rows = _rows_as_dicts(pg.execute(pe.events_all_sql(), {"po": handles})) if handles else []
     from operating.po_pilot import bc_pilot_po_sql
+    from operating.pg import row_reads
     pilot_handles = (
         {str(r[0]) for r in pg.execute(
-            f"SELECT handle FROM biz.purchase_orders WHERE handle = ANY(%s) AND {bc_pilot_po_sql('purchase_orders')}",
+            row_reads.resolve_on(pg, f"SELECT handle FROM biz.purchase_orders WHERE handle = ANY(%s) AND {bc_pilot_po_sql('purchase_orders')}"),
             (handles,),
         ).fetchall() if r and r[0]}
         if handles else set()

@@ -1602,6 +1602,13 @@ def rule_sql(rule: Rule, schema: str, day: str, select: str | None = None) -> st
     return fill(sql.replace("{s}", schema)).format(p=params)
 
 
+def rule_sql_on(conn: Any, rule: Rule, schema: str, day: str, select: str | None = None) -> str:
+    """``rule_sql`` with its whole-row reads resolved against ``schema``'s catalog in the
+    rule's own transaction (``row_reads``): the text a rule runs."""
+    from operating.pg import row_reads
+    return row_reads.resolve_on(conn, rule_sql(rule, schema, day, select), schema)
+
+
 def _missing(conn: Any, s: str, tables: Sequence[str], side: Sequence[str] = ()) -> list[str]:
     names = [f"{s}.{t}" for t in tables] + [x.replace("{s}", s) for x in side]
     return [n for n in names
@@ -1632,7 +1639,7 @@ def run_rule(conn: Any, rule: Rule, s: str, day: str) -> dict[str, Any]:
             units = "" if rule.comms else ", '{}'::integer[] AS units"
             conn.execute("CREATE TEMP TABLE al_now ON COMMIT DROP AS SELECT DISTINCT ON "
                          "(handle, topic, concerns) * FROM (SELECT q.*" + units + " FROM (" +
-                         rule_sql(rule, s, day) + ") AS q(" + ", ".join(cols) + ")) q "
+                         rule_sql_on(conn, rule, s, day) + ") AS q(" + ", ".join(cols) + ")) q "
                          "WHERE handle IS NOT NULL AND why IS NOT NULL AND (access_class "
                          "IS NOT NULL OR (units IS NOT NULL AND cardinality(units) > 0 "
                          "AND array_position(units, NULL) IS NULL))")
@@ -1659,7 +1666,7 @@ def run_rule(conn: Any, rule: Rule, s: str, day: str) -> dict[str, Any]:
                     conn.execute(
                         "UPDATE al_now n SET objects = ARRAY(SELECT DISTINCT o FROM unnest("
                         "n.objects || ARRAY(SELECT x.o FROM (" +
-                        rule_sql(rule, s, day, rule.also_objects) +
+                        rule_sql_on(conn, rule, s, day, rule.also_objects) +
                         ") AS x(h, o) WHERE x.h = n.handle)) o)")
             conn.execute(
                 "UPDATE al_now n SET col_needs = ARRAY(SELECT DISTINCT cc.id FROM "
@@ -1726,7 +1733,7 @@ def run_rule(conn: Any, rule: Rule, s: str, day: str) -> dict[str, Any]:
                          (rule.name,))
             now_open = conn.execute("SELECT count(*) FROM al_now").fetchone()[0]
             skipped = ({str(k): int(n) for k, n in conn.execute(
-                rule_sql(rule, s, day, rule.skips)).fetchall()} if rule.skips else None)
+                rule_sql_on(conn, rule, s, day, rule.skips)).fetchall()} if rule.skips else None)
         out = {"rule": rule.name, "status": "ok", "open": now_open,
                "opened": sum(1 for (new,) in opened if new), "resolved": resolved,
                "skipped": skipped}

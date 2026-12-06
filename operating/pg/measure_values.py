@@ -41,6 +41,8 @@ import time
 from decimal import Decimal
 from typing import Any, Mapping, Sequence
 
+from operating.pg import row_reads
+
 ZONE = "America/New_York"
 DAY_PERIODS = 400           # Ask spec R2: days for the last 400 days, months for all history
 _VALUE = re.compile(r"^(sum|count)\((DISTINCT )?([a-z_]+|\*)\)$")
@@ -130,7 +132,7 @@ def statement(m: Mapping[str, Any]) -> str:
 
 
 def rows(conn: Any, m: Mapping[str, Any]) -> list[dict[str, Any]]:
-    got = conn.execute(statement(m)).fetchall()
+    got = conn.execute(row_reads.resolve_on(conn, statement(m), "biz")).fetchall()
     return [dict(zip(("period", "dims", "access_class", "col_class", "n", "sum"), r))
             for r in got]
 
@@ -188,7 +190,7 @@ def check(conn: Any, m: Mapping[str, Any], got: Sequence[Mapping[str, Any]]) -> 
     view = m["view"]
     sql = re.sub(rf"\bFROM {view}\b", f"FROM (SELECT * FROM biz.{view} WHERE ai_ok) AS {view}",
                  sql, count=1)
-    cur = conn.execute(sql)
+    cur = conn.execute(row_reads.resolve_on(conn, sql, "biz"))
     names = [d.name for d in cur.description]
     res = [dict(zip(names, r)) for r in cur.fetchall()]
     per = m.get("per")

@@ -51,14 +51,18 @@ class SecondPath(unittest.TestCase):
         second, entry = measures.reconcile_statement(NOV)
         self.assertIn("FROM sales_invoices", second)
         self.assertIn("sum(subtotal)", second)
-        # the same window and the same stated exclusion as the measure's own statement
+        # the same window and the same stated exclusion as the measure's own statement: the
+        # pilot class of the one record-class rule (measures.bc_pilot_sql), over each path's
+        # own view, and gone from both when the call counts pilot records in
+        pilot = "= 'pilot'"
         for part in ("invoice_date >= '2026-11-01 00:00 America/New_York'",
-                     "invoice_date < '2026-12-01 00:00 America/New_York'", "(pilot) IS NOT TRUE"):
+                     "invoice_date < '2026-12-01 00:00 America/New_York'", pilot):
             self.assertIn(part, first)
             self.assertIn(part, second)
         self.assertTrue(entry["period"].startswith("2026-11"))
-        on = measures.reconcile_statement({**NOV, "parameters": {"bc_pilot": True}})[0]
-        self.assertNotIn("(pilot) IS NOT TRUE", on)
+        on = {**NOV, "parameters": {"bc_pilot": True}}
+        self.assertNotIn(pilot, measures.reconcile_statement(on)[0])
+        self.assertNotIn(pilot, measure_statement(on)[0])
 
     def test_what_the_second_path_cannot_say_is_refused_by_name(self):
         for args in ({**NOV, "compare": True}, {**NOV, "by": "item_code"},

@@ -43,6 +43,7 @@ LOG = logging.getLogger(__name__)
 
 from operating import fx_rate
 from operating.measures import bc_pilot_sql, pilot_or_test_sql
+from operating.pg import row_reads
 from operating.po_status import business_today
 from operating.schedule_productivity_measures import (  # noqa: F401 - re-exported for callers
     PAST_DATE_NOT_LATE,
@@ -2225,7 +2226,7 @@ def build_schedule_productivity_overview(
 
 
 def _fetch_dicts(pg: Any, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
-    cur = pg.execute(sql, params)
+    cur = pg.execute(row_reads.resolve_on(pg, sql), params)
     cols = [d.name for d in (cur.description or ())]
     return [dict(zip(cols, row)) for row in cur.fetchall()]
 

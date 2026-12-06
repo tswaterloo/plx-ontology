@@ -1821,3 +1821,47 @@ class NeverAnEmptyAnswer(unittest.TestCase):
             raise errors.ASK_BUSY
         with self.assertRaises(errors.UserFacing):
             self.ask(fake_run)
+
+
+class ThreadStateCutsSayTheyCutTest(unittest.TestCase):
+    """A label or list cut for the thread state says so (guardrail 1), and a read that fails
+    is logged, never swallowed."""
+
+    def test_a_long_entity_label_ends_in_an_ellipsis_and_a_short_one_is_whole(self):
+        long_name = "Northern Prairie Cooperative Soap and Candle Manufacturing Limited Partnership"
+        ev = {"type": "tool_call", "name": "plx.search", "is_error": False,
+              "arguments": {"query": long_name}, "result": {}}
+        state = sa.extract_thread_state("who is that?", [ev], "")
+        label = state["entities"][0]
+        self.assertTrue(label.endswith("…"))
+        self.assertEqual(label[:-1], long_name[:60])
+        short = sa.extract_thread_state("Check PO-5950", (), "")
+        self.assertEqual(short["entities"], ["PO-5950"])
+
+    def test_a_cut_label_still_anchors_the_headline_by_what_it_kept(self):
+        long_name = "Northern Prairie Cooperative Soap and Candle Manufacturing Limited Partnership"
+        ev = {"type": "tool_call", "name": "plx.search", "is_error": False,
+              "arguments": {"query": long_name}, "result": {}}
+        state = sa.extract_thread_state("q", [ev], f"{long_name} leads with 4 open orders.")
+        self.assertTrue(state["primary_entity"].startswith(long_name[:60]))
+
+    def test_a_list_longer_than_its_line_says_how_many_it_left_out(self):
+        text = sa.format_thread_state({"primary_entity": "A", "filters": [f"f{i}=x" for i in range(9)]})
+        self.assertIn("f5=x (3 more not shown)", text)
+        whole = sa.format_thread_state({"primary_entity": "A", "filters": ["f1=x", "f2=y"]})
+        self.assertIn("- Active filters (the most recent 6 kept): f1=x, f2=y", whole)
+        self.assertNotIn("not shown", whole)
+
+    def test_the_state_says_it_keeps_only_the_most_recent_of_each_kind(self):
+        # a conversation that named more filters than the state keeps: the block tells the
+        # model the window it reads, so an older filter left out is not read as never set
+        state = sa.extract_thread_state("", (), "", prior={"filters": [f"f{i}=x" for i in range(9)]})
+        text = sa.format_thread_state({"primary_entity": "A", **state})
+        self.assertIn("Active filters (the most recent 6 kept)", text)
+
+    def test_a_memory_that_fails_to_read_is_logged_and_the_question_still_answers(self):
+        def broken() -> str:
+            raise RuntimeError("store down")
+        with self.assertLogs("operator_api.ask", level="WARNING") as logged:
+            self.assertEqual(sa._memory_text(broken), "")
+        self.assertTrue(any("RuntimeError" in line for line in logged.output))

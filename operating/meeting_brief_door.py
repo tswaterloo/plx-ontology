@@ -35,6 +35,7 @@ from urllib.parse import quote, unquote
 
 from operating import briefs as br
 from operating import record_lists as rl
+from operating.pg import row_reads
 
 LOG = logging.getLogger(__name__)
 
@@ -67,7 +68,8 @@ def _selected_open(pg: Any, view: str, measure: str, noun: str, parts: Sequence[
         return where, []
     sums = ", ".join(f"count(*) FILTER (WHERE {sql.replace('%', '%%')})" for _, sql in buckets)
     outside = f" AND NOT {named}" if named else ""
-    row = pg.execute(f"SELECT {sums} FROM {view} WHERE {selection}{outside}", params).fetchone()
+    run = row_reads.resolve_on(pg, f"SELECT {sums} FROM {view} WHERE {selection}{outside}")
+    row = pg.execute(run, params).fetchone()
     return where, [(f"{noun} ({str(p['id']).replace('_', ' ')})", int(n or 0))
                    for (p, _), n in zip(buckets, row or ())]
 

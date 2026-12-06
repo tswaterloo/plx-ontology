@@ -21,13 +21,15 @@ from typing import Any, Iterable, Mapping
 # ``to_jsonb(p) ->> 'col'`` and ``to_jsonb(p) ? 'col'``
 _READ = re.compile(r"to_jsonb\(\s*([a-z_][a-z0-9_]*)\s*\)\s*(->>|\?)\s*'([a-z_][a-z0-9_]*)'")
 # a relation the SQL reads and the name it gives it (``FROM purchase_orders p``)
-_REL = re.compile(r"\b(?:from|join)\s+(?:[a-z_][a-z0-9_]*\.)?([a-z_][a-z0-9_]*)"
-                  r"(?:\s+(?:as\s+)?([a-z_][a-z0-9_]*))?", re.IGNORECASE)
 # words that follow a relation and are no alias of it
 _NOT_ALIAS = frozenset({
     "where", "on", "join", "left", "right", "inner", "outer", "full", "cross", "natural",
     "group", "order", "limit", "offset", "union", "except", "intersect", "having", "window",
     "using", "lateral", "for", "fetch", "returning", "and", "or", "select", "with", "as"})
+# the alias is never one of those words, so ``FROM s JOIN biz.x r`` still reads ``biz.x r``
+_REL = re.compile(r"\b(?:from|join)\s+(?:[a-z_][a-z0-9_]*\.)?([a-z_][a-z0-9_]*)"
+                  r"(?:\s+(?:as\s+)?(?!(?:" + "|".join(sorted(_NOT_ALIAS)) + r")\b)([a-z_][a-z0-9_]*))?",
+                  re.IGNORECASE)
 # types whose ``::text`` is the text ``->>`` gives (``text``: read as it is, no cast)
 _SAME_TEXT = frozenset({"text", "character varying", "character", "boolean", "smallint",
                         "integer", "bigint", "numeric", "date"})
@@ -55,28 +57,62 @@ def needed(sqls: Iterable[str]) -> set[str]:
         names = relations(sql)
         for alias, _op, _col in _READ.findall(sql):
             rels |= names.get(alias, set())
+        rels -= ctes(sql)   # a CTE of that name is no relation of the schema
     return rels
 
 
-def columns(pg: Any, rels: Iterable[str]) -> dict[str, dict[str, str]]:
+def columns(pg: Any, rels: Iterable[str], schema: str | None = None) -> dict[str, dict[str, str]]:
     """``{relation: {column: type}}`` for ``rels`` in the transaction's own schema (the
-    door's: ``search_path``), read from the catalog in the read's own transaction."""
+    door's: ``search_path``), read from the catalog in the read's own transaction. ``schema``:
+    the schema the read names its relations in when it is not the search path's (an owner
+    path over ``biz.*``)."""
     rels = sorted(set(rels))
     if not rels:
         return {}
     out: dict[str, dict[str, str]] = {r: {} for r in rels}
-    for rel, col, typ in pg.execute(
+    where = "current_schema()::regnamespace" if schema is None else "%s::regnamespace"
+    cur = pg.execute(
             "SELECT c.relname, a.attname, format_type(a.atttypid, NULL) "
             "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid "
-            "WHERE c.relnamespace = current_schema()::regnamespace AND c.relname = ANY(%s) "
-            "AND a.attnum > 0 AND NOT a.attisdropped", (rels,)):
+            f"WHERE c.relnamespace = {where} AND c.relname = ANY(%s) "
+            "AND a.attnum > 0 AND NOT a.attisdropped",
+            (rels,) if schema is None else (schema, rels))
+    for row in cur.fetchall():
+        rel, col, typ = tuple(row.values()) if isinstance(row, Mapping) else row   # either row factory
         out[rel][col] = typ
     return {r: cols for r, cols in out.items() if cols}
+
+
+# a relation the SQL names with its schema (``FROM biz.purchase_orders p``)
+_QUALIFIED = re.compile(r"\b(?:from|join)\s+([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)", re.IGNORECASE)
+
+
+def resolve_on(pg: Any, sql: str, schema: str | None = None) -> str:
+    """``sql`` with its whole-row reads resolved against the catalog ``pg`` reads in its own
+    transaction: the one call every path that runs a measure's text (or model-written SQL)
+    makes just before it executes. ``schema``: the schema the read's relations are in (when
+    None: the one schema every relation it reads is named in, else the search path's); a relation
+    named in another schema is left as written. A statement with no whole-row read it can decide
+    is returned as it is, and nothing is read for it."""
+    rels = needed([sql])
+    if not rels:
+        return sql
+    quals = _QUALIFIED.findall(sql)
+    named = {q.lower() for q, _rel in quals}
+    if schema is None and len(named) == 1 and {r.lower() for _q, r in quals} >= rels:
+        schema = next(iter(named))   # every relation it reads names its schema, the one
+    foreign = {rel.lower() for q, rel in quals if schema is None or q.lower() != schema.lower()}
+    catalog = columns(pg, rels - foreign, schema)
+    return resolve(sql, catalog)
 
 
 # a CTE's opening: ``WITH base AS MATERIALIZED (`` or ``, next AS (``
 _CTE = re.compile(r"(?:\bwith|,)\s*(?:recursive\s+)?[a-z_][a-z0-9_]*\s+as\s+"
                   r"(?:not\s+)?(?:materialized\s+)?\(", re.IGNORECASE)
+
+
+_CTE_NAME = re.compile(r"(?:\bwith|,)\s*(?:recursive\s+)?([a-z_][a-z0-9_]*)\s+as\s+"
+                       r"(?:not\s+)?(?:materialized\s+)?\(", re.IGNORECASE)
 
 
 def _close(sql: str, start: int) -> int:
@@ -103,6 +139,12 @@ def _close(sql: str, start: int) -> int:
     return -1
 
 
+def ctes(sql: str) -> set[str]:
+    """The names the statement's own ``WITH`` clauses give: a relation of that name in it is
+    the CTE, never the schema's relation."""
+    return {m.group(1).lower() for m in _CTE_NAME.finditer(sql)}
+
+
 def resolve(sql: str, catalog: Mapping[str, Mapping[str, str]]) -> str:
     """``sql`` with each whole-row read the catalog decides replaced by its column (or NULL /
     false where the relation lacks it); every other read left as written. Each CTE's body is
@@ -110,6 +152,9 @@ def resolve(sql: str, catalog: Mapping[str, Mapping[str, str]]) -> str:
     ``p`` is the table, the outer one the CTE)."""
     if "to_jsonb(" not in sql:
         return sql
+    shadow = ctes(sql)
+    if shadow & set(catalog):
+        catalog = {k: v for k, v in catalog.items() if k not in shadow}
     out, rest, pos = [], [], 0
     for m in _CTE.finditer(sql):
         if m.start() < pos:

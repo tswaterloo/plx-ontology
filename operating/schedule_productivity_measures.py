@@ -14,6 +14,7 @@ import logging
 import re
 from typing import Any
 
+from operating.pg import row_reads
 from operating.po_pilot import bc_pilot_po_sql
 
 # the Schedule page's log: a failed late_orders read is logged where the page logs
@@ -118,12 +119,12 @@ def read_late_orders(pg: Any) -> dict[str, Any]:
     try:
         with pg.transaction():   # a savepoint: a failed count leaves the page's read usable
             sql, _cite = ms.statement("late_orders", unchecked=True)
-            cur = pg.execute(sql)
+            cur = pg.execute(row_reads.resolve_on(pg, sql))
             cols = [d.name for d in (cur.description or ())]
             rows = cur.fetchall()
             out["count"] = int(rows[0][cols.index("value")]) if len(rows) == 1 else None
             for p, xsql in ms.excluded_statements("late_orders"):
-                xcur = pg.execute(xsql)
+                xcur = pg.execute(row_reads.resolve_on(pg, xsql))
                 said = ms.excluded_of(p, [d.name for d in (xcur.description or ())],
                                       xcur.fetchall())
                 out["left_out"].append({"parameter": said["parameter"], "says": said["says"],

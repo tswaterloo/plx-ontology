@@ -681,6 +681,13 @@ def _late_family(prefix: str, frm: str, base: str) -> dict[str, "Query"]:
             "AND p.supplier IS NOT NULL GROUP BY p.supplier) s "
             "ORDER BY late DESC, supplier LIMIT %(limit)s",
             ("closed", "alive", "limit"), MAX_ROWS),
+        # every late order by the date it is late against and whether it shows no sign of life:
+        # the same base, closed and stale tests as the count and the lists, so the groups add up
+        # to exactly the two lists' totals (one definition; nothing dropped)
+        f"{prefix}_buckets": Query(
+            f"{cte}SELECT s.date_basis, s.stale, count(DISTINCT s.handle) AS late FROM "
+            f"(SELECT p.date_basis, p.handle, {STALE} IS TRUE AS stale FROM base p) s "
+            "GROUP BY 1, 2 ORDER BY 1, 2", ("closed", "alive"), 20),
         f"{prefix}_stale_count": Query(
             f"{cte}SELECT count(DISTINCT p.handle) AS late FROM base p WHERE {STALE} IS TRUE",
             ("closed", "alive")),
@@ -1130,6 +1137,16 @@ QUERIES["po_dating"] = Query(
     ("closed",))
 QUERIES.update(_late_family("late_po", "purchase_orders p",
                             "(" + where_sql("late_purchase_orders", alias="p") + ")"))
+# what the late count leaves out by default, each stated exclusion of the measure counted over the
+# open late orders it would otherwise count (``measures.left_out_sql``: the disjoint buckets), so
+# the card and the list say what they left out; closed orders are in no group (as the lists)
+QUERIES["late_po_left_out"] = Query(
+    "SELECT " + ", ".join(
+        f"count(DISTINCT p.handle) FILTER (WHERE {cond.replace('to_jsonb(purchase_orders)', 'to_jsonb(p)')}) "
+        f"AS {param['id']}" for param, cond in left_out_sql("late_purchase_orders"))
+    + " FROM purchase_orders p WHERE " + CLOSED, ("closed",))
+
+
 def _po_late_view_newer() -> str:
     """When ``purchase_orders`` was rebuilt strictly after ``po_late`` last ran (e.g. a
     midnight ET rollover before the 15-min alerts timer runs), include newly-late orders

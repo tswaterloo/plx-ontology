@@ -34,7 +34,7 @@ from operating import measures as _ms
 from operating import open_refs
 from operating.ontology_tools_identity import ToolError
 from operating.po_pilot import bc_pilot_po_sql, pilot_column_sql as _rec_pilot
-from operating.pg import business_views as bv
+from operating.pg import business_views as bv, row_reads
 
 # a BC pilot purchase order, by the one record class (``po_pilot``): every pilot flag, count
 # and filter of the purchase order reads below is this expression, never the raw column
@@ -132,7 +132,7 @@ def _with_keys(params: dict[str, Any], param: str) -> dict[str, Any]:
 
 
 def _fetch_dicts(pg: Any, sql: str, params: Any = None, *, withheld_out: set[str] | None = None) -> list[dict[str, Any]]:
-    cur = pg.execute(sql, params) if params is not None else pg.execute(sql)
+    cur = pg.execute(row_reads.resolve_on(pg, sql), *(() if params is None else (params,)))
     cols = [d[0] for d in cur.description or ()]
     out: list[dict[str, Any]] = []
     for raw in cur.fetchall():

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { LatePo } from "@/lib/types";
-import { chaseOf, inStateBand, matches, readAllLate, sortLate, supplierCounts, type DayBand, type ValueBand, type LatePage } from "./late";
+import { bucketParts, chaseOf, inStateBand, matches, readAllLate, sortLate, supplierCounts, type DayBand, type ValueBand, type LatePage } from "./late";
 
 const po = (n: number, extra: Partial<LatePo> = {}): LatePo => ({
   object_id: `PurchaseOrder:${n}`, label: `PO ${n}`, reason: "late", open_url: `/object/PurchaseOrder/${n}`, sources: [], ...extra,
@@ -81,6 +81,31 @@ describe("readAllLate", () => {
     const one = server(40);
     expect((await readAllLate(one.get, 100, 1000)).items).toHaveLength(40);
     expect(one.asked).toEqual([0]);
+  });
+});
+
+describe("late buckets", () => {
+  const BUCKETS = [
+    { id: "supplier_lead_time", label: "Estimated late from the supplier's item lead time", count: 39, kind: "listed" },
+    { id: "supplier_promised_date", label: "Late against the supplier's promise", count: 5, kind: "listed" },
+    { id: "stale", label: "No sign of life", count: 0, kind: "no_sign_of_life" },
+    { id: "bc_pilot", label: "Left out by default: Business Central pilot purchase orders", count: 2, kind: "left_out", note: "pilot orders" },
+  ] as const;
+
+  it("says every group that holds an order, in the server's order, and the one left out by default", () => {
+    const parts = bucketParts([...BUCKETS]);
+    expect(parts.map((p) => p.id)).toEqual(["supplier_lead_time", "supplier_promised_date", "bc_pilot"]);
+    expect(parts[0].text).toBe("39 estimated late from the supplier's item lead time");
+    expect(parts[2].title).toBe("pilot orders");
+    expect(bucketParts(null)).toEqual([]);
+  });
+
+  it("carries the groups of the page that states the total, so the card and the list agree", async () => {
+    const get = async (): Promise<LatePage> => ({ items: [], total: 44, more: false, buckets: [...BUCKETS] });
+    const got = await readAllLate(get, 100, 1000);
+    expect(got.total).toBe(44);
+    const listed = got.buckets.filter((b) => b.kind === "listed").reduce((n, b) => n + b.count, 0);
+    expect(listed).toBe(got.total);
   });
 });
 

@@ -24,6 +24,7 @@ from typing import Any, Collection, Mapping, Optional, Sequence
 
 from operating import record_lists
 from . import models as m
+from .late_page import alert_late_pos, late_pos  # noqa: F401 - the late list's one read
 from .late_po_rows import NO_VERIFIED_TOTAL, late_reason, late_value, unverified_lines_note
 from .page_core import (
     clean_alert_label,
@@ -221,26 +222,6 @@ def late_po(row: Mapping[str, Any], ids: Mapping[str, Mapping[str, str]], *, sta
         open_url=url, sources=[m.Source(system=system_of(handle), handle=handle,
                                         label=record_words(handle), open_url=open_url(handle))]
         if isinstance(handle, str) else [])
-
-
-def late_pos(backend: Any, reader: Any, *, offset: int = 0, limit: int = 25, stale: bool = False
-             ) -> tuple[int, list[m.LatePo], Optional[str]]:
-    """(every late PO the reader may see that is neither closed nor probably closed, the page of
-    them from ``offset``, the views' as-of), all from one transaction. ``stale``: the late orders
-    that show no sign of life instead (``operating.page_reads``: the two are complements)."""
-    from . import po_closing
-    pre = "late_po_stale" if stale else "late_po"
-    gone = po_closing.params(backend, reader)
-    rows, ids = read(backend, reader, [
-        {"name": f"{pre}_count", "params": gone},
-        {"name": f"{pre}_list", "params": {**gone, "limit": limit, "offset": offset}},
-        {"name": "views_as_of"}], ids=True)
-    total = int(rows[f"{pre}_count"][0]["late"])
-    built = [r.get("built_at") for r in rows["views_as_of"] if r.get("view") == "purchase_orders"]
-    return total, [late_po(r, ids, stale=stale) for r in rows[f"{pre}_list"]], (
-        _iso(built[0]) if built else None)
-
-
 
 
 def po_dating(backend: Any, reader: Any) -> m.PoDating:
@@ -801,26 +782,6 @@ def open_po_ids(backend: Any, reader: Any, limit: int) -> list[str]:
         if rec and rec.get("object_type") == "PurchaseOrder" and rec.get("object_id"):
             out.append(str(rec["object_id"]))
     return list(dict.fromkeys(out))
-
-
-def alert_late_pos(backend: Any, reader: Any, *, offset: int = 0, limit: int = 25,
-                   stale: bool = False) -> tuple[int, list[m.LatePo], Optional[str]]:
-    """``late_pos`` from the po_late alerts: the alert joined to its order's guarded row;
-    as of the rule's last finished run. Its rule not run within two refresh cycles:
-    ``alerts_stale`` (raised), never the old list. Closed orders are in neither list;
-    ``stale``: the ones that show no sign of life (``late_pos``)."""
-    from . import po_closing
-    pre = "alerts_late_po_stale" if stale else "alerts_late_po"
-    gone = po_closing.params(backend, reader)
-    rows, ids = read(backend, reader, [
-        {"name": f"{pre}_count", "params": gone},
-        {"name": f"{pre}_list", "params": {**gone, "limit": limit, "offset": offset}},
-        {"name": "alert_runs"}], ids=True)
-    fresh, ok = runs_state(rows["alert_runs"]).get("po_late", (False, None))
-    if not fresh:
-        raise alerts_stale("Late purchase orders", ok)
-    total = int(rows[f"{pre}_count"][0]["late"])
-    return total, [late_po(r, ids, stale=stale) for r in rows[f"{pre}_list"]], _iso(ok)
 
 
 def _drop_reply_alert(row: Mapping[str, Any], *, now: Optional[datetime] = None) -> bool:

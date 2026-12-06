@@ -115,6 +115,12 @@ def parameters_of(m: Mapping[str, Any]) -> list[dict[str, Any]]:
     return [p for p in m.get("parameters") or () if isinstance(p, Mapping)]
 
 
+def parameter_name(p: Mapping[str, Any]) -> str:
+    """What a stated exclusion is called wherever it is shown: its ``says`` up to its first
+    parenthesis (the rest is the rule), its id only when it says nothing."""
+    return str(p.get("says") or p.get("id") or "").split(" (")[0].strip()
+
+
 def governed_exclusions(view: str, columns: Sequence[str]) -> list[dict[str, Any]]:
     """The rows the measures over ``view`` leave out unless the reader counts them in: one
     entry per stated exclusion that is off by default (its ``excludes_where``), with what it

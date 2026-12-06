@@ -114,6 +114,26 @@ export interface LatePage {
   stale_since?: string | null;
   stale_total?: number | null;
   dating?: PoDating | null;
+  buckets?: LateBucket[] | null;
+}
+
+/** One group of the late orders as `/api/late` states it, read with the total: the `listed` ones
+ *  add up to `total`, `no_sign_of_life` is the stale group (listed apart), `left_out` is counted
+ *  and said, not listed. */
+export interface LateBucket {
+  id: string;
+  label: string;
+  count: number;
+  kind: "listed" | "no_sign_of_life" | "left_out";
+  note?: string | null;
+}
+
+/** Each group of the late orders and its count, in the server's order and words (a group with
+ *  none is not said); what is left out by default says so. */
+export function bucketParts(buckets: LateBucket[] | null | undefined): { id: string; text: string; title?: string }[] {
+  return (buckets ?? [])
+    .filter((b) => b.count > 0)
+    .map((b) => ({ id: b.id, text: `${b.count} ${b.label.charAt(0).toLowerCase()}${b.label.slice(1)}`, title: b.note ?? undefined }));
 }
 
 /** What the late count can judge (the first page's): open orders, and how many nothing dates. */
@@ -136,7 +156,7 @@ export async function readAllLate<P extends LatePage>(
   get: (offset: number, size: number) => Promise<P>,
   size: number,
   most: number,
-): Promise<{ items: LatePo[]; total: number; asOf: string | null; staleSince: string | null; staleTotal: number | null; dating: PoDating | null }> {
+): Promise<{ items: LatePo[]; total: number; asOf: string | null; staleSince: string | null; staleTotal: number | null; dating: PoDating | null; buckets: LateBucket[] }> {
   const first = await get(0, size);
   const pages: P[] = [first];
   const step = first.next_offset ?? (first.items ?? []).length;
@@ -151,7 +171,7 @@ export async function readAllLate<P extends LatePage>(
     for (const p of page.items ?? []) if (!seen.has(p.object_id)) (seen.add(p.object_id), items.push(p));
   const last = pages[pages.length - 1];
   const staleSince = pages.map((p) => p.stale_since).filter((t): t is string => !!t).sort()[0] ?? null;
-  return { items, total: last.total, asOf: last.as_of ?? null, staleSince, staleTotal: first.stale_total ?? null, dating: first.dating ?? null };
+  return { items, total: last.total, asOf: last.as_of ?? null, staleSince, staleTotal: first.stale_total ?? null, dating: first.dating ?? null, buckets: last.buckets ?? first.buckets ?? [] };
 }
 
 export const DEC = /^-?\d+(\.\d+)?$/;

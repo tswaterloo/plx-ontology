@@ -780,6 +780,8 @@ class GuardedColumnsTest(unittest.TestCase):
 
         class _Pg:
             def execute(self, sql, params=()):
+                if "pg_catalog.pg_class" in sql:   # the catalog of a whole-row read: none held
+                    return _Cur()
                 sent.append(sql)
                 return _Cur()
 

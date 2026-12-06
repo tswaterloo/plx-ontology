@@ -330,17 +330,16 @@ class ReplayShapeTest(unittest.TestCase):
         ran = ask(reply, events=(orders, mail), question="the supplier lately? keep it short")
         self.assertNotIn("ledger", ran.text)
         self.assertNotIn("half received", ran.text)
+        # each dropped fact is printed under the answer (``ask_extras``), so the panel keeps
+        # the form not kept and says how many are listed
+        date = sa.ask_refs.print_refs("{{%s#row=0.requested}}" % r, [orders], answer=True)[0]
+        self.assertEqual(ran.extras["also_found"],
+                         ["Open", date, "both lines half received", "no requested date"])
         found = ran.inspect["not_stated"]
-        self.assertEqual([re.sub(r" \(part.*", "", f) for f in found[:3]],
-                         ["Found but not stated: Open", "Found but not stated: "
-                          + sa.ask_refs.print_refs("{{%s#row=0.requested}}" % r,
-                                                   [orders], answer=True)[0],
-                          "Found but not stated: both lines half received"])
-        self.assertTrue(found[3].startswith("Found but not stated: no requested date "
-                                            "(part 2:"))
-        self.assertRegex(found[4], r"^Asked for “keep it short” \(at most 120 "
+        self.assertRegex(found[0], r"^Asked for “keep it short” \(at most 120 "
                                    r"words\): the answer is [0-9,]+ words\.$")
-        self.assertEqual(len(found), 5)
+        self.assertEqual(found[1:], ["Also found lists 4 facts found but not stated in the "
+                                     "answer."])
 
 
 class RunTest(unittest.TestCase):
@@ -355,8 +354,9 @@ class RunTest(unittest.TestCase):
             ran = ask(reply)
         self.assertEqual(ran.text, "October was 703,058.44 CAD.")
         self.assertNotIn("ledger", ran.agent_text)
+        self.assertEqual(ran.extras["also_found"], ["701,688.25"])
         self.assertEqual(ran.inspect["not_stated"],
-                         ["Found but not stated: 701,688.25 (part 2: the USD total)."])
+                         ["Also found lists 1 fact found but not stated in the answer."])
         self.assertEqual(ran.inspect["coverage"],
                          "Coverage: 1 of 2 facts found for the 2 parts asked is not stated.")
         line = [json.loads(r.getMessage()) for r in logs.records
@@ -474,9 +474,11 @@ class LimitsTest(unittest.TestCase):
         self.assertEqual(ran.text, "It was 703,058.44 CAD.")
         self.assertNotIn("no requested date", json.dumps([ran.text, ran.agent_text]))
         lines = ran.inspect["not_stated"]
+        # the limits stay in the panel; the fact ("9 late": a figure no read holds) is not
+        # printed under the answer (``ask_extras``), and the panel says so
         self.assertEqual([s.split(":")[0] for s in lines],
-                         ["Found but not stated", "Limit found but not stated",
-                          "Limit found but not stated"])
+                         ["Limit found but not stated", "Limit found but not stated",
+                          "Fact not listed under Also found (a figure no read holds (9))"])
 
     def test_an_unreadable_ledger_stays_byte_for_byte(self):
         broken = "```ledger\n{\"asked\":[{\"part\":\"a\",\"limits\":[1,}\n```\n\nIt was 5."

@@ -648,7 +648,8 @@ class MeetingBriefDoorTests(unittest.TestCase):
 
         # O(1) SQL statements: exact same number of queries for N=2 vs N=25 (zero N+1!)
         self.assertEqual(len(pg_small.queries), len(pg_large.queries))
-        self.assertLessEqual(len(pg_large.queries), 25)
+        # (25 statements and the one catalog read of the measures' whole-row reads: ``row_reads``)
+        self.assertLessEqual(len(pg_large.queries), 26)
 
         # Exact visible `more` count reported, never silently truncated
         orders = _sec(out_large, "orders")

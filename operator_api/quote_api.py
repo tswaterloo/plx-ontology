@@ -198,12 +198,13 @@ class QuoteMixin:
         door_obj, dsn, comms = held
         from operating.ontology_tools_sql import Door, ToolError, scoped_read
         from operating.page_reads import pool_for
+        from operating.pg import row_reads
         from psycopg.rows import dict_row
 
         def run(pg: Any) -> Any:
             def q(sql: str, params: Mapping[str, Any]) -> list:
                 with pg.cursor(row_factory=dict_row) as cur:
-                    cur.execute(sql, params)
+                    cur.execute(row_reads.resolve_on(pg, sql), params)
                     return cur.fetchall()
             return work(q)
         try:

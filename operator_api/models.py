@@ -913,6 +913,27 @@ class AnswerInspect(_Model):
                                   "form the ledger recorded that the answer does not keep.")
 
 
+class AnswerOption(_Model):
+    """One way to go, as the session worded it, its figures printed from the reads."""
+    option: str
+    tradeoff: str = Field(default_factory=str)
+    figures: list[str] = Field(default_factory=list, description="Each figure the option "
+                               "rests on, printed from the records.")
+
+
+class AnswerExtras(_Model):
+    """What the host prints under an answer from its own ledger (``ask_extras``), no model
+    call: the basis and options of a decision-shaped question, and facts found but not
+    stated in the answer."""
+    why: list[str] = Field(default_factory=list, description="The facts the decision "
+                           "rests on.")
+    options: list[AnswerOption] = Field(default_factory=list)
+    also_found: list[str] = Field(default_factory=list, description="Facts the reads found "
+                                  "and the answer does not state, at most a few.")
+    also_found_more: int = Field(0, ge=0, description="How many more such facts are in the "
+                                 "answer's \"Needs review\" panel, not listed.")
+
+
 class AnswerStateCard(_Model):
     """A live card the answer's Cards view shows, read again as the person when opened: a
     purchase order's lifecycle (``ref``: the number the answer read, optionally keyed by
@@ -1034,6 +1055,10 @@ class AnswerPayload(_Model):
         None, json_schema_extra=_optional,
         description="The figures read again with no model call: second path, rows, period, "
                     "currency and figure trace (``ask_inspect``).")
+    extras: Optional[AnswerExtras] = Field(
+        None, json_schema_extra=_optional,
+        description="Why and Options (a decision-shaped question) and Also found, printed "
+                    "from the answer's own ledger (``ask_extras``).")
     clarify: Optional[Clarify] = Field(
         None, json_schema_extra=_optional,
         description="One question asked back because the answer turns on a choice the "
@@ -1435,6 +1460,18 @@ class PoDating(_Model):
                        "(``page_sql.dating_words``): Home, the late list, the Weekly review.")
 
 
+class LateBucket(_Model):
+    id: str = Field(description="The date basis the orders are late against (date_basis), "
+                    "'stale' for the no-sign-of-life group, or the id of a stated exclusion.")
+    label: str
+    count: int = Field(ge=0)
+    kind: Literal["listed", "no_sign_of_life", "left_out"] = Field(
+        description="listed: in the list's total and paged by it; no_sign_of_life: the "
+                    "stale=true list; left_out: counted and said, not listed by default.")
+    note: Optional[str] = Field(None, json_schema_extra=_optional,
+                                description="What a left-out group is, in the measure's words.")
+
+
 class LateList(_Model):
     """Every late purchase order this reader may see, a page at a time, longest late first
     (Home and the late-list answer show the first ones; "show all" pages the rest)."""
@@ -1444,6 +1481,11 @@ class LateList(_Model):
     more: bool = False
     next_offset: int = Field(0, ge=0, description="Where the next page starts: past every "
                              "order this page read, shown or left out (stable paging).")
+    buckets: list[LateBucket] = Field(
+        default_factory=list, json_schema_extra=_optional,
+        description="Every group the late orders fall into, read with the total in one "
+                    "transaction: the listed groups add up to total, the no-sign-of-life group "
+                    "is stale_total, and what the measure leaves out by default is counted.")
     stale_total: Optional[int] = Field(
         None, json_schema_extra=_optional,
         description="How many more late orders are in the 'probably closed or missed in the "

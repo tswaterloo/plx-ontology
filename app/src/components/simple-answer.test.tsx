@@ -1326,4 +1326,34 @@ describe("coverage of what was asked (the answer's own ledger, server ask_ledger
     expect(screen.getByTestId("answer-coverage")).toHaveTextContent("Coverage not recorded");
     expect(screen.queryByTestId("answer-not-stated")).toBeNull();
   });
+
+  it("shows Why, Options and Also found under the answer, and the count of facts left in the panel", () => {
+    const answer: Answer = {
+      ...base,
+      extras: {
+        why: ["Two suppliers hold 80% of the open balance."],
+        options: [{ option: "Pay North Co first.", tradeoff: "It clears the larger balance and delays South Ltd.", figures: ["12,400.00 CAD"] }],
+        also_found: ["South Ltd has 3 invoices past due.", "No credit note is on record."],
+        also_found_more: 2,
+      },
+    };
+    render(<AnswerCard turn={{ id: "t-ex", question: "q", phase: "done", streamed: "", answer }} />);
+    const box = screen.getByTestId("answer-extras");
+    expect(screen.getByTestId("extras-why")).toHaveTextContent("Two suppliers hold 80% of the open balance.");
+    const option = screen.getByTestId("extras-option");
+    expect(option).toHaveTextContent("Pay North Co first.");
+    expect(option).toHaveTextContent("delays South Ltd.");
+    expect(option).toHaveTextContent("12,400.00 CAD");
+    expect([...screen.getByTestId("extras-also-found").querySelectorAll("li")].map((li) => li.textContent)).toEqual([
+      "South Ltd has 3 invoices past due.",
+      "No credit note is on record.",
+    ]);
+    expect(screen.getByTestId("extras-more")).toHaveTextContent("2 more facts are under Needs review.");
+    expect(box.compareDocumentPosition(screen.getByTestId("extras-more")) & Node.DOCUMENT_POSITION_CONTAINED_BY).toBeTruthy();
+  });
+
+  it("shows nothing when the answer has no extras", () => {
+    render(<AnswerCard turn={{ id: "t-ex2", question: "q", phase: "done", streamed: "", answer: { ...base, extras: { why: [], options: [], also_found: [], also_found_more: 0 } } }} />);
+    expect(screen.queryByTestId("answer-extras")).toBeNull();
+  });
 });

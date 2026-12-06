@@ -583,9 +583,11 @@ class ScreensMixin:
             and bool(getattr(self, "pg_dsn", None))
         )
         if explicit_door or implicit_pg_door:
-            # the read door (``page_sql``): count and page in one transaction (the po_late
-            # alerts under PLX_ALERTS_SQL); a failed read is an error, never an empty list
-            pos = page_sql.alert_late_pos if page_sql.alerts_on() else page_sql.late_pos
+            # the read door (``page_sql``): count, page, groups and what was left out in one
+            # transaction (``late_page``); a failed read is an error, never an empty list and never
+            # the other engine's differently counted one (12-06: a card said 43, its list 9)
+            from .late_page import late_page
+            alerts = page_sql.alerts_on()
             # Canonicalize small first-page reads (e.g. Home's limit=8) onto the shared (0, 25)
             # cached screen so Home, LateView, and warm-up hit one cache entry instead of cold-querying.
             cache_limit = 25 if offset == 0 and limit <= 25 else limit
@@ -593,35 +595,31 @@ class ScreensMixin:
             def read_door() -> m.LateList:
                 try:
                     if stale:
-                        total, items, as_of = pos(self, reader, offset=offset, limit=cache_limit, stale=True)
-                        other = dating = None
+                        got = late_page(self, reader, alerts=alerts, offset=offset, limit=cache_limit, stale=True)
+                        dating = None
                     else:
-                        # Prime shared po_closing params once before parallel page + stale-count queries.
+                        # Prime shared po_closing params once before the parallel reads.
                         from . import po_closing
                         try:
                             po_closing.params(self, reader)
                         except page_sql.PageDoorUnavailable:
                             pass
-                        # Run main page query and stale-group count in parallel instead of sequentially.
-                        with ThreadPoolExecutor(max_workers=3) as pool:
-                            f_main = pool.submit(contextvars.copy_context().run, pos, self, reader, offset=offset, limit=cache_limit)
-                            f_other = pool.submit(contextvars.copy_context().run, pos, self, reader, offset=0, limit=1, stale=True)
+                        with ThreadPoolExecutor(max_workers=2) as pool:
+                            f_main = pool.submit(contextvars.copy_context().run, late_page, self, reader,
+                                                 alerts=alerts, offset=offset, limit=cache_limit)
                             # what the count can judge, on the first page (Home reads it)
                             f_dating = pool.submit(contextvars.copy_context().run, page_sql.po_dating,
                                                    self, reader) if offset == 0 else None
-                            total, items, as_of = f_main.result()
-                            other = f_other.result()[0]
+                            got = f_main.result()
                             dating = _dating_or_none(f_dating)
                 except page_sql.PageDoorUnavailable:
-                    if implicit_pg_door:
-                        return m.LateList(total=0, offset=offset, next_offset=offset) if stale else self._late_list(
-                            reader, offset=offset, limit=cache_limit)
                     from .briefs import alerts_not_read
                     raise alerts_not_read() from None
-                after = offset + len(items)
-                return m.LateList(total=total, offset=offset, items=items, more=after < total,
-                                  next_offset=after, as_of=self.freshness().as_of or as_of,
-                                  stale_total=other, dating=dating)
+                after = offset + len(got.items)
+                quiet = sum(b.count for b in got.buckets if b.kind == "no_sign_of_life")
+                return m.LateList(total=got.total, offset=offset, items=got.items, more=after < got.total,
+                                  next_offset=after, as_of=self.freshness().as_of or got.as_of,
+                                  stale_total=None if stale else quiet, dating=dating, buckets=got.buckets)
             # View-As sessions and door-backed readers are strictly scoped inside Postgres via
             # `read_door()` (re-checking door stamp & people exclusion per query): bypass
             # `_serving`'s redundant `_access_later` workspace round-trip on `self.reads`

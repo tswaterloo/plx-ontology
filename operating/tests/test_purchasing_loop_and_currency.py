@@ -412,6 +412,8 @@ class PurchasingLoopTests(unittest.TestCase):
         # Every executed statement must reference biz_sql and never raw biz./ontology.
         self.assertGreaterEqual(len(fake_pg.queries), 5)
         for sql, _params in fake_pg.queries:
+            if "pg_catalog.pg_class" in sql:   # a whole-row read's catalog read (``row_reads``)
+                continue
             self.assertIn("biz_sql.", sql)
             self.assertNotIn(" biz.", sql)
             self.assertNotIn("ontology.", sql)

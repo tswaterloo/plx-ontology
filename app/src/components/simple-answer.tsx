@@ -32,6 +32,7 @@ import { AnswerCharts, pinChartSpec, type AskChart, withoutChartBlocks } from ".
 import { AskDrafts, AttachmentNotes } from "./ask-drafts";
 import { AskSchedulePopover } from "./ask-schedule-popover";
 import { WorkItems } from "./work-items";
+import { AnswerExtras, hasExtras } from "./answer-extras";
 import { Feedback } from "./feedback";
 import { PreparedChanges } from "./prepared-change";
 import { ProposalCards } from "./proposal-cards";
@@ -1807,6 +1808,11 @@ export function SimpleAnswer({
             />
           ))}
         </div>
+      )}
+      {answer && hasExtras(answer.extras) && (
+        <CiteScope.Provider value={citeScope}>
+          <AnswerExtras extras={answer.extras} mark={(t) => citationMarks(t, orderedSources)} />
+        </CiteScope.Provider>
       )}
       {answer && (answer.work_items ?? []).length > 0 && <WorkItems groups={answer.work_items ?? []} />}
       {busy && !progress && text && status && <p className="text-[12px] text-muted">{status}</p>}

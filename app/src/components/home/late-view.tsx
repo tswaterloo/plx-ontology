@@ -20,7 +20,7 @@ import { noticeKind, plainError } from "@/lib/errors";
 import { listShown } from "@/lib/eta";
 import { doorKey, formatDate, formatMoney, objectHref, plural, recordLabel, safeHref, SYSTEM_LABEL } from "@/lib/format";
 import { hoverPrefetchProps } from "@/lib/prefetch";
-import { chaseOf, DAY_BANDS, DEC, inDayBand, inStateBand, lateTotals, matches, readAllLate, sortLate, STATE_BANDS, supplierCounts, VALUE_BANDS, type Chase, type DayBand, type LateFilter, type PoDating, type SortKey, type StateBand, type ValueBand } from "@/lib/late";
+import { bucketParts, chaseOf, DAY_BANDS, DEC, inDayBand, inStateBand, lateTotals, matches, readAllLate, sortLate, STATE_BANDS, supplierCounts, VALUE_BANDS, type Chase, type DayBand, type LateBucket, type LateFilter, type PoDating, type SortKey, type StateBand, type ValueBand } from "@/lib/late";
 import { useListKeys } from "@/lib/list-keys";
 import type { ActionResult, LatePo, ProactiveSuggestion } from "@/lib/types";
 
@@ -241,6 +241,18 @@ function Row({
   );
 }
 
+/** The groups every late order falls into, each with its count: the listed ones add up to the
+ *  total, the no-sign-of-life group is paged apart, and what is left out by default is said. */
+function LateBuckets({ buckets }: { buckets: LateBucket[] }) {
+  const parts = bucketParts(buckets);
+  if (parts.length === 0) return null;
+  return (
+    <ul className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-[12px] leading-4 text-muted" data-testid="late-buckets" aria-label="Late orders by group">
+      {parts.map((b) => <li key={b.id} title={b.title}>{b.text}</li>)}
+    </ul>
+  );
+}
+
 /** The list at a glance: suppliers, value per currency (exact, never across currencies), what blocks how many. */
 function LateGlance({ items }: { items: LatePo[] }) {
   const money = lateTotals(items);
@@ -294,6 +306,8 @@ export function LateView() {
   // the very late orders that show no sign of life: counted always, listed when the group is opened
   const [staleTotal, setStaleTotal] = useState<number | null>(null);
   const [dating, setDating] = useState<PoDating | null>(null);
+  // every group the late orders fall into (the server's, read with the total): none is hidden
+  const [buckets, setBuckets] = useState<LateBucket[]>([]);
   const [staleItems, setStaleItems] = useState<LatePo[] | null>(null);
   const [staleOpen, setStaleOpen] = useState(false);
   const [staleError, setStaleError] = useState<string | null>(null);
@@ -314,6 +328,7 @@ export function LateView() {
       setItems(all.items);
       setStaleTotal(all.staleTotal);
       setDating(all.dating);
+      setBuckets(all.buckets);
       setStaleItems(null);
     })()
       .catch((e) => {
@@ -548,6 +563,7 @@ export function LateView() {
         </div>
       </div>
       <LateGlance items={filtered ? shown : items} />
+      <LateBuckets buckets={buckets} />
     </div>
   );
 

@@ -50,7 +50,8 @@ import { isEmptyPreparedShell, itemTitle, jobTitle, readyCount, stripPreparedLea
 import { nextStep, useItem, useNeedActions } from "../_core/run";
 import { startJob } from "../_core/search";
 import { useUrlState } from "../_core/url";
-import { FILLING_MAX_RETRIES, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiCompareText, kpiCompareTone, kpiDeltas, latePoBadgeState, MONEY_COL, shownOfTotal, totalsPerCurrency, monthFigure, orderInsightListRows, replyUnknownNote, pickInsightListColumns, pickKpiFallbackId, viewAsHomeMods, MODULES, NEEDS_ORDER, needsOrder, PRESET_LABEL, PRESETS, presetFor, SECTION_LABEL, SECTIONS, SIZE_LABEL, SPAN, useHomeLayout, type Mod, type ModType, type Preset, type KpiDelta, type Section, type Size } from "./home-modules";
+import { bucketParts } from "@/lib/late";
+import { FILLING_MAX_RETRIES, HEAD_TITLE_CLASS, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiCompareText, kpiCompareTone, kpiDeltas, latePoBadgeState, MONEY_COL, shownOfTotal, totalsPerCurrency, monthFigure, orderInsightListRows, replyUnknownNote, pickInsightListColumns, pickKpiFallbackId, viewAsHomeMods, MODULES, NEEDS_ORDER, needsOrder, PRESET_LABEL, PRESETS, presetFor, SECTION_LABEL, SECTIONS, SIZE_LABEL, SPAN, useHomeLayout, type Mod, type ModType, type Preset, type KpiDelta, type Section, type Size } from "./home-modules";
 import { cleanLeadingHandle, decodeEscapes, fieldLabel, fieldValue, formatPersonName, isInternalField, isUnsetDate, safeHref, typeLabel } from "@/lib/format";
 import { externalOpenLabel, Inline, messageHeading, Rich, smooth } from "./parts-text";
 import { Avatar, publishHomeDecisions, useW, Who } from "./shell";
@@ -844,7 +845,7 @@ const Card = ({ children }: { children: React.ReactNode }) => <section className
 /** A module's title in words only (12-05 owner: no icon on every card title). ``icon`` is kept in
  *  the signature for the callers; the title is not led by it. */
 function Head({ title, tone, children }: { title: string; tone?: string; icon?: React.ComponentType<{ className?: string; weight?: "duotone" }>; children?: React.ReactNode }) {
-  return <div className="mb-2.5 flex items-center justify-between gap-2"><h2 className="t-sec flex min-w-0 items-center gap-2" data-tone={tone ?? "home"}><span className="truncate">{title}</span></h2>{children && <div className="flex shrink-0 items-center gap-1.5">{children}</div>}</div>;
+  return <div className="mb-2.5 flex items-center justify-between gap-2"><h2 className="t-sec flex min-w-0 items-center gap-2" data-tone={tone ?? "home"}><span className={HEAD_TITLE_CLASS} title={title}>{title}</span></h2>{children && <div className="flex shrink-0 items-center gap-1.5">{children}</div>}</div>;
 }
 
 type HomeChartKind = "table" | "bar" | "horizontal_bar" | "line" | "area" | "pie" | "kpi";
@@ -1573,6 +1574,8 @@ type Fig = {
   combined?: CombinedMonth | null;
   /** why the combined total is not shown, when it cannot be */
   combinedNote?: string | null;
+  /** records the figure counts that hold no value, so add nothing to it (the read's own unread_cells) */
+  unread?: { n: number; of: number } | null;
 };
 const NUM = (v: unknown) => (typeof v === "number" ? v : typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v.trim()) ? Number(v) : null);
 function measureIsPercent(item: InsightInfo, currency: string | null, measures?: readonly MeasureInfo[]): boolean {
@@ -1591,6 +1594,19 @@ function isCountMeasure(item: InsightInfo, measures?: readonly MeasureInfo[]): b
   const info = bareId ? (measures ?? []).find((m) => m.id === bareId) as { unit?: string | null; value?: string | null } | undefined : undefined;
   if (!info) return false;
   return String(info.unit ?? "").toLowerCase() === "count" || /^\s*count\(/i.test(String(info.value ?? ""));
+}
+/** How many of the records a figure counts hold no value (the read's ``unread_cells`` beside its
+ *  ``row_count``), for the month shown: a sum says so beside itself, never only in a column the card hides. */
+function unreadOf(cols: readonly string[], rows: readonly (readonly unknown[])[], month: string | null, mi: number): { n: number; of: number } | null {
+  const ui = cols.indexOf("unread_cells"), ri = cols.indexOf("row_count");
+  if (ui < 0 || ri < 0) return null;
+  let n = 0, of = 0;
+  for (const row of rows) {
+    if (month != null && mi >= 0 && String(row[mi]) !== month) continue;
+    n += NUM(row[ui]) ?? 0;
+    of += NUM(row[ri]) ?? 0;
+  }
+  return n > 0 ? { n, of } : null;
 }
 /** One figure from an Insights result, honestly: a running month is never set against a finished
  *  one as a percentage, and a measure kept in two currencies shows both, never a sum of them. */
@@ -1622,7 +1638,7 @@ function figure(item: InsightInfo, r: InsightResult, measures?: readonly Measure
       delta: mf.prev && !mf.running && mf.prev.value ? ((mf.value - mf.prev.value) / Math.abs(mf.prev.value)) * 100 : null,
       series: mf.series,
       others: mf.others.map((o) => ({ currency: o.currency, value: o.value, prev: o.prev ? { period: monthName(o.prev.month).name, value: o.prev.value } : null })),
-      month: mi >= 0 ? mf.month : undefined, prevMonth: mf.prev?.month,
+      month: mi >= 0 ? mf.month : undefined, prevMonth: mf.prev?.month, unread: unreadOf(cols, r.rows ?? [], mi >= 0 ? mf.month : null, mi),
       sofar: mf.sofar && mi >= 0 ? { period: monthName(mf.sofar.month).name, month: mf.sofar.month, parts: mf.sofar.parts.map((x) => ({ currency: x.currency || null, value: x.value })) } : null,
     };
   }
@@ -1967,8 +1983,9 @@ function MeasureKpi({ m, lay, editing, catalog, measures, onSetAlert, siblingKpi
   const leftOut = leftOutLines(excluded);
   // what the figure leaves out: one quiet line ("15 not counted"), its words on hover (12-05 walk:
   // a three-line footnote under "Batches on quality hold"); a total that could not be made stays said
-  const scope = [...leftOut, ...leftOutTotal, ...(f?.combinedNote ? [f.combinedNote] : [])].join(" · ") || null;
-  const scopeShort = [leftOutShort(excluded), ...leftOutTotal, ...(f?.combinedNote ? [f.combinedNote] : [])].filter(Boolean).join(" · ") || null;
+  const unreadNote = f?.unread ? `${f.unread.n} of ${f.unread.of} have no value, so add nothing to this figure` : null;
+  const scope = [...leftOut, ...leftOutTotal, ...(unreadNote ? [unreadNote] : []), ...(f?.combinedNote ? [f.combinedNote] : [])].join(" · ") || null;
+  const scopeShort = [leftOutShort(excluded), ...leftOutTotal, ...(unreadNote ? [unreadNote] : []), ...(f?.combinedNote ? [f.combinedNote] : [])].filter(Boolean).join(" · ") || null;
   const detailTitle = [f?.combined ? combinedParts(f.combined, sayMoney, rateSourceCaption) : null, before, sofar, scope].filter(Boolean).join("\n") || undefined;
   return (
     <KpiFrame tone={tone} href={item ? `/insights?i=${encodeURIComponent(item.id)}` : "/insights"}
@@ -2476,7 +2493,7 @@ function useLate() {
   });
   const reading = !!late.data?.reading && (late.data?.items ?? []).length === 0;
   useEffect(() => { if (!reading) return; const t = setTimeout(late.retry, 4000); return () => clearTimeout(t); }, [reading, late.retry]);
-  return { ...late, reading, rows: late.data?.items ?? [], total: late.data?.total ?? 0, dating: late.data?.dating ?? null };
+  return { ...late, reading, rows: late.data?.items ?? [], total: late.data?.total ?? 0, dating: late.data?.dating ?? null, buckets: late.data?.buckets ?? [] };
 }
 function Late({ wide, title, onSetAlert }: { wide: boolean; title?: string; onSetAlert: (name: string) => void }) {
   const late = useLate();
@@ -2529,6 +2546,11 @@ function Late({ wide, title, onSetAlert }: { wide: boolean; title?: string; onSe
           );
         })}
       </ul>
+      {!late.loading && !late.reading && !late.error && bucketParts(late.buckets).length > 0 && (
+        <ul className="mt-2 flex flex-wrap gap-x-3 gap-y-0.5 text-[12.5px] leading-[17px] text-[var(--w-ink-3)]" data-testid="late-po-buckets" aria-label="Late orders by group">
+          {bucketParts(late.buckets).map((b) => <li key={b.id} title={b.title}>{b.text}</li>)}
+        </ul>
+      )}
       {late.dating && late.dating.open > 0 && late.dating.undated > 0 && (
         <p className="mt-2 text-[13px] leading-[18px] text-[var(--w-ink-3)]" data-testid="late-po-dating" title={late.dating.words}>
           {`Only POs with an expected date can be late: ${Math.max(0, late.dating.open - late.dating.undated)} of ${late.dating.open} open POs have one.`}

@@ -26,6 +26,12 @@ answer's log line; nothing is sent back into the session. The host imposes no fo
 own: it measures only what the ledger recorded. An answer with no ledger, or one that could
 not be read, goes out as written and the panel says coverage was not recorded.
 
+The ledger may also record a ``decision`` (only when the person asks what to do or choose):
+``{"basis": ["fact or {{ref}}"], "options": [{"option": "...", "tradeoff": "...", "figures":
+["{{ref}}"]}]}``, in the session's own words; ``ask_extras`` prints it under the answer. A
+``decision`` that cannot be read never makes the ledger unreadable: it is counted
+(``Ledger.decision_unread``) and said in the panel.
+
 Nothing here limits what the session reads or writes: no count of parts or facts, no length
 and no kind of question is capped or ruled on; every part, fact and finding is kept."""
 from __future__ import annotations
@@ -57,7 +63,11 @@ PROMPT_LINE = (
     "the person set: \"says\" in their words, and the measure you take it to mean "
     "(\"most_words\": a number, \"table\": true, \"file\": true). Then write the answer from "
     "the ledger: state each fact in it or say why you leave it out, state each limit in plain "
-    "words where it matters, and keep the form it records.")
+    "words where it matters, and keep the form it records. Only when the person asks what "
+    "to do or choose, add \"decision\":{\"basis\":[\"fact or {{ref}}\"],\"options\":"
+    "[{\"option\":\"...\",\"tradeoff\":\"...\",\"figures\":[\"{{ref}}\"]}]}; any "
+    "number in it is a {{...}} reference, and each option is named as the answer will name "
+    "it.")
 
 RECORDED, NOT_RECORDED, UNREADABLE = "recorded", "not_recorded", "unreadable"
 UNCHECKED = "unchecked"   # read, but the check itself broke (logged): said, never silent
@@ -95,11 +105,28 @@ class Form:
 
 
 @dataclass
+class Option:
+    option: str
+    tradeoff: str = ""
+    figures: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Decision:
+    """What a decision-shaped question rests on (``basis``) and the ways to go (``options``),
+    each as the session worded it; the host prints them (``ask_extras``), never words them."""
+    basis: list[str] = field(default_factory=list)
+    options: list[Option] = field(default_factory=list)
+
+
+@dataclass
 class Ledger:
     status: str                       # recorded | not_recorded | unreadable
     parts: list[Part] = field(default_factory=list)
     form: Optional[Form] = None
     unread: int = 0                   # blocks written that could not be read
+    decision: Optional[Decision] = None
+    decision_unread: int = 0          # decisions written that could not be read
 
 
 # ---------------------------------------------------------------------------- reading
@@ -153,7 +180,31 @@ def _form(raw: Any) -> Optional[Form]:
     return form if form.says or form.measured else None
 
 
-def _read(body: str) -> Optional[tuple[list[Part], Optional[Form]]]:
+def _option(raw: Any) -> Optional[Option]:
+    if not isinstance(raw, Mapping):
+        return None
+    name, why = _fact(raw.get("option")), raw.get("tradeoff")
+    if not name or (why is not None and _fact(why) is None and why != ""):
+        return None
+    return Option(name, _fact(why) or "", _limits(raw.get("figures")))
+
+
+def _decision(raw: Any) -> Optional[Decision]:
+    """The decision as recorded (``None``: it does not read, or holds neither a basis nor an
+    option). An entry of the wrong type makes the whole decision unread, never part of it."""
+    if not isinstance(raw, Mapping):
+        return None
+    basis, options = raw.get("basis"), raw.get("options")
+    basis = [] if basis is None else [basis] if not isinstance(basis, list) else basis
+    options = [] if options is None else [options] if not isinstance(options, list) else options
+    facts, opts = [_fact(b) for b in basis], [_option(o) for o in options]
+    if any(f is None for f in facts) or any(o is None for o in opts):
+        return None
+    got = Decision([f for f in facts if f], [o for o in opts if o])
+    return got if got.basis or got.options else None
+
+
+def _read(body: str) -> Optional[tuple[list[Part], Optional[Form], Optional[Decision], bool]]:
     try:
         raw = json.loads(body.strip())
     except ValueError:
@@ -164,7 +215,11 @@ def _read(body: str) -> Optional[tuple[list[Part], Optional[Form]]]:
     parts = [_part(p) for p in asked]
     if any(p is None for p in parts):
         return None
-    return [p for p in parts if p], _form(raw.get("form")) if isinstance(raw, Mapping) else None
+    if not isinstance(raw, Mapping):
+        return [p for p in parts if p], None, None, False
+    asked_for = raw.get("decision") not in (None, "", [], {})
+    decision = _decision(raw.get("decision")) if asked_for else None
+    return [p for p in parts if p], _form(raw.get("form")), decision, asked_for and decision is None
 
 
 REMOVE, KEEP, HOLD = "remove", "keep", "hold"
@@ -249,6 +304,8 @@ def take(text: str) -> tuple[str, Ledger]:
         return (text or "").strip(), Ledger(NOT_RECORDED)
     parts: list[Part] = []
     form: Optional[Form] = None
+    decision: Optional[Decision] = None
+    decision_unread = 0
     unread = 0
     for body in bodies:
         got = _read(body) if body is not None else None
@@ -257,10 +314,13 @@ def take(text: str) -> tuple[str, Ledger]:
             continue
         parts += got[0]
         form = form or got[1]
+        decision = decision or got[2]
+        decision_unread += got[3]
     if unread:
         logging.getLogger("operator_api.ask").warning(json.dumps({"ask_ledger_unreadable": unread}))
     status = RECORDED if parts else UNREADABLE
-    return out.strip(), Ledger(status, parts, form, unread)
+    return out.strip(), Ledger(status, parts, form, unread, decision,
+                               0 if decision else decision_unread)
 
 
 def unshown(text: str, ended: bool = False) -> str:
@@ -346,6 +406,33 @@ def _words_of(answer: str) -> int:
                if caption is None)
 
 
+class Held:
+    """What a body of text holds, for the one test of "stated" (the same for the answer and,
+    in ``ask_extras``, for a listed fact against another): the fact's own references are all
+    in ``refs``, or its value as printed stands in the text, or every figure, code and word
+    of it does. No model call."""
+
+    def __init__(self, produced: str, refs: set[str], events: Sequence[Mapping[str, Any]]):
+        self.produced, self.refs, self.events = produced, refs, events
+        self.numbers, self.words = _tokens(produced)
+
+    def states(self, fact: str, shown: str, own: Optional[set[str]] = None) -> bool:
+        """``own``: the fact's references (``_refs``), when the caller has them already."""
+        own = _refs(fact, self.events) if own is None else own
+        if own and own <= self.refs:
+            return True
+        want = _norm(shown.replace(ask_refs.UNRESOLVED, " "))
+        if not want:
+            return False
+        # a figure keeps its sign: "500" in "-500" is not the fact "-500", nor the reverse
+        if re.search(r"(?<![\w-])" + re.escape(want) + r"(?!\w)", self.produced):
+            return True
+        fnums, fwords = _tokens(want)
+        if not fnums and not fwords:
+            return False
+        return fnums <= self.numbers and fwords <= self.words
+
+
 @dataclass
 class Coverage:
     status: str
@@ -357,6 +444,14 @@ class Coverage:
     form: list[str] = field(default_factory=list)    # the recorded form not kept
     form_kept: Optional[bool] = None                   # None: no form measured
     unread: int = 0
+    # each fact listed but not stated, as the ledger wrote it and as printed, in the order of
+    # ``not_stated``; what the answer holds (``Held``); the host's own notes (``ask_extras``)
+    unstated: list[tuple[str, str]] = field(default_factory=list)
+    held: Optional[Held] = field(default=None, repr=False, compare=False)
+    notes: list[str] = field(default_factory=list)
+    # indexes of ``not_stated`` the host printed under the answer instead (``ask_extras``):
+    # still counted in ``line``, not listed again in the panel
+    printed: frozenset = frozenset()
 
     @property
     def line(self) -> str:
@@ -381,7 +476,9 @@ class Coverage:
 
     def payload(self) -> dict[str, Any]:
         """The answer's ``inspect`` fields: the one coverage line and every finding."""
-        return {"coverage": self.line, "not_stated": [*self.not_stated, *self.limits_not_stated, *self.form]}
+        left = [t for i, t in enumerate(self.not_stated) if i not in self.printed]
+        return {"coverage": self.line,
+                "not_stated": [*left, *self.limits_not_stated, *self.form, *self.notes]}
 
     def log(self) -> dict[str, Any]:
         """Counts and enums only, for the answer's log line (never a part or a value)."""
@@ -420,24 +517,10 @@ def _check(ledger: Ledger, answer: str, said: str, events: Sequence[Mapping[str,
     refs = _refs("\n".join([said, *made]), events)
     produced = _norm("\n".join([answer, printed(said), *(printed(m) for m in made),
                                 json.dumps(list(charts), ensure_ascii=False, default=str)]))
-    numbers, words = _tokens(produced)
+    held = Held(produced, refs, events)
+    stated = held.states
 
-    def stated(fact: str, shown: str) -> bool:
-        own = _refs(fact, events)
-        if own and own <= refs:
-            return True
-        want = _norm(shown.replace(ask_refs.UNRESOLVED, " "))
-        if not want:
-            return False
-        # a figure keeps its sign: "500" in "-500" is not the fact "-500", nor the reverse
-        if re.search(r"(?<![\w-])" + re.escape(want) + r"(?!\w)", produced):
-            return True
-        fnums, fwords = _tokens(want)
-        if not fnums and not fwords:
-            return False
-        return fnums <= numbers and fwords <= words
-
-    out = Coverage(RECORDED, parts=len(ledger.parts), unread=ledger.unread)
+    out = Coverage(RECORDED, parts=len(ledger.parts), unread=ledger.unread, held=held)
     for n, part in enumerate(ledger.parts, 1):
         name = " ".join(printed(part.part).split())
         for fact in part.found:
@@ -445,6 +528,7 @@ def _check(ledger: Ledger, answer: str, said: str, events: Sequence[Mapping[str,
             shown = " ".join(printed(fact).split())
             if not stated(fact, shown):
                 out.not_stated.append(f"Found but not stated: {shown} (part {n}: {name}).")
+                out.unstated.append((fact, shown))
         for limit in part.limits:
             out.limits += 1
             shown = " ".join(printed(limit).split())

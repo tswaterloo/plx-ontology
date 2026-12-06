@@ -1796,15 +1796,15 @@ class SnapshotFirst(LastGoodPage.__base__):
     def test_the_sql_doors_late_list_is_kept_and_served_with_no_read(self):
         """The door's late list took 1.8-4.6 s on every visit (nothing kept it, so the
         warm-up read it for nothing): it is a kept screen as Home and the sidebar are."""
-        from operator_api import page_sql
+        from operator_api import late_page, page_sql
         who = reader("grp-a")
         reads = []
 
-        def door(backend, w, offset, limit, stale=False):
+        def door(backend, w, *, alerts, offset, limit, stale=False):
             reads.append((offset, limit))
-            return 3, [], "2026-11-19T00:00:00+00:00"
+            return late_page.LatePage(3, [], "2026-11-19T00:00:00+00:00", [])
         with mock.patch.object(page_sql, "alerts_on", lambda: True), \
-                mock.patch.object(page_sql, "alert_late_pos", door), \
+                mock.patch.object(late_page, "late_page", door), \
                 mock.patch.object(page_sql, "runs_fresh", lambda backend: "fresh"), \
                 mock.patch.object(be.WorkspaceBackend, "freshness",
                                   lambda backend, *a, **k: m.Freshness()):

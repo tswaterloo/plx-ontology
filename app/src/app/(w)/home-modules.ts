@@ -687,6 +687,10 @@ export function orderInsightListRows<T extends readonly unknown[]>(
   });
 }
 
+/** A Home card heading: wraps to a second line beside its quick actions and "5 of 43, see all"
+ *  link rather than being cut to "Late purchase …" (12-06); the whole title is on hover. */
+export const HEAD_TITLE_CLASS = "line-clamp-2 min-w-0 break-words";
+
 /** A list that shows fewer rows than there are says so: "8 of 9", never a bare "All" or a silent cut.
  *  null when everything is shown. */
 export function shownOfTotal(shown: number, total: number): string | null {

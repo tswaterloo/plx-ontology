@@ -29,17 +29,21 @@ class PilotRecordsSaidAsTheyAre(unittest.TestCase):
         self.assertIn("Where a row is held is only its source_systems, every system named, "
                       "never inferred", prompt)
         self.assertIn("a named or linked record is reported in full whatever its flags", prompt)
-        # 12-04: a pilot order 142 days late was called "not counted" and "on track": the
-        # flag never takes a record out of open, late or owed
-        self.assertIn("its flag never makes it less open, less late or less owed", prompt)
-        self.assertIn("Purchase orders count pilot orders in and flag them", prompt)
+        # one default for every measure and list (988c024dc9, conventions record_class): real
+        # records only; pilot and test records are left out, said with their count, and
+        # counted in only when asked; a record asked for by name is reported whatever its class
+        self.assertIn("Every measure and list has one default: real records only. Pilot "
+                      "records and test records are left out and said with their count", prompt)
+        self.assertIn("counted in only when the reader asks", prompt)
+        self.assertIn("A record asked for by name or number is reported in full whatever its "
+                      "class", prompt)
         from operating.po_pilot import PILOT_WORDS
         po_says = [PILOT_WORDS]
         for mid, entry in measures.measures().items():
             for p in measures.parameters_of(entry):
                 self.assertIsNone(re.search(r"(?i)\btest\b", str(p.get("says") or "")),
                                   (mid, p.get("id")))
-                if entry.get("view") == "purchase_orders" and p.get("excludes_where") == "pilot":
+                if entry.get("view") == "purchase_orders" and p.get("id") == "bc_pilot":
                     po_says.append(str(p.get("says") or ""))
         self.assertGreater(len(po_says), 1)
         # live 12-03 (0ee929a862): "2 more late POs that exist only in the Business Central

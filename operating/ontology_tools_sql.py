@@ -63,6 +63,7 @@ from operating import ontology_tools_sql_served as sql_served
 from operating.ontology_tools_sql_served import bulk_email_handles as _bulk_email_handles  # noqa: F401,E501
 from operating.pg.comms_identity import COPIES, copies_rel
 from operating.pg import rls
+from operating.pg import row_reads
 from operating.pg import sql_views
 from operating import ontology_tools_sql_narrow as narrowing
 from operating.ontology_tools_sql_check import (  # noqa: F401  (re-exported)
@@ -2766,6 +2767,10 @@ class SqlTool:
             if _ceiling() is None:
                 with phase("sql.narrow"):
                     run = narrowing.prepare(sql, pg, bv.SCHEMA, sql_views.guarded_schema())
+            # a whole-row read (``to_jsonb(<alias>) ->> 'col'``: every measure's pilot and test
+            # condition) resolved to its column from this transaction's own catalog: over a
+            # guarded view it serialises every row, masks included, before anything can filter
+            run = row_reads.resolve_on(pg, run, sql_views.guarded_schema())
             with phase("sql.plan"):
                 (plan,) = pg.execute("EXPLAIN (FORMAT JSON) SELECT * FROM (\n" + run + "\n) AS plx_q").fetchone()
                 plan = narrowing.avoid_nested_seq_scan(pg, run, plan if isinstance(plan, list) else json.loads(plan))

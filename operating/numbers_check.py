@@ -294,7 +294,11 @@ class Db:
             self.conn = psycopg.connect(self.dsn, connect_timeout=10, autocommit=True,
                                         options="-c default_transaction_read_only=on "
                                                 "-c statement_timeout=120000")
-        return [tuple(r) for r in self.conn.execute(sql, params).fetchall()]
+        # the statement and the catalog its whole-row reads resolve against, one transaction
+        with self.conn.transaction():
+            from operating.pg import row_reads
+            run = row_reads.resolve_on(self.conn, sql, "biz")
+            return [tuple(r) for r in self.conn.execute(run, params).fetchall()]
 
     def close(self) -> None:
         if self.conn is not None:

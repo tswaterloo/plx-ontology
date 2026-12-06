@@ -1369,6 +1369,44 @@
         "title": "AnswerCheck",
         "type": "object"
       },
+      "AnswerExtras": {
+        "additionalProperties": false,
+        "description": "What the host prints under an answer from its own ledger (``ask_extras``), no model\ncall: the basis and options of a decision-shaped question, and facts found but not\nstated in the answer.",
+        "properties": {
+          "also_found": {
+            "description": "Facts the reads found and the answer does not state, at most a few.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Also Found",
+            "type": "array"
+          },
+          "also_found_more": {
+            "default": 0,
+            "description": "How many more such facts are in the answer's \"Needs review\" panel, not listed.",
+            "minimum": 0,
+            "title": "Also Found More",
+            "type": "integer"
+          },
+          "options": {
+            "items": {
+              "$ref": "#/components/schemas/AnswerOption"
+            },
+            "title": "Options",
+            "type": "array"
+          },
+          "why": {
+            "description": "The facts the decision rests on.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Why",
+            "type": "array"
+          }
+        },
+        "title": "AnswerExtras",
+        "type": "object"
+      },
       "AnswerInspect": {
         "additionalProperties": false,
         "description": "The answer's figures read again with no model call (``ask_inspect``, as Genie's\nInspect): each named measure re-derived a second way from another view of the same facts\nand compared to the cent, its rows, period and currencies, and the printed figures tied\nto the rows read. ``plain`` is the one \"Checked: ...\" line every reader sees; ``detail``\neach check with its figures (for an Advanced reader).",
@@ -1435,6 +1473,33 @@
           "plain"
         ],
         "title": "AnswerInspect",
+        "type": "object"
+      },
+      "AnswerOption": {
+        "additionalProperties": false,
+        "description": "One way to go, as the session worded it, its figures printed from the reads.",
+        "properties": {
+          "figures": {
+            "description": "Each figure the option rests on, printed from the records.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Figures",
+            "type": "array"
+          },
+          "option": {
+            "title": "Option",
+            "type": "string"
+          },
+          "tradeoff": {
+            "title": "Tradeoff",
+            "type": "string"
+          }
+        },
+        "required": [
+          "option"
+        ],
+        "title": "AnswerOption",
         "type": "object"
       },
       "AnswerPart": {
@@ -1662,6 +1727,17 @@
             },
             "title": "Evidence",
             "type": "array"
+          },
+          "extras": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerExtras"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why and Options (a decision-shaped question) and Also found, printed from the answer's own ledger (``ask_extras``)."
           },
           "facts": {
             "items": {
@@ -21234,6 +21310,55 @@
         "title": "LandedCostLine",
         "type": "object"
       },
+      "LateBucket": {
+        "additionalProperties": false,
+        "properties": {
+          "count": {
+            "minimum": 0.0,
+            "title": "Count",
+            "type": "integer"
+          },
+          "id": {
+            "description": "The date basis the orders are late against (date_basis), 'stale' for the no-sign-of-life group, or the id of a stated exclusion.",
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "description": "listed: in the list's total and paged by it; no_sign_of_life: the stale=true list; left_out: counted and said, not listed by default.",
+            "enum": [
+              "listed",
+              "no_sign_of_life",
+              "left_out"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What a left-out group is, in the measure's words.",
+            "title": "Note"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "count",
+          "kind"
+        ],
+        "title": "LateBucket",
+        "type": "object"
+      },
       "LateLine": {
         "additionalProperties": false,
         "properties": {
@@ -21313,6 +21438,14 @@
               }
             ],
             "title": "As Of"
+          },
+          "buckets": {
+            "description": "Every group the late orders fall into, read with the total in one transaction: the listed groups add up to total, the no-sign-of-life group is stale_total, and what the measure leaves out by default is counted.",
+            "items": {
+              "$ref": "#/components/schemas/LateBucket"
+            },
+            "title": "Buckets",
+            "type": "array"
           },
           "dating": {
             "anyOf": [

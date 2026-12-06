@@ -333,7 +333,7 @@ class Fix4PrimaryEntityThreadStateTests(unittest.TestCase):
 
         formatted = sa.format_thread_state(st1)
         self.assertIn("- Primary entity (headline): Soapbox Soaps", formatted)
-        self.assertIn("- Secondary/caveat entities:", formatted)
+        self.assertIn("- Secondary/caveat entities (the most recent 9 kept):", formatted)
         self.assertIn("anchor pronouns", formatted)
 
         # Turn 2 follow-up with pronoun ("theirs") keeps primary anchored to Soapbox Soaps!

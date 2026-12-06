@@ -38,11 +38,14 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequenc
 from zoneinfo import ZoneInfo
 
 from operating import call_phases
+from operating.limits import cut, cut_list
 from .ask_dates import dated
 from . import answer_cost as cost
-from . import (ask_answer_cache, ask_ledger, ask_legs, ask_plan, ask_preread, ask_refs,
+from . import (ask_answer_cache, ask_extras, ask_ledger, ask_legs, ask_plan, ask_preread, ask_refs,
                ask_rerender, ask_show, brief_context, presentation)
 from .ask_refs import EVIDENCE_TOOLS, _parsed
+
+_LOG = logging.getLogger("operator_api.ask")
 
 # The Ask's read tools: plx.sql (the business views and governed measures) and plx.search
 # (mail, Teams, files, records) from its agent definition, plx.open for one hit or row, and
@@ -514,7 +517,8 @@ def _prior_conversation_doc_lines(backend: Any, reader: Any, conversation: Optio
         return []
     try:
         rows, _ = events_fn(reader=reader_key, thread=f"ask:{conversation}", limit=50)
-    except Exception:  # noqa: BLE001 - best-effort continuity only
+    except Exception as err:  # noqa: BLE001 - best-effort continuity only
+        _LOG.warning("ask: no continuity from the thread's events (%s)", type(err).__name__)
         return []
     out: list[str] = []
     seen: set[str] = set()
@@ -581,7 +585,7 @@ _TS_DATE_WINDOW_RX = re.compile(
     r"|20\d{2}-\d{2}(?:-\d{2})?)\b",
     re.I,
 )
-_TS_CURRENCY_RX = re.compile(r"\b(CAD|USD|EUR|GBP)\b")
+_TS_CURRENCY_RX = re.compile(r"\b(CAD|USD|EUR|GBP)\b")   # guard-ok: ISO 4217 codes, a closed standard, not words whose meaning is guessed
 _TS_SQL_BETWEEN_RX = re.compile(
     r"BETWEEN\s+'(20\d{2}-\d{2}-\d{2})'\s+AND\s+'(20\d{2}-\d{2}-\d{2})'", re.I
 )
@@ -593,6 +597,35 @@ _TS_SQL_FILTER_RX = re.compile(
     r"\b(status|currency|value_currency|total_currency|order_type|of_record|payee_class)\s*=\s*'([^']{1,32})'",
     re.I,
 )
+
+
+# A thread-state label (an entity the person named) is kept to this many characters; one cut
+# shorter ends in an ellipsis, so the model reads it as cut and never as the whole name.
+_LABEL_CHARS = 60
+_ELLIPSIS = "\u2026"
+# The heads of an answer read to find what it leads with and which currency it reasons in.
+_HEADLINE_CHARS = 320
+_ANSWER_HEAD_CHARS = 1200
+
+
+# The thread state is a window on the conversation: of each kind it keeps the most recent
+# ``_KEEP`` (the primary entity counted among the entities), and its block says so to the
+# model, so an older one left out is known to be left out, not to be absent.
+_KEEP = {"entities": 10, "dates": 4, "currencies": 4, "views": 6, "filters": 6}
+
+
+def _label(text: str) -> str:
+    """``text`` as a thread-state label: whole, or its first ``_LABEL_CHARS`` characters and
+    an ellipsis."""
+    kept = cut(text, _LABEL_CHARS, say="a thread-state label")
+    return kept.text + _ELLIPSIS if kept.cut else kept.text
+
+
+def _listed(items: Sequence[Any], limit: int, noun: str) -> str:
+    """The first ``limit`` of ``items`` as one line; a longer list says how many it left out."""
+    kept = cut_list(items, limit, say="the thread state's line", noun=noun)
+    line = ", ".join(str(x) for x in kept.items)
+    return f"{line} ({kept.left_out} more not shown)" if kept.cut else line
 
 
 def _dedupe_tail(items: Sequence[str], limit: int) -> list[str]:
@@ -651,7 +684,7 @@ def _extract_headline_entity(
     raw = str(answer_text or "").strip()
     if not raw:
         return None
-    opening = _TS_CAVEAT_SPLIT_RX.split(raw, 1)[0][:320]
+    opening = cut(_TS_CAVEAT_SPLIT_RX.split(raw, 1)[0], _HEADLINE_CHARS, say="the headline's search window").text
     opening_low = opening.lower()
     if not opening_low:
         return None
@@ -668,7 +701,7 @@ def _extract_headline_entity(
         if low in seen_low:
             continue
         seen_low.add(low)
-        pos = opening_low.find(low)
+        pos = opening_low.find(low.rstrip(_ELLIPSIS))   # a cut label matches by what it kept
         if pos >= 0 and (best_pos is None or pos < best_pos):
             best_pos = pos
             best_ent = s
@@ -731,8 +764,8 @@ def extract_thread_state(
             for key in ("names", "record", "chain"):
                 val = args.get(key)
                 if isinstance(val, str) and val.strip():
-                    cur_entities.append(val.strip()[:60])
-                    cur_explicit_entities.append(val.strip()[:60])
+                    cur_entities.append(_label(val.strip()))
+                    cur_explicit_entities.append(_label(val.strip()))
             meas = args.get("measure")
             if isinstance(meas, str) and meas.strip():
                 cur_views.append(f"measure:{meas.strip()}")
@@ -763,15 +796,15 @@ def extract_thread_state(
                 cells = first_row.get("cells") if isinstance(first_row.get("cells"), list) else []
                 for idx, col in enumerate(cols):
                     if idx < len(cells) and _cell_plain_str(col).lower() in _TS_ENTITY_COLS:
-                        top_val = _cell_plain_str(cells[idx])[:60]
+                        top_val = _label(_cell_plain_str(cells[idx]))
                         if len(top_val) >= 2 and any(ch.isalpha() for ch in top_val):
                             sql_top_entities.append(top_val)
                         break
         elif name == "plx.search":
             qv = args.get("query")
             if isinstance(qv, str) and qv.strip():
-                cur_entities.append(qv.strip()[:60])
-                cur_explicit_entities.append(qv.strip()[:60])
+                cur_entities.append(_label(qv.strip()))
+                cur_explicit_entities.append(_label(qv.strip()))
             since, until = args.get("since"), args.get("until")
             if since and until:
                 cur_dates.append(f"{since}..{until}")
@@ -780,7 +813,7 @@ def extract_thread_state(
             elif until:
                 cur_dates.append(f"until {until}")
 
-    ans_head = str(answer_text or "")[:1200]
+    ans_head = cut(str(answer_text or ""), _ANSWER_HEAD_CHARS, say="the answer's head read").text
     for m in _TS_CODE_RX.findall(ans_head):
         cur_entities.append(m)
     if not cur_currencies and not prior_currencies:
@@ -817,19 +850,22 @@ def extract_thread_state(
         )
 
     state: dict[str, Any] = {}
-    ent = _dedupe_tail(entities, 10)
+    ent = _dedupe_tail(entities, _KEEP["entities"])
     if primary:
         # Keep primary headline entity first in entities, with secondary/caveat entities separate
         p_low = primary.lower()
         rest = [e for e in ent if e.lower() != p_low]
-        ent = [primary, *rest][:10]
+        ent = cut_list([primary, *rest], _KEEP["entities"], say="the thread state's entity cap",
+                       noun="entities").items
         state["primary_entity"] = primary
         if rest:
-            state["secondary_entities"] = rest[:9]
-    win = _dedupe_tail(dates, 4)
-    ccy = _dedupe_tail(currencies, 4)
-    vws = _dedupe_tail(views, 6)
-    flt = _dedupe_tail(filters, 6)
+            state["secondary_entities"] = cut_list(rest, _KEEP["entities"] - 1,
+                                                   say="the thread state's entity cap",
+                                                   noun="entities").items
+    win = _dedupe_tail(dates, _KEEP["dates"])
+    ccy = _dedupe_tail(currencies, _KEEP["currencies"])
+    vws = _dedupe_tail(views, _KEEP["views"])
+    flt = _dedupe_tail(filters, _KEEP["filters"])
     if ent:
         state["entities"] = ent
     if win:
@@ -877,15 +913,20 @@ def format_thread_state(state: Optional[Mapping[str, Any]]) -> str:
         if primary:
             lines.append(f"- Primary entity (headline): {primary}")
         if secondary:
-            lines.append("- Secondary/caveat entities: " + ", ".join(secondary[:9]))
+            lines.append(f"- Secondary/caveat entities (the most recent {_KEEP['entities'] - 1} "
+                         "kept): " + _listed(secondary, _KEEP["entities"] - 1, "entities"))
         if state.get("date_window"):
-            lines.append("- Date window: " + ", ".join(str(x) for x in state["date_window"][:4]))
+            lines.append(f"- Date window (the most recent {_KEEP['dates']} kept): "
+                         + _listed(state["date_window"], _KEEP["dates"], "dates"))
         if state.get("currency"):
-            lines.append("- Currency basis: " + ", ".join(str(x) for x in state["currency"][:4]))
+            lines.append(f"- Currency basis (the most recent {_KEEP['currencies']} kept): "
+                         + _listed(state["currency"], _KEEP["currencies"], "currencies"))
         if state.get("views"):
-            lines.append("- Prior views/measures: " + ", ".join(str(x) for x in state["views"][:6]))
+            lines.append(f"- Prior views/measures (the most recent {_KEEP['views']} kept): "
+                         + _listed(state["views"], _KEEP["views"], "views"))
         if state.get("filters"):
-            lines.append("- Active filters: " + ", ".join(str(x) for x in state["filters"][:6]))
+            lines.append(f"- Active filters (the most recent {_KEEP['filters']} kept): "
+                         + _listed(state["filters"], _KEEP["filters"], "filters"))
     return "\n".join(lines)
 
 
@@ -1175,7 +1216,7 @@ class Streamed:
 
 # ---------------------------------------------------------------------------- sources
 
-_VIEW_WORDS = re.compile(r"_")
+_VIEW_WORDS = re.compile(r"_")   # guard-ok: splits a view name at its underscores; no word is matched or decided
 
 
 def _column_names(columns: Sequence[Any]) -> list[str]:
@@ -1412,6 +1453,7 @@ class SimpleRun:
     coverage: list[dict[str, Any]] = field(default_factory=list)   # the parts (A3b-4)
     cached: bool = False   # True when served from ask_answer_cache (unchanged watermarks)
     inspect: Optional[dict[str, Any]] = None   # the figure check the app shows (``inspected``)
+    extras: Optional[dict[str, Any]] = None    # Why, Options, Also found (``ask_extras``)
     # what ``text`` was printed from, kept with the answer to print it again (``ask_rerender``)
     raw: Optional[dict[str, Any]] = None
 
@@ -1553,8 +1595,9 @@ def _live_freshness_sources(state_dir: Any, dsn: Optional[str] = None) -> list[d
                     state = str(chk.get("state") or "")
                     merge(system, ts, stale=(state == "breach"),
                           capture="partial" if state == "breach" else "complete")
-        except Exception:  # noqa: BLE001 - freshness read never fails Ask
-            pass
+        except Exception as err:  # noqa: BLE001 - freshness read never fails Ask
+            _LOG.warning("ask: ops-alarms freshness not read (%s); the answer names fewer sources",
+                         type(err).__name__)
 
     # 2. Overlay live biz.view_state timestamps for comms/business views when PG is reachable
     if dsn:
@@ -1573,8 +1616,9 @@ def _live_freshness_sources(state_dir: Any, dsn: Optional[str] = None) -> list[d
                 if ts:
                     merge(system, ts, stale=(phase_val == "failed"),
                           capture="partial" if phase_val == "failed" else "complete")
-        except Exception:  # noqa: BLE001 - soft-fail when PG unavailable or mocked
-            pass
+        except Exception as err:  # noqa: BLE001 - soft-fail when PG unavailable or mocked
+            _LOG.warning("ask: biz.view_state freshness not read (%s); the answer names fewer sources",
+                         type(err).__name__)
 
     ordered = sorted(by_system.values(), key=lambda s: s["system"])
     with _FRESHNESS_LOCK:
@@ -1611,8 +1655,8 @@ def _ask_freshness(backend: Any, ran: SimpleRun) -> Any:
                 base_fresh = fn()
                 if base_fresh is not None and getattr(base_fresh, "sources", None):
                     sources = list(base_fresh.sources)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as err:  # noqa: BLE001
+                _LOG.warning("ask: the backend's freshness not read (%s)", type(err).__name__)
     as_of = ran.as_of
     if sources:
         newest = max((s.as_of for s in sources if isinstance(s.as_of, str) and s.as_of),
@@ -1863,8 +1907,8 @@ def run(asker: Any, session: Any, question: str, history: Sequence[Any] = (),
             if opened is not None:
                 try:
                     opened.close()
-                except Exception:  # noqa: BLE001 - best-effort cleanup
-                    pass
+                except Exception as err:  # noqa: BLE001 - best-effort cleanup
+                    _LOG.warning("ask: a reader connection did not close (%s)", type(err).__name__)
             close = getattr(host, "close", None)
             if close is not None:
                 close()
@@ -1923,6 +1967,10 @@ def run(asker: Any, session: Any, question: str, history: Sequence[Any] = (),
     # what the ledger listed against what the answer states (no model call, nothing sent back)
     covered = ask_ledger.check(ledger, answer=got.text, said=agent_text, events=ran.events,
                                blocks=got.blocks, charts=drawn)
+    # printed under the answer from the ledger, a field of its own: never in the text a
+    # later turn or memory reads (``ask_extras``)
+    extras, covered = ask_extras.build(ledger, covered, events=ran.events, asked=asked,
+                                       files=file_text, today=today)
     stopped = ran.usage.get("subtype") == "timeout"
     if drawn and not stopped and not (cancel is not None and cancel.is_set()):
         emit("charts", {"charts": drawn})
@@ -1947,13 +1995,14 @@ def run(asker: Any, session: Any, question: str, history: Sequence[Any] = (),
         "charts_refused": [why_code(why) for _title, why in
                            refused_charts(agent_text, ran.events)],
         "spare_miss": ran.usage.get("spare_miss"),
-        "asked_back": asked_back is not None, "gaps": len(gaps), **covered.log()}))
+        "asked_back": asked_back is not None, "gaps": len(gaps), **covered.log(), **extras.log()}))
     out = SimpleRun(text=text, agent_text=agent_text, unverified=unverified,
                     events=list(ran.events), seconds=seconds, stopped=stopped,
                     failure=failure, usage=dict(ran.usage), as_of=_as_of(ran.events),
                     charts=drawn, clarify=asked_back, gaps=gaps, work_items=work_items,
                     coverage=coverage, working=list(got.working), blocks=list(got.blocks),
                     raw=ask_rerender.raw(shown, today, shower, got.blocks),
+                    extras=extras.payload(),
                     inspect=inspected(
                         got.working, unverified,
                         ask_refs.backing(ran.events, asked, file_text) if unverified else None,
@@ -2038,7 +2087,9 @@ def scope_digest(asker: Any, session: Any) -> Optional[str]:
             if door.present(pg, bv.SCHEMA):
                 # [tag, covered_ver]: the tag only (its tables missing: LookupError, fail closed)
                 stamps = [bv.SCHEMA, json.loads(door.exclusion_stamp(pg))[0]]
-    except Exception:  # noqa: BLE001 - unknown scope: a new session every turn
+    except Exception as err:  # noqa: BLE001 - unknown scope: a new session every turn
+        _LOG.warning("ask: the session's scope is not known (%s); no kept session is reused",
+                     type(err).__name__)
         return None
     return hashlib.sha256(json.dumps(
         [claims, config, stamps, _credentials_stamp()], sort_keys=True, default=str).encode()).hexdigest()
@@ -2067,7 +2118,9 @@ def start_digest(asker: Any, session: Any) -> Optional[str]:
         # view's doc, a measure, the method) ends the ready sessions made under the old
         # one, and ``keep_ready`` makes new ones before traffic
         prompt = hashlib.sha256(system_prompt().encode()).hexdigest()
-    except Exception:  # noqa: BLE001 - unknown start: no ready session is used
+    except Exception as err:  # noqa: BLE001 - unknown start: no ready session is used
+        _LOG.warning("ask: the ready-session start is not known (%s); none is used",
+                     type(err).__name__)
         return None
     return hashlib.sha256(json.dumps(
         [claims, config, list(settings()), sorted(views) if views is not None else None,
@@ -2086,7 +2139,9 @@ Memory = Any   # the memory's text, or a callable that reads it (read only when 
 def _memory_text(memory: Memory) -> str:
     try:
         text = memory() if callable(memory) else memory
-    except Exception:  # noqa: BLE001 - no memory: the question still answers
+    except Exception as err:  # noqa: BLE001 - no memory: the question still answers
+        _LOG.warning("ask: the person's memory was not read (%s); the question answers without it",
+                     type(err).__name__)
         return ""
     return _memory_lines(str(text or ""))
 
@@ -2235,15 +2290,15 @@ class _Kept:
     def close(self) -> None:
         try:
             self.session.close()
-        except Exception:  # noqa: BLE001 - ending a session never fails the Ask
-            pass
+        except Exception as err:  # noqa: BLE001 - ending a session never fails the Ask
+            _LOG.warning("ask: a session did not end cleanly (%s)", type(err).__name__)
         finally:
             close = getattr(self.host, "close", None)
             if close is not None:
                 try:
                     close()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as err:  # noqa: BLE001
+                    _LOG.warning("ask: a session's host did not close (%s)", type(err).__name__)
 
 
 # A ready session's start that has not finished in this long is dropped (it is closed
@@ -2426,7 +2481,11 @@ class WarmSessions:
             return False   # a service session (the Ask canary) is nobody's: none kept
         try:
             key = _reader_key(asker, session)   # ReaderRefused first: nothing started
-        except Exception:  # noqa: BLE001 - no spare for a reader who cannot ask
+        except Exception as err:  # noqa: BLE001 - no spare for a reader who cannot ask
+            # a reader refused is the expected case (no Ask for them): no warning per page
+            from .agent_ask import ReaderRefused
+            (_LOG.debug if isinstance(err, ReaderRefused) else _LOG.warning)(
+                "ask: no spare session kept (%s)", type(err).__name__)
             return False
         ready = _Ready()
         with self._lock:
@@ -2470,8 +2529,9 @@ class WarmSessions:
                 if close is not None:
                     try:
                         close()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as err:  # noqa: BLE001
+                        _LOG.warning("ask: a failed spare's host did not close (%s)",
+                                     type(err).__name__)
                 with self._lock:
                     if ready in self._ready.get(key, []):
                         self._ready[key].remove(ready)
@@ -2752,7 +2812,8 @@ def ready(backend: Any, reader: Any) -> bool:
         if asker is None or not asker.serves(reader.session):
             return False
         return WARM.prepare(asker, reader.session, tools=write_tools(backend, reader))
-    except Exception:  # noqa: BLE001 - a page never fails for a session not made ready
+    except Exception as err:  # noqa: BLE001 - a page never fails for a session not made ready
+        _LOG.warning("ask: no session made ready (%s)", type(err).__name__)
         return False
 
 def warm_status(backend: Any, reader: Any) -> dict[str, bool]:
@@ -2797,7 +2858,7 @@ def _view_words(names: Iterable[str]) -> str:
         if said and said not in words:
             words.append(said)
     if len(words) > 3:
-        words = words[:3] + ["more"]
+        words = [*cut_list(words, 3, say="a progress line names three views", noun="views").items, "more"]
     return ", ".join(words[:-1]) + " and " + words[-1] if len(words) > 1 else "".join(words)
 
 
@@ -2831,7 +2892,7 @@ def call_step(tool: str, arguments: Any) -> str:
     if tool == "plx.search" and isinstance(args.get("query"), str) and args["query"].strip():
         words = " ".join(args["query"].split())
         if len(words) > 60:
-            words = words[:59].rsplit(" ", 1)[0] + "\u2026"
+            words = cut(words, 59, say="a progress label").text.rsplit(" ", 1)[0] + _ELLIPSIS
         words = ask_plan.scrub_uuids(words, replacement="that record")
         if words == "that record":
             return "Searching mail, Teams and documents"
@@ -2867,8 +2928,10 @@ def result_step(tool: str, result: Any, error: bool) -> Optional[str]:
 
 
 HANDED_OFF = "Should I draft this for your approval?"
+# guard-ok: TIMEOUT_WORDS: a sentence the host says to the person; nothing is matched
 TIMEOUT_WORDS = ("I ran out of time before I could finish checking this. "
                  "Ask again, or narrow the question (one customer, one month).")
+# guard-ok: FAILED_WORDS: a sentence the host says to the person; nothing is matched
 FAILED_WORDS = "The assistant could not work this question just now ({why}).{again}"
 # a step after the session broke (the answer's own processing, not the session): said with
 # the kind of break and the steps that failed on the way, never an empty answer (h18 12-03)
@@ -2915,6 +2978,7 @@ def context_full_words(events: Sequence[Mapping[str, Any]]) -> str:
             "month, one document), or ask for one part of it at a time.")
 
 
+# guard-ok: AGAIN_WORDS: the sentence the host adds for a failure kind the session reported; nothing is matched
 AGAIN_WORDS = {"usage_limit": " It is back once its usage limit resets: asking again before "
                               "then will not help.",
                "sign_in": " It is back once it is signed in again."}
@@ -3025,6 +3089,7 @@ def answer_payload(ran: SimpleRun, question: str, conversation: str, latency_ms:
         # no check runs after the answer: the field stays for old clients
         check=None,
         inspect=m.AnswerInspect(**ran.inspect) if getattr(ran, "inspect", None) else None,
+        extras=m.AnswerExtras(**ran.extras) if getattr(ran, "extras", None) else None,
         coverage=[m.AnswerPart(**p) for p in ran.coverage],
         untraced=list(ran.unverified),
         working=list(ran.working),
@@ -3088,7 +3153,7 @@ def slow_calls(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         phases = e.get("phases") if isinstance(e.get("phases"), Mapping) else {}
         out.append({"tool": str(e.get("name") or ""), "mode": mode, "ms": e["elapsed_ms"],
                     "start_ms": e.get("start_ms"), "waited_ms": call_phases.waited(e),
-                    "phases": {str(k)[:40]: v for k, v in phases.items()
+                    "phases": {cut(str(k), 40, say="a log key").text: v for k, v in phases.items()
                                if isinstance(v, (list, tuple)) and len(v) == 2
                                and isinstance(v[1], (int, float)) and v[1] >= 1000}})
     return out
@@ -3331,8 +3396,8 @@ def ask(backend: Any, reader: Any, request: Any, conversation: str,
                 ended = session_phases(done.result())
             logging.getLogger("operator_api.ask").info(
                 json.dumps({"ask_phases": {**phases, **ended}}))
-        except Exception:   # the timing line never decides the answer
-            pass
+        except Exception as err:   # the timing line never decides the answer
+            _LOG.warning("ask: the phases line was not written (%s)", type(err).__name__)
     from . import ask_evidence as ask_evidence_links
     from .portal_ids import finder as portal_ids_finder
     def payload(ran: Any) -> Any:
@@ -3373,9 +3438,9 @@ def ask(backend: Any, reader: Any, request: Any, conversation: str,
 # added later too, except the two named sets below.
 # The fields polished where they were made, piece by piece: the model's words polished and
 # the host's values put between them exact and inert (``ask_refs.print_refs``: the text,
-# what it asks back, its gaps and its items; a chart's title in ``run``, its labels and
+# what it asks back, its gaps, its items and its extras; a chart's title in ``run``, its labels and
 # series the rows' own). A pass over the whole of one would rewrite the values in it.
-PRINTED_FIELDS = ("direct_answer", "clarify", "not_found", "work_items", "charts")
+PRINTED_FIELDS = ("direct_answer", "clarify", "not_found", "work_items", "charts", "extras")
 # The fields holding only exact values, never polished: the ids and the person's own
 # question; the host's tables and record cards (cells as stored, captions of counts); each
 # printed figure and where it came from (``working``); the figures as typed that no result

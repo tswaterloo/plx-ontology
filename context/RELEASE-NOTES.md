@@ -359,6 +359,10 @@ Changed:
 - Data accuracy, PO value: migrated Portal lines priced from their FileMaker twin (unit price held the extended amount on some, so line totals double-multiplied)
 - unverifiable lines carry no price for any reader (stated_* keep the source figures)
 
+## Update 2026-12-06
+Changed:
+- The late card names what it leaves out by the measure's own words (Left out by default: Business Central pilot purchase orders), not the parameter id (bc pilot): one helper, measures.parameter_name, names a stated exclusion wherever it is shown.
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

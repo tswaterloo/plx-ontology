@@ -30,6 +30,7 @@ LOG = logging.getLogger(__name__)
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from operating.measures import bc_pilot_sql, pilot_or_test_sql
+from operating.pg import row_reads
 from operating.po_status import business_today
 
 
@@ -1838,15 +1839,15 @@ def load_purchasing_loop_from_pg(
     # every receipt and AP invoice of these orders (no row cap: a cap dropped the right one);
     # the mail is read only as the steps its readings state (``read_events``), each quoting
     # its message: no mail is shown on a card because its subject carries a like number
-    receipt_rows = _rows_as_dicts(pg.execute(
+    receipt_rows = _rows_as_dicts(pg.execute(row_reads.resolve_on(pg,
         f"SELECT handle, receipt_number, received_date, po_number, po_handle, supplier, "
         f"total_received_qty, {pilot_or_test_sql('receipts')} AS pilot FROM {schema}.receipts WHERE po_handle = ANY(%s) OR "
-        "po_number = ANY(%s)", (po_handles, po_numbers))) if po_handles else []
-    invoice_rows = _rows_as_dicts(pg.execute(
+        "po_number = ANY(%s)"), (po_handles, po_numbers))) if po_handles else []
+    invoice_rows = _rows_as_dicts(pg.execute(row_reads.resolve_on(pg,
         f"SELECT handle, supplier, document_number, document_type, document_date, "
         f"due_date, original_amount, original_amount_currency, amount_due, "
         f"amount_due_currency, paid, po_number, {pilot_or_test_sql('supplier_invoices')} AS pilot FROM {schema}.supplier_invoices WHERE "
-        "po_number = ANY(%s)", (po_numbers,))) if po_numbers else []
+        "po_number = ANY(%s)"), (po_numbers,))) if po_numbers else []
     event_rows, events_status = read_events(pg, schema, po_handles)
     return build_purchasing_loop(
         purchase_orders=po_rows,
@@ -1918,17 +1919,17 @@ def _query_dicts_fallback(
     """Execute ``primary_sql`` and fall back to ``fallback_sql`` only on PostgreSQL
     ``UndefinedColumn`` (SQLSTATE 42703) so pre-27C schemas/fixtures still work."""
     if not hasattr(pg, "transaction"):
-        cur = pg.execute(primary_sql, params) if params is not None else pg.execute(primary_sql)
+        cur = pg.execute(row_reads.resolve_on(pg, primary_sql), *(() if params is None else (params,)))
         return _rows_as_dicts(cur)
     try:
         with pg.transaction():
-            cur = pg.execute(primary_sql, params) if params is not None else pg.execute(primary_sql)
+            cur = pg.execute(row_reads.resolve_on(pg, primary_sql), *(() if params is None else (params,)))
             return _rows_as_dicts(cur)
     except Exception as exc:
         if getattr(exc, "sqlstate", None) != "42703":
             raise
         with pg.transaction():
-            cur = pg.execute(fallback_sql, params) if params is not None else pg.execute(fallback_sql)
+            cur = pg.execute(row_reads.resolve_on(pg, fallback_sql), *(() if params is None else (params,)))
             return _rows_as_dicts(cur)
 
 

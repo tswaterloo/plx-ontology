@@ -57,7 +57,8 @@ def read(dsn: Optional[str]) -> tuple[int, list[dict[str, Any]]]:
     with psycopg.connect(dsn or "postgresql:///plx", connect_timeout=5) as conn:
         conn.execute("SET statement_timeout = '120s'")
         from .measures import fill
-        rows = conn.execute(fill(SQL)).fetchall()
+        from .pg import row_reads
+        rows = conn.execute(row_reads.resolve_on(conn, fill(SQL), "biz")).fetchall()
     total = int(rows[-1][0]) if rows else 0
     names = ("handle", "invoice_number", "pilot", "subtotal", "currency", "lines", "priced",
              "revenue", "currencies", "lines_currency")

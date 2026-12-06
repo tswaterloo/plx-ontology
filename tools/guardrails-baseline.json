@@ -193,7 +193,6 @@
   "operator_api/record_documents.py": 1,
   "operator_api/recurring_api.py": 1,
   "operator_api/serving.py": 2,
-  "operator_api/simple_ask.py": 10,
   "operator_api/standby_reads.py": 2,
   "operator_api/team_accounts.py": 1,
   "operator_api/team_view.py": 1,
@@ -608,7 +607,6 @@
   "operator_api/record_documents.py": 3,
   "operator_api/recurring_api.py": 3,
   "operator_api/serving.py": 3,
-  "operator_api/simple_ask.py": 3,
   "operator_api/standby_reads.py": 1,
   "operator_api/suggest.py": 7,
   "operator_api/team_view.py": 3,
@@ -860,7 +858,6 @@
   "operator_api/autopilot_area.py": 1,
   "operator_api/feedback.py": 1,
   "operator_api/page_store.py": 1,
-  "operator_api/simple_ask.py": 1,
   "operator_api/workspace/case_workspace.py": 2,
   "operator_api/workspace/object_workspace.py": 6
  },

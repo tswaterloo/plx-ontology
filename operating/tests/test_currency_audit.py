@@ -168,6 +168,8 @@ class CurrencyAuditTests(unittest.TestCase):
                 self.queries = []
 
             def execute(self, sql, params):
+                if "pg_catalog.pg_class" in sql:   # the catalog of a whole-row read: none held
+                    return FakeCursor([])
                 self.queries.append((sql, params))
                 if "usd_with_rate" in sql:
                     return FakeCursor([
