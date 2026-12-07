@@ -2775,7 +2775,7 @@ def _money_of_record(row: Row, column: str, cell: Cell | None, rec: Rec | None,
                   "on (item_code is also canonicalized from this linked product; raw ERP code "
                   "stays in source_item_code)")],
       reads=("SalesOrderLine", "SalesOrder", "Product", "Customer"),
-      memos=("customers", "sales_orders", "products", "chains"), version=7, classed=True,
+      memos=("customers", "sales_orders", "products", "chains"), version=8, classed=True,
       grain=RECORD_GRAIN)
 def _sales_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from operating import order_value as ov
@@ -2856,7 +2856,9 @@ def _sales_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                 marks = sorted({m for u in used for m in json.loads(u["markings"] or "[]")})
                 if marks:
                     row.col_marks["line_amount"] = json.dumps(marks)
-            sgot = ov._shipped_line_amount(rec.rows(ov.SHIPPED_LINE_PROPS), cur_fn)
+            sgot = (None if row.values.get("shipped_quantity") is None
+                    and row.values.get("unit_price") is None
+                    else ov._shipped_line_amount(rec.rows(ov.SHIPPED_LINE_PROPS), cur_fn))
             if isinstance(sgot, tuple) and sgot[1] is not None:
                 samount, scur, sused = sgot
                 row.values["shipped_amount"] = cents(samount)

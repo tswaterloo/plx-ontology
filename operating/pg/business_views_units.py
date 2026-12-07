@@ -52,8 +52,6 @@ def _all(spec: Any, *columns: str) -> dict[str, Any]:
     return {c: spec for c in columns}
 
 
-_NO_UNIT_FM = UnknownUnit("FileMaker's monthly stock figures carry no unit field and the view "
-                          "joins none: the item's unit is not stated per figure")
 _NO_UNIT_SOURCE = UnknownUnit("the source states this quantity as a bare number: no unit field "
                               "on the record and none read from its item")
 
@@ -69,14 +67,16 @@ UNITS: dict[str, dict[str, Any]] = {
                                     "definition (ordered pieces)"),
         "ordered_boxes": FixedUnit("box", "stated", "the column counts boxes by its own "
                                    "definition (ordered boxes)")},
-    "batch_materials": _all(UnknownUnit(
-        "the source states no unit on a batch record's material line (the column's own "
-        "definition)"), "planned_quantity", "actual_quantity", "variance"),
+    "batch_materials": _all(FixedUnit(
+        "kg", "inferred",
+        "all 99,695 linked batch material lines reference raw materials whose unit is kg "
+        "(0 other units) and per-batch planned totals match batches.planned_quantity in kg "
+        "(census 12-07)"), "planned_quantity", "actual_quantity", "variance"),
     "bin_stock": {"quantity": "unit"},
     "bom_components": {"quantity": "unit", "build_quantity": "build_unit"},
     "finished_products": {
         "units_per_box": FixedUnit("piece", "stated", "pieces in one box by its own definition"),
-        "min_inventory": _NO_UNIT_SOURCE},
+        "min_inventory": "min_inventory_unit"},
     "item_stock_by_location": _all("unit", "on_hand", "on_order", "on_sales_orders",
                                    "committed"),
     "lot_stock": _all("unit", "on_hand", "available", "reserved"),
@@ -90,9 +90,7 @@ UNITS: dict[str, dict[str, Any]] = {
     "receipt_lines": {"received_quantity": "unit"},
     "receipts": {"total_received_qty": UnknownUnit(
         "a sum across receipt lines that may state different units: no one unit is read")},
-    "sales_history": {"quantity_sold": UnknownUnit(
-        "the quantity is in the item's stocking unit (its definition) but this view carries "
-        "no unit column; the stocking unit is stock.on_hand_unit")},
+    "sales_history": {"quantity_sold": "unit"},
     "sales_order_lines": _all("uom", "ordered_quantity", "shipped_quantity",
                               "outstanding_quantity"),
     "shipments": {"total_units": FixedUnit("unit", "stated", "a count of units by its own "
@@ -100,11 +98,9 @@ UNITS: dict[str, dict[str, Any]] = {
     "stock_history": {**_all("unit", "on_hand_change", "used", "received", "produced",
                              "adjusted", "committed", "allocated"),
                       "on_hand_change_stock_unit": "stock_unit"},
-    "stock_monthly": _all(_NO_UNIT_FM, "on_hand", "allocated", "committed", "free", "on_order",
+    "stock_monthly": _all("unit", "on_hand", "allocated", "committed", "free", "on_order",
                           "expired", "received", "used", "adjusted", "produced"),
-    "stock_movements": {"quantity": UnknownUnit("a scanned quantity, positive in and negative "
-                                                "out: no unit is stated (the column's "
-                                                "definition)")},
+    "stock_movements": {"quantity": "unit"},
 }
 
 

@@ -220,7 +220,8 @@ _TABLES = ("value_cells", "packed_sources", "value_sources", "identifiers",
 
 def apply_migration(layer: str | Path | None, dsn: str, *,
                     steps: str | Path | None = None,
-                    rehearse: float | None = None) -> dict[str, Any]:
+                    rehearse: float | None = None,
+                    allow_prefix_drop: bool = False) -> dict[str, Any]:
     """Apply the migration layer (module docstring) and the step migration layer
     ``steps`` (``ontology.step_migrate.build_layer``, or the staged layer of an in-place
     run: ``ontology.pg_step_inplace layer``, its ``from`` marked
@@ -300,7 +301,8 @@ def apply_migration(layer: str | Path | None, dsn: str, *,
             if record is not None:
                 _apply_units(cur, Path(layer), record, report)
             if step_record is not None:
-                _apply_steps(cur, Path(steps), step_record, report, rehearse=rehearse)
+                _apply_steps(cur, Path(steps), step_record, report, rehearse=rehearse,
+                             allow_prefix_drop=allow_prefix_drop)
             report["seconds"] = round(time.monotonic() - started, 3)
             if rehearse is not None:
                 # what ran whole (checks, the unit part, the record) plus each step's
@@ -365,8 +367,65 @@ def _newer(cur: Any, scope: Sequence[str], mark: int) -> list[str]:
     return [r[0] for r in cur.fetchall()]
 
 
+def _check_apply_step_wipe(cur: Any, layer: Path, owned: Sequence[Mapping[str, Any]],
+                           *, min_served: int = 100) -> None:
+    """Refuse to apply a step layer that would wipe any served prefix or (prefix,
+    link_type) with >= ``min_served`` Postgres rows down to 0."""
+    if not owned:
+        return
+    from ontology.pg_byte_order import key_collate
+    c = key_collate(cur)
+    wiped: list[str] = []
+    conn = sqlite3.connect(f"file:{layer}?mode=ro", uri=True)
+    try:
+        for o in owned:
+            p, end, froms = o["prefix"], o["end"], o.get("from")
+            if froms:
+                from_sql = " AND (" + " OR ".join(
+                    "substr(from_object, 1, ?) = ?" for _ in froms) + ")"
+                from_params = [x for f in froms for x in (len(f), f)]
+            else:
+                from_sql = ""
+                from_params = []
+            (layer_total,) = conn.execute(
+                f"SELECT count(*) FROM link_rows WHERE link_id >= ? AND link_id < ?{from_sql}",
+                [p, end, *from_params],
+            ).fetchone()
+            layer_by_type = dict(conn.execute(
+                f"SELECT link_type, count(*) FROM link_rows WHERE link_id >= ? AND link_id < ?"
+                f"{from_sql} GROUP BY link_type",
+                [p, end, *from_params],
+            ).fetchall())
+            cur.execute(
+                f"SELECT count(*) FROM ontology.link_rows WHERE link_id{c} >= %s AND "
+                f"link_id{c} < %s AND (%s::text[] IS NULL OR EXISTS (SELECT 1 "
+                "FROM unnest(%s::text[]) f WHERE starts_with(from_object, f)))",
+                (p, end, froms, froms),
+            )
+            pg_total = int(cur.fetchone()[0])
+            if pg_total >= min_served and int(layer_total) == 0:
+                wiped.append(f"prefix:{p}:pg={pg_total}")
+                continue
+            if pg_total >= min_served:
+                cur.execute(
+                    f"SELECT link_type, count(*) FROM ontology.link_rows WHERE link_id{c} >= %s "
+                    f"AND link_id{c} < %s AND (%s::text[] IS NULL OR EXISTS (SELECT 1 "
+                    "FROM unnest(%s::text[]) f WHERE starts_with(from_object, f))) "
+                    "GROUP BY link_type",
+                    (p, end, froms, froms),
+                )
+                for lt, pg_cnt in cur.fetchall():
+                    if int(pg_cnt) >= min_served and int(layer_by_type.get(lt, 0)) == 0:
+                        wiped.append(f"link_type:{p}{lt}:pg={int(pg_cnt)}")
+    finally:
+        conn.close()
+    if wiped:
+        raise Refused("step_layer_wipes_links:" + ",".join(wiped))
+
+
 def _apply_steps(cur: Any, layer: Path, record: Mapping[str, Any],
-                 report: dict[str, Any], *, rehearse: float | None = None) -> None:
+                 report: dict[str, Any], *, rehearse: float | None = None,
+                 allow_prefix_drop: bool = False) -> None:
     """The step migration part: each step's served links (its prefixes, from its from
     types) deleted, the layer's copied in, the served step code switched. A staged layer
     (``record["staged"]``): each step's staged difference applied in this transaction
@@ -404,6 +463,8 @@ def _apply_steps(cur: Any, layer: Path, record: Mapping[str, Any],
         return
     if rehearse is not None:
         raise Refused("rehearse_needs_staged_steps")
+    if not allow_prefix_drop:
+        _check_apply_step_wipe(cur, layer, record["owned"])
     deleted = 0
     from ontology.pg_byte_order import key_collate
     c = key_collate(cur)
@@ -886,6 +947,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     a.add_argument("--steps", default=None, help="the step migration layer (same transaction)")
     a.add_argument("--rehearse", type=float, default=None,
                    help="a share of each staged step written, timed, then rolled back")
+    a.add_argument("--allow-prefix-drop", action="store_true",
+                   help="permit applying a step layer that drops a >=100-row prefix/link_type to 0")
     c = sub.add_parser("check")
     c.add_argument("--digest", default=None)
     sd = sub.add_parser("seed-steps", help="record the step code of the loaded generation")
@@ -894,7 +957,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     dsn = args.dsn or config.dsn()
     if args.command == "apply":
         out: Mapping[str, Any] = apply_migration(args.layer, dsn, steps=args.steps,
-                                                 rehearse=args.rehearse)
+                                                 rehearse=args.rehearse,
+                                                 allow_prefix_drop=bool(args.allow_prefix_drop))
         if out.get("applied"):   # a rehearsal reports applied False: no marks refresh
             from operating.pg import link_marks
             link_marks.after_apply(dsn, "steps" if args.steps and not args.layer else "train")

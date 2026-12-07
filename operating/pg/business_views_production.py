@@ -111,10 +111,10 @@ LAB_LOT_PROPS = ("idlab", "lotno", "status_c", "expdate_c", "lasttestdate")
        ("material", "text", "raw material name"),
        ("material_code", "text", "raw material item code"),
        ("material_handle", "text", "the raw material (join products on handle)"),
-       ("planned_quantity", "numeric", "theoretical quantity the formula asks for, as the "
-        "line states it (the source states no unit)"),
-       ("actual_quantity", "numeric", "quantity actually weighed, same unit"),
-       ("variance", "numeric", "actual_quantity - planned_quantity (empty when either is)"),
+       ("planned_quantity", "numeric", "theoretical quantity the formula asks for, in kg "
+        "(inferred from linked raw materials and batch totals)"),
+       ("actual_quantity", "numeric", "quantity actually weighed, in kg"),
+       ("variance", "numeric", "actual_quantity - planned_quantity, in kg (empty when either is)"),
        ("lab_id", "text", "the PLX lab ID written on the line, as written (a few lines carry "
         "a supplier lot or N/A there instead)"),
        ("lab_lot_found", "boolean", "true when lab_id names exactly one received-lot record "
@@ -687,10 +687,13 @@ FINISHED_NUMBERS = (("units_per_box", "units_per_box", "pieces in one box (NULL:
       "number is NULL, never 0. Every row carries its record_class.",
       [*((c, "text", d) for c, _p, d in FINISHED_TEXT),
        *((c, "numeric", d) for c, _p, d in FINISHED_NUMBERS),
+       ("min_inventory_unit", "text", "the item's FileMaker/Portal unit of measure for "
+        "min_inventory (NULL when unstated or non-Sage copies disagree)"),
        ("product_handle", "text", "the product (join products on handle)")],
-      reads=(FINISHED, "Product"), memos=("products",), version=1, classed=True,
+      reads=(FINISHED, "Product"), memos=("products",), version=2, classed=True,
       grain=("code",))
 def _finished_products(rd: Reader, as_of: dt.date) -> Iterator[Row]:
+    from operating.pg.business_views_stock import fill_item_unit
     from operating.pg.record_class import bc_only, classify
     props = tuple(p for _c, p, _d in FINISHED_TEXT) + tuple(p for _c, p, _d in FINISHED_NUMBERS)
     recs = rd.records(FINISHED, props, include_empty=True)
@@ -712,8 +715,10 @@ def _finished_products(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             for member in product.members:
                 row.read_record(member.object_id, "*")
             set_col_handle(row, "product_handle", product)
+            fill_item_unit(row, product, "min_inventory_unit", sage=False)
         else:
             row.values["product_handle"] = None
+            row.values["min_inventory_unit"] = None
         classify(row, rd, pilot=bc_only(thing.members), labels=("code", "name", "erp_code"))
         yield row
 

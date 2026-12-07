@@ -764,12 +764,16 @@ def view_ddl(write: Any, v: bv.View, src: str, dst: str, *, ai_only: bool = True
     # a dclass row is held once its documents are checked by id: the reader's hidden
     # handles (unset, or '' once a rolled-back transaction set it: no dclass row, fail
     # closed) as one hashed anti-join; an unset or '' class list holds nothing
-    return (f"CREATE VIEW {dst}.{v.name} WITH (security_barrier) AS SELECT "
-            + ", ".join(shown) + f", t.handle, {withheld} AS withheld"
-            + "".join(f", ({expr}) AS \"{name}\"" for name, expr in extra) + " "
-            f"FROM {src}.{table} t{(' ' + join) if join else ''} WHERE "
-            f"{'t.ai_ok AND ' if ai_only else ''}("
-            f"{held_class_sql()})" + "".join(f" AND ({c})" for c in also))
+    inner = ("SELECT " + ", ".join(shown) + f", t.handle, {withheld} AS withheld"
+             + "".join(f", ({expr}) AS \"{name}\"" for name, expr in extra) + " "
+             f"FROM {src}.{table} t{(' ' + join) if join else ''} WHERE "
+             f"{'t.ai_ok AND ' if ai_only else ''}("
+             f"{held_class_sql()})" + "".join(f" AND ({c})" for c in also))
+    if v.name == "certificates_of_analysis" and any(c.name == "certificate_key" for c in v.cols):
+        from operating.pg import coa_identity
+        if coa_identity.has_certificate_key(write, src):
+            return coa_identity.wrap_ddl(dst, v, inner)
+    return f"CREATE VIEW {dst}.{v.name} WITH (security_barrier) AS {inner}"
 
 
 def held_class_sql(a: str = "t") -> str:

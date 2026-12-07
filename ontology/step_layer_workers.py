@@ -64,7 +64,7 @@ from ontology import input_guard, link_pack, step_migrate as sm
 
 # sha256 of ``inspect.getsource(step_migrate.build_layer)`` this module follows.
 # (30a1202e23: main's text-marks re-marking, ported below with its marked set checkpointed)
-BUILD_LAYER_DIGEST = "675355e90c4304b7a6ab84fd3552015335278cb77fc4415c80c4efaae731753d"
+BUILD_LAYER_DIGEST = "8418783c48e7bdc2c2d4aa9f7db632318b22923ba4d6211e7f1647c6f88bdf7c"
 FORMAT = "plx-step-resume/v1"
 
 
@@ -209,7 +209,8 @@ def build_layer(the_plan: Mapping[str, Any], new: Any, steps: Mapping[str, Any],
                 delta_mark: int = 0, specs: Mapping[str, Any] = sm.STEPS,
                 sequence: int | None = None, workers: int | None = None,
                 steps_side_by_side: int | None = None,
-                checkpoints: Checkpoints | None = None) -> dict[str, Any]:
+                checkpoints: Checkpoints | None = None,
+                allow_prefix_drop: bool = False) -> dict[str, Any]:
     """``ontology.step_migrate.build_layer`` (the same layer, row for row) with a
     checkpoint after its input and after each finished step or wave (module docstring).
     ``checkpoints`` None: the active build's (``wired``), else none."""
@@ -320,7 +321,8 @@ def build_layer(the_plan: Mapping[str, Any], new: Any, steps: Mapping[str, Any],
             # the links' texts packed on every core, added in order (ontology.link_pack)
             with link_pack.LinkWriter(builder, sm._workers(workers)) as links:
                 take(sm.copy_served(dsn, builder, types=inputs, unit=unit,
-                                    workers=workers))
+                                    workers=workers,
+                                    formula_texts="with_formula_lines" in run))
                 if staged:
                     take(unit_stage.copy_staged(stage, builder,
                                                 unit_id=unit.get("id") if unit else None))
@@ -408,6 +410,9 @@ def build_layer(the_plan: Mapping[str, Any], new: Any, steps: Mapping[str, Any],
                         and sm.UNDECLARED in str(exc.__cause__):
                     raise sm.UndeclaredRead(f"step_read_undeclared_type:{name}") from exc
                 raise
+            if isinstance(result, Mapping) and (result.get("counts") or {}).get(
+                    "exclusion_unavailable", 0):
+                raise RuntimeError(f"step_exclusion_unavailable:{name}")
             conn.commit()
             report["steps"][name] = {"seconds": round(time.monotonic() - t, 3),
                                      "report": result, "mode": mode}
@@ -446,6 +451,9 @@ def build_layer(the_plan: Mapping[str, Any], new: Any, steps: Mapping[str, Any],
                 for name in names[i:j]:
                     if name in done and done[name][0] == "ok":
                         _, result, part, seconds = done[name]
+                        if isinstance(result, Mapping) and (result.get("counts") or {}).get(
+                                "exclusion_unavailable", 0):
+                            raise RuntimeError(f"step_exclusion_unavailable:{name}")
                         t = time.monotonic()
                         from ontology.project_parallel import merge_link_parts
                         merge_link_parts(builder, [Path(part)], rebuild_indexes=False)
@@ -519,6 +527,8 @@ def build_layer(the_plan: Mapping[str, Any], new: Any, steps: Mapping[str, Any],
             c.execute(f"CREATE TABLE {sm.TABLE} (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             c.executemany(f"INSERT INTO {sm.TABLE} VALUES (?, ?)",
                           [(k, json.dumps(v, sort_keys=True)) for k, v in record.items()])
+            if not allow_prefix_drop:
+                sm._check_no_prefix_wipe(c, dsn, owned)
             path = layer.keep_as_part()
         except BaseException:
             layer.abort()

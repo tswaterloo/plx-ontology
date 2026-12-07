@@ -347,7 +347,8 @@ def _monthly_supplier(row: Row, item: Thing, supplier: Thing | None,
       "bulk and finished products): what was on hand, allocated, committed, free, on order and "
       "expired that month, and what was received, used, adjusted and produced in it. A raw "
       "material is counted as a whole and once per supplier item: never add the two "
-      "(per_supplier_item says which). FileMaker states no unit on these lines; its on order "
+      "(per_supplier_item says which). FileMaker states no unit on the monthly line itself, so "
+      "unit carries the linked item's FileMaker/Portal unit (NULL when unstated); its on order "
       "0 states no figure (NULL).",
       [("month", "date", "the month (its first day)"),
        ("category", "text", "Raw, Pack, Bulk or FP"),
@@ -360,14 +361,17 @@ def _monthly_supplier(row: Row, item: Thing, supplier: Thing | None,
         "(the supplier item's offered_by); empty on an item's whole count"),
        ("supplier_handle", "text", "that supplier (join suppliers on handle)"),
        ("supplier_item_number", "text", "the supplier item's own number, when it states one"),
-       *((c, "numeric", f"FileMaker's {c.replace('_', ' ')} quantity of the month")
+       *((c, "numeric", f"FileMaker's {c.replace('_', ' ')} quantity of the month, in unit")
          for c, _p in MONTH_QUANTITIES),
+       ("unit", "text", "the item's FileMaker/Portal unit of measure (KG for raw/bulk, EA for "
+        "packaging/finished goods; NULL when unstated or non-Sage copies disagree)"),
        ("status", "text", "FileMaker's status of the line (Available, Conflict, ...)")],
       reads=(RAW_MONTH, TRADE_MONTH, PACK_MONTH, BULK_MONTH, FP_MONTH, "SupplierItem", "Product",
              "Supplier"),
-      memos=("products", "suppliers"), version=3,
+      memos=("products", "suppliers"), version=4,
       grain=("month", "category", "product_handle", "supplier_handle", "supplier_item_number"))
 def _stock_monthly(rd: Reader, as_of: dt.date) -> Iterator[Row]:
+    from operating.pg.business_views_stock import fill_item_unit
     products, pthings = product_things(rd)
     items: dict[str, Rec] = {}
     item_supplier: dict[str, tuple[str, str]] = {}
@@ -409,6 +413,7 @@ def _stock_monthly(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             _product(row, product, "item", "item_code", "product_handle")
             for column, prop in MONTH_QUANTITIES:
                 _number(row, line, column, prop)
+            fill_item_unit(row, product, "unit", sage=False)
             fill(row, line, "status", "status_c")
             yield row
 

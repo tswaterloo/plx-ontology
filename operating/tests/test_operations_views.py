@@ -69,6 +69,34 @@ def _store():
         if lab.startswith("P-"):
             values["itemname"] = "Overcap (scan text)"
         obj(s, mv, "gen.public.warehouse_movement", f"op-mv{i}", values)
+    # conflicting bin-stock units on one lot: unit stays NULL (never one picked)
+    obj(s, bs, "gen.public.warehouse_location_product", "op-bs-mix1", {
+        "idlab": "MIX-LAB", "idloc": "A01-A01", "category": "Raw", "qty_c": "1", "uom": "KG"})
+    obj(s, bs, "gen.public.warehouse_location_product", "op-bs-mix2", {
+        "idlab": "MIX-LAB", "idloc": "A01-A02", "category": "Raw", "qty_c": "1", "uom": "EA"})
+    obj(s, mv, "gen.public.warehouse_movement", "op-mv-mix", {
+        "typemove": "Put Away", "idlab": "MIX-LAB", "idloc": "A01-A01", "qty": "1",
+        "category": "Raw", "audittimestampcreated": "2025-12-23T13:01:30Z"})
+    # marked bin-stock uom: closes only unit for OPS, keeping the movement row visible
+    bs_fin = obj(s, bs, "gen.public.warehouse_location_product", "op-bs-fin", {
+        "idlab": "FIN-LAB", "idloc": "A02-A01", "category": "Raw", "qty_c": "2"})
+    s.val(bs_fin, "uom", "text", "kg", markings=FIN)
+    obj(s, mv, "gen.public.warehouse_movement", "op-mv-fin", {
+        "typemove": "Put Away", "idlab": "FIN-LAB", "idloc": "A02-A01", "qty": "2",
+        "category": "Raw", "audittimestampcreated": "2025-12-23T13:01:30Z"})
+    # own uom on movement overrides bin stock
+    obj(s, mv, "gen.public.warehouse_movement", "op-mv-own", {
+        "typemove": "Put Away", "idlab": "MIX-LAB", "idloc": "A01-A01", "qty": "5",
+        "uom": "kg", "category": "Raw", "audittimestampcreated": "2025-12-23T13:01:30Z"})
+    # conflicting bin-stock rows where one is FIN-marked: OPS gets unit=None with 'unit' withheld
+    obj(s, bs, "gen.public.warehouse_location_product", "op-bs-mixfin1", {
+        "idlab": "MIXFIN-LAB", "idloc": "A03-A01", "category": "Raw", "qty_c": "1", "uom": "KG"})
+    bs_mf2 = obj(s, bs, "gen.public.warehouse_location_product", "op-bs-mixfin2", {
+        "idlab": "MIXFIN-LAB", "idloc": "A03-A02", "category": "Raw", "qty_c": "1"})
+    s.val(bs_mf2, "uom", "text", "EA", markings=FIN)
+    obj(s, mv, "gen.public.warehouse_movement", "op-mv-mixfin", {
+        "typemove": "Put Away", "idlab": "MIXFIN-LAB", "idloc": "A03-A01", "qty": "3",
+        "category": "Raw", "audittimestampcreated": "2025-12-23T13:01:30Z"})
     return s
 
 
@@ -150,25 +178,43 @@ class OperationsViews(unittest.TestCase):
         self.assertEqual(ops["price_list"], "DIST")
 
     def test_every_scan_is_one_row_with_its_lot_item_and_cycle_counts(self):
-        got = self.rows("SELECT move, lot, quantity, item, item_code, move_date "
-                        "FROM stock_movements WHERE lot <> 'BASE-LAB'")
+        got = self.rows("SELECT move, lot, quantity, unit, item, item_code, move_date "
+                        "FROM stock_movements WHERE lot IN ('25153-7', 'P-01865')")
         self.assertEqual(len(got), N_MOVES)                      # none lost, none doubled
         raw = [r for r in got if r["lot"] == "25153-7"]
         self.assertEqual({r["item_code"] for r in raw}, {"RM-GLY99"})
+        self.assertEqual({r["unit"] for r in raw}, {"EA"})       # from lot's bin_stock uom
         picks = [r for r in raw if r["move"] == "Pick"]
         self.assertTrue(picks and all(Decimal(str(r["quantity"])) == -1 for r in picks))
         counts = [r for r in got if r["move"] == "Cycle Count"]
         self.assertEqual(len(counts), N_MOVES // 3)
         # the packaging lot two bin-stock items claim names neither: the scan's own text
-        self.assertEqual({(r["item"], r["item_code"]) for r in counts},
-                         {("Overcap (scan text)", None)})
+        self.assertEqual({(r["item"], r["item_code"], r["unit"]) for r in counts},
+                         {("Overcap (scan text)", None, None)})
         self.assertEqual(str(got[0]["move_date"]), "2025-12-23")
         self.assertEqual(self.rows("SELECT lot FROM stock_movements", NOBODY), [])
+
+    def test_stock_movement_unit_conflict_override_and_column_door(self):
+        mix = self.rows("SELECT quantity, unit FROM stock_movements WHERE lot = 'MIX-LAB' "
+                        "ORDER BY quantity")
+        self.assertEqual([(Decimal(str(r["quantity"])), r["unit"]) for r in mix],
+                         [(Decimal("1"), None), (Decimal("5"), "KG")])
+        (full,) = self.rows("SELECT quantity, unit FROM stock_movements WHERE lot = 'FIN-LAB'")
+        self.assertEqual((Decimal(str(full["quantity"])), full["unit"]), (Decimal("2"), "KG"))
+        (ops,) = self.rows("SELECT quantity, unit FROM stock_movements WHERE lot = 'FIN-LAB'", OPS)
+        self.assertEqual(Decimal(str(ops["quantity"])), Decimal("2"))
+        self.assertIsNone(ops["unit"])
+        # conflicted lot with a FIN-marked bin row: OPS sees unit=None AND 'unit' in withheld
+        (mixfin,) = self.rows(
+            "SELECT quantity, unit, withheld FROM stock_movements WHERE lot = 'MIXFIN-LAB'", OPS)
+        self.assertEqual(Decimal(str(mixfin["quantity"])), Decimal("3"))
+        self.assertIsNone(mixfin["unit"])
+        self.assertIn("unit", mixfin["withheld"])
 
     def test_bin_stock_names_one_item_or_none(self):
         got = {r["lot"]: r for r in self.rows(
             "SELECT bin, lot, item_code, quantity, unit, where_summary FROM bin_stock "
-            "WHERE lot <> 'BASE-LAB'")}
+            "WHERE lot IN ('25153-7', 'P-01865')")}
         self.assertEqual(set(got), {"25153-7", "P-01865"})
         self.assertEqual((got["25153-7"]["bin"], got["25153-7"]["item_code"],
                           got["25153-7"]["unit"], got["25153-7"]["where_summary"]),

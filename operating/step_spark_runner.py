@@ -225,7 +225,8 @@ def prepare_input(from_ref: str, state_dir: Path, unit_layer: Path | None,
             _log(f"copy_served starting (pg_workers={pg_workers}, link_workers={link_workers}, "
                  f"pack_workers={pack_workers}, types={len(inputs or ())})")
             take(sm.copy_served(dsn, builder, types=inputs, unit=unit, workers=pg_workers,
-                                link_workers=link_workers), writer)
+                                link_workers=link_workers,
+                                formula_texts="with_formula_lines" in run), writer)
             if unit_layer is not None:
                 _log(f"copy_unit_layer starting ({unit_layer})")
                 take(sm.copy_unit_layer(unit_layer, builder, workers=pack_workers), writer)
@@ -517,7 +518,7 @@ def run_mentions_shard(input_db: Path, state_dir: Path, shard_idx: int, num_shar
     with contextlib.ExitStack() as stack:
         all_sources = _open_sources_stack(state_dir, stack)
         srcs = sm._sources_of(new, all_sources, from_types)
-        projector = sm._projector(new, srcs, None)
+        projector = build_steps._CleanProjector(sm._projector(new, srcs, None))
         aliases = rev_mod.BuildAliases(
             build_steps.ReviewsIfPresent(state_dir / "reviews.sqlite", strict=True), "plx")
 
@@ -1056,37 +1057,40 @@ def hydrate_extra_inputs(input_db: Path, dsn: str) -> dict[str, Any]:
                 conn.execute("DROP VIEW objects")
                 conn.execute(new_view_sql)
         (existing_sage,) = conn.execute(
-            "SELECT count(*) FROM object_values WHERE object_id LIKE 'RelSageArSalesperson:%'"
+            "SELECT count(*) FROM object_versions WHERE object_id >= 'RelSageArSalesperson:' "
+            "AND object_id < 'RelSageArSalesperson;'"
         ).fetchone()
         if existing_sage == 0:
-            with psycopg.connect(dsn) as pg, pg.cursor() as cur:
-                obj_cols = builder._INSERT["objects"]
-                ver_cols = builder._INSERT["object_versions"]
-                val_cols = store_ddl.VALUE_COLUMNS
-                cur.execute(f"SELECT {', '.join(obj_cols)} FROM ontology.objects "
-                            "WHERE object_type = 'RelSageArSalesperson'")
-                objs = [dict(zip(obj_cols, r)) for r in cur.fetchall()]
-                if objs:
-                    ids = [r["object_id"] for r in objs]
-                    cur.execute(f"SELECT {', '.join(ver_cols)} FROM ontology.object_versions "
-                                "WHERE object_id = ANY(%s)", (ids,))
-                    vers = [dict(zip(ver_cols, r)) for r in cur.fetchall()]
-                    cur.execute(f"SELECT {', '.join(val_cols)} FROM ontology.object_values "
-                                "WHERE object_id = ANY(%s)", (ids,))
-                    vals = [dict(zip(val_cols, r)) for r in cur.fetchall()]
-                    obj_table = "objects_held" if view_row else "objects"
-                    conn.execute("BEGIN IMMEDIATE")
-                    placeholders = ", ".join("?" for _ in obj_cols)
-                    conn.executemany(
-                        f"INSERT OR IGNORE INTO {obj_table} ({', '.join(obj_cols)}) "
-                        f"VALUES ({placeholders})",
-                        [[r[c] for c in obj_cols] for r in objs],
-                    )
-                    if vers:
-                        builder.add("object_versions", vers)
-                    if vals:
-                        builder.add("object_values", vals)
-                    conn.commit()
+            with psycopg.connect(dsn) as pg:
+                sm._configure_pg_session(pg, allow_standby=True)
+                with pg.cursor() as cur:
+                    obj_cols = builder._INSERT["objects"]
+                    ver_cols = builder._INSERT["object_versions"]
+                    val_cols = store_ddl.VALUE_COLUMNS
+                    cur.execute(f"SELECT {', '.join(obj_cols)} FROM ontology.objects "
+                                "WHERE object_type = 'RelSageArSalesperson'")
+                    objs = [dict(zip(obj_cols, r)) for r in cur.fetchall()]
+                    if objs:
+                        ids = [r["object_id"] for r in objs]
+                        cur.execute(f"SELECT {', '.join(ver_cols)} FROM ontology.object_versions "
+                                    "WHERE object_id = ANY(%s)", (ids,))
+                        vers = [dict(zip(ver_cols, r)) for r in cur.fetchall()]
+                        cur.execute(f"SELECT {', '.join(val_cols)} FROM ontology.object_values "
+                                    "WHERE object_id = ANY(%s)", (ids,))
+                        vals = [dict(zip(val_cols, r)) for r in cur.fetchall()]
+                        obj_table = "objects_held" if view_row else "objects"
+                        conn.execute("BEGIN IMMEDIATE")
+                        placeholders = ", ".join("?" for _ in obj_cols)
+                        conn.executemany(
+                            f"INSERT OR IGNORE INTO {obj_table} ({', '.join(obj_cols)}) "
+                            f"VALUES ({placeholders})",
+                            [[r[c] for c in obj_cols] for r in objs],
+                        )
+                        if vers:
+                            builder.add("object_versions", vers)
+                        if vals:
+                            builder.add("object_values", vals)
+                        conn.commit()
             (sage_rows,) = conn.execute(
                 "SELECT count(*) FROM objects WHERE object_type = 'RelSageArSalesperson'"
             ).fetchone()
@@ -1172,11 +1176,25 @@ def sanity_check_layer(layer_path: Path, report: Mapping[str, Any], dsn: str) ->
     try:
         rec = {k: json.loads(v) for k, v in conn.execute(f"SELECT key, value FROM {sm.TABLE}")}
         layer_counts: dict[str, int] = {}
+        layer_by_type: dict[str, dict[str, int]] = {}
         for o in rec["owned"]:
-            p, end = o["prefix"], o["end"]
-            (cnt,) = conn.execute("SELECT count(*) FROM link_rows WHERE link_id >= ? AND "
-                                  "link_id < ?", (p, end)).fetchone()
+            p, end, froms = o["prefix"], o["end"], o.get("from")
+            if froms:
+                from_sql = " AND (" + " OR ".join(
+                    "substr(from_object, 1, ?) = ?" for _ in froms) + ")"
+                from_params = [x for f in froms for x in (len(f), f)]
+            else:
+                from_sql = ""
+                from_params = []
+            (cnt,) = conn.execute(
+                f"SELECT count(*) FROM link_rows WHERE link_id >= ? AND link_id < ?{from_sql}",
+                [p, end, *from_params]).fetchone()
             layer_counts[p] = int(cnt)
+            layer_by_type[p] = {
+                lt: int(n) for lt, n in conn.execute(
+                    f"SELECT link_type, count(*) FROM link_rows WHERE link_id >= ? AND "
+                    f"link_id < ?{from_sql} GROUP BY link_type", [p, end, *from_params])
+            }
     finally:
         conn.close()
 
@@ -1184,12 +1202,24 @@ def sanity_check_layer(layer_path: Path, report: Mapping[str, Any], dsn: str) ->
     with psycopg.connect(dsn) as pg, pg.cursor() as cur:
         c = key_collate(cur)
         for o in rec["owned"]:
-            p, end = o["prefix"], o["end"]
-            cur.execute(f"SELECT count(*) FROM ontology.link_rows WHERE link_id{c} >= %s AND "
-                        f"link_id{c} < %s", (p, end))
+            p, end, froms = o["prefix"], o["end"], o.get("from")
+            cur.execute(
+                f"SELECT count(*) FROM ontology.link_rows WHERE link_id{c} >= %s AND "
+                f"link_id{c} < %s AND (%s::text[] IS NULL OR EXISTS (SELECT 1 "
+                "FROM unnest(%s::text[]) f WHERE starts_with(from_object, f)))",
+                (p, end, froms, froms))
             pg_counts[p] = int(cur.fetchone()[0])
             if pg_counts[p] >= 100 and layer_counts[p] == 0:
                 errors.append(f"prefix_wiped_to_zero:{p}:pg={pg_counts[p]}")
+            elif pg_counts[p] >= 100:
+                cur.execute(
+                    f"SELECT link_type, count(*) FROM ontology.link_rows WHERE link_id{c} >= %s "
+                    f"AND link_id{c} < %s AND (%s::text[] IS NULL OR EXISTS (SELECT 1 "
+                    "FROM unnest(%s::text[]) f WHERE starts_with(from_object, f))) "
+                    "GROUP BY link_type", (p, end, froms, froms))
+                for lt, pg_lt in cur.fetchall():
+                    if int(pg_lt) >= 100 and layer_by_type[p].get(lt, 0) == 0:
+                        errors.append(f"link_type_wiped_to_zero:{p}{lt}:pg={int(pg_lt)}")
 
     out = {"ok": not errors, "errors": errors, "layer_counts": layer_counts,
            "pg_counts": pg_counts}

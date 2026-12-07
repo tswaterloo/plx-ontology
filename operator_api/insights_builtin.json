@@ -18,7 +18,11 @@
    "person": "person_id",
    "scope": "self",
    "fast": true,
-   "measure": null
+   "measure": {
+    "missing": "team_output_by_person",
+    "related": "mail_sent",
+    "reason": "combines staff-only mail (narrower than mail_sent domain filter), Teams messages and meetings organised per person over 28 days"
+   }
   },
   {
    "id": "team_reply_time",
@@ -39,7 +43,10 @@
    "person": "person_id",
    "scope": "self",
    "fast": true,
-   "measure": null
+   "measure": {
+    "missing": "team_reply_time_by_person",
+    "reason": "measures per-person median email reply hours and reply rate over 28 days; no email responsiveness measure exists in the catalogue"
+   }
   },
   {
    "id": "team_waiting",
@@ -61,7 +68,11 @@
    "person": "person_id",
    "scope": "self",
    "fast": true,
-   "measure": null
+   "measure": {
+    "id": "awaiting_reply_by_person",
+    "reconciles": false,
+    "reason": "computes the awaiting_reply_by_person per-person thread queue; reader-scoped comms measure not materialized in biz.measure_values"
+   }
   },
   {
    "id": "colleagues_waiting",
@@ -84,7 +95,11 @@
    "person": "person_id",
    "scope": "self",
    "fast": true,
-   "measure": null
+   "measure": {
+    "missing": "colleagues_waiting_by_person",
+    "related": "awaiting_reply_by_person",
+    "reason": "counts unanswered internal-only email threads and 1:1 Teams DMs per person, a distinct internal subset of awaiting_reply_by_person"
+   }
   },
   {
    "id": "org_span",
@@ -112,7 +127,10 @@
     "order": "count_desc"
    },
    "fast": true,
-   "measure": null
+   "measure": {
+    "missing": "org_span_of_control",
+    "reason": "lists direct manager-to-report edges in the org chart; no org-structure measure exists in the catalogue"
+   }
   },
   {
    "id": "org_depth",
@@ -137,7 +155,10 @@
     "order": "as_read"
    },
    "fast": true,
-   "measure": null
+   "measure": {
+    "missing": "org_chart_depth",
+    "reason": "computes reporting-chain levels from top leaders in staff; no org-structure measure exists in the catalogue"
+   }
   },
   {
    "id": "org_teams",
@@ -155,7 +176,10 @@
    },
    "fast": true,
    "scope": "full",
-   "measure": null
+   "measure": {
+    "missing": "team_shape_by_department",
+    "reason": "summarizes headcount, manager count and span of control per department; no org-structure measure exists in the catalogue"
+   }
   },
   {
    "id": "leader_scorecard",
@@ -177,7 +201,10 @@
    "person": "person_id",
    "scope": "full",
    "fast": true,
-   "measure": null
+   "measure": {
+    "missing": "leader_team_scorecard",
+    "reason": "aggregates subtree headcount, reply time and waiting threads per leader; composite leadership metric not in the catalogue"
+   }
   },
   {
    "id": "team_responsiveness",
@@ -197,7 +224,10 @@
    },
    "fast": true,
    "scope": "full",
-   "measure": null
+   "measure": {
+    "missing": "team_reply_time_by_department",
+    "reason": "measures department-level email reply rate and median reply hours over 28 days; no email responsiveness measure exists in the catalogue"
+   }
   },
   {
    "id": "workload_balance",
@@ -217,7 +247,11 @@
    },
    "scope": "full",
    "fast": true,
-   "measure": null
+   "measure": {
+    "missing": "workload_balance_by_department",
+    "related": "mail_sent",
+    "reason": "measures per-department per-person email, Teams and meeting spread over 28 days; no workload distribution measure exists in the catalogue"
+   }
   },
   {
    "id": "team_mail_weekly",
@@ -234,7 +268,11 @@
    },
    "scope": "full",
    "fast": true,
-   "measure": null
+   "measure": {
+    "id": "mail_sent",
+    "reconciles": false,
+    "reason": "uses {where:mail_sent} over 12 weeks; mail_sent is a reader-scoped comms measure not materialized in biz.measure_values"
+   }
   },
   {
    "id": "customer_mail",
@@ -251,7 +289,11 @@
    },
    "scope": "everyone",
    "fast": true,
-   "measure": null
+   "measure": {
+    "missing": "customer_mail_volume",
+    "related": "mail_received",
+    "reason": "counts all mail messages and threads linked to matched customers over 28 days, differing from whole-company mail_received"
+   }
   },
   {
    "id": "customers_waiting",
@@ -272,7 +314,10 @@
     "horizontal": true
    },
    "sql": "WITH RECURSIVE {customer_conversations} SELECT customer, count(*) AS threads_waiting, round((max(extract(epoch FROM now() - received_at)) / 86400)::numeric, 1) AS oldest_days, (array_agg(summary ORDER BY received_at DESC))[1] AS latest_ask, (SELECT count(DISTINCT m.mb) FROM named n2 CROSS JOIN LATERAL unnest(n2.mailboxes) AS m(mb) WHERE n2.customer = named.customer AND NOT n2.reply_unknown) AS people_waited_on, (array_agg(customer_code ORDER BY received_at DESC) FILTER (WHERE customer_code IS NOT NULL))[1] AS customer_code, (array_agg(customer_handle ORDER BY received_at DESC) FILTER (WHERE customer_handle IS NOT NULL))[1] AS customer_handle, (array_agg(customer_chain ORDER BY received_at DESC) FILTER (WHERE customer_chain IS NOT NULL))[1] AS customer_chain FROM named WHERE customer IS NOT NULL AND NOT reply_unknown GROUP BY customer ORDER BY threads_waiting DESC, oldest_days DESC",
-   "measure": null
+   "measure": {
+    "missing": "customers_waiting_threads",
+    "reason": "counts open customer conversation threads awaiting our reply; no customer-reply queue measure exists in the catalogue"
+   }
   },
   {
    "id": "customers_reply_unknown",
@@ -293,7 +338,10 @@
     "horizontal": true
    },
    "sql": "WITH RECURSIVE {customer_conversations} SELECT customer, count(*) AS threads_reply_unknown, round((max(extract(epoch FROM now() - received_at)) / 86400)::numeric, 1) AS oldest_days, (array_agg(summary ORDER BY received_at DESC))[1] AS latest_ask, 'no mail we sent is captured in the mailbox it came to' AS reason, (array_agg(customer_code ORDER BY received_at DESC) FILTER (WHERE customer_code IS NOT NULL))[1] AS customer_code, (array_agg(customer_handle ORDER BY received_at DESC) FILTER (WHERE customer_handle IS NOT NULL))[1] AS customer_handle, (array_agg(customer_chain ORDER BY received_at DESC) FILTER (WHERE customer_chain IS NOT NULL))[1] AS customer_chain FROM named WHERE customer IS NOT NULL AND reply_unknown GROUP BY customer ORDER BY threads_reply_unknown DESC, oldest_days DESC",
-   "measure": null
+   "measure": {
+    "missing": "customers_reply_unknown_threads",
+    "reason": "counts customer threads where our reply cannot be confirmed because sent mail is missing; no catalogue measure tracks reply uncertainty"
+   }
   },
   {
    "id": "waiting_on_others",
@@ -311,7 +359,10 @@
     ]
    },
    "sql": "WITH last AS (SELECT DISTINCT ON (e.mailbox, e.thread) e.mailbox, e.thread, e.sender, e.received_at, e.to_addresses FROM email_copies e WHERE e.thread IS NOT NULL AND e.received_at >= now() - interval '30 days' AND e.mailbox IN (SELECT person_id FROM staff) ORDER BY e.mailbox, e.thread, e.received_at DESC, e.message_id DESC) SELECT s.name AS person, s.department, count(*) AS threads_waiting, round((max(extract(epoch FROM now() - l.received_at)) / 86400)::numeric, 1) AS oldest_days, s.person_id FROM last l JOIN staff s ON s.person_id = l.mailbox AND l.sender = s.email WHERE l.received_at < now() - interval '3 days' AND EXISTS (SELECT 1 FROM unnest(l.to_addresses) a WHERE split_part(a, '@', 2) <> split_part(s.email, '@', 2)) GROUP BY s.name, s.department, s.person_id ORDER BY threads_waiting DESC",
-   "measure": null
+   "measure": {
+    "missing": "waiting_on_outside_by_person",
+    "reason": "counts outbound threads per person awaiting an external reply; no outbound-waiting measure exists in the catalogue"
+   }
   },
   {
    "id": "planner_open",
@@ -329,7 +380,10 @@
     ]
    },
    "sql": "SELECT s.name AS person, s.department, count(*) FILTER (WHERE m.due_date IS NULL OR m.due_date >= now() - interval '90 days') AS open_tasks, count(*) FILTER (WHERE m.due_date < now() AND m.due_date >= now() - interval '90 days') AS overdue, count(*) FILTER (WHERE m.due_date < now() - interval '90 days') AS overdue_90_days, count(*) AS total_open, s.person_id FROM mission_control_items m CROSS JOIN LATERAL jsonb_array_elements_text(CASE WHEN jsonb_typeof(m.fields->'assignees') = 'array' THEN m.fields->'assignees' WHEN jsonb_typeof(m.fields->'assignees') = 'string' AND left(btrim(m.fields->>'assignees'), 1) = '[' THEN (m.fields->>'assignees')::jsonb ELSE '[]'::jsonb END) a(pid) JOIN staff s ON s.person_id = a.pid WHERE m.item_kind = 'planner_task' AND m.completed_at IS NULL GROUP BY s.name, s.department, s.person_id ORDER BY open_tasks DESC, overdue_90_days DESC, s.name",
-   "measure": null
+   "measure": {
+    "missing": "open_planner_tasks_by_person",
+    "reason": "counts open and overdue Microsoft Planner tasks per person; no Planner task measure exists in the catalogue"
+   }
   },
   {
    "id": "approvals_decided",
@@ -347,7 +401,10 @@
     "stacked": true
    },
    "sql": "SELECT coalesce(s.name, m.assigned_to) AS decided_by, count(*) FILTER (WHERE m.status = 'approved') AS approved, count(*) FILTER (WHERE m.status = 'rejected') AS rejected FROM mission_control_items m LEFT JOIN staff s ON s.email = lower(m.assigned_to) WHERE m.item_kind = 'approval' AND m.completed_at >= now() - interval '30 days' GROUP BY 1 ORDER BY 2 DESC",
-   "measure": null
+   "measure": {
+    "missing": "approvals_decided_count",
+    "reason": "counts Mission Control approvals approved and rejected over 30 days; no approval workflow measure exists in the catalogue"
+   }
   },
   {
    "id": "approvals_waiting",
@@ -363,7 +420,10 @@
     ]
    },
    "sql": "SELECT coalesce(s.name, m.owner) AS requested_by, count(*) AS waiting, round((max(extract(epoch FROM now() - (m.fields->>'requested_at')::timestamptz)) / 86400)::numeric, 1) AS oldest_days FROM mission_control_items m LEFT JOIN staff s ON s.email = lower(m.owner) WHERE m.item_kind = 'approval' AND m.status = 'pending' AND coalesce(m.fields->>'requested_at', '') <> '' GROUP BY 1 ORDER BY 2 DESC",
-   "measure": null
+   "measure": {
+    "missing": "approvals_waiting_count",
+    "reason": "counts open Mission Control approvals awaiting decision and their age; no approval workflow measure exists in the catalogue"
+   }
   },
   {
    "id": "approval_speed",
@@ -380,7 +440,10 @@
     "horizontal": true
    },
    "scope": "everyone",
-   "measure": null
+   "measure": {
+    "missing": "approval_turnaround_minutes",
+    "reason": "measures median turnaround minutes for decided Mission Control approvals over 30 days; no approval speed measure exists in the catalogue"
+   }
   },
   {
    "id": "decisions_said",
@@ -397,7 +460,11 @@
    },
    "sql": "WITH named AS (SELECT f.*, coalesce(CASE WHEN length(btrim(f.who)) < 2 OR left(btrim(f.who), 1) = '{' OR lower(btrim(f.who)) ~ '^(us|we|i|me|they|you|our team|petra staff|customer|supplier|vendor|sender|speaker|colleague|someone|unknown|outside( sender| party| supplier| customer)?)( \\(.*\\))?$' THEN NULL ELSE btrim(f.who) END, s.name, CASE WHEN f.sender LIKE '{%' THEN coalesce(nullif(btrim(substring(f.sender FROM '\"display_name\"\\s*:\\s*\"([^\"]*)\"')), ''), 'Teams ' || coalesce(substring(f.sender FROM '\"kind\"\\s*:\\s*\"([a-z]+)\"'), 'user') || ' ' || substring(f.sender FROM '\"id\"\\s*:\\s*\"([^\"]+)\"'), 'Unknown sender') END, nullif(btrim(f.sender), ''), 'Unknown sender') AS by_whom, coalesce(nullif(f.thread, ''), f.handle) AS thread_key FROM comms_findings f LEFT JOIN staff s ON (f.source = 'email' AND s.email = lower(f.sender)) OR (f.source = 'teams' AND s.person_id = substring(f.sender FROM '\"id\"\\s*:\\s*\"([^\"]+)\"')) WHERE f.kind = 'decision' AND f.said_at >= now() - interval '14 days'), issues AS (SELECT DISTINCT ON (thread_key, by_whom, topic) *, count(*) OVER (PARTITION BY thread_key, by_whom, topic) AS messages FROM named ORDER BY thread_key, by_whom, topic, said_at DESC) SELECT by_whom || ': ' || summary AS decision, floor(extract(epoch FROM now() - said_at) / 86400)::int AS days_ago, messages, topic, source, handle FROM issues ORDER BY said_at DESC LIMIT 100",
    "fast": true,
-   "measure": null
+   "measure": {
+    "id": "decisions_count",
+    "reconciles": false,
+    "reason": "lists individual recent decisions over 14 days rather than summing a full period total against biz.measure_values"
+   }
   },
   {
    "id": "who_decides",
@@ -416,7 +483,11 @@
    },
    "fast": true,
    "scope": "full",
-   "measure": null
+   "measure": {
+    "id": "decisions_count",
+    "reconciles": false,
+    "reason": "counts decisions_count, requests_count and complaints_count by department over 30 days; reader-scoped comms measures not stored in biz.measure_values"
+   }
   },
   {
    "id": "how_decisions_are_made",
@@ -434,7 +505,11 @@
    },
    "fast": true,
    "scope": "full",
-   "measure": null
+   "measure": {
+    "missing": "team_decision_patterns",
+    "related": "decisions_count",
+    "reason": "breaks down manager vs individual-contributor decision share per department over 30 days; no decision-authority share measure exists in the catalogue"
+   }
   },
   {
    "id": "feedback_topics",
@@ -454,7 +529,11 @@
    },
    "sql": "SELECT f.topic, count(*) FILTER (WHERE f.kind = 'complaint') AS complaints, count(*) FILTER (WHERE f.kind = 'praise') AS praise FROM comms_findings f WHERE f.kind IN ('complaint', 'praise') AND f.from_side IN ('customer', 'outside') AND f.said_at >= now() - interval '90 days' GROUP BY f.topic ORDER BY complaints DESC, praise DESC",
    "fast": true,
-   "measure": null
+   "measure": {
+    "missing": "external_feedback_by_topic",
+    "related": "complaints_count",
+    "reason": "counts outside-only complaints and praise by topic over 90 days, narrower than company-wide complaints_count and adding praise"
+   }
   },
   {
    "id": "complaints_latest",
@@ -471,7 +550,11 @@
    },
    "sql": "WITH named AS (SELECT f.*, coalesce(CASE WHEN length(btrim(f.who)) < 2 OR left(btrim(f.who), 1) = '{' OR lower(btrim(f.who)) ~ '^(us|we|i|me|they|you|our team|petra staff|customer|supplier|vendor|sender|speaker|colleague|someone|unknown|outside( sender| party| supplier| customer)?)( \\(.*\\))?$' THEN NULL ELSE btrim(f.who) END, s.name, CASE WHEN f.sender LIKE '{%' THEN coalesce(nullif(btrim(substring(f.sender FROM '\"display_name\"\\s*:\\s*\"([^\"]*)\"')), ''), 'Teams ' || coalesce(substring(f.sender FROM '\"kind\"\\s*:\\s*\"([a-z]+)\"'), 'user') || ' ' || substring(f.sender FROM '\"id\"\\s*:\\s*\"([^\"]+)\"'), 'Unknown sender') END, nullif(btrim(f.sender), ''), 'Unknown sender') AS by_whom, coalesce(nullif(f.thread, ''), f.handle) AS thread_key FROM comms_findings f LEFT JOIN staff s ON (f.source = 'email' AND s.email = lower(f.sender)) OR (f.source = 'teams' AND s.person_id = substring(f.sender FROM '\"id\"\\s*:\\s*\"([^\"]+)\"')) WHERE f.kind = 'complaint' AND f.from_side IN ('customer', 'outside') AND f.said_at >= now() - interval '30 days'), issues AS (SELECT DISTINCT ON (thread_key, by_whom, topic) *, count(*) OVER (PARTITION BY thread_key, by_whom, topic) AS messages FROM named ORDER BY thread_key, by_whom, topic, said_at DESC) SELECT coalesce((SELECT c.name FROM customers c WHERE c.handle = ANY(i.customers) ORDER BY c.name LIMIT 1), by_whom) || ': ' || summary AS complaint, floor(extract(epoch FROM now() - said_at) / 86400)::int AS days_ago, messages, topic, handle FROM issues i ORDER BY said_at DESC LIMIT 100",
    "fast": true,
-   "measure": null
+   "measure": {
+    "missing": "external_complaints_count",
+    "related": "complaints_count",
+    "reason": "lists recent outside-only complaints over 30 days, a filtered customer/outside subset of all complaints_count"
+   }
   },
   {
    "id": "requests_topics",
@@ -489,7 +572,11 @@
    },
    "sql": "SELECT f.topic, count(*) AS requests, count(*) FILTER (WHERE f.said_at >= now() - interval '7 days') AS last_7_days FROM comms_findings f WHERE f.kind = 'request' AND f.from_side IN ('customer', 'outside') AND f.said_at >= now() - interval '30 days' GROUP BY f.topic ORDER BY requests DESC",
    "fast": true,
-   "measure": null
+   "measure": {
+    "missing": "external_requests_by_topic",
+    "related": "requests_count",
+    "reason": "counts outside-only customer and supplier requests by topic over 30 days, a filtered subset of all requests_count"
+   }
   },
   {
    "id": "supplier_lead_time",
@@ -506,7 +593,11 @@
     "horizontal": true
    },
    "scope": "everyone",
-   "measure": null
+   "measure": {
+    "missing": "supplier_po_lead_time_median",
+    "related": "receipt_lead_time",
+    "reason": "computes per-supplier median and p90 days from PO order to first receipt (>=3 POs, 365d), differing from receipt_lead_time mean across all receipts"
+   }
   },
   {
    "id": "revenue_this_month_outlook",
@@ -547,7 +638,11 @@
     "horizontal": true
    },
    "scope": "everyone",
-   "measure": null
+   "measure": {
+    "missing": "finished_stock_shortfall",
+    "related": "stock_on_hand",
+    "reason": "compares open sales-order demand converted to stock units against finished-product stock_on_hand to compute shortfall per item"
+   }
   },
   {
    "id": "receivables_to_chase",
@@ -589,7 +684,11 @@
     "facet": "currency"
    },
    "scope": "everyone",
-   "measure": null
+   "measure": {
+    "missing": "dormant_customers_revenue",
+    "related": "revenue",
+    "reason": "ranks customers with no invoice in the last 90 days by their prior-year invoiced revenue; no churn/dormancy measure exists in the catalogue"
+   }
   },
   {
    "id": "customers_below_cost",
@@ -606,7 +705,11 @@
     ]
    },
    "scope": "everyone",
-   "measure": null
+   "measure": {
+    "missing": "customers_below_cost_shortfall",
+    "related": "loss_below_cost",
+    "reason": "identifies customer-item pairs invoiced more than 5% below cost over 180 days, a thresholded pair subset of loss_below_cost"
+   }
   },
   {
    "id": "customers_price_dropped",
@@ -623,7 +726,11 @@
     ]
    },
    "scope": "everyone",
-   "measure": null
+   "measure": {
+    "missing": "price_drop_revenue_impact",
+    "related": "revenue",
+    "reason": "identifies customer-item pairs whose realized unit price fell at least 10% between 180-day windows and estimates revenue given up"
+   }
   }
  ]
 }

@@ -296,11 +296,11 @@ class InventoryViews(unittest.TestCase):
 
     def test_a_supplier_items_month_count_is_its_items(self):
         (row,) = self.rows("SELECT month, item_code, per_supplier_item, on_hand, expired, "
-                           "status, supplier, supplier_handle, supplier_item_number "
+                           "unit, status, supplier, supplier_handle, supplier_item_number "
                            "FROM stock_monthly WHERE per_supplier_item AND item_code <> "
                            "'RM-BASE'")   # the base fixture's own
-        self.assertEqual((str(row["month"]), row["item_code"], row["status"]),
-                         ("2024-07-01", "RM-GLY99", "Available"))
+        self.assertEqual((str(row["month"]), row["item_code"], row["unit"], row["status"]),
+                         ("2024-07-01", "RM-GLY99", "KG", "Available"))
         self.assertEqual(Decimal(str(row["on_hand"])), Decimal("29.122"))
         # the supplier item it counts and its supplier: the key a whole-item count has not
         self.assertEqual(row["supplier_item_number"], "2118")

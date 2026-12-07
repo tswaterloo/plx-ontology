@@ -7460,4 +7460,51 @@ class AskWarmStatus(_Model):
     """Whether a warm Ask session is ready or starting for this reader (Ask spec 19 S3)."""
     ready: bool
     warming: bool
+
+
+class AdoptionTotals(_Model):
+    page_opens: int = 0
+    questions_asked: int = 0
+    answers_used: int = 0
+    answers_saved: int = 0
+
+
+class AdoptionPerson(_Model):
+    """One person's Workbench usage counts and times (never question or answer content)."""
+    reader_key: str
+    name: str
+    first_seen_at: str
+    last_seen_at: str
+    active_days: int
+    page_opens: int
+    pages: dict[str, int] = Field(default_factory=dict)
+    questions_asked: int
+    questions_today: int
+    answers_used: int
+    answers_saved: int
+
+
+class AdoptionDay(_Model):
+    day: str
+    active_people: int
+    page_opens: int
+    questions_asked: int
+    answers_used: int
+    answers_saved: int
+
+
+class AdoptionSummary(_Model):
+    """Per-person and per-day Workbench adoption log (counts, kinds and times only; owner only)."""
+    today: str
+    days: int
+    since_day: str
+    until_day: str
+    anyone_queried_today: bool
+    people_active_today: int
+    questions_today: int
+    totals: AdoptionTotals
+    people: list[AdoptionPerson] = Field(default_factory=list)
+    by_day: list[AdoptionDay] = Field(default_factory=list)
+
+
 MeasureInfo.model_rebuild()

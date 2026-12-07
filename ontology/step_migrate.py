@@ -367,7 +367,7 @@ STEPS: dict[str, Spec] = {
                         reads=("task_ids", "task_names"),
                         inputs=_fixed("Person", "AssemblyOrder", "PurchaseOrder",
                                       "SalesOrder", "Customer", "PlannerTask", "MCTask",
-                                      "MCApproval")),
+                                      "MCApproval", "RelSageArSalesperson")),
     "with_people": Spec(("person:",), CODE["with_people"],
                         writes=_named_links("Email.sent_by_person", "Email.addressed_to_person",
                                             "CalendarEvent.with_person", "Meeting.with_person",
@@ -1535,6 +1535,234 @@ def _input_filter(types: Sequence[str] | None) -> str:
             "WHERE o.object_type = d.t AND starts_with(o.object_id, d.p))")
 
 
+_TEMP_FILE_LIMIT_RE = re.compile(r"^-1$|^\d+(?:[kMGT]?B)?$")
+_WIPE_MIN_SERVED = 100
+_MIN_TEMP_FREE_BYTES = 100 * 1024**3
+_MIN_OUT_FREE_BYTES = 150 * 1024**3
+_MIN_PG_FREE_BYTES = 60 * 1024**3
+_MIN_MEM_AVAIL_BYTES = 12 * 1024**3
+
+
+def _configure_pg_session(pg: Any, *, allow_standby: bool = False) -> None:
+    """Set session-level Postgres GUCs so role-level request timeouts or small
+    ``temp_file_limit`` never kill a step build, and refuse a read-only standby before
+    starting a copy that creates temp tables. Ends with ``commit()`` so the caller's
+    subsequent ``SET TRANSACTION ISOLATION LEVEL`` starts a fresh transaction."""
+    if not allow_standby:
+        in_rec = pg.execute("SELECT pg_is_in_recovery()").fetchone()[0]
+        if in_rec:
+            raise RuntimeError("step_migrate_refused_standby:pg_is_in_recovery")
+    pg.execute("SET idle_in_transaction_session_timeout = 0")
+    pg.execute("SET statement_timeout = 0")
+    ver = getattr(getattr(pg, "info", None), "server_version", None)
+    if ver is None:
+        ver = int(pg.execute("SHOW server_version_num").fetchone()[0])
+    if int(ver) >= 170000:
+        pg.execute("SET transaction_timeout = 0")
+    limit = os.environ.get("PLX_PG_TEMP_FILE_LIMIT", "50GB").strip()
+    if not _TEMP_FILE_LIMIT_RE.fullmatch(limit):
+        raise ValueError(f"invalid_temp_file_limit:{limit!r}")
+    pg.execute(f"SET temp_file_limit = '{limit}'")
+    if not getattr(pg, "autocommit", False):
+        pg.commit()
+
+
+def _copy_formula_texts(pg: Any, conn: sqlite3.Connection) -> tuple[int, int]:
+    """Copy ``text_fields`` and ``text_chunks`` for formula-named sheets already present
+    in ``conn`` under the caller's ``REPEATABLE READ`` Postgres transaction."""
+    from ontology import formula_lines as FL
+    prev_factory = conn.row_factory
+    conn.row_factory = sqlite3.Row
+    try:
+        sheet_ids = sorted(FL.read_sheets(conn).keys())
+    finally:
+        conn.row_factory = prev_factory
+    if not sheet_ids:
+        return (0, 0)
+    tf_rows = 0
+    tc_rows = 0
+    field_ids: list[int] = []
+    with pg.cursor() as cur:
+        for start in range(0, len(sheet_ids), 1000):
+            chunk = sheet_ids[start:start + 1000]
+            cur.execute(
+                "SELECT field_id, object_id, version_handle, citation, field_path, "
+                "document_kind, sender_class, markings, text_digest "
+                "FROM ontology.text_fields "
+                "WHERE object_id = ANY(%s) AND field_path = %s",
+                (chunk, FL.TEXT_PATH),
+            )
+            rows = cur.fetchall()
+            if rows:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO text_fields "
+                    "(field_id, object_id, version_handle, citation, field_path, "
+                    "document_kind, sender_class, markings, text_digest) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    rows,
+                )
+                tf_rows += len(rows)
+                field_ids.extend(int(r[0]) for r in rows)
+        for start in range(0, len(field_ids), 2000):
+            fchunk = field_ids[start:start + 2000]
+            cur.execute(
+                "SELECT chunk_id, field_id, start, body "
+                "FROM ontology.text_chunks WHERE field_id = ANY(%s)",
+                (fchunk,),
+            )
+            crows = cur.fetchall()
+            if crows:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO text_chunks "
+                    "(chunk_id, field_id, start, body) VALUES (?, ?, ?, ?)",
+                    [(r[0], r[1], r[2], bytes(r[3]) if isinstance(r[3], memoryview) else r[3])
+                     for r in crows],
+                )
+                tc_rows += len(crows)
+    conn.execute("CREATE INDEX IF NOT EXISTS text_fields_by_object "
+                 "ON text_fields(object_id, field_path)")
+    conn.execute("CREATE INDEX IF NOT EXISTS text_chunks_by_field "
+                 "ON text_chunks(field_id, start)")
+    return (tf_rows, tc_rows)
+
+
+def _check_no_prefix_wipe(layer_conn: sqlite3.Connection, dsn: str,
+                          owned: Sequence[Mapping[str, Any]], *,
+                          min_served: int = _WIPE_MIN_SERVED) -> list[str]:
+    """Refuse a step layer that drops any served prefix or (prefix, link_type) with at
+    least ``min_served`` Postgres rows down to 0."""
+    if not owned:
+        return []
+    import psycopg
+    from ontology.pg_byte_order import key_collate
+    wiped: list[str] = []
+    with psycopg.connect(dsn) as pg, pg.cursor() as cur:
+        c = key_collate(cur)
+        for o in owned:
+            p, end, froms = o["prefix"], o["end"], o.get("from")
+            if froms:
+                from_sql = " AND (" + " OR ".join(
+                    "substr(from_object, 1, ?) = ?" for _ in froms) + ")"
+                from_params = [x for f in froms for x in (len(f), f)]
+            else:
+                from_sql = ""
+                from_params = []
+            (layer_total,) = layer_conn.execute(
+                f"SELECT count(*) FROM link_rows WHERE link_id >= ? AND link_id < ?{from_sql}",
+                [p, end, *from_params],
+            ).fetchone()
+            layer_by_type = dict(layer_conn.execute(
+                f"SELECT link_type, count(*) FROM link_rows WHERE link_id >= ? AND link_id < ?"
+                f"{from_sql} GROUP BY link_type",
+                [p, end, *from_params],
+            ).fetchall())
+            cur.execute(
+                f"SELECT count(*) FROM ontology.link_rows WHERE link_id{c} >= %s AND "
+                f"link_id{c} < %s AND (%s::text[] IS NULL OR EXISTS (SELECT 1 "
+                "FROM unnest(%s::text[]) f WHERE starts_with(from_object, f)))",
+                (p, end, froms, froms),
+            )
+            pg_total = int(cur.fetchone()[0])
+            if pg_total >= min_served and int(layer_total) == 0:
+                wiped.append(f"prefix:{p}:pg={pg_total}")
+                continue
+            if pg_total >= min_served:
+                cur.execute(
+                    f"SELECT link_type, count(*) FROM ontology.link_rows WHERE link_id{c} >= %s "
+                    f"AND link_id{c} < %s AND (%s::text[] IS NULL OR EXISTS (SELECT 1 "
+                    "FROM unnest(%s::text[]) f WHERE starts_with(from_object, f))) "
+                    "GROUP BY link_type",
+                    (p, end, froms, froms),
+                )
+                for lt, pg_cnt in cur.fetchall():
+                    if int(pg_cnt) >= min_served and int(layer_by_type.get(lt, 0)) == 0:
+                        wiped.append(f"link_type:{p}{lt}:pg={int(pg_cnt)}")
+    if wiped:
+        raise RuntimeError("step_layer_wipes_links:" + ",".join(wiped))
+    return wiped
+
+
+def _mem_available_bytes(meminfo: Path = Path("/proc/meminfo")) -> int | None:
+    try:
+        for line in meminfo.read_text("utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return int(parts[1]) * 1024
+    except OSError:
+        return None
+    return None
+
+
+def _existing_ancestor(path: Path) -> Path:
+    p = path
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    return p
+
+
+def _pg_is_local(pg: Any) -> bool:
+    host = getattr(getattr(pg, "info", None), "host", "") or ""
+    return not host or host.startswith("/") or host in ("localhost", "127.0.0.1", "::1")
+
+
+def preflight_resources(out: Path, dsn: str, *, concurrency: int | None = None,
+                        meminfo: Path = Path("/proc/meminfo")) -> dict[str, Any]:
+    """Fail at second 0 if SQLite temp, output dir, Postgres data dir, or available RAM
+    falls below safe step-build floors."""
+    import shutil
+    errors: list[str] = []
+    raw_tmp = os.environ.get("SQLITE_TMPDIR") or os.environ.get("TMPDIR") or "/tmp"
+    tmp_path = Path(raw_tmp)
+    tmp_free = shutil.disk_usage(_existing_ancestor(tmp_path)).free
+    if tmp_free < _MIN_TEMP_FREE_BYTES:
+        errors.append(f"sqlite_tmp_low_disk:{tmp_path}:{tmp_free // 1024**3}GB<100GB")
+    elif str(tmp_path) == "/tmp" and tmp_free < 2 * _MIN_TEMP_FREE_BYTES:
+        errors.append(f"sqlite_tmp_on_root:{tmp_path}:{tmp_free // 1024**3}GB")
+
+    out_probe = _existing_ancestor(out.parent)
+    out_free = shutil.disk_usage(out_probe).free
+    if out_free < _MIN_OUT_FREE_BYTES:
+        errors.append(f"out_dir_low_disk:{out.parent}:{out_free // 1024**3}GB<150GB")
+
+    pg_data_dir: str | None = None
+    pg_free: int | None = None
+    try:
+        import psycopg
+        with psycopg.connect(dsn, connect_timeout=5) as pg:
+            if pg.execute("SELECT pg_is_in_recovery()").fetchone()[0]:
+                errors.append("pg_is_in_recovery")
+            if _pg_is_local(pg):
+                row = pg.execute("SHOW data_directory").fetchone()
+                if row and row[0] and Path(row[0]).exists():
+                    pg_data_dir = row[0]
+                    pg_free = shutil.disk_usage(pg_data_dir).free
+                    if pg_free < _MIN_PG_FREE_BYTES:
+                        errors.append(f"pg_data_low_disk:{pg_data_dir}:{pg_free // 1024**3}GB<60GB")
+    except Exception:
+        pass
+
+    mem_avail = _mem_available_bytes(meminfo)
+    side = _step_concurrency(concurrency)
+    if mem_avail is not None and mem_avail < _MIN_MEM_AVAIL_BYTES and side > 1:
+        errors.append(
+            f"low_mem_available:{mem_avail // 1024**3}GiB<12GiB_with_concurrency={side}")
+
+    info = {
+        "tmp_path": str(tmp_path),
+        "tmp_free_gb": tmp_free // 1024**3,
+        "out_free_gb": out_free // 1024**3,
+        "pg_data_dir": pg_data_dir,
+        "pg_free_gb": None if pg_free is None else pg_free // 1024**3,
+        "mem_avail_gib": None if mem_avail is None else mem_avail // 1024**3,
+        "concurrency": side,
+        "errors": errors,
+    }
+    if errors:
+        raise RuntimeError("step_preflight_failed:" + ",".join(errors))
+    return info
+
+
 def _served_value_part(path: str, dsn: str, snapshot: str, types: Sequence[str] | None,
                        drop_types: Sequence[str], drop_prefixes: Sequence[str],
                        low: str | None, high: str | None) -> str:
@@ -1558,6 +1786,7 @@ def _served_value_part(path: str, dsn: str, snapshot: str, types: Sequence[str] 
         params["high"] = high
     part = S.ValuePart(path)
     with psycopg.connect(dsn) as pg:
+        _configure_pg_session(pg, allow_standby=True)
         pg.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         pg.execute(f"SET TRANSACTION SNAPSHOT '{snapshot}'")
         # a range of objects: their versions, sources and cells by key, never a scan of
@@ -1655,22 +1884,24 @@ def _part_folder(builder: Any) -> tempfile.TemporaryDirectory:
 
 def copy_served(dsn: str, builder: Any, *, types: Sequence[str] | None,
                 unit: Mapping[str, Any] | None = None, workers: int | None = None,
-                link_workers: int | None = None) -> Iterator[dict[str, Any]]:
+                link_workers: int | None = None,
+                formula_texts: bool = False) -> Iterator[dict[str, Any]]:
     """Copy the served ontology's objects (of ``types``; None: every type) and their
     versions, removals, values and identifiers into ``builder``, leaving out what the unit
     migration ``unit`` (its record) deletes; yield every link touching them (the caller
     decides when each is shown to a step), in row order, the unit migration's links
     left out. Of the other objects' values, identifiers and links (none touching them)
     only the keys are copied (:data:`HELD`): the tripwire :func:`guard_inputs` lays over
-    them. The values are read by ``workers`` processes (None: every core), each a range
-    of the input objects under this copy's snapshot into a part the builder takes in
-    order (``StoreBuilder.add_value_parts``: the same rows and ids as adding them one by
-    one, which ``workers`` 0 does). ``link_workers``: the connections reading the links
-    at once (None: up to 8)."""
+    them (skipped unless ``PLX_STEP_TRIPWIRE=1``). The values are read by ``workers``
+    processes (None: every core), each a range of the input objects under this copy's
+    snapshot into a part the builder takes in order (``StoreBuilder.add_value_parts``: the
+    same rows and ids as adding them one by one, which ``workers`` 0 does).
+    ``link_workers``: the connections reading the links at once (None: up to 8)."""
     import psycopg
     from ontology import store_ddl
     drop_types, drop_prefixes, drop_links = _unit_drop(unit)
     with psycopg.connect(dsn) as pg:
+        _configure_pg_session(pg, allow_standby=False)
         pg.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")   # one snapshot
         cur = pg.cursor()
         cur.execute("CREATE TEMP TABLE inp (object_id text PRIMARY KEY)")
@@ -1682,7 +1913,10 @@ def copy_served(dsn: str, builder: Any, *, types: Sequence[str] | None,
             (types, types, drop_types, drop_prefixes))
         cur.execute("ANALYZE inp")
         if types is not None:
-            _copy_held_keys(cur, builder.connection, drop_types, drop_prefixes, drop_links)
+            if _tripwire(None):
+                _copy_held_keys(cur, builder.connection, drop_types, drop_prefixes, drop_links)
+            else:
+                _held_tables(builder.connection)
         cols = builder._INSERT
         # every object's own row (no versions, values or identifiers outside ``types``):
         # the tripwire a step reading an undeclared type trips (:func:`guard_inputs`)
@@ -1721,6 +1955,8 @@ def copy_served(dsn: str, builder: Any, *, types: Sequence[str] | None,
                 for batch in _rows(named, f"SELECT {sel} FROM ontology.object_values v JOIN "
                                           f"inp USING (object_id) ORDER BY {_VALUE_ORDER}"):
                     builder.add("object_values", batch)
+        if formula_texts:
+            _copy_formula_texts(pg, builder.connection)
         # the links: read raw from ``link_rows`` by every worker in row_no ranges under
         # this transaction's snapshot, their packed texts formatted here (the ``links``
         # view's link_text() per row was the copy's whole cost), shown in row order
@@ -1891,6 +2127,7 @@ def _served_links(dsn: str, snapshot: str, types: Sequence[str] | None,
 
     def connect() -> Any:
         pg = psycopg.connect(dsn)
+        _configure_pg_session(pg, allow_standby=True)
         pg.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         pg.execute(f"SET TRANSACTION SNAPSHOT '{snapshot}'")
         return pg
@@ -2794,7 +3031,8 @@ def build_layer(the_plan: Mapping[str, Any], new: Any, steps: Mapping[str, Any],
                 unit_layer: str | Path | None = None, normalizer: Any = None,
                 delta_mark: int = 0, specs: Mapping[str, Spec] = STEPS,
                 sequence: int | None = None, workers: int | None = None,
-                steps_side_by_side: int | None = None) -> dict[str, Any]:
+                steps_side_by_side: int | None = None,
+                allow_prefix_drop: bool = False) -> dict[str, Any]:
     """Run ``the_plan``'s steps (``steps``: name -> the build's step function, this tree's
     ``operating.build_steps.post_project``) against the served ontology at ``dsn`` (with
     ``unit_layer`` laid over it) and write their links into the store ``out`` (replaced)
@@ -2874,27 +3112,52 @@ def build_layer(the_plan: Mapping[str, Any], new: Any, steps: Mapping[str, Any],
                     builder.add("links", pending)
                     pending.clear()
 
-        take(copy_served(dsn, builder, types=inputs, unit=unit, workers=workers))
-        if unit_layer is not None:
-            take(copy_unit_layer(unit_layer, builder, workers=workers))
-        if pending:
-            builder.add("links", pending)
-            pending.clear()
-        # the served values of the re-run steps go: each derives them again (a step
-        # writing values runs first in name order, so no step before it saw them)
-        values_dropped = 0
-        if values_owned:
-            values_dropped = conn.execute("SELECT count(*) FROM object_values WHERE "
-                                          + values_where, values_params).fetchone()[0]
-            conn.execute("DELETE FROM object_values WHERE " + values_where, values_params)
-        report["input"] = {"links_shown": shown, "links_rederived": dropped,
-                           "values_rederived": values_dropped,
-                           "links_held": sum(len(v) for v in held.values()),
-                           "types": inputs,
-                           "seconds": round(time.monotonic() - started, 3)}
-        conn.commit()
-        guard_inputs(conn, inputs,   # the unit layer's other types held too
-                     [p for spec in specs.values() for p in spec.prefixes])
+        if not _tripwire(None):
+            from ontology import held_keys, input_guard
+            with held_keys.skipped():
+                take(copy_served(dsn, builder, types=inputs, unit=unit, workers=workers,
+                                 formula_texts="with_formula_lines" in run))
+                if unit_layer is not None:
+                    take(copy_unit_layer(unit_layer, builder, workers=workers))
+                if pending:
+                    builder.add("links", pending)
+                    pending.clear()
+                values_dropped = 0
+                if values_owned:
+                    values_dropped = conn.execute("SELECT count(*) FROM object_values WHERE "
+                                                  + values_where, values_params).fetchone()[0]
+                    conn.execute("DELETE FROM object_values WHERE " + values_where, values_params)
+                report["input"] = {"links_shown": shown, "links_rederived": dropped,
+                                   "values_rederived": values_dropped,
+                                   "links_held": sum(len(v) for v in held.values()),
+                                   "types": inputs,
+                                   "seconds": round(time.monotonic() - started, 3)}
+                conn.commit()
+                input_guard.guard_inputs(conn, inputs,
+                                         [p for spec in specs.values() for p in spec.prefixes])
+        else:
+            take(copy_served(dsn, builder, types=inputs, unit=unit, workers=workers,
+                             formula_texts="with_formula_lines" in run))
+            if unit_layer is not None:
+                take(copy_unit_layer(unit_layer, builder, workers=workers))
+            if pending:
+                builder.add("links", pending)
+                pending.clear()
+            # the served values of the re-run steps go: each derives them again (a step
+            # writing values runs first in name order, so no step before it saw them)
+            values_dropped = 0
+            if values_owned:
+                values_dropped = conn.execute("SELECT count(*) FROM object_values WHERE "
+                                              + values_where, values_params).fetchone()[0]
+                conn.execute("DELETE FROM object_values WHERE " + values_where, values_params)
+            report["input"] = {"links_shown": shown, "links_rederived": dropped,
+                               "values_rederived": values_dropped,
+                               "links_held": sum(len(v) for v in held.values()),
+                               "types": inputs,
+                               "seconds": round(time.monotonic() - started, 3)}
+            conn.commit()
+            guard_inputs(conn, inputs,   # the unit layer's other types held too
+                         [p for spec in specs.values() for p in spec.prefixes])
         analyze_input(conn)
         indexed = False
 
@@ -2930,6 +3193,9 @@ def build_layer(the_plan: Mapping[str, Any], new: Any, steps: Mapping[str, Any],
                         and UNDECLARED in str(exc.__cause__):
                     raise UndeclaredRead(f"step_read_undeclared_type:{name}") from exc
                 raise
+            if isinstance(result, Mapping) and (result.get("counts") or {}).get(
+                    "exclusion_unavailable", 0):
+                raise RuntimeError(f"step_exclusion_unavailable:{name}")
             conn.commit()
             report["steps"][name] = {"seconds": round(time.monotonic() - t, 3),
                                      "report": result, "mode": mode}
@@ -2971,6 +3237,9 @@ def build_layer(the_plan: Mapping[str, Any], new: Any, steps: Mapping[str, Any],
                 for name in names[i:j]:
                     if name in done and done[name][0] == "ok":
                         _, result, part, seconds = done[name]
+                        if isinstance(result, Mapping) and (result.get("counts") or {}).get(
+                                "exclusion_unavailable", 0):
+                            raise RuntimeError(f"step_exclusion_unavailable:{name}")
                         t = time.monotonic()
                         from ontology.project_parallel import merge_link_parts
                         merge_link_parts(builder, [Path(part)], rebuild_indexes=False)
@@ -3046,6 +3315,8 @@ def build_layer(the_plan: Mapping[str, Any], new: Any, steps: Mapping[str, Any],
             c.execute(f"CREATE TABLE {TABLE} (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             c.executemany(f"INSERT INTO {TABLE} VALUES (?, ?)",
                           [(k, json.dumps(v, sort_keys=True)) for k, v in record.items()])
+            if not allow_prefix_drop:
+                _check_no_prefix_wipe(c, dsn, owned)
             path = layer.keep_as_part()
         except BaseException:
             layer.abort()
@@ -3074,20 +3345,27 @@ def read_layer(path: str | Path) -> dict[str, Any]:
 
 def build_from_state(the_plan: Mapping[str, Any], new: Any, state: Path, out: Path, *,
                      dsn: str, unit_layer: Path | None = None, tenant: str = "plx",
-                     scratch: Path | None = None) -> dict[str, Any]:
+                     scratch: Path | None = None,
+                     allow_prefix_drop: bool = False) -> dict[str, Any]:
     """:func:`build_layer` with the host's capture sources (read-only) and the build's
     kept readings of captured files (a file is never read again when a reading is kept)."""
     import os
     import tempfile
     from integrations.captured_text import kept_readings
     from integrations.kept_members import kept_members
-    from ontology import project
+    from ontology import build_budget, project
     from ontology.delta import _internal_domains
     from ontology.project_incremental import MEMBERS, READINGS
     from operating import build_steps
     from operating.host import state_captures
     from ontology.schema_migrate import served_families
     from operating.pg.ontology_migrate import delta_mark
+
+    why_people = build_budget.people_guard()
+    if why_people is not None:
+        raise RuntimeError(f"people_guard_failed:{why_people}")
+    if os.environ.get("PLX_STEP_PREFLIGHT_SKIP") != "1":
+        preflight_resources(out, dsn)
 
     mark = delta_mark(dsn)   # before the snapshot: anything later is queued at the apply
     projection = state / "projection"
@@ -3106,7 +3384,8 @@ def build_from_state(the_plan: Mapping[str, Any], new: Any, state: Path, out: Pa
         from ontology.schema_migrate import next_sequence
         report = build_layer(the_plan, new, steps, dsn, out, sources=sources,
                              unit_layer=unit_layer, delta_mark=mark,
-                             sequence=next_sequence(dsn))
+                             sequence=next_sequence(dsn),
+                             allow_prefix_drop=allow_prefix_drop)
         report["snapshots_unopened"] = unopened
         report["sources"] = sorted(sources)
         report["sources_never_served"] = never
@@ -3143,6 +3422,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     b.add_argument("--served-compare-code", default=None,
                    help="that code in this tree's scheme (a pin of the same form, from "
                         "compare-pin), compared step by step")
+    b.add_argument("--allow-prefix-drop", action="store_true",
+                   help="permit a step layer that drops a >=100-row served prefix/link_type to 0")
     args = parser.parse_args(argv)
     if args.command == "compare-pin":
         print(json.dumps(compare_pin(args.tree), indent=1, sort_keys=True))
@@ -3167,7 +3448,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     from operating.pg import config
     report = build_from_state(the_plan, load_schema(), Path(args.state_dir), Path(args.out),
                               dsn=args.dsn or config.dsn(),
-                              unit_layer=Path(args.unit_layer) if args.unit_layer else None)
+                              unit_layer=Path(args.unit_layer) if args.unit_layer else None,
+                              allow_prefix_drop=bool(args.allow_prefix_drop))
     print(json.dumps(report, sort_keys=True, default=str))
     return 0
 

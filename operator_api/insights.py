@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
-from operating.insight_links import BUILTIN_FILE, UNCHECKED, link_of
+from operating.insight_links import BUILTIN_FILE, UNCHECKED, link_of, unchecked_for
 
 from . import models as m
 from .backend_pages import same_answer_access
@@ -131,7 +131,8 @@ class Spec:
     last_run: str = ""        # a scheduled one: when it last ran by itself, what it found
     page_id: str = ""         # saved answer page id (PLAN-P2-A7), when part of a saved page
     page_title: str = ""      # saved answer page title, when part of a saved page
-    measure: Mapping[str, str] = field(default_factory=dict)   # a built-in's declared measure link ({}: none)
+    measure: Mapping[str, str] = field(default_factory=dict)   # a built-in's declared reconciled measure link ({}: none)
+    measure_raw: Any = None                                    # full built-in measure declaration (link, reference, or missing)
 
 
 def _chart_spec(raw: Any) -> dict[str, Any]:
@@ -183,7 +184,8 @@ def builtin() -> tuple[Spec, ...]:
                         chart=_chart_spec(e.get("chart")), group=str(e.get("group") or ""),
                         person=str(e.get("person") or ""), scope=e["scope"],
                         rollup=_rollup(e.get("rollup")), fast=e.get("fast") is True,
-                        needs=_needs(e.get("needs")), measure=link_of(e.get("measure"))))
+                        needs=_needs(e.get("needs")), measure=link_of(e.get("measure")),
+                        measure_raw=e.get("measure")))
     return tuple(out)
 
 
@@ -1175,7 +1177,7 @@ def with_excluded(backend: Any, reader: Any, spec: Spec, out: dict[str, Any],
     """A measure tile's read with its exclusion counts kept beside it (read through the same
     door, now): the kept answer is the whole tile, so opening it reads nothing."""
     if spec.saved or not spec.id.startswith(MEASURE_TILE):
-        return out if spec.saved or spec.measure else {**out, "checked": dict(UNCHECKED)}
+        return out if spec.saved or spec.measure else {**out, "checked": unchecked_for(spec.measure_raw)}
     counted = _read_excluded(backend, reader, spec, seconds, ahead)
     out = {**out, "checked": checked_of(backend, reader, spec, out, seconds, ahead)}
     if any(e.n is None for e in counted):

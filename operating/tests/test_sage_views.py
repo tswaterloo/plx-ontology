@@ -35,7 +35,17 @@ def _store():
     s = tbv.build()
     obj = tbv.obj
     fg = obj(s, "Product", "portal.sage_ic_item", "sv-fg", {"name": "Calm Serum 30 mL",
-                                                             "code": "FP-CALM"})
+                                                             "code": "FP-CALM", "uom": "CSE"})
+    fg_portal = obj(s, "Product", "portal.app_product", "sv-fg-p", {
+        "name": "Calm Serum 30 mL", "code": "FP-CALM", "uom": "ea"})
+    # Portal ETL copy sourced from Sage (carries Sage's CSE stockunit): must not override FM/Portal
+    fg_sage_etl = "Product:portal.app_product:sv-fg-sage-etl"
+    s.obj(fg_sage_etl, "api:portal.app_product", tbv._api("portal.app_product", "sv-fg-sage-etl"),
+          "gold_etl_from_sage")
+    for prop, value in (("name", "Calm Serum 30 mL"), ("code", "FP-CALM"), ("uom", "cse")):
+        s.val(fg_sage_etl, prop, "text", value)
+    s.link("sv-fg-same", "Product.same_record_as", fg_portal, fg, "verified")
+    s.link("sv-fg-same-etl", "Product.same_record_as", fg_sage_etl, fg, "verified")
     base = obj(s, "Product", "portal.sage_ic_item", "sv-base", {"name": "Serum base",
                                                                  "code": "BK-BASE"})
     acme = "Customer:portal.sage_ar_customer:acme"
@@ -129,11 +139,13 @@ class SageViews(unittest.TestCase):
 
     def test_every_sales_history_line_is_one_row_with_its_customer_item_and_currency(self):
         sql = ("SELECT document_number, customer, customer_code, item_code, quantity_sold, "
-               "sales, sales_currency, cost_of_sales, transaction_date, fiscal_period "
+               "unit, sales, sales_currency, cost_of_sales, transaction_date, fiscal_period "
                "FROM sales_history WHERE item_code = 'FP-CALM'")
         got = self.rows(sql)
         self.assertEqual(len(got), N_LINES)                       # none lost, none doubled
         self.assertEqual(len({r["document_number"] for r in got}), N_LINES)
+        # Sage stocking unit (CSE), never the merged Portal copy's ea
+        self.assertEqual({r["unit"] for r in got}, {"CSE"})
         self.assertEqual({(r["customer"], r["customer_code"], str(r["transaction_date"]),
                            r["fiscal_period"]) for r in got},
                          {("Acme Ltd", "ACME", "2025-02-10", "02")})
@@ -226,11 +238,13 @@ class SageViews(unittest.TestCase):
                           for r in got.values()}, {("FP-CALM", product["handle"], "real")})
 
     def test_a_finished_product_carries_its_erp_code_and_pack(self):
-        (row,) = self.rows("SELECT code, erp_code, units_per_box, lead_time_days, "
-                           "product_handle, record_class FROM finished_products WHERE code = 'FG-CALM'")
+        (row,) = self.rows("SELECT code, erp_code, units_per_box, min_inventory_unit, "
+                           "lead_time_days, product_handle, record_class "
+                           "FROM finished_products WHERE code = 'FG-CALM'")
         (product,) = self.rows("SELECT handle FROM products WHERE item_code = 'FP-CALM'")
-        self.assertEqual((row["code"], row["erp_code"], row["product_handle"],
-                          row["record_class"]), ("FG-CALM", "FP-CALM", product["handle"], "real"))
+        self.assertEqual((row["code"], row["erp_code"], row["min_inventory_unit"],
+                          row["product_handle"], row["record_class"]),
+                         ("FG-CALM", "FP-CALM", "EA", product["handle"], "real"))
         self.assertEqual(Decimal(str(row["units_per_box"])), Decimal(12))
         self.assertIsNone(row["lead_time_days"])                  # "two weeks": no number
 

@@ -601,7 +601,7 @@ def _safe_clusters(rd: Reader, otype: str, recs: Mapping[str, Rec]) -> list[Thin
 
 
 @view("certificates_of_analysis",
-      "Every Certificate of Analysis (mail/SharePoint CoA), with product, lot, manufacture/doc dates, supplier, customer, and linked handles.",
+      "Every Certificate of Analysis (mail/SharePoint CoA), with product, lot, manufacture/doc dates, supplier, customer, certificate_key, and linked handles. Guarded views deduplicate by certificate_key within the reader's permissions.",
       [("product", "text", "material/product name as stated on the certificate"),
        ("product_code", "text", "supplier or item product code as stated"),
        ("lot", "text", "supplier lot/batch number as stated"),
@@ -609,6 +609,9 @@ def _safe_clusters(rd: Reader, otype: str, recs: Mapping[str, Rec]) -> list[Thin
        ("document_date", "date", "certificate issue/analysis date as stated"),
        ("supplier", "text", "supplier/manufacturer as stated (else linked PO supplier)"),
        ("customer", "text", "linked sales order or invoice customer, when linked"),
+       ("certificate_key", "text", "normalized certificate identity key from (product_code, lot) "
+        "else (product, lot), disambiguated by date when copies state conflicting dates; NULL "
+        "when unkeyed (never merged on a guess)"),
        ("lot_handle", "text", "handle of linked lot (join lots on handle)"),
        ("receipt_line_handle", "text", "handle of linked receipt line (join receipt_lines on handle)"),
        ("product_handle", "text", "handle of linked product (join products on handle)"),
@@ -620,7 +623,7 @@ def _safe_clusters(rd: Reader, otype: str, recs: Mapping[str, Rec]) -> list[Thin
              "SalesInvoice", "Customer", "Supplier", "Lot", "ReceiptLine", "Receipt",
              "Product", "Batch", *ORDER_SUPPLIER_READS),
       memos=("customers", "suppliers", "products", "lots", *ORDER_SUPPLIER_MEMOS),
-      covers=False, version=4, labels=("product_code", "lot"), grain=RECORD_GRAIN)
+      covers=False, version=5, labels=("product_code", "lot"), grain=RECORD_GRAIN)
 def _certificates_of_analysis(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = _doc_records(rd, "CertificateOfAnalysis", COA_PROPS)
     if not recs:
@@ -752,7 +755,9 @@ def _certificates_of_analysis(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     email_parties = coa_mail_parties(rd, mail_handles)
 
     from ontology.identity_scoring import normalize_name
+    from operating.pg import coa_identity
 
+    built_rows: list[Row] = []
     for thing in coa_things:
         row = Row(thing)
         prod_txt = fill(row, thing, "product", "product")
@@ -996,7 +1001,10 @@ def _certificates_of_analysis(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         if batch_from_text:
             row.derive("batch_handle", row, "lot")
 
-        yield row
+        built_rows.append(row)
+
+    coa_identity.assign_certificate_keys(built_rows)
+    yield from built_rows
 
 
 from operating.pg import business_views as _bv  # noqa: E402

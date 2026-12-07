@@ -100,6 +100,11 @@ class AConditionalBlankHoldsWhereItsRecordSaysSo(unittest.TestCase):
         self.assertIsNone(contract.declared_blank(b, _cell("12.50", path), misc))
         misc.cells["unit_price"] = [_cell("0.000", path)]
         self.assertEqual(bv.pick(bv.Thing([misc]), "unit_price"), (None, None))
+        for qpath in ("row.origqty", "row.qtyshptodt", "row.qtyordered"):
+            self.assertIsNotNone(contract.declared_blank(b, _cell("0", qpath), misc), qpath)
+            self.assertIsNone(contract.declared_blank(b, _cell("0", qpath), item), qpath)
+            self.assertIsNone(contract.declared_blank(b, _cell("5", qpath), misc), qpath)
+        self.assertGreaterEqual(_views()["sales_order_lines"].version, 8)
 
     def test_a_portal_po_lines_zero_price_is_blank_only_when_no_qty_is_stated(self):
         b = "portal.app_purchase_order_line"

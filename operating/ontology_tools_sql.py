@@ -375,7 +375,10 @@ class SqlTool:
                 def _run_names(entities: Sequence[tuple]) -> dict[str, Any]:
                     among: Optional[dict[str, list[str]]] = {}
                     with phase("names.candidates"):
+                        dedup_views = getattr(name_finder, "DEDUP_VIEWS", frozenset())
                         for entity in entities:
+                            if entity[1] in dedup_views:
+                                continue
                             got = self._store_handles(conn, name_finder.candidates_sql(
                                 args["names"], entity[1], bv.SCHEMA, entities=entities), {})
                             if got is None:

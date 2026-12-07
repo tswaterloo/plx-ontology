@@ -1577,6 +1577,10 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
     # The work log (``operator_api.work_log``): every path below appends what it did.
     work = getattr(backend, "work_log", None) or wl.WorkLog.for_backend(backend)
     app.state.work_log = work
+    # Content-free per-person adoption log (``operator_api.adoption``): counts, kinds & times only.
+    from . import adoption as _adoption_mod
+    adoption = getattr(backend, "adoption_log", None) or _adoption_mod.AdoptionLog.for_backend(backend)
+    app.state.adoption_log = adoption
     # the runs under way are marked on disk, so a run a restart cut off is said, not lost
     ask_runs = ar.AskRunRegistry(
         marks=ar.RunMarks(ar.Path(state_dir) / "ask-runs") if state_dir else None)
@@ -1789,6 +1793,23 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                     "/api/health", "/api/ready", "/api/ask",
                     "/api/ask/runs/{conversation_id}/stream") and response.status_code < 500:
                 pages.add(ms)
+            adopt_who = getattr(request.state, "plx_adoption_who", None)
+            if adopt_who is not None and response.status_code < 400:
+                classified = _adoption_mod.classify_route(request.method, path)
+                if classified is not None:
+                    try:
+                        adoption.record(
+                            adopt_who.key,
+                            classified[0],
+                            classified[1],
+                            reader_name=(getattr(adopt_who, "display_name", "")
+                                         or getattr(adopt_who, "name", "") or ""),
+                            reader_email=getattr(adopt_who, "email", None),
+                            actor=adopt_who,
+                        )
+                    except Exception:  # noqa: BLE001 - adoption logging must never break a request
+                        logging.getLogger("operator_api.adoption").debug(
+                            "adoption record skipped", exc_info=True)
         response.headers.setdefault("Cache-Control", "no-store")
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         door = getattr(request.state, "plx_door", None)
@@ -1849,6 +1870,9 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                 screens = _write_screens_for(request.url.path)
                 wrote(who, screens)
                 request.state.plx_wrote = (who, screens)
+        if service is None and not getattr(who.session, "view_as", False) and \
+                not getattr(who.session, "canary", False):
+            request.state.plx_adoption_who = who
         return who
 
     # ---- auth -----------------------------------------------------------------------
@@ -4955,6 +4979,24 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         return m.TimeSaved(available=True, all_readers=everyone, weeks=found["weeks"],
                            people=people, minutes=found["minutes"], basis=found["basis"],
                            method=found["method"])
+
+    @app.get("/api/adoption", response_model=m.AdoptionSummary, tags=["work-log"],
+             responses={401: {"model": m.ErrorResponse}, 403: {"model": m.ErrorResponse}})
+    def adoption_summary(
+        days: int = Query(7, ge=1, le=90, description="Number of business days ending today (1 = today)."),
+        include_owner: bool = Query(False, description="Include the owner's own activity in the totals."),
+        who: Reader = Depends(reader),
+    ) -> Response:
+        """Per-person Workbench adoption log (pages opened, questions asked, answers used or
+        saved — counts, kinds and times only; never question or answer content). Owner only."""
+        if getattr(getattr(who, "session", None), "view_as", False):
+            raise UserFacing("view_as_refused", va.READ_ONLY, 403)
+        if getattr(getattr(who, "session", None), "service", None) is not None or not is_owner(who):
+            raise UserFacing("forbidden", "Only the owner can read the adoption log.", 403)
+        skip = () if include_owner else (who.key,)
+        data = adoption.summary(days=days, exclude_readers=skip)
+        out = m.AdoptionSummary(**data)
+        return JSONResponse(out.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
 
     @app.get("/api/work-log/threads/{thread:path}", response_model=m.WorkLogThread,
              tags=["work-log"], responses={401: {"model": m.ErrorResponse},

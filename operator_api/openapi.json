@@ -788,6 +788,202 @@
         "title": "ActionsLog",
         "type": "object"
       },
+      "AdoptionDay": {
+        "additionalProperties": false,
+        "properties": {
+          "active_people": {
+            "title": "Active People",
+            "type": "integer"
+          },
+          "answers_saved": {
+            "title": "Answers Saved",
+            "type": "integer"
+          },
+          "answers_used": {
+            "title": "Answers Used",
+            "type": "integer"
+          },
+          "day": {
+            "title": "Day",
+            "type": "string"
+          },
+          "page_opens": {
+            "title": "Page Opens",
+            "type": "integer"
+          },
+          "questions_asked": {
+            "title": "Questions Asked",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "day",
+          "active_people",
+          "page_opens",
+          "questions_asked",
+          "answers_used",
+          "answers_saved"
+        ],
+        "title": "AdoptionDay",
+        "type": "object"
+      },
+      "AdoptionPerson": {
+        "additionalProperties": false,
+        "description": "One person's Workbench usage counts and times (never question or answer content).",
+        "properties": {
+          "active_days": {
+            "title": "Active Days",
+            "type": "integer"
+          },
+          "answers_saved": {
+            "title": "Answers Saved",
+            "type": "integer"
+          },
+          "answers_used": {
+            "title": "Answers Used",
+            "type": "integer"
+          },
+          "first_seen_at": {
+            "title": "First Seen At",
+            "type": "string"
+          },
+          "last_seen_at": {
+            "title": "Last Seen At",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "page_opens": {
+            "title": "Page Opens",
+            "type": "integer"
+          },
+          "pages": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Pages",
+            "type": "object"
+          },
+          "questions_asked": {
+            "title": "Questions Asked",
+            "type": "integer"
+          },
+          "questions_today": {
+            "title": "Questions Today",
+            "type": "integer"
+          },
+          "reader_key": {
+            "title": "Reader Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reader_key",
+          "name",
+          "first_seen_at",
+          "last_seen_at",
+          "active_days",
+          "page_opens",
+          "questions_asked",
+          "questions_today",
+          "answers_used",
+          "answers_saved"
+        ],
+        "title": "AdoptionPerson",
+        "type": "object"
+      },
+      "AdoptionSummary": {
+        "additionalProperties": false,
+        "description": "Per-person and per-day Workbench adoption log (counts, kinds and times only; owner only).",
+        "properties": {
+          "anyone_queried_today": {
+            "title": "Anyone Queried Today",
+            "type": "boolean"
+          },
+          "by_day": {
+            "items": {
+              "$ref": "#/components/schemas/AdoptionDay"
+            },
+            "title": "By Day",
+            "type": "array"
+          },
+          "days": {
+            "title": "Days",
+            "type": "integer"
+          },
+          "people": {
+            "items": {
+              "$ref": "#/components/schemas/AdoptionPerson"
+            },
+            "title": "People",
+            "type": "array"
+          },
+          "people_active_today": {
+            "title": "People Active Today",
+            "type": "integer"
+          },
+          "questions_today": {
+            "title": "Questions Today",
+            "type": "integer"
+          },
+          "since_day": {
+            "title": "Since Day",
+            "type": "string"
+          },
+          "today": {
+            "title": "Today",
+            "type": "string"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/AdoptionTotals"
+          },
+          "until_day": {
+            "title": "Until Day",
+            "type": "string"
+          }
+        },
+        "required": [
+          "today",
+          "days",
+          "since_day",
+          "until_day",
+          "anyone_queried_today",
+          "people_active_today",
+          "questions_today",
+          "totals"
+        ],
+        "title": "AdoptionSummary",
+        "type": "object"
+      },
+      "AdoptionTotals": {
+        "additionalProperties": false,
+        "properties": {
+          "answers_saved": {
+            "default": 0,
+            "title": "Answers Saved",
+            "type": "integer"
+          },
+          "answers_used": {
+            "default": 0,
+            "title": "Answers Used",
+            "type": "integer"
+          },
+          "page_opens": {
+            "default": 0,
+            "title": "Page Opens",
+            "type": "integer"
+          },
+          "questions_asked": {
+            "default": 0,
+            "title": "Questions Asked",
+            "type": "integer"
+          }
+        },
+        "title": "AdoptionTotals",
+        "type": "object"
+      },
       "AgentLease": {
         "properties": {
           "at": {
@@ -40820,6 +41016,86 @@
         "summary": "Action States",
         "tags": [
           "actions"
+        ]
+      }
+    },
+    "/api/adoption": {
+      "get": {
+        "description": "Per-person Workbench adoption log (pages opened, questions asked, answers used or\nsaved — counts, kinds and times only; never question or answer content). Owner only.",
+        "operationId": "adoption_summary_api_adoption_get",
+        "parameters": [
+          {
+            "description": "Number of business days ending today (1 = today).",
+            "in": "query",
+            "name": "days",
+            "required": false,
+            "schema": {
+              "default": 7,
+              "description": "Number of business days ending today (1 = today).",
+              "maximum": 90,
+              "minimum": 1,
+              "title": "Days",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Include the owner's own activity in the totals.",
+            "in": "query",
+            "name": "include_owner",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "Include the owner's own activity in the totals.",
+              "title": "Include Owner",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdoptionSummary"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Adoption Summary",
+        "tags": [
+          "work-log"
         ]
       }
     },

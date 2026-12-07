@@ -32,6 +32,10 @@ ENTITIES = (
 
 # Views that may not yet exist on pre-refresh databases (filtered out cleanly when absent).
 OPTIONAL_VIEWS = frozenset({"certificates_of_analysis"})
+# Views whose guarded view deduplicates base-table copies per reader and coalesces labels
+# across admitted copies: never prefilter by base-table handle (non-representative copies
+# move into copy_handles while their labels coalesce onto the representative row).
+DEDUP_VIEWS = frozenset({"certificates_of_analysis"})
 
 # Pre-Wave-27C fallback when purchase_orders has not yet been rebuilt with portal_po_number.
 ENTITIES_LEGACY = tuple(
@@ -93,7 +97,7 @@ def statement(query: Any, entities: Sequence[tuple] = ENTITIES,
     parts = []
     for kind, view, labels, status, blocked, active in entities:
         match = match_sql(query, labels)
-        if among is not None and view in among:
+        if among is not None and view in among and view not in DEDUP_VIEWS:
             held = ", ".join("'" + str(h).replace("'", "''") + "'" for h in among[view])
             match = f"handle = ANY(ARRAY[{held}]::text[]) AND {match}"
         state = _raw(status[0]) if status else "'-'"

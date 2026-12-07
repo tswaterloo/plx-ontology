@@ -148,6 +148,12 @@ BLANKS: tuple[Blank, ...] = (
           "(biz.sales_order_lines, 12-07), so 0 there is the unused field. An item line's 0 "
           "(line type 1) is a value: 24,024 of the 27,441 shipped and invoiced ones were "
           "invoiced at 0 too", ("row.unitprice",), when=(("line_type", "2"),)),
+    Blank("portal.sage_oe_order_detail", QUANTITY, ("0",),
+          "Sage OE's miscellaneous-charge line (line type 2) carries no item quantity: all "
+          "36,323 such lines state 0 ordered (origqty), 0 shipped (qtyshptodt) and 0 "
+          "outstanding (qtyordered) with no item (biz.sales_order_lines, 12-07), so 0 there "
+          "is the unused field while item lines (line type 1) keep their 0 quantities",
+          ("row.origqty", "row.qtyshptodt", "row.qtyordered"), when=(("line_type", "2"),)),
     Blank("portal.fm_assembly_order", QUANTITY, ("0",),
           "FileMaker's expected production quantity (qtymanufold) stopped being filled from "
           "2025 on: every order scheduled 2025-01-01 onward states 0 (3,195 of 3,195, none "

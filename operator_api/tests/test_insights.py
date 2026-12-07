@@ -1894,37 +1894,57 @@ class WatchTool(unittest.TestCase):
 
 
 class BuiltinMeasureDeclarations(unittest.TestCase):
-    """Every built-in tile declares the measure it states or declares it states none: no figure
-    sits outside both the measure and the nightly check (``operating.insight_links``)."""
+    """Every built-in tile links a catalogue measure (reconciled or unreconciled reference) or
+    explicitly names its missing measure: no silent nulls (``operating.insight_links``)."""
 
     def raw(self):
         return json.loads(ins.BUILTIN_FILE.read_text(encoding="utf-8"))["insights"]
 
-    def test_every_builtin_carries_a_measure_declaration(self):
-        undeclared = [e["id"] for e in self.raw() if "measure" not in e]
-        self.assertEqual(undeclared, [], "declare \"measure\": {...} or null on each built-in")
-
-    def test_a_declared_link_names_a_catalogue_measure_and_columns_the_statement_returns(self):
+    def test_every_builtin_carries_an_explicit_measure_or_missing_declaration(self):
         from operating import insight_links as links
         from operating import measures
-        linked = 0
+        cat = measures.measures()
+        counts = {links.LINKED: 0, links.REFERENCE: 0, links.MISSING: 0}
         for e in self.raw():
-            if e["measure"] is None:
-                continue
-            link = links.link_of(e["measure"])
-            self.assertTrue(link, e["id"])
-            self.assertIn(link["id"], measures.measures(), e["id"])
-            for col in (link["column"], link["per"]):
-                self.assertTrue(not col or re.search(rf"\b{col}\b", e["sql"]), (e["id"], col))
-            linked += 1
-        self.assertGreater(linked, 0)
+            self.assertIn("measure", e, e["id"])
+            kind, detail = links.declaration_of(e["measure"])
+            self.assertNotEqual(kind, links.NONE,
+                                f"{e['id']} must declare a link, reference, or named missing measure")
+            counts[kind] += 1
+            if kind == links.LINKED:
+                self.assertIn(detail["id"], cat, e["id"])
+                for col in (detail["column"], detail["per"]):
+                    self.assertTrue(not col or re.search(rf"\b{col}\b", e["sql"]), (e["id"], col))
+            elif kind == links.REFERENCE:
+                self.assertIn(detail["id"], cat, e["id"])
+                self.assertGreaterEqual(len(detail["reason"]), links.MIN_REASON, e["id"])
+            elif kind == links.MISSING:
+                self.assertNotIn(detail["missing"], cat,
+                                 f"{e['id']} names missing measure {detail['missing']} that now exists in measures.json")
+                self.assertGreaterEqual(len(detail["reason"]), links.MIN_REASON, e["id"])
+                if "related" in detail:
+                    self.assertIn(detail["related"], cat, (e["id"], detail["related"]))
+        self.assertEqual(sum(counts.values()), len(self.raw()))
+        self.assertGreaterEqual(counts[links.LINKED], 2)
+        self.assertGreaterEqual(counts[links.REFERENCE], 4)
 
-    def test_a_malformed_link_states_no_measure_and_is_never_taken_as_checked(self):
+    def test_a_malformed_declaration_is_never_taken_as_checked(self):
         from operating import insight_links as links
-        for bad in (None, "revenue", {}, {"id": "x"}, {"id": "x", "column": "c", "period": "never"}):
+        for bad in (None, "revenue", {}, {"id": "x"}, {"id": "x", "column": "c", "period": "never"},
+                    {"id": "mail_sent", "reconciles": False, "reason": "too short"},
+                    {"missing": "Bad Name", "reason": "valid length reason string here"},
+                    {"missing": "ok_name", "reason": "short"}):
             self.assertEqual(links.link_of(bad), {})
+            self.assertEqual(links.declaration_of(bad), (links.NONE, {}))
+        self.assertEqual(
+            links.link_of({"id": "mail_sent", "reconciles": False,
+                           "reason": "comms measure not materialized in measure_values"}), {})
+        self.assertEqual(
+            links.link_of({"missing": "open_planner_tasks",
+                           "reason": "no Planner task measure exists in the catalogue"}), {})
 
-    def test_a_builtin_that_states_no_measure_says_it_is_not_checked_and_a_linked_one_does_not(self):
+    def test_a_builtin_that_states_no_measure_says_it_is_not_checked_and_names_the_measure(self):
+        from operating import insight_links as links
         for spec in ins.builtin():
             got = ins.with_excluded(None, None, spec, {"got": {}})
             if spec.measure:
@@ -1932,6 +1952,9 @@ class BuiltinMeasureDeclarations(unittest.TestCase):
             else:
                 self.assertEqual(got["checked"]["status"], "not_checked", spec.id)
                 self.assertIn("states no measure figure", got["checked"]["says"], spec.id)
+                kind, detail = links.declaration_of(spec.measure_raw)
+                expected_name = detail["id"] if kind == links.REFERENCE else detail["missing"]
+                self.assertIn(expected_name, got["checked"]["says"], spec.id)
 
     def test_the_period_a_link_names_is_the_company_month(self):
         from datetime import datetime, timezone

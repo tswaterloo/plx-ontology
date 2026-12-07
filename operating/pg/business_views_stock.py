@@ -80,17 +80,81 @@ def _qty(cell: Cell | None) -> Decimal | None:
 
 # --------------------------------------------------------------------------- units
 
-def stock_unit(thing: Thing) -> tuple[str | None, Cell | None, Rec | None]:
-    """The stocking unit Sage's item master states for the item (``Product.uom`` of its Sage
-    copy), with the cell it was read from."""
+def _is_sage_origin(cell: Cell, rec: Rec) -> bool:
+    """Whether ``cell`` or ``rec`` originated from Sage (including Portal ETL copies of Sage
+    items whose ``uom`` carries Sage's ``stockunit``, e.g. ``gold_etl_from_sage``)."""
+    from operating.source_precedence import ORIGIN
+    if cell.lineage and ORIGIN.get(cell.lineage) == "sage_bronze":
+        return True
+    return any(ORIGIN.get(lin) == "sage_bronze" for lin in rec.lineages)
+
+
+def _unit_matches(thing: Thing, *, sage: bool) -> list[tuple[str, Cell, Rec]]:
+    """Every (unit, cell, record) stated on ``thing``'s copies from Sage (``sage=True``) or
+    from non-Sage, non-BC systems (``sage=False``: Portal/FileMaker; BC is pilot and Portal
+    ETL copies of Sage items are excluded so Sage ``stockunit`` never overrides FM/Portal)."""
+    out: list[tuple[str, Cell, Rec]] = []
     for rec in thing.members:
-        if _bv.system_of(rec.binding) != "sage":
+        sys_ = _bv.system_of(rec.binding)
+        if sage:
+            if sys_ != "sage":
+                continue
+        elif sys_ in ("sage", "bc"):
             continue
         cell = rec.cell("uom")
-        unit = unit_of(cell.value) if cell is not None else None
+        if cell is None:
+            continue
+        if not sage and _is_sage_origin(cell, rec):
+            continue
+        unit = unit_of(cell.value)
         if unit:
-            return unit, cell, rec
-    return None, None, None
+            out.append((unit, cell, rec))
+    return out
+
+
+def _one_unit(matches: list[tuple[str, Cell, Rec]]) -> tuple[str | None, Cell | None, Rec | None]:
+    if not matches or len({u for u, _c, _r in matches}) != 1:
+        return None, None, None
+    return matches[0]
+
+
+def stock_unit(thing: Thing) -> tuple[str | None, Cell | None, Rec | None]:
+    """The stocking unit Sage's item master states for the item (``Product.uom`` of its Sage
+    copy), with the cell it was read from. None when Sage copies disagree on the unit."""
+    return _one_unit(_unit_matches(thing, sage=True))
+
+
+def fm_unit(thing: Thing) -> tuple[str | None, Cell | None, Rec | None]:
+    """The unit of measure a FileMaker/Portal view uses for the item (``Product.uom`` of
+    non-Sage copies, never a Sage copy whose stocking unit can be cases while FileMaker counts
+    each/kg). None when non-Sage copies disagree on the unit."""
+    return _one_unit(_unit_matches(thing, sage=False))
+
+
+def fill_item_unit(row: Row, thing: Thing | None, column: str, *, sage: bool) -> str | None:
+    """Fill ``column`` on ``row`` from ``thing``'s Sage (``sage=True``) or FileMaker/Portal
+    (``sage=False``) ``uom`` copies, unioning cell markings across every inspected copy (even
+    when copies disagree, so restricted copies never leak a conflict signal). Sets None when
+    no copy states one or copies disagree."""
+    if thing is None:
+        row.values[column] = None
+        return None
+    matches = _unit_matches(thing, sage=sage)
+    if not matches:
+        row.values[column] = None
+        return None
+    unit, cell, rec = _one_unit(matches)
+    if unit is None or cell is None or rec is None:
+        row.values[column] = None
+        for _u, mcell, mrec in matches:
+            row.mark(column, mcell.marks)
+            row.used(mrec, mcell)
+        return None
+    row.read(cell, column, unit, rec=rec)
+    for _u, mcell, mrec in matches[1:]:
+        row.mark(column, mcell.marks)
+        row.used(mrec, mcell)
+    return unit
 
 
 def unit_factors(rd: Reader) -> dict[tuple[str, str], tuple[Decimal, Rec, Cell] | None]:

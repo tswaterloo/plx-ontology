@@ -165,50 +165,77 @@ LOT_DOC = ("the lab-ID lot: a raw lab id (25153-7, the lab id receipt_lines and 
            "join batches on batch_code)")
 
 
-def _lot_items(rd: Reader, products: Mapping[str, Rec]) -> dict[str, tuple[str, str]]:
-    """lab id -> (product id, link markings) when FileMaker's bin stock names exactly one item
-    for the lot (its raw material, packaging or bulk product); a lot two items claim names
-    none (never one picked)."""
-    def make() -> dict[str, tuple[str, str]]:
-        recs = rd.records(BIN_STOCK, ("idlab",), include_empty=True)
+def _lot_bin_info(
+    rd: Reader, products: Mapping[str, Rec]
+) -> tuple[dict[str, tuple[str, str]],
+           dict[str, tuple[str | None, list[tuple[str, Any, Any, Rec]]]]]:
+    """From FileMaker's bin stock per lab ID:
+    * ``items``: lab id -> (product id, link markings) when bin stock names exactly one item
+      for the lot (raw material, packaging or bulk product); two items -> none.
+    * ``units``: lab id -> (normalized unit or None on conflict, [(unit, u_cell, lab_cell,
+      bin_rec), ...]) so every contributing bin row's markings (both ``uom`` and join key
+      ``idlab``) attach to the ``unit`` column even on conflict."""
+    def make():
+        from operating.pg.business_views import _text
+        from operating.pg.business_views_stock import unit_of
+        recs = rd.records(BIN_STOCK, ("idlab", "uom"), include_empty=True)
         found: dict[str, set[tuple[str, str]]] = {}
         for link in LOT_LINKS:
             for oid, got in rd.linked(f"{BIN_STOCK}.{link}", recs, products).items():
                 cell = recs[oid].cell("idlab")
-                lab = (str(cell.value).strip() if cell is not None and cell.value else "")
+                lab = (_text(cell.value) or "").strip() if cell is not None else ""
                 if lab:
                     found.setdefault(lab, set()).update(got)
-        return {lab: next(iter(ends)) for lab, ends in found.items()
-                if len({p for p, _ in ends}) == 1}
-    return rd.memo("lot_items", make)
+        items = {lab: next(iter(ends)) for lab, ends in found.items()
+                 if len({p for p, _ in ends}) == 1}
+        raw_units: dict[str, list[tuple[str, Any, Any, Rec]]] = {}
+        for oid in sorted(recs):
+            rec = recs[oid]
+            lab_cell = rec.cell("idlab")
+            lab = (_text(lab_cell.value) or "").strip() if lab_cell is not None else ""
+            u_cell = rec.cell("uom")
+            u = unit_of(u_cell.value) if u_cell is not None else None
+            if lab and u and u_cell is not None and lab_cell is not None:
+                raw_units.setdefault(lab, []).append((u, u_cell, lab_cell, rec))
+        units = {
+            lab: (entries[0][0] if len({u for u, _uc, _lc, _r in entries}) == 1 else None,
+                  entries)
+            for lab, entries in raw_units.items()
+        }
+        return items, units
+    return rd.memo("lot_bin_info", make)
 
 
 @view("stock_movements", "Every FileMaker warehouse scan once: a lab-ID lot put away into, "
       "picked from or moved between bins, and the cycle counts (move 'Cycle Count', and "
       "'Delete for Cycle Count' clearing a bin before it is counted): the lot, its item, the "
-      "bin, the quantity as scanned (negative out; FileMaker states no unit) and the day.",
+      "bin, the quantity as scanned (negative out) in its unit (from the scan when stated, else "
+      "the lot's FileMaker bin-stock unit) and the day.",
       [("move_date", "date", "the day of the scan"),
        ("move", "text", "the move as FileMaker names it: Put Away, Pick, Pick and Put Away, "
         "binTransfer, Cycle Count, Delete for Cycle Count"),
        ("category", "text", "Raw, Pack, Bulk or FP"),
        ("lot", "text", LOT_DOC),
        ("bin", "text", "the bin (aisle-bay-level-bin, e.g. C07-B01)"),
-       ("quantity", "numeric", "the quantity as scanned: positive in, negative out; no unit "
-        "is stated"),
+       ("quantity", "numeric", "the quantity as scanned: positive in, negative out, in unit"),
+       ("unit", "text", "the scan's unit (uom on the movement when stated, else the lot's "
+        "FileMaker bin-stock unit when all bin rows for the lot agree; NULL otherwise)"),
        ("item", "text", "the item the lot is, from FileMaker's bin stock (one item per lot), "
         "else the item name the scan carries"),
        ("item_code", "text", "its item code"),
        ("product_handle", "text", "the item (join products on handle)"),
        ("recorded_by", "text", "the account that recorded the scan")],
-      reads=(MOVEMENT, BIN_STOCK, "Product"), memos=("products",), version=2, grain=RECORD_GRAIN)
+      reads=(MOVEMENT, BIN_STOCK, "Product"), memos=("products", "lot_bin_info"), version=3,
+      grain=RECORD_GRAIN)
 def _stock_movements(rd: Reader, as_of: dt.date) -> Iterator[Row]:
+    from operating.pg.business_views_stock import unit_of
     recs = rd.records(MOVEMENT, ("audittimestampcreated", "typemove", "category", "idlab",
-                                 "idloc", "qty", "itemname", "auditcreator"),
+                                 "idloc", "qty", "uom", "itemname", "auditcreator"),
                       include_empty=True)
     if not recs:
         return
     products, pthings = product_things(rd)
-    items = _lot_items(rd, products)
+    items, lot_units = _lot_bin_info(rd, products)
     for oid, rec in recs.items():
         thing = Thing([rec])
         row = Row(thing)
@@ -218,6 +245,21 @@ def _stock_movements(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         lab = fill(row, thing, "lot", "idlab")
         fill(row, thing, "bin", "idloc")
         _number(row, thing, "quantity", "qty")
+        own_u_cell = rec.cell("uom")
+        own_u = unit_of(own_u_cell.value) if own_u_cell is not None else None
+        if own_u and own_u_cell is not None:
+            row.read(own_u_cell, "unit", own_u, rec=rec)
+        elif lab and lab.strip() in lot_units:
+            unit, entries = lot_units[lab.strip()]
+            row.values["unit"] = unit
+            row.derive("unit", row, "lot")
+            if unit is not None:
+                row.cites["unit"] = [entries[0][1].handle, entries[0][1].field_path]
+            for _u, ucell, lcell, brec in entries:
+                row.read_cell("unit", ucell, brec.object_id)
+                row.read_cell("unit", lcell, brec.object_id)
+        else:
+            row.values["unit"] = None
         fill(row, thing, "recorded_by", "auditcreator")
         p_oid, p_marks = items.get(lab.strip(), (None, None)) if lab else (None, None)
         product = _thing_of(pthings, p_oid)

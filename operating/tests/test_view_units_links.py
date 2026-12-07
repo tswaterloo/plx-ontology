@@ -41,6 +41,40 @@ class EveryQuantityHasAUnit(unittest.TestCase):
         self.assertEqual(how, units.UNKNOWN)
         self.assertGreaterEqual(len(reason), units.MIN_WHY)
 
+    def test_resolved_c4_units_and_remaining_honest_unknowns(self):
+        views = _views()
+        # batch_materials inferred fixed kg with census evidence
+        bm = units.pairing("batch_materials", _columns(views["batch_materials"]))
+        for col in ("planned_quantity", "actual_quantity", "variance"):
+            how, spec = bm[col]
+            self.assertEqual(how, units.FIXED, col)
+            self.assertEqual((spec.unit, spec.basis), ("kg", "inferred"))
+            self.assertGreaterEqual(len(spec.signal), units.MIN_WHY)
+        # sibling unit columns carried on sales_history, stock_monthly, stock_movements, finished_products
+        self.assertEqual(
+            units.pairing("sales_history", _columns(views["sales_history"]))["quantity_sold"],
+            (units.SIBLING, "unit"))
+        self.assertEqual(
+            units.pairing("stock_movements", _columns(views["stock_movements"]))["quantity"],
+            (units.SIBLING, "unit"))
+        self.assertEqual(
+            units.pairing("finished_products", _columns(views["finished_products"]))["min_inventory"],
+            (units.SIBLING, "min_inventory_unit"))
+        sm = units.pairing("stock_monthly", _columns(views["stock_monthly"]))
+        self.assertEqual(len(sm), 10)
+        self.assertTrue(all(v == (units.SIBLING, "unit") for v in sm.values()))
+        # only the four genuinely unitless columns remain declared unknown
+        unknowns = sorted(
+            (name, col)
+            for name, v in views.items()
+            for col, (how, _d) in units.pairing(name, _columns(v)).items()
+            if how == units.UNKNOWN)
+        self.assertEqual(unknowns, [
+            ("assembly_orders", "expected_quantity"),
+            ("assembly_orders", "sample_quantity"),
+            ("projects", "moq"),
+            ("receipts", "total_received_qty")])
+
     def test_a_sibling_unit_column_pairs_by_convention_and_by_declaration(self):
         got = units.pairing("sales_order_lines", [("ordered_quantity", "numeric"),
                                                   ("uom", "text")])

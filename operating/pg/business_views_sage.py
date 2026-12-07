@@ -93,11 +93,14 @@ INVOICE_AMOUNTS = (
        ("item_code", "text", "its item code"),
        ("product_handle", "text", "the item (join products on handle)"),
        *((c, "text", d) for c, _p, d in SALES_TEXT),
-       ("quantity_sold", "numeric", "the quantity sold, in the item's stocking unit"),
+       ("quantity_sold", "numeric", "the quantity sold, in unit (the item's Sage stocking unit)"),
+       ("unit", "text", "the item's Sage stocking unit (Sage item master stockunit, matching "
+        "stock.on_hand_unit; NULL when the item has no Sage stocking unit or copies disagree)"),
        *((c, "money", d) for c, _p, d in SALES_AMOUNTS)],
-      reads=(SALES_HISTORY, "Customer", "Product"), memos=("customers", "products"), version=2,
+      reads=(SALES_HISTORY, "Customer", "Product"), memos=("customers", "products"), version=3,
       classed=True, grain=RECORD_GRAIN)
 def _sales_history(rd: Reader, as_of: dt.date) -> Iterator[Row]:
+    from operating.pg.business_views_stock import fill_item_unit
     recs = rd.records(SALES_HISTORY, ("trandate", "yr", "period", "customer", "qtysold", "scurn",
                                       *(p for _c, p, _d in SALES_TEXT),
                                       *(p for _c, p, _d in SALES_AMOUNTS)), include_empty=True)
@@ -133,6 +136,7 @@ def _sales_history(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         classify(row, rd, pilot=bc_only(line.members),
                  labels=("document_number", "order_number", "customer_po"), parties=("customer",))
         _number(row, line, "quantity_sold", "qtysold")
+        fill_item_unit(row, product, "unit", sage=True)
         currency = pick(line, "scurn")
         for column, prop, _d in SALES_AMOUNTS:
             money(row, column, *pick(line, prop), currency)

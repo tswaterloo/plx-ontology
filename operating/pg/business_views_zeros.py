@@ -154,10 +154,17 @@ ZEROS: dict[str, dict[str, Zero]] = {
                                            "12-07)"),
         "shipped_amount": Zero(REAL, "computed: shipped_quantity x unit_price less the discount, "
                                      "0 when nothing shipped by its own definition"),
-        **_all(Zero(AMBIGUOUS, "36,323 of the zero rows are Sage miscellaneous-charge lines "
-                               "(line type 2, no item, nothing ordered); an item line's 0 is not "
-                               "settled (12-07)"),
-               "ordered_quantity", "shipped_quantity", "line_amount")},
+        "ordered_quantity": _blank(
+            "Sage's miscellaneous-charge lines (line type 2: 36,323 at 0 with no item) are "
+            "blank; an item line's 0 stays (1,336 Sage item lines and 40 Portal lines, 12-07)",
+            ("portal.sage_oe_order_detail", QUANTITY)),
+        "shipped_quantity": _blank(
+            "Sage's miscellaneous-charge lines (line type 2: 36,323 at 0 with no item) are "
+            "blank; an item line's 0 stays (unshipped item lines, 12-07)",
+            ("portal.sage_oe_order_detail", QUANTITY)),
+        "line_amount": Zero(AMBIGUOUS, "30,608 of 179,624 priced item lines state 0 line amount "
+                                       "(mostly no-charge item lines; 24,024 of 27,441 shipped "
+                                       "and invoiced ones were invoiced at 0, 12-07)")},
     "assembly_orders": {"expected_quantity": _blank(
         "every order scheduled from 2025-01-01 onward states 0 (3,195 of 3,195, blanked by "
         "scheduled_date >= 2025-01-01); earlier orders routinely stated positive yields "

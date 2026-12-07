@@ -679,7 +679,7 @@ class DeclaredInputsTests(unittest.TestCase):
         walk(rules)
         self.assertIn("AssemblyOrderAllocation", named)
         self.assertLessEqual(named, sm.STEPS["supply_pegging"].declared(schema))
-        self.assertLessEqual({"Person", *owner_links.OWNERS},
+        self.assertLessEqual({"Person", owner_links.SALESPERSON, *owner_links.OWNERS},
                              sm.STEPS["with_owners"].declared(schema))
         for step in ("supply_pegging", "with_owners"):   # both write through mentions' rules
             self.assertIn("ontology/mentions.py", sm.STEPS[step].code)

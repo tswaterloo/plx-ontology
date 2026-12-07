@@ -86,6 +86,27 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/adoption": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Adoption Summary
+         * @description Per-person Workbench adoption log (pages opened, questions asked, answers used or
+         *     saved — counts, kinds and times only; never question or answer content). Owner only.
+         */
+        get: operations["adoption_summary_api_adoption_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/alert-kinds": {
         parameters: {
             query?: never;
@@ -5127,6 +5148,99 @@ export type components = {
         ActionsLog: {
             /** Rows */
             rows?: components["schemas"]["ActionLogRow"][];
+        };
+        /** AdoptionDay */
+        AdoptionDay: {
+            /** Active People */
+            active_people: number;
+            /** Answers Saved */
+            answers_saved: number;
+            /** Answers Used */
+            answers_used: number;
+            /** Day */
+            day: string;
+            /** Page Opens */
+            page_opens: number;
+            /** Questions Asked */
+            questions_asked: number;
+        };
+        /**
+         * AdoptionPerson
+         * @description One person's Workbench usage counts and times (never question or answer content).
+         */
+        AdoptionPerson: {
+            /** Active Days */
+            active_days: number;
+            /** Answers Saved */
+            answers_saved: number;
+            /** Answers Used */
+            answers_used: number;
+            /** First Seen At */
+            first_seen_at: string;
+            /** Last Seen At */
+            last_seen_at: string;
+            /** Name */
+            name: string;
+            /** Page Opens */
+            page_opens: number;
+            /** Pages */
+            pages?: {
+                [key: string]: number;
+            };
+            /** Questions Asked */
+            questions_asked: number;
+            /** Questions Today */
+            questions_today: number;
+            /** Reader Key */
+            reader_key: string;
+        };
+        /**
+         * AdoptionSummary
+         * @description Per-person and per-day Workbench adoption log (counts, kinds and times only; owner only).
+         */
+        AdoptionSummary: {
+            /** Anyone Queried Today */
+            anyone_queried_today: boolean;
+            /** By Day */
+            by_day?: components["schemas"]["AdoptionDay"][];
+            /** Days */
+            days: number;
+            /** People */
+            people?: components["schemas"]["AdoptionPerson"][];
+            /** People Active Today */
+            people_active_today: number;
+            /** Questions Today */
+            questions_today: number;
+            /** Since Day */
+            since_day: string;
+            /** Today */
+            today: string;
+            totals: components["schemas"]["AdoptionTotals"];
+            /** Until Day */
+            until_day: string;
+        };
+        /** AdoptionTotals */
+        AdoptionTotals: {
+            /**
+             * Answers Saved
+             * @default 0
+             */
+            answers_saved: number;
+            /**
+             * Answers Used
+             * @default 0
+             */
+            answers_used: number;
+            /**
+             * Page Opens
+             * @default 0
+             */
+            page_opens: number;
+            /**
+             * Questions Asked
+             * @default 0
+             */
+            questions_asked: number;
         };
         /** AgentLease */
         AgentLease: {
@@ -22093,6 +22207,58 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    adoption_summary_api_adoption_get: {
+        parameters: {
+            query?: {
+                /** @description Number of business days ending today (1 = today). */
+                days?: number;
+                /** @description Include the owner's own activity in the totals. */
+                include_owner?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdoptionSummary"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

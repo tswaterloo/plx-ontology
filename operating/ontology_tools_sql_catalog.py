@@ -857,6 +857,12 @@ def _dictionary() -> dict[str, Any]:
         for cname, kind, cdoc in sql_views.SHOWN_COMMON:
             cols.setdefault(cname, f"{kind}: {cdoc}")
         out[name] = {"about": about, "columns": cols}
+    from operating.pg import coa_identity
+    if coa_identity.VIEW in out:
+        coa_cols = dict(out[coa_identity.VIEW]["columns"])
+        coa_cols.update(coa_identity.EXTRA_DOCS)
+        out[coa_identity.VIEW] = {**out[coa_identity.VIEW], "about": coa_identity.DEDUP_ABOUT,
+                                  "columns": coa_cols}
     # the raw relations (``sql_views.RAW``) are no view the model reads; the contracted
     # views over them (``other_records``, ``other_record_links``) are
     offered = {n: e for n, e in GENERIC_ABOUT.items() if n not in sql_views.RAW}

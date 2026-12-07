@@ -369,6 +369,14 @@ Changed:
 - Contract C4/C5: structurally clear currency on NULL amount and add PO value snapshots (0117)
 - Contract C1/C2: collapse cross-system identical (code, name) party twins (customers v6, suppliers v5) and declare customers source code collision
 
+## Update 2026-12-07
+Changed:
+- Contract C2: deduplicate Certificates of Analysis across mail and SharePoint per reader in door.view_ddl (v5)
+- Contract C4: infer batch_materials kg and add sibling unit columns to sales_history (v3), stock_monthly (v4), stock_movements (v3), finished_products (v2)
+- Contract C9: declare measure reference or named missing measure on all 30 unlinked built-in Insights tiles (0 silent nulls)
+- Contract C5: blank Sage OE misc-charge (line_type=2) zero quantities and shipped_amount on sales_order_lines (v8)
+- Step migration guardrails: fix RelSageArSalesperson & formula texts, skip unread held_keys, session timeouts, preflight & prefix/link-type wipe gates
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.
