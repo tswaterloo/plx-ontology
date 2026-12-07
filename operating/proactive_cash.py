@@ -5,11 +5,15 @@ documents the ERPs keep for what a customer owes and what is owed to a supplier.
 sum of cited values in one currency (``Decimal``, never converted, never summed across
 currencies), and every citation carries ``finance``: only a reader holding it sees an item.
 
-Where the documents come from is declared, not coded per system (``AR_SOURCES``,
-``AP_SOURCES``, ``PAYMENT_SOURCES``): each names its record type, the source binding its
-records carry and which property states the party, the number, the dates, the amounts and
-the currency. A party is the system's own code (``system:code``): a customer in Sage and
-one in BC are never merged by name.
+Where the documents come from is the business views' one definition (``operating.pg.cash_reads``:
+``receivable_documents``, ``sales_invoices``, ``customer_balances``, ``supplier_invoices``,
+``supplier_balances``): a Sage document and its invoice copy are one document, a pilot or test
+document is left out, a figure the views do not state is None (never 0), and a credit note is a
+document of the receivables (kind ``credit``). ``AR_SOURCES`` and ``AP_SOURCES`` (``Docs``) say
+which of the reader's fields states what; ``PAYMENT_SOURCES`` still names raw payment records.
+The only raw inputs kept are the ones the views do not state: a Sage payable's discount date and
+amount and its paid date (``Docs.raw``). A party is the system's own code (``system:code``): a
+customer in Sage and one in BC are never merged by name.
 
 * ``customer_payment_behaviour`` (``customer_paying_slower``): per customer, the average
   days from invoice to paid over invoices paid in the trailing ``RECENT_DAYS`` against those
@@ -38,8 +42,7 @@ one in BC are never merged by name.
   Sage name a supplier by their own codes (none shared on gen 11) and share no invoice
   number and amount (measured 0 pairs), and the Portal serves Sage's own tables.
 * ``returns_and_credits`` (``customer_credits_rising``): per customer (a system's own code)
-  and currency, the credit notes (Sage AR documents of the credit kind, BC sales credit
-  memos) dated in the trailing ``CREDIT_RECENT_DAYS`` against the invoices dated then: at
+  and currency, the credit notes (the receivables' documents of the credit kind) dated in the trailing ``CREDIT_RECENT_DAYS`` against the invoices dated then: at
   least ``CREDIT_MIN`` credits worth ``CREDIT_SHARE`` or more of what was invoiced, and
   ``CREDIT_RISE`` times or more the customer's own share over the ``CREDIT_PRIOR_DAYS``
   before (a customer with no invoices then has no baseline: counted, never raised). Every
@@ -68,6 +71,8 @@ import json
 import re
 import sqlite3
 from typing import Any, Callable, Iterable, Mapping, Sequence
+
+from operating.pg import cash_reads
 
 PAYMENT_RULE = "customer_payment_behaviour"
 DISCOUNT_RULE = "early_pay_discounts"
@@ -108,59 +113,46 @@ READ_CHUNK = 4000
 
 @dataclass(frozen=True)
 class Docs:
-    """A record type holding receivable or payable documents, and which property says
-    what. ``kinds``: the property naming the document kind and its words for an invoice,
-    a debit note and a credit note (None: every record is an invoice). ``paid``: the
-    property and its word for fully paid (None: the balance says it). ``currency``: the
-    property naming the currency when the money cell carries none."""
+    """One source of receivable or payable documents as the cash book reads them
+    (``operating.pg.cash_reads``: the business views' definition) and which of the reader's
+    fields says what (``party``, ``number``, ``doc_date``, ``due_date``, ``total``,
+    ``remaining``, ``currency``, ``paid_date``, ``po``). ``system``: the view's own source (``sage`` first when it lists several; ``bc`` or another system's
+    fields are read as the non-Sage source's); a party is its system's own code.
+    ``paid_date``: None where the views state none (an invoice no Sage document stands for).
+    ``discount_date``, ``discount``, ``paid_date`` of a payable name the RAW property of the
+    Sage AP record (``raw``: its type and binding): the views state no discount terms and no AP
+    paid date. ``about``: the record property whose owner role answers an alert on the amount
+    (an owner-routing label only, never read)."""
     system: str
-    type: str
-    binding: str
-    party: str
-    number: str
-    doc_date: str
-    due: str
-    amount: str
-    balance: str
-    currency: str
+    about: str
+    party: str = "party"
+    number: str = "number"
+    doc_date: str = "doc_date"
+    due: str = "due_date"
+    amount: str = "total"
+    balance: str = "remaining"
+    currency: str = "currency"
     paid_date: str | None = None
-    paid: tuple[str, str] | None = None
-    status: str | None = None
-    kinds: tuple[str, frozenset, frozenset, frozenset] | None = None
     discount_date: str | None = None
     discount: str | None = None
     po_ref: str | None = None
+    raw: tuple[str, str] | None = None
 
     def props(self) -> tuple[str, ...]:
-        names = [self.party, self.number, self.doc_date, self.due, self.amount, self.balance,
-                 self.currency, self.paid_date, self.status, self.discount_date,
-                 self.discount, self.po_ref, self.paid[0] if self.paid else None,
-                 self.kinds[0] if self.kinds else None]
+        names = (self.party, self.number, self.doc_date, self.due, self.amount, self.balance,
+                 self.currency, self.paid_date, self.discount_date, self.discount, self.po_ref)
         return tuple(dict.fromkeys(n for n in names if n))
 
 
-SAGE_KINDS = (frozenset({"1"}), frozenset({"2"}), frozenset({"3"}))
+SAGE_AP = ("RelSageApOpenDocument", "gen.sage.ap_open_document")
 AR_SOURCES = (
-    Docs("sage", "RelSageArOpenDocument", "gen.sage.ar_open_document", "idcust", "idinvc",
-         "dateinvc", "datedue", "amtinvctc", "amtduetc", "codecurn", paid_date="datepaid",
-         paid=("swpaid", "1"), kinds=("trxtypetxt", *SAGE_KINDS)),
-    Docs("bc", "SalesInvoice", "bc.", "customer_number", "invoice_number", "invoice_date",
-         "due_date", "total_amount", "remaining_amount", "currency", status="status"),
+    Docs("sage", "amtinvctc", paid_date="paid_date"),
+    Docs("bc", "total_amount"),
 )
 AP_SOURCES = (
-    Docs("sage", "RelSageApOpenDocument", "gen.sage.ap_open_document", "idvend", "idinvc",
-         "dateinvc", "dateinvcdu", "amtinvctc", "amtduetc", "codecurn",
-         paid_date="datepaid", paid=("swpaid", "1"), kinds=("txttrxtype", *SAGE_KINDS),
-         discount_date="datedisc",
-         discount="amtdisctc", po_ref="idponbr"),
-    Docs("bc", "PurchaseInvoice", "bc.", "vendor_number", "vendor_invoice_number",
-         "invoice_date", "due_date", "total_amount", "remaining_amount", "currency",
-         status="status", po_ref="order_number"),
-)
-# credit notes kept apart from the receivables (Sage's sit in its AR documents, kind 3)
-CREDIT_SOURCES = (
-    Docs("bc", "SalesCreditMemo", "bc.", "customer_number", "bc_number", "credit_memo_date",
-         "due_date", "total_amount", "total_amount", "currency_code", status="status"),
+    Docs("sage", "amtinvctc", paid_date="datepaid", discount_date="datedisc",
+         discount="amtdisctc", po_ref="po", raw=SAGE_AP),
+    Docs("bc", "total_amount", po_ref="po"),
 )
 OPEN_WORDS = frozenset({"open"})
 PAID_WORDS = frozenset({"paid", "closed"})
@@ -301,66 +293,100 @@ class Doc:
     discount_date: date | None = None
     discount: Decimal | None = None
     po_ref: str = ""
-    rows: dict = field(default_factory=dict)   # property -> its one row
+    rows: dict = field(default_factory=dict)   # field -> its one cited row
+    type: str = ""            # the record's object type (the object id's prefix)
 
     def cite(self, *props: str) -> list[Mapping[str, Any]]:
         return [self.rows[p] for p in props if p in self.rows]
 
 
-def read_docs(st: Any, spec: Docs) -> list[Doc]:
-    """Every document of one source, each read on its own record."""
-    found = read_records(st, spec.type, spec.binding, spec.props())
-    cells = _cell_currencies(st, list(found), (spec.amount, spec.balance, spec.discount
-                                               or spec.amount))
-    out = []
-    for oid, props in sorted(found.items()):
-        rows = {p: r for p in spec.props() if (r := _one(props.get(p))) is not None}
-        if spec.kinds:
-            word = _word(rows.get(spec.kinds[0]))
-            kind = ("invoice" if word in spec.kinds[1] else "debit" if word in spec.kinds[2]
-                    else "credit" if word in spec.kinds[3] else "other")
-        else:
-            kind = "invoice"
-        paid: bool | None = None
-        if spec.paid:
-            word = _word(rows.get(spec.paid[0]))
-            paid = None if not word else word == spec.paid[1]
-        status = _word(rows.get(spec.status)).lower() if spec.status else ""
+def _cell(oid: str, field_: str, value: Any, handle: str | None) -> dict[str, Any] | None:
+    """A cited row of one stated field; the views' rows are readable by every holder of the
+    row, so it carries no marking of its own (the citation adds ``finance``)."""
+    if value is None or not handle:
+        return None
+    return {"object_id": oid, "property": field_, "value": value, "l1_handle": handle,
+            "markings": "[]"}
+
+
+def read_docs(st: Any, side: str) -> dict[str, list[Doc]]:
+    """The documents of one side (``cash_reads.RECEIVABLE`` or ``PAYABLE``) the business views
+    state, by system (``sage``, ``bc``): each on its own object id, a figure no view states None
+    (never 0). The Sage AP terms the views do not state (discount date and amount, paid date)
+    are read raw from that record only."""
+    sources = AR_SOURCES if side == cash_reads.RECEIVABLE else AP_SOURCES
+    out: dict[str, list[Doc]] = {s.system: [] for s in sources}
+    for row in cash_reads.book(st.conn, side):
+        oid = row["oids"][0]
+        system = row["system"] or "unknown"          # the view's own source, Sage first
+        spec = _spec(sources, system)
+        cells = row["cells"]
+        status = (row["status"] or "").lower()
+        kind = row["kind"]
+        paid = None
         if status in VOID_WORDS:
             kind = "other"
         elif status in PAID_WORDS:
             paid = True
         elif status in OPEN_WORDS:
             paid = False
-        code = cells.get((oid, spec.amount)) or _word(rows.get(spec.currency)).upper()
-        doc = Doc(oid, spec.system, _word(rows.get(spec.party)).upper(),
-                  _word(rows.get(spec.number)), kind,
-                  parse_day(_word(rows.get(spec.doc_date))), parse_day(_word(rows.get(spec.due))),
-                  parse_day(_word(rows.get(spec.paid_date))) if spec.paid_date else None,
-                  paid, _dec(_word(rows.get(spec.amount))) if spec.amount in rows else None,
-                  _dec(_word(rows.get(spec.balance))) if spec.balance in rows else None,
-                  code if re.fullmatch(r"[A-Z]{3}", code or "") else None,
-                  parse_day(_word(rows.get(spec.discount_date))) if spec.discount_date
-                  else None,
-                  _dec(_word(rows.get(spec.discount))) if spec.discount in rows else None,
-                  _word(rows.get(spec.po_ref)) if spec.po_ref else "", rows)
-        doc.rows["_currency"] = rows.get(spec.currency) or rows.get(spec.amount)
-        out.append(doc)
+        rows = {}
+        for name, field_ in (("party", "party"), ("number", "number"), ("doc_date", "doc_date"),
+                             ("due_date", "due_date"), ("total", "total"),
+                             ("remaining", "remaining"), ("po", "po")):
+            if row[field_] not in (None, ""):
+                if (cell := _cell(oid, name, row[field_], cells.get(field_))) is not None:
+                    rows[name] = cell
+        if spec.paid_date == "paid_date" and (cell := _cell(
+                oid, "paid_date", row["paid_date"], cells.get("paid_date"))) is not None:
+            rows["paid_date"] = cell
+        code = row["currency"] if re.fullmatch(r"[A-Z]{3}", row["currency"] or "") else None
+        if (cell := _cell(oid, "status", status or None, cells.get("status") or cells.get("paid"))):
+            rows["status"] = cell
+        rows["_currency"] = rows.get("remaining") or rows.get("total")
+        out.setdefault(system, []).append(Doc(
+            oid, system, row["party"], row["number"], kind, parse_day(row["doc_date"]),
+            parse_day(row["due_date"]),
+            parse_day(row["paid_date"]) if spec.paid_date == "paid_date" else None, paid,
+            _dec(row["total"]) if row["total"] is not None else None,
+            _dec(row["remaining"]) if row["remaining"] is not None else None, code,
+            po_ref=row["po"], rows=rows, type=oid.split(":", 1)[0]))
+    for spec in sources:
+        if spec.raw is not None:
+            _raw_terms(st, spec, out[spec.system])
     return out
 
 
+def _raw_terms(st: Any, spec: Docs, docs: Sequence[Doc]) -> None:
+    """The inputs the views do not state, read raw from the Sage record of a payable (``spec.raw``)
+    and only these: the discount date and amount and the paid date."""
+    found = read_records(st, spec.raw[0], spec.raw[1],
+                         (spec.discount_date, spec.discount, spec.paid_date))
+    for doc in docs:
+        if doc.type != spec.raw[0]:
+            continue
+        props = found.get(doc.oid) or {}
+        rows = {p: r for p in (spec.discount_date, spec.discount, spec.paid_date)
+                if (r := _one(props.get(p))) is not None}
+        doc.rows.update(rows)
+        doc.discount_date = parse_day(_word(rows.get(spec.discount_date)))
+        doc.discount = _dec(_word(rows.get(spec.discount))) if spec.discount in rows else None
+        doc.paid_on = parse_day(_word(rows.get(spec.paid_date)))
+
+
 def ar_docs(st: Any) -> dict[str, list[Doc]]:
-    return st.memo("cash:ar", lambda: {s.system + ":" + s.type: read_docs(st, s)
-                                       for s in AR_SOURCES})
+    return st.memo("cash:ar", lambda: read_docs(st, cash_reads.RECEIVABLE))
 
 
 def ap_docs(st: Any) -> dict[str, list[Doc]]:
-    return st.memo("cash:ap", lambda: {s.system + ":" + s.type: read_docs(st, s)
-                                       for s in AP_SOURCES})
+    return st.memo("cash:ap", lambda: read_docs(st, cash_reads.PAYABLE))
 
 
 def _spec(sources: Sequence[Docs], key: str) -> Docs:
-    return next(s for s in sources if s.system + ":" + s.type == key)
+    """The source named ``key``; any system the definition names that has no spec of its own
+    is read with the non-Sage source's fields."""
+    return next((s for s in sources if s.system == key),
+                next(s for s in sources if s.system != "sage"))
 
 
 def _groups(doc: Doc, *props: str) -> list:
@@ -465,7 +491,7 @@ def customer_payment_behaviour(st: Any, as_of: date, *, gap: Callable, cites: Ca
         whole = int(slower.to_integral_value())
         made = gap(
             SLOWER, PAYMENT_RULE, *(subjects.get((system, party))
-                                    or (latest.oid, _spec_type(AR_SOURCES, system), None))[:2],
+                                    or (latest.oid, latest.type, None))[:2],
             f"{system}:{party}",
             summary=f"Customer {party} ({system}) now pays in {_avg(now)} days on average "
                     f"over {len(recent)} invoices paid in the last {RECENT_DAYS} days, "
@@ -477,7 +503,7 @@ def customer_payment_behaviour(st: Any, as_of: date, *, gap: Callable, cites: Ca
                 "customer's own invoices (each invoice's dates cited), moved by "
                 f"{int(SLOWER_DAYS)} days and {int(SLOWER_SHARE * 100)}% or more.",
             priority="high" if slower >= SLOWER_HIGH_DAYS else "medium",
-            about=(_spec_type(AR_SOURCES, system), "datepaid"),
+            about=(latest.type, "datepaid"),
             groups=[cites(d.cite(*_date_props(AR_SOURCES, system)), FINANCE)
                     for d, _ in (*recent, *prior)]
             # the customer's own record, when it is the subject, is read too
@@ -529,17 +555,13 @@ def _avg(n: Decimal) -> str:
     return format(n.quantize(Decimal("0.1")), "f")
 
 
-def _spec_type(sources: Sequence[Docs], system: str) -> str:
-    return next(s.type for s in sources if s.system == system)
-
-
 def _date_props(sources: Sequence[Docs], system: str) -> tuple[str, ...]:
-    s = next(s for s in sources if s.system == system)
+    s = _spec(sources, system)
     return tuple(p for p in (s.doc_date, s.paid_date) if p)
 
 
 def _number_prop(sources: Sequence[Docs], system: str) -> str:
-    return next(s.number for s in sources if s.system == system)
+    return _spec(sources, system).number
 
 
 # --------------------------------------------------------------------------- discounts
@@ -578,11 +600,11 @@ def early_pay_discounts(st: Any, as_of: date, *, gap: Callable, cites: Callable,
             late = (when - doc.discount_date).days
             paid_words = (f"paid {doc.paid_on.isoformat()}, {late} days after" if doc.paid
                           else f"still unpaid {late} days after")
-            dates = [spec.discount_date] + ([spec.paid_date] if doc.paid and spec.paid_date
-                                            else [])
+            dates = [spec.discount_date, "status"] + (
+                [spec.paid_date] if doc.paid and spec.paid_date else [])
             cur = doc.rows.get("_currency")
             made = gap(
-                DISCOUNT_MISSED, DISCOUNT_RULE, doc.oid, spec.type, "discount",
+                DISCOUNT_MISSED, DISCOUNT_RULE, doc.oid, doc.type, "discount",
                 summary=f"Early-pay discount of {_text(doc.discount)} {doc.currency} missed "
                         f"on supplier {doc.party} invoice {doc.number}: {paid_words} its "
                         f"discount date {doc.discount_date.isoformat()}",
@@ -592,7 +614,7 @@ def early_pay_discounts(st: Any, as_of: date, *, gap: Callable, cites: Callable,
                     "available, and its paid date (or today, unpaid) is after it (each "
                     "cited).",
                 priority="high" if doc.paid is False else "medium",
-                about=(spec.type, spec.discount),
+                about=(doc.type, spec.discount),
                 groups=[cites(doc.cite(spec.discount), FINANCE),
                         cites(doc.cite(*dates), FINANCE),
                         *([cites([cur], FINANCE)] if cur else [])],
@@ -606,7 +628,7 @@ def early_pay_discounts(st: Any, as_of: date, *, gap: Callable, cites: Callable,
 
 
 def _amount(doc: Doc, prop: str, cites: Callable, basis: str) -> dict[str, Any]:
-    row = doc.rows[prop]
+    row = doc.rows.get(prop) or {"l1_handle": None}
     value = _dec(_word(row)) or Decimal(0)
     return {"value": _text(value), "currency": doc.currency, "basis": basis,
             "handle": row["l1_handle"], "currency_handle": row["l1_handle"],
@@ -697,7 +719,7 @@ def _duplicate_invoices(st, as_of, spec, docs, gaps, counts, skipped, gap, cites
             props = (spec.amount, spec.number, spec.doc_date, spec.party) + (
                 (spec.po_ref,) if match == "amount_and_po" else ())
             made = gap(
-                DUP_INVOICE, DUPLICATE_RULE, second.oid, spec.type, first.oid,
+                DUP_INVOICE, DUPLICATE_RULE, second.oid, second.type, first.oid,
                 summary=f"Supplier {a.party} invoices {a.number} ({a.doc_date.isoformat()}) "
                         f"and {b.number} ({b.doc_date.isoformat()}) are both "
                         f"{_text(a.amount)} {a.currency}"
@@ -716,7 +738,7 @@ def _duplicate_invoices(st, as_of, spec, docs, gaps, counts, skipped, gap, cites
                        ", and the supplier bills this amount rarely (not a repeat charge)")
                     + ".",
                 priority="high" if both_paid else "medium" if match == "number" else "low",
-                about=(spec.type, spec.amount),
+                about=(second.type, spec.about),
                 groups=[cites(d.cite(*props), FINANCE) for d in (a, b)]
                 + ([cites([cur], FINANCE)] if cur else []),
                 event={"days": (b.doc_date - a.doc_date).days,
@@ -834,10 +856,9 @@ def _duplicate_payments(st, as_of, spec, gaps, counts, skipped, gap, cites) -> N
 # --------------------------------------------------------------------------- returns
 
 def credit_docs(st: Any) -> dict[str, list[Doc]]:
-    """The credit sources' documents (the receivables' own, Sage's credit notes among them,
-    are ``ar_docs``: read once per run, shared with the payment rule)."""
-    return st.memo("cash:credits", lambda: {s.system + ":" + s.type: read_docs(st, s)
-                                            for s in CREDIT_SOURCES})
+    """No separate credit book: a credit note is a document of the receivables' own (kind
+    ``credit``, as the views state it), so it is in ``ar_docs`` once."""
+    return {}
 
 
 def returns_and_credits(st: Any, as_of: date, *, gap: Callable, cites: Callable,
@@ -850,13 +871,10 @@ def returns_and_credits(st: Any, as_of: date, *, gap: Callable, cites: Callable,
     # (system, party, currency) -> [recent, prior] -> kind -> [(document, its source)]
     books: dict[tuple, list[dict[str, list]]] = defaultdict(
         lambda: [{"credit": [], "invoice": []}, {"credit": [], "invoice": []}])
-    every = AR_SOURCES + CREDIT_SOURCES
-    for key, docs in [*ar_docs(st).items(), *credit_docs(st).items()]:
-        spec = _spec(every, key)
-        credit_source = spec in CREDIT_SOURCES
+    for key, docs in ar_docs(st).items():
+        spec = _spec(AR_SOURCES, key)
         for doc in docs:
-            kind = ("credit" if doc.kind == "invoice" else "other") if credit_source \
-                else doc.kind
+            kind = doc.kind
             if kind not in ("credit", "invoice") or doc.doc_date is None \
                     or doc.amount is None or not doc.party or doc.doc_date > as_of \
                     or doc.doc_date <= prior_from:
@@ -891,7 +909,7 @@ def returns_and_credits(st: Any, as_of: date, *, gap: Callable, cites: Callable,
         pct = (share * 100).quantize(Decimal("0.1"))
         was = (before * 100).quantize(Decimal("0.1"))
         made = gap(
-            CREDITS_RISING, CREDITS_RULE, anchor.oid, spec.type, f"{system}:{party}:{currency}",
+            CREDITS_RISING, CREDITS_RULE, anchor.oid, anchor.type, f"{system}:{party}:{currency}",
             summary=f"Customer {party} ({system}) got {len(recent['credit'])} credit notes "
                     f"worth {_text(credited)} {currency} in the last {CREDIT_RECENT_DAYS} "
                     f"days: {pct}% of the {_text(invoiced)} {currency} invoiced, against "
@@ -902,7 +920,7 @@ def returns_and_credits(st: Any, as_of: date, *, gap: Callable, cites: Callable,
                 f"{CREDIT_RECENT_DAYS} days against the {CREDIT_PRIOR_DAYS} days before; "
                 "each credit and invoice summed is cited.",
             priority="high" if share >= CREDIT_HIGH_SHARE else "medium",
-            about=(spec.type, spec.amount),
+            about=(anchor.type, spec.about),
             groups=[cites(d.cite(sp.amount, sp.number, sp.doc_date, sp.party), FINANCE)
                     for w in (recent, prior) for k in ("credit", "invoice")
                     for d, sp in w[k]],
@@ -976,7 +994,10 @@ def forecast_book(st: Any, as_of: date, *, po_source: Any | None = None,
                     skipped[f"{source}_state_unknown"] += 1
                     continue
                 left = doc.balance
-                if left is None or left <= 0:
+                if left is None:
+                    skipped[f"{source}_balance_unknown"] += 1   # not stated: never 0, never paid
+                    continue
+                if left <= 0:
                     continue
                 if doc.currency is None:
                     skipped[f"{source}_currency_unknown"] += 1
@@ -993,10 +1014,10 @@ def forecast_book(st: Any, as_of: date, *, po_source: Any | None = None,
                     else:
                         rest = []
                 cur = doc.rows.get("_currency")
-                rows = doc.cite(spec.balance, spec.due, spec.number) + ([cur] if cur else [])
+                rows = doc.cite(spec.balance, spec.due, spec.number, "status") + ([cur] if cur else [])
                 for other in rest:
                     rows += other.cite(spec.due, spec.paid_date or spec.due)
-                entries.append(Entry(direction, source, doc.oid, spec.type, doc.party,
+                entries.append(Entry(direction, source, doc.oid, doc.type, doc.party,
                                      doc.number, left, doc.currency, day, basis,
                                      _handles(rows), [doc.oid, *(o.oid for o in rest)]))
     if po_source is not None:
@@ -1091,14 +1112,14 @@ def _purchase_orders(st: Any, as_of: date, po_source: Any, ap: Mapping[str, list
                 if p in rows]
         cite += [r for r in need.governing if isinstance(r, Mapping)]
         for d in against:
-            cite += d.cite("amtinvctc", "total_amount", "idponbr", "order_number")
+            cite += d.cite("total", "po")
         entries.append(Entry("out", "purchase_order", record, "PurchaseOrder",
                              "", _word(rows.get("po_number") or rows.get("sage_po_number")),
                              left, code, day, "requested_by_date", _handles(cite),
                              [*members, *(d.oid for d in against)]))
 
 
-__all__ = ["AP_SOURCES", "AR_SOURCES", "CREDITS_RISING", "CREDITS_RULE", "CREDIT_SOURCES",
+__all__ = ["AP_SOURCES", "AR_SOURCES", "CREDITS_RISING", "CREDITS_RULE",
            "DISCOUNT_MISSED", "DISCOUNT_RULE", "DUPLICATE_RULE", "DUP_INVOICE", "DUP_PAYMENT",
            "Docs", "Entry", "KINDS", "PAYMENT_RULE", "PAYMENT_SOURCES", "Payments", "RULES",
            "SLOWER", "customer_payment_behaviour", "duplicate_payables", "early_pay_discounts",

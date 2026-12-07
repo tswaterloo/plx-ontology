@@ -2020,6 +2020,227 @@
    ]
   },
   {
+   "id": "RelSageArRrd.customer",
+   "from": "RelSageArRrd",
+   "to": "Customer",
+   "name": "customer",
+   "reverse_name": "sage_ar_rrd_rows_by_idcust",
+   "cardinality": "N:1",
+   "description": "sage.ar_rrd.idcust = sage.ar_customer.idcust: the Sage customer number (AR IDCUST) of the row (verified; scripts/gen_raw_links.py).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.sage.ar_rrd",
+     "to_binding": "portal.sage_ar_customer",
+     "pairs": [
+      {
+       "from": "idcust",
+       "to": "idcust",
+       "compare": "identifier",
+       "identifier_kind": "customer_erp_code"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "sage.ar_rrd.idcust: the Sage customer number (AR IDCUST) of the row."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelSageArRrd.gl_account_idacct",
+   "from": "RelSageArRrd",
+   "to": "RelSageGlAccount",
+   "name": "gl_account_idacct",
+   "reverse_name": "sage_ar_rrd_rows_by_idacct",
+   "cardinality": "N:1",
+   "description": "sage.ar_rrd.idacct = sage.gl_account.acctfmttd: the formatted Sage GL account an AR/AP row carries, compared with every account's formatted number (a number two accounts share is ambiguous) (verified; scripts/gen_raw_links.py).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.sage.ar_rrd",
+     "to_binding": "gen.sage.gl_account",
+     "pairs": [
+      {
+       "from": "idacct",
+       "to": "acctfmttd",
+       "compare": "identifier",
+       "identifier_kind": "gl_account"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "sage.ar_rrd.idacct: the formatted Sage GL account an AR/AP row carries, compared with every account's formatted number (a number two accounts share is ambiguous)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelSageArRrd.sales_invoice",
+   "from": "RelSageArRrd",
+   "to": "SalesInvoice",
+   "name": "sales_invoice",
+   "reverse_name": "sage_ar_rrd_rows_by_idinvc",
+   "cardinality": "N:1",
+   "description": "sage.ar_rrd.idinvc = sage.oe_invoice_header.invnumber: the AR document number, the OE invoice number OE posts to AR under (Sage OE->AR integration) (verified; scripts/gen_raw_links.py).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.sage.ar_rrd",
+     "to_binding": "portal.sage_oe_invoice_header",
+     "pairs": [
+      {
+       "from": "idinvc",
+       "to": "invnumber",
+       "compare": "identifier",
+       "identifier_kind": "invoice_number"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "sage.ar_rrd.idinvc: the AR document number, the OE invoice number OE posts to AR under (Sage OE->AR integration)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelSageArRrh.customer",
+   "from": "RelSageArRrh",
+   "to": "Customer",
+   "name": "customer",
+   "reverse_name": "sage_ar_rrh_rows_by_idcust",
+   "cardinality": "N:1",
+   "description": "sage.ar_rrh.idcust = sage.ar_customer.idcust: the Sage customer number (AR IDCUST) of the row (verified; scripts/gen_raw_links.py).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.sage.ar_rrh",
+     "to_binding": "portal.sage_ar_customer",
+     "pairs": [
+      {
+       "from": "idcust",
+       "to": "idcust",
+       "compare": "identifier",
+       "identifier_kind": "customer_erp_code"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "sage.ar_rrh.idcust: the Sage customer number (AR IDCUST) of the row."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelSageArRrh.sales_invoice",
+   "from": "RelSageArRrh",
+   "to": "SalesInvoice",
+   "name": "sales_invoice",
+   "reverse_name": "sage_ar_rrh_rows_by_idinvc",
+   "cardinality": "N:1",
+   "description": "sage.ar_rrh.idinvc = sage.oe_invoice_header.invnumber: the AR document number, the OE invoice number OE posts to AR under (Sage OE->AR integration) (verified; scripts/gen_raw_links.py).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.sage.ar_rrh",
+     "to_binding": "portal.sage_oe_invoice_header",
+     "pairs": [
+      {
+       "from": "idinvc",
+       "to": "invnumber",
+       "compare": "identifier",
+       "identifier_kind": "invoice_number"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "sage.ar_rrh.idinvc: the AR document number, the OE invoice number OE posts to AR under (Sage OE->AR integration)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelSageArRtb.terms",
+   "from": "RelSageArRtb",
+   "to": "RelSageArTerm",
+   "name": "terms",
+   "reverse_name": "sage_ar_rtb_rows_by_terms",
+   "cardinality": "N:1",
+   "description": "sage.ar_rtb: codeterm = sage.ar_term.codeterm: the terms the row belongs to (its Sage key) (measured 2026-12-06: 30 of 30 rows, 100.0%) (verified; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.sage.ar_rtb",
+     "to_binding": "gen.sage.ar_term",
+     "pairs": [
+      {
+       "from": "codeterm",
+       "to": "codeterm",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "sage.ar_rtb (codeterm = sage.ar_term.codeterm): the terms the row belongs to (its Sage key) (measured 2026-12-06: 30 of 30 rows, 100.0%) (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
    "id": "RelSageArSlcus.customer",
    "from": "RelSageArSlcus",
    "to": "Customer",

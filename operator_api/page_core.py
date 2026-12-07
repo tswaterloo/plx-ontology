@@ -134,6 +134,9 @@ _ENUM_LABELS: dict[str, dict[str, str]] = {
         "0": "No",
     },
     "status": {
+        "consumed": "Consumed", "expired": "Expired",
+        "stated": "Stated", "negative": "Negative (as stated)",
+        "mixed_units": "Mixed units", "not_stated": "Not stated",
         "open": "Open",
         "closed": "Closed",
         "draft": "Draft",
@@ -706,6 +709,9 @@ def core_page(backend: Any, view: Any, object_type: str, object_id: str) -> m.Ob
                                    copy=lambda model: model.model_copy(deep=True))
 
 
+WITHHELD_WORDS = "Withheld (not shared with your account)"
+
+
 def lot_enrich(
     backend: Any,
     view: Any,
@@ -792,6 +798,28 @@ def lot_enrich(
                 check="read_from_record",
             ))
             have_heads.add("received date")
+
+    from operating.unjudged_words import reason_words
+    # a value the reader's door masks reads withheld, never "not stated" (as every list and
+    # page cell does: ``page_sql._unstated``)
+    held = row.get("withheld") or ()
+    state = str(row.get("status") or "").strip()
+    if "status" not in have_heads and (state or "status" in held):
+        why = reason_words(row.get("status_reason"))
+        words = (clean_enum(state, "status") + (f" ({why.rstrip('.')})" if why else "")
+                 if state else WITHHELD_WORDS)
+        out_facts.insert(0, m.Fact(
+            text=f"Lot state: {words}",
+            sources=[backend._source(view, rhandle, fields={"status": words})],
+            check="read_from_record"))
+    left, unit = row.get("remaining_quantity"), str(row.get("remaining_unit") or "").strip()
+    if "remaining" not in have_heads:
+        said_left = (f"{clean_number_text(left)}{' ' + unit if unit else ''}" if left is not None
+                     else WITHHELD_WORDS if "remaining_quantity" in held else "Not stated")
+        out_facts.insert(0, m.Fact(
+            text=f"Remaining: {said_left}",
+            sources=[backend._source(view, rhandle, fields={"remaining_quantity": said_left})],
+            check="read_from_record"))
 
     prod_name = str(row.get("product") or "").strip()
     item_code = str(row.get("item_code") or "").strip()

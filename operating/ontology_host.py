@@ -205,6 +205,7 @@ def tool_table(tools: OntologyTools, runtime: Any, *,
         reviews=traverse.review,
         held_markings=lambda actor: tools.policy.held_markings(actor),
         landed_actuals=landed_actuals_of(runtime),
+        line_prices=ontology_tools_investigate_host.line_prices(tools),
         people=people_directory_of(runtime),
         documents=documents,
         label_reserve=label_reserve))

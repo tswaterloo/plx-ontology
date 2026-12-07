@@ -45,8 +45,10 @@ class RecordListSpecs(unittest.TestCase):
         sql = rl.queries()["list__batches__count"].sql
         self.assertIn(measures.where_sql("batches_on_hold"), sql)   # cancelled batches are on no hold
         self.assertNotIn('"on_hold" IS NOT DISTINCT', sql)
-        # every other yes/no filter is still the column's own value
-        self.assertIn('"of_record" IS NOT DISTINCT', rl.queries()["list__sales_orders__count"].sql)
+        # every other yes/no filter is the column's own value, a NULL one its own third choice
+        sql = rl.queries()["list__sales_orders__count"].sql
+        self.assertIn('"of_record" = (%(f_of_record)s = \'yes\')', sql)
+        self.assertIn('"of_record" IS NULL', sql)
 
     def test_status_columns_are_listed_and_filterable(self):
         spec = rl.specs()["purchase_orders"]

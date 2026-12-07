@@ -154,7 +154,8 @@ class OwnerReports(unittest.TestCase):
             today = pg.execute("SELECT current_date").fetchone()[0]
             first = today.replace(day=1)
             pg.execute("CREATE TABLE sales_invoice_lines (invoice_date date, revenue numeric, "
-                       "revenue_currency text, pilot boolean)")
+                       "revenue_currency text, pilot boolean, record_class text GENERATED ALWAYS AS "
+                       "(CASE WHEN pilot THEN 'pilot' ELSE 'real' END) STORED)")
             months = {}
             for back in range(1, 15):          # 14 full months: only the last 12 count
                 n = first.year * 12 + first.month - 1 - back
@@ -189,9 +190,11 @@ class OwnerReports(unittest.TestCase):
 
             # the receipts view's rows linked to their PO (po_handle): Sage and FileMaker alike
             pg.execute("CREATE TABLE receipts (handle text, po_handle text, received_date date, "
-                       "pilot boolean)")
+                       "pilot boolean, record_class text GENERATED ALWAYS AS "
+                       "(CASE WHEN pilot THEN 'pilot' ELSE 'real' END) STORED)")
             pg.execute("CREATE TABLE purchase_orders (handle text, supplier text, "
-                       "po_number text, order_date date, status text, pilot boolean)")
+                       "po_number text, order_date date, status text, pilot boolean, record_class text GENERATED ALWAYS AS "
+                       "(CASE WHEN pilot THEN 'pilot' ELSE 'real' END) STORED)")
             want = []
             for i in range(10):
                 ordered = today - dt.timedelta(days=200 + i)
@@ -229,7 +232,9 @@ class OwnerReports(unittest.TestCase):
 
 class StockAndChaseTiles(unittest.TestCase):
     """The stock-against-open-orders, receivables-to-chase and customers-gone-quiet tiles
-    on raw rows: every open line lands on one finished product in pieces or in one
+    over the curated views they read (finished_products, unit_conversions, stock,
+    sales_order_lines, sales_orders; never the generic records, C9): every open line lands on
+    one finished product in pieces or in one
     '(not mapped) <reason>' row, never both and never twice (live 11-21: 78 of 78 mapped
     Sage item and unit pairs named the same product as their FileMaker finished product,
     5 of them by eye)."""
@@ -242,34 +247,36 @@ class StockAndChaseTiles(unittest.TestCase):
         self.addCleanup(pg_testdb.drop_db, db)
         sql = {s.id: s for s in ins.builtin()}["stock_vs_open_orders"].sql
         with psycopg.connect(dsn, autocommit=True) as pg:
-            pg.execute("CREATE TABLE records (handle text, type text, fields jsonb)")
+            # the curated views the tile reads (their columns as the views declare them);
+            # no generic records table exists here: a tile reading it fails
+            pg.execute("CREATE TABLE finished_products (code text, erp_code text, "
+                       "units_per_box numeric, lead_time_days numeric, record_class text "
+                       "DEFAULT 'real')")
+            pg.execute("CREATE TABLE unit_conversions (item_number text, unit text, "
+                       "conversion numeric, record_class text DEFAULT 'real')")
             pg.execute("CREATE TABLE stock (item_code text, name text, on_hand numeric, "
                        "on_hand_unit text, as_of date, source_systems text DEFAULT 'filemaker')")
             pg.execute("CREATE TABLE sales_order_lines (handle text, order_number text, "
                        "item_code text, outstanding_quantity numeric, order_status text, "
-                       "of_record boolean, order_handle text)")
+                       "of_record boolean, order_handle text, uom text)")
             pg.execute("CREATE TABLE sales_orders (handle text, order_date date, "
                        "required_date date)")
 
-            def rec(kind, **fields):
-                pg.execute("INSERT INTO records VALUES (NULL, %s, %s)", (kind, json.dumps(fields)))
+            def fp(erp, code, per_box, lead="24", record_class="real"):
+                pg.execute("INSERT INTO finished_products VALUES (%s, %s, %s, %s, %s)",
+                           (code, erp, per_box, lead, record_class))
 
-            def fp(erp, code, per_box, lead="24"):
-                rec("RelSilverFinishedProducts", erp_code=erp, code=code,
-                    units_per_box=per_box, lead_time=lead)
-
-            def uom(item, unit, conv):
-                rec("ItemUnitOfMeasure", item_number=item, unit=unit, conversion=conv)
+            def uom(item, unit, conv, record_class="real"):
+                pg.execute("INSERT INTO unit_conversions VALUES (%s, %s, %s, %s)",
+                           (item, unit, conv, record_class))
 
             n = [0]
 
             def line(item, qty, unit, status="open", of_record=True):
                 n[0] += 1
                 h = f"l{n[0]}"
-                pg.execute("INSERT INTO records VALUES (%s, 'SalesOrderLine', %s)",
-                           (h, json.dumps({"ordered_quantity_unit": unit})))
-                pg.execute("INSERT INTO sales_order_lines VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                           (h, f"O{n[0]}", item, qty, status, of_record, f"o{n[0]}"))
+                pg.execute("INSERT INTO sales_order_lines VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                           (h, f"O{n[0]}", item, qty, status, of_record, f"o{n[0]}", unit))
                 pg.execute("INSERT INTO sales_orders VALUES (%s, '2026-10-01', NULL)",
                            (f"o{n[0]}",))
 
@@ -290,6 +297,9 @@ class StockAndChaseTiles(unittest.TestCase):
             line("BAD", 3, "CSE")
             # two finished products carry one code: not mapped
             fp("TWO", "FG-TWO-A", "1"); fp("TWO", "FG-TWO-B", "1"); uom("TWO", "EA", "1")
+            # a test finished product carrying a real code is no second product (record_class)
+            fp("EACH1", "FG-EACH1-TEST", "1", record_class="test")
+            uom("EACH1", "CSE", "1", record_class="test")
             line("TWO", 1, "EA")
             # no finished product, and a unit Sage holds no conversion for
             line("MISC", 1, "EA")
@@ -345,7 +355,7 @@ class StockAndChaseTiles(unittest.TestCase):
                                ).fetchone()[0]
             pg.execute("CREATE TABLE customer_balances (customer text, customer_code text, "
                        "amount_due_currency text, amount_due numeric, days_overdue int, "
-                       "document_type text, due_date date)")
+                       "document_type text, due_date date, record_class text DEFAULT 'real')")
             pg.execute("CREATE TABLE customers (customer_code text, contact_person text, "
                        "email text, phone text, salesperson text)")
             for row in (("A", "a", "CAD", 1000, 75), ("A", "a", "CAD", -200, 10),
@@ -381,7 +391,8 @@ class StockAndChaseTiles(unittest.TestCase):
 
             pg.execute("CREATE TABLE sales_invoice_lines (customer text, customer_chain text, "
                        "revenue_currency text, invoice_date date, revenue numeric, "
-                       "pilot boolean, document_kind text)")
+                       "pilot boolean, document_kind text, record_class text GENERATED ALWAYS AS "
+                       "(CASE WHEN pilot THEN 'pilot' ELSE 'real' END) STORED)")
             for row in (("Quiet", "Ch", "CAD", 120, 100), ("Quiet", "Ch", "CAD", 200, 50),
                         ("Quiet", "Ch", "USD", 300, 7), ("Busy", "Ch", "CAD", 10, 5),
                         ("Busy", "Ch", "CAD", 200, 5), ("Gone", None, "CAD", 500, 99),
@@ -431,7 +442,8 @@ class OutlookClock(unittest.TestCase):
         fixed = sql.replace("now()", "TIMESTAMPTZ '2026-11-30 21:00 America/New_York'")
         with psycopg.connect(dsn, autocommit=True) as pg:
             pg.execute("CREATE TABLE sales_invoice_lines (invoice_date date, revenue numeric, "
-                       "revenue_currency text, pilot boolean)")
+                       "revenue_currency text, pilot boolean, record_class text GENERATED ALWAYS AS "
+                       "(CASE WHEN pilot THEN 'pilot' ELSE 'real' END) STORED)")
             pg.execute("INSERT INTO sales_invoice_lines VALUES ('2026-10-15', 300, 'CAD', false),"
                        " ('2026-11-02', 600, 'CAD', false), ('2026-11-30', 300, 'CAD', false)")
             row = pg.execute(fixed).fetchone()
@@ -1879,3 +1891,51 @@ class WatchTool(unittest.TestCase):
         late = self.b._watch_call(viewing, {"measure": "units_sold"})
         self.assertIn("not_kept", late)               # a view-as call that got through anyway
         self.assertEqual(self.saved(), [])
+
+
+class BuiltinMeasureDeclarations(unittest.TestCase):
+    """Every built-in tile declares the measure it states or declares it states none: no figure
+    sits outside both the measure and the nightly check (``operating.insight_links``)."""
+
+    def raw(self):
+        return json.loads(ins.BUILTIN_FILE.read_text(encoding="utf-8"))["insights"]
+
+    def test_every_builtin_carries_a_measure_declaration(self):
+        undeclared = [e["id"] for e in self.raw() if "measure" not in e]
+        self.assertEqual(undeclared, [], "declare \"measure\": {...} or null on each built-in")
+
+    def test_a_declared_link_names_a_catalogue_measure_and_columns_the_statement_returns(self):
+        from operating import insight_links as links
+        from operating import measures
+        linked = 0
+        for e in self.raw():
+            if e["measure"] is None:
+                continue
+            link = links.link_of(e["measure"])
+            self.assertTrue(link, e["id"])
+            self.assertIn(link["id"], measures.measures(), e["id"])
+            for col in (link["column"], link["per"]):
+                self.assertTrue(not col or re.search(rf"\b{col}\b", e["sql"]), (e["id"], col))
+            linked += 1
+        self.assertGreater(linked, 0)
+
+    def test_a_malformed_link_states_no_measure_and_is_never_taken_as_checked(self):
+        from operating import insight_links as links
+        for bad in (None, "revenue", {}, {"id": "x"}, {"id": "x", "column": "c", "period": "never"}):
+            self.assertEqual(links.link_of(bad), {})
+
+    def test_a_builtin_that_states_no_measure_says_it_is_not_checked_and_a_linked_one_does_not(self):
+        for spec in ins.builtin():
+            got = ins.with_excluded(None, None, spec, {"got": {}})
+            if spec.measure:
+                self.assertNotIn("checked", got, spec.id)
+            else:
+                self.assertEqual(got["checked"]["status"], "not_checked", spec.id)
+                self.assertIn("states no measure figure", got["checked"]["says"], spec.id)
+
+    def test_the_period_a_link_names_is_the_company_month(self):
+        from datetime import datetime, timezone
+        from operating import insight_links as links
+        at = datetime(2026, 12, 1, 3, 0, tzinfo=timezone.utc)   # still 30 Nov in the company's time
+        self.assertEqual(links.period_key({"period": "this_month"}, at), "month:2026-11")
+        self.assertEqual(links.period_key({"period": "now"}, at), "now")

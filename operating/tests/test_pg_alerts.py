@@ -522,7 +522,8 @@ class AlertRules(unittest.TestCase):
 
         def bill(h, total, cur="CAD", pilot=False, n=1):
             self.put("sales_invoices", f"{h}-i{n}", order_number=h.upper(), invoice_date=d(2026, 11, 5),
-                     total=total, total_currency=cur, pilot=pilot)
+                     total=total, total_currency=cur, pilot=pilot,
+                     record_class="pilot" if pilot else "real")
         order("full", Decimal("100")); bill("full", Decimal("104"))
         order("nine_tenths", Decimal("100")); bill("nine_tenths", Decimal("90"))
         order("split", Decimal("100")); bill("split", Decimal("50"), n=1); bill("split", Decimal("45"), n=2)
@@ -1109,11 +1110,10 @@ class AlertRules(unittest.TestCase):
         open_("dead", d(2023, 1, 2))                         # nothing since 2023
         open_("legacy", d(2020, 5, 1), required_date=d(2020, 6, 1), days_late=2100)
         open_("recent", d(2026, 10, 15), required_date=d(2026, 11, 1), days_late=16)
-        # a test order (is_test, as the old table flags it) is in no rule on either layout
+        # a test order (its record class) is in no rule on either layout
         open_("trial", d(2026, 10, 15), required_date=d(2026, 11, 1), days_late=16,
-              is_test=True)
-        self.conn.execute(f"ALTER TABLE {S}.sales_orders DROP COLUMN undated, "
-                          "DROP COLUMN record_class")
+              record_class="test")
+        self.conn.execute(f"ALTER TABLE {S}.sales_orders DROP COLUMN undated")
         out = self.fire("customer_order_open_long")["customer_order_open_long"]
         self.assertEqual((out["status"], set(self.rows("customer_order_open_long"))),
                          ("ok", {"alive"}))
@@ -1122,9 +1122,7 @@ class AlertRules(unittest.TestCase):
         self.assertEqual(set(self.rows("customer_order_late")), {"recent"})
         # rebuilt: the stored open_state decides; the view would call "dead" stale, and an
         # old order it calls live (worked lately) is late however old its date
-        self.conn.execute(f"ALTER TABLE {S}.sales_orders ADD COLUMN undated boolean, "
-                          "ADD COLUMN record_class text")
-        self.update("sales_orders", "trial", record_class="test")
+        self.conn.execute(f"ALTER TABLE {S}.sales_orders ADD COLUMN undated boolean")
         self.fire("customer_order_open_long", "customer_order_late")
         self.assertEqual(set(self.rows("customer_order_open_long")), {"alive", "dead"})
         self.assertEqual(set(self.rows("customer_order_late")), {"recent", "legacy"})

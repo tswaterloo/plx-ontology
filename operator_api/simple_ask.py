@@ -217,9 +217,9 @@ def definition_lines() -> list[str]:
         m = held.get(term["measure"])
         if m is None:
             continue
-        left_out = [str(p.get("says") or p["id"]).split(" (")[0]
+        left_out = [measures.parameter_name(p)
                     for p in measures.parameters_of(m) if not p.get("default", False)]
-        counted = [str(p.get("says") or p["id"]).split(" (")[0]
+        counted = [measures.parameter_name(p)
                    for p in measures.parameters_of(m) if p.get("default", False)]
         lines.append(f"- {term['term']} = `{m['id']}`: {_first_sentence(m.get('definition') or m['name'])}."
                      + (f" Leaves out (give beside, with its count): {'; '.join(left_out)}." if left_out else "")

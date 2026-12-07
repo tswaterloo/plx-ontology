@@ -42,17 +42,17 @@ class Log:
     def execute(self, sql, params=()):
         s = " ".join(sql.split())
         if s.startswith("INSERT INTO assist.job_log"):
-            job_id, person, what, detail = params
+            job_id, person, what, detail, *origin = params
             self.rows.append({"seq": len(self.rows) + 1, "job_id": job_id, "person": person, "at": "2026-11-24T20:00:00+00:00",
-                              "what": what, "detail": json.loads(detail)})
+                              "what": what, "detail": json.loads(detail), "origin": origin[0] if origin else None})
             self._out = []
         elif "WHERE job_id = %s" in s:
-            self._out = [tuple(r[k] for k in ("seq", "job_id", "person", "at", "what", "detail")) for r in self.rows
+            self._out = [tuple(r[k] for k in ("seq", "job_id", "person", "at", "what", "detail", "origin")) for r in self.rows
                          if r["job_id"] == params[0]]
         elif "what = 'requested' AND person = ANY" in s:
             self._out = [(r["job_id"],) for r in reversed(self.rows) if r["what"] == "requested" and r["person"] in params[0]]
         elif "WHERE job_id = ANY" in s:
-            self._out = [tuple(r[k] for k in ("seq", "job_id", "person", "at", "what", "detail")) for r in self.rows
+            self._out = [tuple(r[k] for k in ("seq", "job_id", "person", "at", "what", "detail", "origin")) for r in self.rows
                          if r["job_id"] in params[0]]
         else:
             raise AssertionError("unexpected statement: " + s)
@@ -83,7 +83,7 @@ class Jobs(unittest.TestCase):
 
     def finished_job(self, person=OWNER[1], status="finished") -> str:
         jid = "j" * 24
-        aj.append(self.log, jid, person, "requested", {"text": "chase DSM"})
+        aj.append(self.log, jid, person, "requested", {"text": "chase DSM"}, origin="person")
         aj.append(self.log, jid, person, "started", {})
         aj.append(self.log, jid, person, "planned", {"summary": "s", "checklist": [], "found": "", "not_found": "",
                                                      "nothing": "", "pieces": 1})
@@ -107,6 +107,17 @@ class Jobs(unittest.TestCase):
         self.assertEqual(self.log.rows[0]["person"], OWNER[1])
         self.assertGreaterEqual(self.log.committed, 1)
         self.assertEqual(self.bc.calls, [])
+        self.assertEqual(self.log.rows[0]["origin"], "person")
+
+    def test_the_list_hides_jobs_recorded_as_tests_and_shows_unknown_origin_whatever_their_words(self):
+        owner = OWNER[1]
+        for jid, text, origin in (("t" * 24, "Review pricing", "test"), ("u" * 24, "New Assist screen test", None),
+                                  ("p" * 24, "chase DSM", "person")):
+            self.log.rows.append({"seq": len(self.log.rows) + 1, "job_id": jid, "person": owner, "at": "2026-11-24T20:00:00+00:00",
+                                  "what": "requested", "detail": {"text": text}, "origin": origin})
+        got = self.client(OWNER).get("/api/assist/jobs")
+        self.assertEqual(got.status_code, 200, got.text)
+        self.assertEqual(sorted(j["text"] for j in got.json()["jobs"]), ["New Assist screen test", "chase DSM"])
 
     # ---- 12-02 walk: a job started from a card is that card's progress; its pieces show real evidence
 
@@ -136,7 +147,7 @@ class Jobs(unittest.TestCase):
     def test_piece_evidence_opens_each_cited_source_as_the_reader_and_counts_what_cannot_open(self):
         jid = "e" * 24
         mail = "graph-mail://mbx/MSG1@v1"
-        aj.append(self.log, jid, OWNER[1], "requested", {"text": "do it"})
+        aj.append(self.log, jid, OWNER[1], "requested", {"text": "do it"}, origin="person")
         aj.append(self.log, jid, OWNER[1], "piece", {
             "n": 1, "title": "Answer Ricardo on the key model", "why": "Ricardo asked which key model, 1A or 2A.",
             "status": "prepared", "proposals": [], "message": "Please choose 1A or 2A before I build",
@@ -390,7 +401,7 @@ class Jobs(unittest.TestCase):
         from operating import autopilot_jobs as ajobs
         jid = "m" * 24
         total = ajobs.MOST + 2
-        aj.append(self.log, jid, OWNER[1], "requested", {"text": "many changes"})
+        aj.append(self.log, jid, OWNER[1], "requested", {"text": "many changes"}, origin="person")
         aj.append(self.log, jid, OWNER[1], "started", {})
         aj.append(self.log, jid, OWNER[1], "planned", {"summary": "s", "checklist": [], "found": "", "not_found": "",
                                                        "nothing": "", "pieces": 1})

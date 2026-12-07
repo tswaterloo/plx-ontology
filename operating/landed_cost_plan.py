@@ -1814,8 +1814,17 @@ def plan_run(args: Mapping[str, Any], evidence: Mapping[str, Sequence[Mapping[st
              assumptions: Sequence[Mapping[str, Any]] | None = None,
              withheld: Callable[[str], int | None] | None = None,
              markings_lacked: Callable[[str], Sequence[str]] | None = None,
-             landed_actuals: Callable[[Sequence[str]], Any] | None = None) -> dict[str, Any]:
+             landed_actuals: Callable[[Sequence[str]], Any] | None = None,
+             line_prices: Callable[[Sequence[str]], Mapping[str, Mapping[str, Any]]] | None = None
+             ) -> dict[str, Any]:
     """Computed answer entries, gaps and reason codes for one plan run (see the block above).
+
+    ``line_prices`` (the host's reader of ``biz.purchase_order_lines``,
+    ``operating.pg.po_line_reads.stated``): the goods cost of a Portal line rests on the price the
+    definition states for it, cited at the view cell the reader returns, never on the typed
+    object's raw ``unit_price``. A line the definition leaves unpriced (a migrated copy no
+    origin line checks, or no readable row) has no price: UNPRICED_LINE, never 0 or the raw
+    figure. Without it (a store that is not Postgres) the typed prices stand.
 
     ``landed_actuals`` (the host's capture-built recorded charges behind the reader's finance
     gate, ``InvestigateTools``): with a ``po_number`` role, the purchase order's recorded duty
@@ -1962,6 +1971,35 @@ def plan_run(args: Mapping[str, Any], evidence: Mapping[str, Sequence[Mapping[st
 
     prices, quantities, received = (by_object(r) for r in _LINE_ROLES)
     prices = dict(prices)
+    unstated: set[str] = set()
+    unverified: list[str] = []
+    if line_prices is not None:
+        raw = [o for o, p in prices.items() if p.get("property") == "unit_price"]
+        try:
+            definition = line_prices(raw) if raw else {}
+        except Exception:  # noqa: BLE001 - an unreadable definition is named, not "no price"
+            definition = {}
+            unknown("PO_LINE_DEFINITION_UNREADABLE", "purchase order line prices",
+                    "the purchase order line definition could not be read; no line is priced "
+                    "and no typed price is used in its place", "unit_price", who="PROC")
+        for oid in raw:
+            row = definition.get(oid) or {}
+            cell = (row.get("handles") or {}).get("unit_price")
+            stated_price = row.get("unit_price")
+            if stated_price is None or _entry_decimal(prices[oid]) != _entry_decimal(
+                    {"value": stated_price}):
+                unverified.append(prices[oid]["name"])   # its raw figure is not shown
+                unknown("UNIT_PRICE_NOT_VERIFIED", "typed unit price",
+                        "the typed object's own unit price is not the verified purchase order "
+                        "line price (the line definition states none, or another figure), so "
+                        "it is not shown", line=prices[oid]["name"], holds=False)
+            if row.get("unit_price") is None or not cell or not row.get("currency"):
+                prices[oid] = {**prices[oid], "value": None}
+                unstated.add(oid)
+            else:
+                prices[oid] = {**prices[oid], "value": row["unit_price"],
+                               "currency": row["currency"],
+                               "citation": {**prices[oid]["citation"], "l1_handle": cell}}
     # A BC line's directUnitCost is gross (before the line discount; with tax when the
     # order's pricesIncludeTax is true). Its goods are its amountExcludingTax over its ordered
     # quantity (a derived net unit cost citing both); else it counts as net only when its
@@ -2379,6 +2417,11 @@ def plan_run(args: Mapping[str, Any], evidence: Mapping[str, Sequence[Mapping[st
                                 f"price and {not_net[oid]}; its amount excluding tax is not "
                                 "read, so no net goods value is stated",
                      "who_can_answer": "FIN"}
+        elif oid in unstated:
+            goods = {"unknown": "UNPRICED_LINE: the line definition states no unit price for "
+                                "this line (a migrated line no origin line checks is "
+                                "unpriced), so its goods cost is not stated; the typed "
+                                "object's own figure is not used", "who_can_answer": "PROC"}
         elif price is None or price.get("value") is None:
             goods = {"unknown": "UNPRICED_LINE: no cited unit price",
                                      "who_can_answer": "PROC"}
@@ -2711,7 +2754,7 @@ def plan_run(args: Mapping[str, Any], evidence: Mapping[str, Sequence[Mapping[st
         gaps.append(gap)
     return {"entries": [total] + entries + ([confirmed] if confirmed else []) + packaging
             + quote_entries + estimates + agreement, "gaps": gaps,
-            "reasons": reasons, "conflicts": conflicts}
+            "reasons": reasons, "conflicts": conflicts, "unverified": unverified}
 
 
 # The draft wording of this engine's gap codes (``draft_request``): a freight quote request for a

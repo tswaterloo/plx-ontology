@@ -24,8 +24,10 @@ from operating import proactive_engine as pe
 from operating import proactive_engine_config
 from operating import proactive_engine_inbox
 from operating import stock_state
+from operating.pg import stock_reads
+from operating.tests import po_line_world, receivable_world
 from operating.tests.test_proactive_engine import (ALL_MARKINGS, AS_OF, EXCLUDED_OID, World, admit,
-                                                  people, po, everyone, handle)
+                                                  people, po, everyone, handle, world_stock)
 
 MOMENT = datetime(2026, 10, 19, 6, tzinfo=timezone.utc)
 ALL = ALL_MARKINGS | {"purchasing_prices"}
@@ -65,6 +67,13 @@ class Case(unittest.TestCase):
         today = mock.patch.object(pe, "_today", return_value=AS_OF)
         today.start()
         self.addCleanup(today.stop)
+        # the readers that answer from the one definition answer from the fixture store here,
+        # as in test_proactive_engine's Engine and test_autopilot's Fixture
+        stock = mock.patch.object(stock_reads, "stated", world_stock)
+        stock.start()
+        self.addCleanup(stock.stop)
+        receivable_world.patch(self)
+        po_line_world.patch(self)      # the PO line definition lives in PG views
 
     def run_engine(self, world: World, *, call=None, at: datetime = MOMENT,
                    **options) -> dict:

@@ -48,6 +48,7 @@ def _setup_guarded_views(conn: psycopg.Connection, view_names: tuple[str, ...],
         conn.execute(f"DROP VIEW IF EXISTS biz_sql.{name} CASCADE")
         conn.execute(f"DROP TABLE IF EXISTS biz.{name} CASCADE")
         conn.execute(f"CREATE TABLE biz.{name} ({cols_ddl})")
+        pg_testdb.class_rows_from_pilot(conn, name, {c.name for c in v.cols})
         conn.execute(door.view_ddl(conn, v, "biz", "biz_sql"))
 
 
@@ -406,6 +407,41 @@ class Wave28BRealPGTests(unittest.TestCase):
         self.assertEqual(set(items.keys()), {False, True})
         self.assertEqual(items[False]["avg_unit_price"], "15.0000")
         self.assertEqual(items[True]["avg_unit_price"], "99.0000")
+
+    def test_pricing_catalog_brief_says_expired_lots_beside_on_hand_and_nothing_where_none(self):
+        views = ("products", "stock", "lots", "sales_invoice_lines", "quotes", "customers",
+                 "sharepoint_files", "attachments")
+        with psycopg.connect(self.dsn, autocommit=True) as conn:
+            _setup_guarded_views(conn, views)
+            for n, name in ((1, "Aloe Lotion"), (2, "Aloe Soap"), (3, "Aloe Gel")):
+                conn.execute(
+                    "INSERT INTO biz.products (handle, item_code, name, active, source_systems, "
+                    "access_class, col_class, ai_ok) VALUES (%s, %s, %s, true, 'sage', 0, 0, true)",
+                    (f"api://prod/{n}", f"FG-{n}", name))
+                conn.execute(
+                    "INSERT INTO biz.stock (handle, product_handle, item_code, name, on_hand, "
+                    "on_hand_unit, stock_source, access_class, col_class, ai_ok) VALUES "
+                    "(%s, %s, %s, %s, 250, 'EA', 'sage', 0, 0, true)",
+                    (f"api://prod/{n}", f"api://prod/{n}", f"FG-{n}", name))
+            for h, prod, expiry, qty, unit in (
+                    ("l1", 1, "2000-01-01", 4, "EA"), ("l2", 1, "2000-01-01", 3, "KG"),
+                    ("l3", 2, "2999-01-01", 9, "EA"),      # not expired: no line
+                    ("l4", 3, None, 9, "EA")):             # expiry unknown: no line
+                conn.execute(
+                    "INSERT INTO biz.lots (handle, product_handle, status, expiry_date, "
+                    "remaining_quantity, remaining_unit, access_class, col_class, ai_ok) VALUES "
+                    "(%s, %s, 'released', %s, %s, %s, 0, 0, true)",
+                    (h, f"api://prod/{prod}", expiry, qty, unit))
+        tool = _scoped_package_tool(self.dsn)
+        out = tool.call(pkg.PRICING_BRIEF, {"query": "Aloe"}, actor=None)
+        self.assertTrue(out["ok"], out)
+        # a product row's name and item code may come back as cited values: read them as text
+        said = sorted((str(p.get("item_code")), p.get("expired_in_lots")) for p in out["products"])
+        # every text the tool returns is fenced as untrusted text (the prompt-injection defence)
+        self.assertEqual([w for _, w in said],
+                         [{"untrusted_text": "4 EA and 3 KG in expired lots"}, None, None])
+        self.assertIn("FG-1", said[0][0])
+        self.assertEqual({p["on_hand"] for p in out["products"]}, {"250"})
 
     def test_pre27c_schema_fallback_without_portal_po_number_or_stock_product_handle(self):
         views = (

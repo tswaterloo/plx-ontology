@@ -56,6 +56,7 @@ class Pages(unittest.TestCase):
             pg_alerts.ensure(c, bv.SCHEMA)   # the batch page reads its hold through the guarded alerts view
             c.execute(f"GRANT {sql_views.ROLE} TO CURRENT_USER")
             c.execute(f"GRANT {sql_views.PAGE_ROLE} TO CURRENT_USER")
+            c.execute(f"GRANT {sql_views.PAGE_INTERNAL_ROLE} TO CURRENT_USER")
 
     @classmethod
     def tearDownClass(cls):
@@ -396,7 +397,8 @@ class Pages(unittest.TestCase):
                     c.execute("SELECT set_config(%s, %s, true)", (k, val))
                 c.execute(f"SET LOCAL search_path = {sql_views.page_schema(bv.SCHEMA)}, "
                           "pg_catalog")
-                c.execute(f"SET LOCAL ROLE {sql_views.PAGE_ROLE}")
+                # the number search reads the raw records: the page's internal role (C9)
+                c.execute(f"SET LOCAL ROLE {sql_views.PAGE_INTERNAL_ROLE}")
                 c.execute("SET LOCAL enable_seqscan = off")
                 plan = c.execute("EXPLAIN (FORMAT JSON) " + pr.FIND_SQL,
                                  {"q": "SO-1", "limit": 18}).fetchone()[0][0]["Plan"]

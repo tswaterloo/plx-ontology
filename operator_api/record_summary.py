@@ -26,6 +26,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
+from operating.pg import stock_reads
+
 from . import models as m
 from .serving import open_url
 
@@ -50,6 +52,8 @@ class Spec:
     lines: Optional[Lines] = None
     party_handles: bool = False                # a merged party: its copies' handles count
     kind_col: Optional[str] = None             # the row's own kind when it holds one (a payment)
+    reasons: bool = False                      # the status is read with its ``status_reason``
+    stock: bool = False                        # ``on_hand`` is the item's one stock statement
 
 
 _PO_LINES = Lines("purchase_order_lines", "po_handle", (
@@ -134,10 +138,10 @@ SPECS: dict[str, Spec] = {
         related=(("Product", "product", "product_handle"), ("Batch", "batch_code", "batch_handle"))),
     "lots": Spec(
         "Lot", ("lot_number",), None,
-        (("Item", "item_code"), ("QC status", "qc_status"), ("On hold", "on_hold"),
+        (("Item", "item_code"), ("State", "status"), ("QC status", "qc_status"),
          ("Received", "received_date"), ("Expires", "expiry_date"), ("Lab ID", "lab_id")),
         related=(("Product", "product", "product_handle"),
-                 ("Receipt", "receipt_number", "receipt_handle"))),
+                 ("Receipt", "receipt_number", "receipt_handle")), reasons=True),
     "quotes": Spec(
         "Quote", ("quote_number",), ("Party", "party", "customer_handle"),
         (("Kind", "quote_kind"), ("Status", "status"), ("Quoted", "quote_date"),
@@ -153,7 +157,7 @@ SPECS: dict[str, Spec] = {
         "Product", ("item_code",), None,
         (("Name", "name"), ("Type", "item_type"), ("Category", "category"), ("Unit", "uom"),
          ("Active", "active"), ("Blocked", "blocked"), ("On hand", "on_hand"),
-         ("Unit cost", "unit_cost"), ("Unit price", "unit_price"))),
+         ("Unit cost", "unit_cost"), ("Unit price", "unit_price")), stock=True),
     "suppliers": Spec(
         "Supplier", ("supplier_code",), None,
         (("Name", "name"), ("Codes", "codes"), ("Status", "status"), ("Currency", "currency"),
@@ -253,14 +257,20 @@ def _money_cols(cols: frozenset[str]) -> set[str]:
     return {c for c in cols if f"{c}_currency" in cols}
 
 
-def _select(spec: Spec, cols: frozenset[str]) -> list[str]:
+def _select(view: str, spec: Spec, cols: frozenset[str]) -> list[str]:
+    """The columns a summary reads; a lot's state as the lists read it (judged against today:
+    ``record_lists.shown_sql``, one statement for every reader)."""
+    from operating import record_lists as rl
     want = [*spec.number, *(c for _, c in spec.facts)]
+    if spec.reasons:
+        want.append("status_reason")
     if spec.party:
         want += [spec.party[1], spec.party[2]]
     for _, text, h in spec.related:
         want += [c for c in (text, h) if c]
     want += [f"{c}_currency" for c in list(want) if f"{c}_currency" in cols]
-    return [c for c in dict.fromkeys(want) if c in cols]
+    return [f'{rl.shown_sql(view, c)} AS "{c}"' if (view, c) in rl.LIVE_STATE else c
+            for c in dict.fromkeys(want) if c in cols]
 
 
 def _find_sql(schema: str) -> str:
@@ -335,6 +345,47 @@ def _shown(col: str, value: Optional[str], row: Mapping[str, Any], money: set[st
     return value
 
 
+def _on_hand(conn: Any, schema: str, handle: str) -> Optional[str]:
+    """An item's stock on hand as the item's page states it (``page_item.on_hand_basis``): the
+    figure with its unit, its source and the source's own day, or "Not stated", or "Withheld"
+    when the reader's door masks it, with the reason in words. None when no stock row holds
+    the item; a read that fails is said, never an empty fact."""
+    from contextlib import nullcontext
+    from operating.unjudged_words import reason_words
+    from . import page_item
+    from .page_sql import clean_number_text
+    tx = getattr(conn, "transaction", None)
+    try:
+        with (tx() if callable(tx) else nullcontext()):
+            cur = conn.execute(
+                "SELECT on_hand, on_hand_unit, as_of, stock_source, status_reason, withheld "
+                f"FROM {schema}.stock WHERE product_handle = %(h)s LIMIT 1", {"h": handle})
+            got = cur.fetchone()
+            row = dict(zip([d.name for d in cur.description], got)) if got else None
+    except Exception as exc:  # noqa: BLE001 - said, never an empty on hand
+        LOG.warning("record summary: stock not read (%s)", type(exc).__name__)
+        return "Could not be read"
+    if row is None:
+        return None
+    if row["on_hand"] is None:
+        figure = "Withheld" if "on_hand" in (row["withheld"] or ()) else "Not stated"
+        notes = [reason_words(row["status_reason"]) if figure == "Not stated" else None]
+    else:
+        figure = " ".join(w for w in (clean_number_text(row["on_hand"]),
+                                      _text(row["on_hand_unit"])) if w)
+        notes = [page_item.on_hand_basis(row), reason_words(row["status_reason"])]
+        try:
+            with (tx() if callable(tx) else nullcontext()):
+                expired = stock_reads.expired_words(
+                    _rows(conn, stock_reads.expired_in_lots_sql(schema), {"handle": handle}))
+        except Exception as exc:  # noqa: BLE001 - the figure stands without its expired line
+            LOG.warning("record summary: expired lots not read (%s)", type(exc).__name__)
+            expired = None
+        notes.append(expired)
+    said = "; ".join(n.rstrip(".") for n in notes if n)
+    return f"{figure} ({said})" if said else figure
+
+
 def summary(backend: Any, reader: Any, handle: str) -> Optional[m.RecordSummary]:
     """The record ``handle`` names as its governed view holds it, for ``reader`` (module
     docstring), read in one door-scoped call on the person views (``biz_page``: the reader's
@@ -355,8 +406,9 @@ def summary(backend: Any, reader: Any, handle: str) -> Optional[m.RecordSummary]
     from operating.pg import business_views as bv, sql_views
     schema = sql_views.page_schema(bv.SCHEMA)
     with pool_for(dsn).connection() as pg:
+        # ``_code_name`` reads the raw records (a code's name): the internal role (``raw``)
         return scoped_read(pg, Door(door.grant), lambda conn: summary_on(conn, handle, schema),
-                           5.0, person=True, as_role=True, lock_ms=500)
+                           5.0, person=True, as_role=True, lock_ms=500, raw=True)
 
 
 def _rows(conn: Any, sql: str, params: Mapping[str, Any]) -> list[dict[str, Optional[str]]]:
@@ -381,7 +433,7 @@ def summary_on(conn: Any, handle: str, schema: str) -> Optional[m.RecordSummary]
     view, row_handle = found[0]
     spec = SPECS[view]
     cols = _columns(view)
-    got = _rows(conn, f"SELECT {', '.join(_select(spec, cols))} FROM {schema}.{view} "
+    got = _rows(conn, f"SELECT {', '.join(_select(view, spec, cols))} FROM {schema}.{view} "
                       "WHERE handle = %(h)s LIMIT 1", {"h": row_handle})
     if not got:
         return None
@@ -398,9 +450,19 @@ def summary_on(conn: Any, handle: str, schema: str) -> Optional[m.RecordSummary]
     for label, col in spec.facts:
         if col in spec.number[:1] or (own_kind and col == spec.kind_col):
             continue
+        if spec.stock and col == "on_hand":
+            val = _on_hand(conn, schema, row_handle)
+            if val is not None:
+                facts.append(m.RecordFact(label=label, value=val))
+            continue
         val = _shown(col, _text(row.get(col)), row, money)
         if val is not None:
-            facts.append(m.RecordFact(label=label, value=_named(conn, schema, col, val)))
+            said = _named(conn, schema, col, val)
+            if spec.reasons and col == "status":
+                from operating.unjudged_words import reason_words
+                why = reason_words(row.get("status_reason"))
+                said += f" ({why.rstrip('.')})" if why else ""
+            facts.append(m.RecordFact(label=label, value=said))
     related = []
     for label, text_col, h_col in spec.related:
         h = _text(row.get(h_col))

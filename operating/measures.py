@@ -55,39 +55,34 @@ def where_sql(name: str, alias: str = "") -> str:
     """The one definition of which rows a measure counts (its ``where``), for every reader
     of the fact: a page's count and list, an alert's rows, an Insights tile and Ask all
     select with this text, never a copy of it. ``alias``: the name the reader's FROM gives
-    the measure's view; a whole-row read (``to_jsonb(<view>)``, how a where reads a column
-    a view built before it may lack) then names that alias, since Postgres knows the row
-    only by it."""
+    the measure's view; a column the where qualifies (``<view>.record_class``) or a whole-row
+    read (``to_jsonb(<view>)``) then names that alias, since Postgres knows the row only by
+    it."""
     m = measures().get(name)
     if m is None or not effective_where(m):
         raise KeyError(f"no measure {name!r} with a where")
     text = f"({effective_where(m)})"
-    if alias:
-        if not re.fullmatch(r"[a-z_][a-z0-9_]*", alias):
-            raise ValueError(f"invalid SQL alias: {alias!r}")
-        text = text.replace(f"to_jsonb({m.get('view')})", f"to_jsonb({alias})")
-    return text
+    return on_alias(text, str(m.get("view")), alias) if alias else text
 
 
-# the flags a table built before ``record_class`` held, in the class's precedence order
-_CLASS_FLAGS = (("test", "is_test"), ("pilot", "pilot"))
-
-
-def record_class_sql(rel: str, through: str = "pilot") -> str:
+def record_class_sql(rel: str) -> str:
     """The record class of a row of business view ``rel`` (``record_class``: real, pilot,
-    test, unknown) as SQL, on either layout of its table: the stored class; on a table built
-    before the class (the window between a code landing and the view's rebuild) the flags
-    it held then (``is_test``: test; ``pilot``: pilot), so a measure leaves out the same test
-    rows on both. The one text every measure's class condition is (``measures.json``).
-    ``through`` stops the fallback at that class: whether a row is a test is decided by
-    ``is_test`` alone, so the test condition reads no pilot flag."""
-    j = f"to_jsonb({rel})"
-    whens = []
-    for cls, flag in _CLASS_FLAGS:
-        whens.append(f"WHEN ({j} ->> '{flag}') = 'true' THEN '{cls}'")
-        if cls == through:
-            break
-    return f"coalesce({j} ->> 'record_class', CASE {' '.join(whens)} END, '')"
+    test, unknown) as SQL: its stored column, read plain (``rel`` is the view's name or its
+    alias in the FROM). Every record-bearing view carries it, so no reader has a second
+    layout to tolerate; a whole-row JSON read here would serialise every row of a guarded
+    view before a condition could filter it. The one text every measure's class condition
+    is (``measures.json``)."""
+    return f"coalesce({rel}.record_class, '')"
+
+
+def on_alias(text: str, view: str, alias: str) -> str:
+    """``text`` (a measure's condition, written over view ``view``) read over ``alias`` of
+    it in a FROM: its qualified columns (``<view>.record_class``) and its whole-row reads
+    (``to_jsonb(<view>)``)."""
+    if not re.fullmatch(r"[a-z_][a-z0-9_]*", alias):
+        raise ValueError(f"invalid SQL alias: {alias!r}")
+    text = re.sub(rf"(?<![\w.]){re.escape(view)}\.(?=[a-z_])", f"{alias}.", text)
+    return re.sub(rf"\bto_jsonb\(\s*{re.escape(view)}\s*\)", f"to_jsonb({alias})", text)
 
 
 def bc_pilot_sql(rel: str) -> str:
@@ -95,8 +90,7 @@ def bc_pilot_sql(rel: str) -> str:
     record class is 'pilot' (BC holds it and no other system issued it; a record a test rule
     marks is a test, never a pilot). The one pilot condition of every reader, for any record
     kind: the measures' ``bc_pilot`` exclusions, the alerts, the briefs, the page reads, the
-    checks and the ``{pilot:<alias>}`` fill, never the row's raw ``pilot`` flag. Read through
-    the row's JSON (``record_class_sql``), so a table built before the class reads its flags."""
+    checks and the ``{pilot:<alias>}`` fill, never the row's raw ``pilot`` flag."""
     return f"({record_class_sql(rel)} = 'pilot')"
 
 
@@ -137,11 +131,52 @@ def governed_exclusions(view: str, columns: Sequence[str]) -> list[dict[str, Any
             if not cond or p.get("default", False):
                 continue
             entry = out.setdefault(cond, {
-                "leaves_out": cond, "says": str(p.get("says") or ""), "measures": [],
-                "columns": [c for c in columns
-                            if re.search(rf"(?<![\w.]){re.escape(c)}(?!\w)", cond)]})
+                "leaves_out": readable_condition(cond, view), "says": str(p.get("says") or ""),
+                "measures": [], "columns": condition_columns(cond, columns)})
             entry["measures"].append(mid)
     return list(out.values())
+
+
+# the flag a view still carries beside its record class, for each class a condition names
+_CLASS_FLAGS = (("pilot", "pilot"), ("test", "is_test"))
+
+
+def readable_condition(cond: str, view: str) -> str:
+    """A measure's condition as a statement over ``view`` writes it: outer parentheses and
+    the view's own qualifier dropped (``coalesce(record_class, '') = 'pilot'``)."""
+    text = re.sub(rf"(?<![\w.]){re.escape(view)}\.(?=[a-z_])", "", cond.strip())
+    while text.startswith("(") and text.endswith(")") and \
+            text[1:-1].count("(") == text[1:-1].count(")"):
+        text = text[1:-1].strip()
+    return text
+
+
+def condition_columns(cond: str, columns: Sequence[str]) -> list[str]:
+    """The ``columns`` of a view that a condition decides on: the ones it names (outside its
+    quoted text) and, for a record class it names, the flag of that class the view carries
+    (``pilot``, ``is_test``): a statement that filters on either has decided those rows."""
+    bare = re.sub(r"'(?:[^']|'')*'", "''", cond)
+    named = [c for c in columns if re.search(rf"(?<![\w])(?:\w+\.)?{re.escape(c)}(?!\w)", bare)]
+    if "record_class" in named:
+        quoted = set(re.findall(r"'([a-z_]+)'", cond))
+        named += [f for cls, f in _CLASS_FLAGS if cls in quoted and f in columns and f not in named]
+    return named
+
+
+def decides(cond: str, columns: Sequence[str], filter_text: str) -> bool:
+    """Whether a statement's filter ``filter_text`` decides the rows condition ``cond`` names:
+    it filters on one of the condition's ``columns`` (``condition_columns``), and where that
+    column is ``record_class``, on a class the condition names or on the real class (which
+    chooses every class): a filter on the test class alone has not decided the pilot rows."""
+    bare = re.sub(r"'(?:[^']|'')*'", "''", filter_text)
+    named = [c for c in columns if re.search(rf"(?<!\w){re.escape(c)}(?!\w)", bare, re.I)]
+    if not named:
+        return False
+    if any(c != "record_class" for c in named):
+        return True
+    classes = {cls for cls, _f in _CLASS_FLAGS} & set(re.findall(r"'([a-z_]+)'", cond))
+    said = set(re.findall(r"'([a-z_]+)'", filter_text.lower()))
+    return not classes or bool((classes | {"real"}) & said)
 
 
 def default_filters_summary(m: Mapping[str, Any], on: Mapping[str, Any] = {}) -> dict[str, Any]:
@@ -385,12 +420,13 @@ def _validate_entry(m: Mapping[str, Any],
             raise ValueError(f"measure {entry['id']}: dimensions are not plain")
         return entry
     if entry.get("source"):
-        # a measure over records no typed view holds: its statement reads one derived table
-        # (``measure_sources``); its columns, not a view's, are what the fields below name
+        # a measure over one business view with columns of the views it joins by handle: its
+        # statement reads one derived table (``measure_sources``); its columns, not the
+        # view's, are what the fields below name
         srcs.check(entry)
         if entry.get("view"):
             raise ValueError(f"measure {entry['id']}: a source measure names no view")
-        entry = {**entry, "view": f"records:{entry['source']['type']}", "_from": srcs.from_sql(entry)}
+        entry = {**entry, "view": f"source:{entry['source']['view']}", "_from": srcs.from_sql(entry)}
     else:
         for field in ("view", "per", "date"):
             if entry[field] and not _NAME.match(entry[field]):
@@ -402,7 +438,7 @@ def _validate_entry(m: Mapping[str, Any],
         raise ValueError(f"measure {entry['id']}: value or dimensions are not plain")
     if entry.get("rate_value") and not _VALUE.match(entry["rate_value"]):
         raise ValueError(f"measure {entry['id']}: rate_value is not plain")
-    check_view = "records" if entry.get("source") else entry["view"]
+    check_view = entry["source"]["view"] if entry.get("source") else entry["view"]
     for clause_field in ("where", "rate_where"):
         clause = entry.get(clause_field)
         if clause:
@@ -473,9 +509,13 @@ def reconcile_statement(args: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     if isinstance(args.get("filter"), Mapping) and set(args["filter"]) - set(r["dimensions"]):
         raise _bad("the second path cannot filter on " + ", ".join(
             sorted(set(args["filter"]) - set(r["dimensions"]))), code="not_reconciled")
+    # its stated exclusions are the measure's own, read over the second view (a condition
+    # qualifies its columns by the view it is written for)
+    moved = [{**p, "excludes_where": on_alias(str(p.get("excludes_where") or ""), m["view"], r["view"])}
+             for p in parameters_of(m)]
     second = {**m, "view": r["view"], "value": r["value"], "per": r["per"],
               "date": r["date"], "where": r["where"], "dimensions": r["dimensions"],
-              "requires": []}
+              "parameters": moved, "requires": []}
     return statement(m["id"], by, args.get("days"), False, args.get("period"), None,
                      args.get("filter"), False, parameters=args.get("parameters"),
                      unchecked=True, entry=second)
@@ -566,14 +606,14 @@ def plain_of(mid: str) -> Optional[str]:
 
 
 def typed() -> dict[str, dict[str, Any]]:
-    """The measures over a business view (not over records or custom SQL): what the view-based
+    """The measures over a business view (not over a source table or custom SQL): what the view-based
     machinery (door fixtures, stored values, the unusual scan) reads."""
     return {k: v for k, v in measures().items() if not v.get("source") and not v.get("sql")}
 
 
 def from_of(m: Mapping[str, Any]) -> str:
-    """What a statement of ``m`` reads FROM: its business view, or (a measure over records
-    no typed view holds) its derived source table."""
+    """What a statement of ``m`` reads FROM: its business view, or (a measure whose columns
+    join other views, ``measure_sources``) its derived source table."""
     return m.get("_from") or m["view"]
 
 
@@ -1159,7 +1199,7 @@ def _scan(n: int, without: frozenset = frozenset()) -> tuple[str, dict[str, Any]
     named."""
     parts = []
     span = f"interval '{n * (UNUSUAL_PERIODS + 1)} days'"
-    # a measure over records (``source``) has no view to read once for all: it is judged alone
+    # a measure over a source table (``source``) has no view to read once for all: it is judged alone
     # with {"measure": id, "unusual": true}, and named here as left out
     dated = [m for m in measures().values() if m["date"] and m["view"] not in without
              and not m.get("source") and not m.get("sql")]
@@ -1201,6 +1241,7 @@ def _scan(n: int, without: frozenset = frozenset()) -> tuple[str, dict[str, Any]
         if ew:
             repl = "_j" if m["view"] in row_json_views else f"to_jsonb({alias[m['view']]})"
             ew = re.sub(rf"\bto_jsonb\(\s*{re.escape(m['view'])}\s*\)", repl, ew)
+            ew = on_alias(ew, m["view"], alias[m["view"]])
         where = " AND ".join(([f"({ew})"] if ew else [])
                              + ([f"{d}>now()-{span}", f"{d}<=now()"]
                                 if len(dates[m["view"]]) > 1 else [])) or "true"
@@ -1230,7 +1271,7 @@ def _scan(n: int, without: frozenset = frozenset()) -> tuple[str, dict[str, Any]
     alone = sorted(m["id"] for m in measures().values() if m["date"] and m.get("source"))
     said = ([("views not served here: " + ", ".join(sorted(without)) + "; measures left out: "
               + ", ".join(unread))] if unread else []) \
-        + ([("measures over records, judged one at a time with {\"measure\": \"<id>\", "
+        + ([("measures over source tables, judged one at a time with {\"measure\": \"<id>\", "
              "\"unusual\": true}: " + ", ".join(alone))] if alone else [])
     return sql, {"id": SCAN, **({"not_read": "; ".join(said)} if said else {}), "name": "Every dated measure, judged for unusual change",
                  "kind": "scan", "definition": (

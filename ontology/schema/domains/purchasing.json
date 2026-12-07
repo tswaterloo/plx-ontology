@@ -923,6 +923,60 @@
           ]
         },
         {
+          "name": "outstanding_cost",
+          "value_type": "money",
+          "description": "Sage's extended cost still outstanding on the order, before tax: the sum of its lines' outstanding_cost (doctotal is this plus tax). 0 once the order is complete.",
+          "markings": [
+            "purchasing_prices"
+          ],
+          "sources": [
+            {
+              "binding": "portal.sage_po_header",
+              "path": "extended",
+              "parser": "decimal_text",
+              "currency_from": "currency",
+              "tax_basis": "excl_tax"
+            }
+          ],
+          "evidence": [
+            {
+              "kind": "ref",
+              "id": "allowlist.sage.po_header"
+            },
+            {
+              "kind": "ref",
+              "id": "data.sage_po_money"
+            }
+          ]
+        },
+        {
+          "name": "received_cost",
+          "value_type": "money",
+          "description": "Sage's extended cost received against the order, before tax (the sum of its receipts' extended amounts). The only cost a completed Sage order states.",
+          "markings": [
+            "purchasing_prices"
+          ],
+          "sources": [
+            {
+              "binding": "portal.sage_po_header",
+              "path": "extreceive",
+              "parser": "decimal_text",
+              "currency_from": "currency",
+              "tax_basis": "excl_tax"
+            }
+          ],
+          "evidence": [
+            {
+              "kind": "ref",
+              "id": "allowlist.sage.po_header"
+            },
+            {
+              "kind": "ref",
+              "id": "data.sage_po_money"
+            }
+          ]
+        },
+        {
           "name": "shipping_cost_estimate",
           "value_type": "money",
           "description": "Estimated freight on the PO (actuals are on the first receipt).",
@@ -1636,6 +1690,36 @@
                   "id": "portal.fm_po_lines_uom_literal_ea"
                 }
               ]
+            }
+          ]
+        },
+        {
+          "name": "outstanding_cost",
+          "value_type": "money",
+          "description": "Sage's extended cost of the line's outstanding quantity (oqoutstand x its unit cost), before tax: the whole line's cost while nothing is received or cancelled, 0 once the line is complete. Sage's mirror serves no unit cost column, so a completed Sage line states no price at all.",
+          "currency_from": {
+            "via_link": "PurchaseOrderLine.line_of",
+            "path": "currency"
+          },
+          "markings": [
+            "purchasing_prices"
+          ],
+          "sources": [
+            {
+              "binding": "portal.sage_po_detail",
+              "path": "extended",
+              "parser": "decimal_text",
+              "tax_basis": "excl_tax"
+            }
+          ],
+          "evidence": [
+            {
+              "kind": "ref",
+              "id": "allowlist.sage.po_detail"
+            },
+            {
+              "kind": "ref",
+              "id": "data.sage_po_money"
             }
           ]
         },
@@ -8428,6 +8512,11 @@
       "note": "model Supplier @@map(\"app_supplier\"): unique code and externalId (fm-supp-{n} or bare FM id), currency, incoterms, deletedAt.",
       "symbol": "Supplier",
       "lines": "1482-1539"
+    },
+    "data.sage_po_money": {
+      "kind": "data_profile",
+      "ref": "source-mirror sage.po_detail, sage.po_header, sage.po_receipt_header (2026-12-07)",
+      "note": "Counts over the source mirror's current rows: sage.po_detail serves no unit cost column; its extended is 0 on all 10,912 completed lines and set on 153 of 159 open ones (the outstanding quantity's cost). sage.po_header extended equals the sum of its lines' extended on 5,329 of 5,329 orders and doctotal = extended + taxamount on all; extreceive is set on 5,068 of 5,249 completed orders and equals the sum of the order's receipts' extended on 4,825 of the 5,120 with receipts."
     }
   }
 }

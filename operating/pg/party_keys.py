@@ -3,10 +3,11 @@
 overdue Sage balance sat on one Atlas Containers row and its statement mail on another, so
 "has anyone emailed them" found nothing).
 
-Never a merge: each row keeps its own codes, copies and handle (identity stays the merge
-rule's, ``business_views.party_merge``); this only says which rows to read together, so a
-join of mail, balances or orders over ``party_handles`` reaches all of them. Two rules,
-read from the rows themselves (no name or domain is written here) and conservative:
+Never a merge for ``party_handles``: each row keeps its own codes, copies and handle
+(identity stays the merge rule's, ``business_views.party_merge`` / ``merge_same_code_name``);
+``party_handles`` only says which rows to read together, so a join of mail, balances or orders
+over ``party_handles`` reaches all of them. Two rules, read from the rows themselves (no name
+or domain is written here) and conservative:
 
 * **Name**: the same name once read the way people write it: a parenthesised part and a
   trailing payment or currency word are how Sage names a vendor's payment method or account
@@ -137,3 +138,95 @@ def fill(rows: Sequence[object]) -> None:
                 continue
             for oid in by_handle[other].objects:
                 row.read_record(oid, "*", column="party_handles")
+
+
+def merge_same_code_name(
+    recs: Mapping[str, object],
+    code: Mapping[str, str],
+    name: Mapping[str, str],
+    *,
+    record_system: str,
+    never_authority: frozenset[str],
+    system_of: object,
+    bc_company: object,
+    non_generic: object,
+    union: object,
+    find: object,
+    rule_of: dict[str, set[str]],
+) -> None:
+    """Collapse cross-system and BC multi-company copies sharing identical non-empty code AND
+    identical non-generic normalized name. Never merges two system-of-record (Sage) clusters,
+    two records in the same ``(system, bc_company)`` slot, pre-merged clusters occupying any
+    common slot (including an undetermined BC company), or ``never_authority`` records."""
+    by_key: dict[tuple[str, str], list[tuple[tuple[str, str], str]]] = defaultdict(list)
+    bc_unknown_keys: set[tuple[str, str]] = set()
+    for oid in sorted(recs):
+        rec = recs[oid]
+        if rec.lineages & never_authority:  # type: ignore[attr-defined]
+            continue
+        c, nm = code[oid], name[oid]
+        if not c or not non_generic(nm):    # type: ignore[operator]
+            continue
+        sys = system_of(rec.binding)        # type: ignore[operator,attr-defined]
+        if sys == "bc":
+            comp = bc_company(rec)          # type: ignore[operator]
+            if not comp:
+                bc_unknown_keys.add((c, nm))
+                continue
+            slot = ("bc", comp)
+        else:
+            slot = (sys, "")
+        by_key[(c, nm)].append((slot, oid))
+    for key, entries in sorted(by_key.items()):
+        if key in bc_unknown_keys:
+            entries = [(slot, oid) for slot, oid in entries if slot[0] != "bc"]
+        if len(entries) < 2:
+            continue
+        by_slot: dict[tuple[str, str], list[str]] = defaultdict(list)
+        for slot, oid in entries:
+            by_slot[slot].append(oid)
+        if len(by_slot) < 2 or any(len(oids) > 1 for oids in by_slot.values()):
+            continue
+        reps = [oids[0] for _slot, oids in sorted(by_slot.items())]
+        roots = {find(oid) for oid in reps}  # type: ignore[operator]
+        if len(roots) < 2:
+            continue
+        cluster_recs: dict[str, list[object]] = defaultdict(list)
+        for oid, r in recs.items():
+            rt = find(oid)                  # type: ignore[operator]
+            if rt in roots:
+                cluster_recs[rt].append(r)
+        sage_roots = {rt for rt, members in cluster_recs.items()
+                      if any(system_of(m.binding) == record_system for m in members)}  # type: ignore[operator,attr-defined]
+        if len(sage_roots) > 1:
+            continue
+        # Refuse if distinct clusters share any (system, bc_company) slot (ignoring staging),
+        # or if one cluster holds an undetermined BC company while another holds any BC record.
+        slot_roots: dict[tuple[str, str], set[str]] = defaultdict(set)
+        bc_any_roots: set[str] = set()
+        bc_blank_roots: set[str] = set()
+        for rt, members in cluster_recs.items():
+            for m in members:
+                if m.lineages & never_authority:  # type: ignore[attr-defined]
+                    continue
+                msys = system_of(m.binding)  # type: ignore[operator,attr-defined]
+                if msys == "bc":
+                    comp = bc_company(m)     # type: ignore[operator]
+                    bc_any_roots.add(rt)
+                    if not comp:
+                        bc_blank_roots.add(rt)
+                        slot_roots[("bc", "")].add(rt)
+                    else:
+                        slot_roots[("bc", comp)].add(rt)
+                else:
+                    slot_roots[(msys, "")].add(rt)
+        if any(len(rts) > 1 for rts in slot_roots.values()):
+            continue
+        if bc_blank_roots and len(bc_any_roots) > 1:
+            continue
+        first = reps[0]
+        for other in reps[1:]:
+            if find(first) == find(other):  # type: ignore[operator]
+                continue
+            if union(first, other, True):   # type: ignore[operator]
+                rule_of[first].add("same_code_and_name")

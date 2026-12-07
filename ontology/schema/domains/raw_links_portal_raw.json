@@ -2492,6 +2492,78 @@
    ]
   },
   {
+   "id": "RelPublicPurchaseOrder.supplier",
+   "from": "RelPublicPurchaseOrder",
+   "to": "Supplier",
+   "name": "supplier",
+   "reverse_name": "public_purchase_order_rows_by_supplier",
+   "cardinality": "N:1",
+   "description": "public.purchase_order: idsupplier = public.supplier.id: the FileMaker supplier the row names by its FileMaker id (measured 2026-12-06: 377 of 378 rows, 99.7%) (verified; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.purchase_order",
+     "to_binding": "portal.fm_supplier",
+     "pairs": [
+      {
+       "from": "idsupplier",
+       "to": "id",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.purchase_order (idsupplier = public.supplier.id): the FileMaker supplier the row names by its FileMaker id (measured 2026-12-06: 377 of 378 rows, 99.7%) (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicPurchaseOrderItem.supplier",
+   "from": "RelPublicPurchaseOrderItem",
+   "to": "Supplier",
+   "name": "supplier",
+   "reverse_name": "public_purchase_order_item_rows_by_supplier",
+   "cardinality": "N:1",
+   "description": "public.purchase_order_item: idsupplier = public.supplier.id: the FileMaker supplier the row names by its FileMaker id (measured 2026-12-06: 4,610 of 4,613 rows, 99.9%) (verified; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.purchase_order_item",
+     "to_binding": "portal.fm_supplier",
+     "pairs": [
+      {
+       "from": "idsupplier",
+       "to": "id",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.purchase_order_item (idsupplier = public.supplier.id): the FileMaker supplier the row names by its FileMaker id (measured 2026-12-06: 4,610 of 4,613 rows, 99.9%) (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
    "id": "RelPublicRawsupp.material",
    "from": "RelPublicRawsupp",
    "to": "Product",
@@ -2672,6 +2744,42 @@
    ]
   },
   {
+   "id": "RelPublicRetainSample.assembly_order",
+   "from": "RelPublicRetainSample",
+   "to": "AssemblyOrder",
+   "name": "assembly_order",
+   "reverse_name": "public_retain_sample_rows_by_assembly_order",
+   "cardinality": "N:1",
+   "description": "public.retain_sample: idao = public.assembly_order.id: the FileMaker assembly order the row names by its FileMaker id (measured 2026-12-06: 7 of 7 rows, 100.0%) (verified; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.retain_sample",
+     "to_binding": "portal.fm_assembly_order",
+     "pairs": [
+      {
+       "from": "idao",
+       "to": "id",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.retain_sample (idao = public.assembly_order.id): the FileMaker assembly order the row names by its FileMaker id (measured 2026-12-06: 7 of 7 rows, 100.0%) (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
    "id": "RelPublicSampleItem.formula",
    "from": "RelPublicSampleItem",
    "to": "RelPublicFormula",
@@ -2769,6 +2877,114 @@
        "kind": "workbench_code",
        "path": "scripts/gen_raw_links.py",
        "note": "public.sample_item (idraw = public.raw_material.id): the raw material weighed (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicShipmentItem.product",
+   "from": "RelPublicShipmentItem",
+   "to": "Product",
+   "name": "product",
+   "reverse_name": "public_shipment_item_rows_by_product",
+   "cardinality": "N:1",
+   "description": "public.shipment_item: idfinproduct = public.finished_product.id: the FileMaker product the row names by its FileMaker id (measured 2026-12-06: 2,621 of 2,621 rows, 100.0%) (verified; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.shipment_item",
+     "to_binding": "portal.fm_finished_product",
+     "pairs": [
+      {
+       "from": "idfinproduct",
+       "to": "id",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.shipment_item (idfinproduct = public.finished_product.id): the FileMaker product the row names by its FileMaker id (measured 2026-12-06: 2,621 of 2,621 rows, 100.0%) (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicShipmentItem.shipment",
+   "from": "RelPublicShipmentItem",
+   "to": "RelPublicShipments",
+   "name": "shipment",
+   "reverse_name": "public_shipment_item_rows_by_shipment",
+   "cardinality": "N:1",
+   "description": "public.shipment_item: idshipment = public.shipments.id: the FileMaker shipment the row names by its FileMaker id (measured 2026-12-06: 2,620 of 2,623 rows, 99.9%) (verified; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.shipment_item",
+     "to_binding": "gen.public.shipments",
+     "pairs": [
+      {
+       "from": "idshipment",
+       "to": "id",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.shipment_item (idshipment = public.shipments.id): the FileMaker shipment the row names by its FileMaker id (measured 2026-12-06: 2,620 of 2,623 rows, 99.9%) (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelPublicShipments.customer",
+   "from": "RelPublicShipments",
+   "to": "Customer",
+   "name": "customer",
+   "reverse_name": "public_shipments_rows_by_customer",
+   "cardinality": "N:1",
+   "description": "public.shipments: idcust = public.customer.id: the FileMaker customer the row names by its FileMaker id (measured 2026-12-06: 376 of 376 rows, 100.0%) (verified; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.public.shipments",
+     "to_binding": "portal.fm_customer",
+     "pairs": [
+      {
+       "from": "idcust",
+       "to": "id",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "public.shipments (idcust = public.customer.id): the FileMaker customer the row names by its FileMaker id (measured 2026-12-06: 376 of 376 rows, 100.0%) (ontology/schema/overrides/business.json)."
       },
       {
        "kind": "workbench_code",

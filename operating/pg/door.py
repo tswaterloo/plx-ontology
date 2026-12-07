@@ -726,7 +726,8 @@ def view_ddl(write: Any, v: bv.View, src: str, dst: str, *, ai_only: bool = True
     over ``t`` and ``d``) in place of ``t."column"``, behind the same mask."""
     ensure(write, src)
     known = {c.name for c in v.cols}
-    masked = masked_columns(write, src, v.name)
+    table = getattr(v, "table", None) or v.name   # the relation it reads (``other_records``: records)
+    masked = sorted(set(masked_columns(write, src, table)) | set(getattr(v, "masks", ())))
     if any(c not in known for c in masked):
         raise RuntimeError(f"{src}.{v.name}: marks on unknown columns "
                            f"{sorted(set(masked) - known)}")
@@ -743,11 +744,16 @@ def view_ddl(write: Any, v: bv.View, src: str, dst: str, *, ai_only: bool = True
     if fallback:
         have = {r[0] for r in write.execute(
             "SELECT column_name FROM information_schema.columns WHERE table_schema = %s AND "
-            "table_name = %s", (src, v.name)).fetchall()}
+            "table_name = %s", (src, table)).fetchall()}
         fallback = {c: f for c, f in fallback.items() if f in have and _SAFE.match(f)}
     exprs = dict(getattr(v, "exprs", None) or {})
+    def open_of(c: str) -> str:
+        """What a reader lacking the marking reads: the open counterpart, behind the column's
+        own expression (a computed column keeps its rule over the open cells too)."""
+        got = "t." + chr(34) + fallback[c] + chr(34)
+        return exprs[c].replace("t." + chr(34) + c + chr(34), got) if exprs.get(c) else got
     shown = [f'CASE WHEN {hides(c.name)} THEN '
-             f'{("t." + chr(34) + fallback[c.name] + chr(34)) if c.name in fallback else "NULL"} '
+             f'{open_of(c.name) if c.name in fallback else "NULL"} '
              f'ELSE {exprs.get(c.name) or "t." + chr(34) + c.name + chr(34)} END AS "{c.name}"'
              if c.name in masked else
              (f'{exprs[c.name]} AS "{c.name}"' if c.name in exprs else f't."{c.name}"')
@@ -761,7 +767,7 @@ def view_ddl(write: Any, v: bv.View, src: str, dst: str, *, ai_only: bool = True
     return (f"CREATE VIEW {dst}.{v.name} WITH (security_barrier) AS SELECT "
             + ", ".join(shown) + f", t.handle, {withheld} AS withheld"
             + "".join(f", ({expr}) AS \"{name}\"" for name, expr in extra) + " "
-            f"FROM {src}.{v.name} t{(' ' + join) if join else ''} WHERE "
+            f"FROM {src}.{table} t{(' ' + join) if join else ''} WHERE "
             f"{'t.ai_ok AND ' if ai_only else ''}("
             f"{held_class_sql()})" + "".join(f" AND ({c})" for c in also))
 

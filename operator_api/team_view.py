@@ -1381,9 +1381,9 @@ class TeamViewMixin:
 
         try:
             with pool_for(dsn).connection() as pg:
-                rows_out, id_map = scoped_read(
+                rows_out, id_map = scoped_read(   # the MC tasks read the raw records: ``raw``
                     pg, Door(door_obj.grant), _read_fn, 3.0,
-                    person=True, as_role=True, lock_ms=200, after=_after_ids,
+                    person=True, as_role=True, lock_ms=200, after=_after_ids, raw=True,
                 )
         except Exception:  # noqa: BLE001
             LOG.warning("team_view: scoped PG person items read failed", exc_info=True)

@@ -121,8 +121,9 @@ def _door_read(backend: Any, reader: Any, work: Any) -> tuple[Any, Optional[str]
                 with pool_for(dsn).connection() as pg:
                     # ``records`` and ``staff`` read no comms settings; omitting ``extra=comms``
                     # matches ``PageReads.call`` and avoids unneeded comms key setup.
+                    # fixed statements over the raw records: the internal role (``raw``)
                     return scoped_read(pg, door_obj, work, READ_SECONDS, person=person,
-                                       lock_ms=READ_LOCK_MS)
+                                       lock_ms=READ_LOCK_MS, raw=True)
             except Busy:
                 if delay is None:
                     raise

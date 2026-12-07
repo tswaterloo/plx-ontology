@@ -82,7 +82,10 @@ class OrgTiles(unittest.TestCase):
                               "sender_domain"], tail=()))
             pg.execute(f"CREATE TABLE {S}.teams_messages (sender text, created_at timestamptz, "
                        "chat text, message_type text)")
-            pg.execute(f"CREATE TABLE {S}.records (type text, fields jsonb)")
+            # Mission Control approvals as the curated view states them (C9: never records)
+            pg.execute(f"CREATE TABLE {S}.mission_control_items (item_kind text, status text, "
+                       "owner text, assigned_to text, due_date date, completed_at timestamptz, "
+                       "fields jsonb)")
             for row in STAFF:
                 pg.execute(f"INSERT INTO {S}.staff VALUES (%s, %s, %s, %s, %s, %s)", row)
             for mid, box, sender, days, role, bulk, hours, thread in MAIL:
@@ -109,15 +112,19 @@ class OrgTiles(unittest.TestCase):
                                                ("lee@plx.example", 90, "rejected", 2),
                                                ("mia@plx.example", 5, "approved", 3),
                                                ("mia@plx.example", 5, "approved", 40)):
-                pg.execute(f"INSERT INTO {S}.records SELECT 'MCApproval', jsonb_build_object("
-                           "'decided_by', %s::text, 'status', %s::text, 'requested_at', "
-                           "to_char((now() - make_interval(days => %s)) AT TIME ZONE 'UTC', "
-                           "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), 'decided_at', to_char((now() - "
-                           "make_interval(days => %s) + make_interval(mins => %s)) AT TIME ZONE "
-                           "'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'))",
-                           (who, status, days, days, minutes))
-            pg.execute(f"INSERT INTO {S}.records VALUES ('MCApproval', '{{\"status\": "
-                       "\"pending\", \"requested_at\": \"2026-01-01T00:00:00Z\"}')")
+                pg.execute(f"INSERT INTO {S}.mission_control_items SELECT 'approval', %s::text, "
+                           "NULL, %s::text, NULL, to_char((now() - make_interval(days => %s) + "
+                           "make_interval(mins => %s)) AT TIME ZONE 'UTC', "
+                           "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')::timestamptz, jsonb_build_object("
+                           "'requested_at', to_char((now() - make_interval(days => %s)) AT TIME "
+                           "ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'))",
+                           (status, who, days, minutes, days))
+            pg.execute(f"INSERT INTO {S}.mission_control_items VALUES ('approval', 'pending', "
+                       "NULL, NULL, NULL, NULL, '{\"requested_at\": \"2026-01-01T00:00:00Z\"}')")
+            # a Planner task is no approval: never counted by the approval tiles
+            pg.execute(f"INSERT INTO {S}.mission_control_items VALUES ('planner_task', "
+                       "'completed', NULL, 'lee@plx.example', NULL, now(), "
+                       "'{\"requested_at\": \"2026-01-01T00:00:00Z\"}')")
 
     @classmethod
     def tearDownClass(cls):

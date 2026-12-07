@@ -86,8 +86,10 @@ def full_scope(pg: Any, s: str) -> tuple[dict[str, str], list[int]]:
 
 def _door_counts(pg: Any, s: str, settings: Mapping[str, str], views: Sequence[str]
                  ) -> dict[str, Any]:
-    """Through the AI's guarded views as ``plx_sql_reader``: rows per view (None: no view
-    or it failed) and the records view's rows per type, in one READ ONLY transaction."""
+    """Through the AI's guarded views as the AI side's internal role (``plx_sql_internal``:
+    the reader's views and door, and the raw records view this check counts, which the
+    reader role itself no longer reads, ``sql_views.RAW``): rows per view (None: no view or
+    it failed) and the records view's rows per type, in one READ ONLY transaction."""
     import psycopg
     dst = sql_views.guarded_schema(s)
     out: dict[str, Any] = {"views": {}, "records": {}}
@@ -98,7 +100,7 @@ def _door_counts(pg: Any, s: str, settings: Mapping[str, str], views: Sequence[s
         if names:
             pg.execute("SELECT " + ", ".join("set_config(%s, %s, true)" for _ in names),
                        [x for n in names for x in (n, settings[n])])
-        pg.execute(f"SET LOCAL ROLE {sql_views.ROLE}")
+        pg.execute(f"SET LOCAL ROLE {sql_views.INTERNAL_ROLE}")
         for view in views:
             if pg.execute("SELECT to_regclass(%s)", (f"{dst}.{view}",)).fetchone()[0] is None:
                 out["views"][view] = None

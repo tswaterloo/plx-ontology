@@ -25,8 +25,10 @@ def part(tool: Any, sql: str, views: Sequence[str], actor: Any) -> Mapping[str, 
 
 def governed(tool: Any, sql: str, views: Sequence[str], actor: Any) -> list[dict[str, Any]]:
     """The measures' exclusions (``measures.governed_exclusions``) a statement over
-    their view does not decide: no WHERE condition of it names the exclusion's column
-    (``sql_work.work``; a statement it cannot read decides none). Each is said once to
+    their view does not decide: no WHERE condition of it names a column the exclusion's
+    condition decides on (``record_class``, or the ``pilot`` / ``is_test`` flag of its class;
+    ``measures.condition_columns``; ``sql_work.work``; a statement it cannot read decides
+    none). Each is said once to
     a reader in the meanings' window, with what to do: a count, total or list by hand
     leaves those rows out as the measure does and says them beside (h18 12-03: a raw
     revenue sum held 970,679.49 CAD of BC pilot invoices the revenue measure leaves out;
@@ -53,8 +55,8 @@ def governed(tool: Any, sql: str, views: Sequence[str], actor: Any) -> list[dict
                                "giving a count or total by hand"})
             continue
         for e in found:
-            decided = any(re.search(rf"(?<!\w){re.escape(c)}(?!\w)", f, re.I)
-                          for c in e["columns"] for f in filters)
+            decided = any(measures_mod.decides(e["leaves_out"], e["columns"], f)
+                          for f in filters)
             if decided:
                 continue
             key = (who, view, "governed:" + e["leaves_out"])
@@ -62,21 +64,13 @@ def governed(tool: Any, sql: str, views: Sequence[str], actor: Any) -> list[dict
                 if now - tool._told.get(key, -1e9) <= tool.MEANING_WINDOW:
                     continue
                 tool._told[key] = now
-            if e.get("leaves_out") == "pilot":
-                note = ("this read includes all served rows (pilot = true and false); "
-                        "include them in totals, rankings, and lists by default—never "
-                        "filter NOT (pilot) unless the user explicitly asks to exclude "
-                        "them. Break out pilot = true rows beside the figure (count, "
-                        "value, record number, where each is held from its source_systems, "
-                        "never from these words; report any named or linked record in full)")
-            else:
-                note = ("these measures leave these rows out unless the question asks "
-                        "for them; this read keeps them. For a count, total, ranking or "
-                        "list, leave them out the same way (NOT (" + e["leaves_out"]
-                        + ")) and say them beside the figure: how many, their value, "
-                        "each record by number, where each is held from its "
-                        "source_systems, never from these words; a record the question "
-                        "names is reported in full")
+            note = ("these measures leave these rows out unless the question asks "
+                    "for them; this read keeps them. For a count, total, ranking or "
+                    "list, leave them out the same way (NOT (" + e["leaves_out"]
+                    + ")) and say them beside the figure: how many, their value, "
+                    "each record by number, where each is held from its "
+                    "source_systems, never from these words; a record the question "
+                    "names is reported in full")
             out.append({
                 "view": view, "leaves_out": e["leaves_out"], "says": e["says"],
                 "measures": e["measures"],

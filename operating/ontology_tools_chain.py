@@ -81,8 +81,10 @@ class _Walk:
     def read(self, sql: str, step: str = "chain.read") -> list[dict[str, Any]]:
         from operating.call_phases import phase
         with phase(step):   # which read of the walk took the call's time (``call_phases``)
+            # the walk's own statements read the raw records and links (``raw``: the
+            # internal role); never a statement the model wrote
             got = self.tool._read(self.conn, self.scope, self.tool._statement(self.conn, sql),
-                                  self.actor)
+                                  self.actor, raw=True)
         self.reads.append(got)
         cols = got["cols"]
         return [dict(zip(cols, r)) for r in got["rows"]]

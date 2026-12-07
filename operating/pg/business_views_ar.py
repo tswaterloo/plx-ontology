@@ -7,14 +7,55 @@ thing, plain columns, currency beside every amount, Sage the system of record.""
 from __future__ import annotations
 
 import datetime as dt
-from typing import Iterator
+from typing import Any, Iterator, Mapping
 
 from operating.pg.record_class import bc_only, classify
 from operating.pg.business_views import (
     AR_HISTORY_PROPS, AR_OPEN, CHAIN_COL, ORDER_RECORD_SYSTEM, SAGE_AR_DOC, Reader, Row,
     Thing, _text, add_chain, aging_bucket, ar_open_docs, customer_chains,
-    customer_link, customer_things, doc_type_doc, fill, handle_col, money, pick, to_date, view)
+    customer_link, customer_things, doc_type_doc, invoice_heads, fill, handle_col, money, pick, to_date, view)
 from operating.pg.business_views_links import set_col_handle, single_linked_with_marks
+
+def invoice_keys(heads: Mapping[str, Row]) -> tuple[dict[tuple[str, str], list[Thing]], set[str], set[str]]:
+    """The invoices ``sales_invoices`` keeps (``invoice_heads``: a test-class invoice is no row,
+    so no key) by (number, customer code) as their rows state them, every number they hold, and
+    the numbers held with no customer code. Sage numbers its AR document and its order-entry
+    invoice alike (the document's idinvc is the invoice's invnumber), so the pair is one invoice
+    in both systems; the link the source states (``RelSageArOpenDocument.sales_invoice``) can lag
+    the document by days."""
+    by_key: dict[tuple[str, str], list[Thing]] = {}
+    numbers: set[str] = set()
+    uncoded: set[str] = set()
+    for row in {id(r): r for r in heads.values()}.values():
+        number, code = row.values.get("invoice_number"), row.values.get("customer_code")
+        if number is None:
+            continue
+        numbers.add(number)
+        if code is None:
+            uncoded.add(number)
+        else:
+            by_key.setdefault((number, code), []).append(Thing(list(row.members)))
+    return by_key, numbers, uncoded
+
+
+def keyed_invoice(rec: Any, kind: str | None, record_class: str | None,
+                  keys: tuple[dict[tuple[str, str], list[Thing]], set[str], set[str]]) -> Thing | None:
+    """The ``sales_invoices`` row an AR document with no stated link is, by its key: the one
+    kept invoice of its number and customer, else the document's own row, which
+    ``sales_invoices`` adds from this very document (``ar_invoices``, ``credit_notes``) unless
+    it is a test. Several invoices of the key, a number held with no customer code, a credit
+    note of an invoice's number, or a kind with no invoice row: none."""
+    by_key, numbers, uncoded = keys
+    number, code = _text(getattr(rec.cell("idinvc"), "value", None)), \
+        _text(getattr(rec.cell("idcust"), "value", None))
+    if number is None or kind not in ("invoice", "credit note") or record_class == "test":
+        return None
+    if kind == "credit note":
+        return None if number in numbers else Thing([rec])
+    held = by_key.get((number, code), []) if code is not None else []
+    if held or number in uncoded:
+        return held[0] if len(held) == 1 else None
+    return Thing([rec])
 
 
 @view("receivable_documents", "Every Sage AR document ever booked, paid or open: invoice, "
@@ -40,24 +81,26 @@ from operating.pg.business_views_links import set_col_handle, single_linked_with
        CHAIN_COL,
        handle_col("customer", f"the document's {AR_OPEN}.customer link"),
        ("order_handle", "text", f"handle of linked sales order ({AR_OPEN}.sales_order; join sales_orders on handle)"),
-       ("invoice_handle", "text", f"handle of linked sales invoice ({AR_OPEN}.sales_invoice; join sales_invoices on handle)"),
+       ("invoice_handle", "text", f"handle of the sales_invoices row this document is ({AR_OPEN}.sales_invoice, else the invoice of the same number and customer; join sales_invoices on handle); empty for receipts and prepayments, which no invoice row holds"),
        ("shipment_handle", "text", f"handle of linked shipment ({AR_OPEN}.shipment; join shipments on handle)")],
       reads=(AR_OPEN, "Customer", "SalesOrder", "SalesInvoice", "Shipment"),
-      memos=("customers", "chains", "ar_open"),
-      covers=False, version=4, classed=True)   # every AR document stays in records too
+      memos=("customers", "chains", "ar_open", "invoices", "ar_invoices"),
+      covers=False, version=6, classed=True,
+      grain=("customer_code", "document_number", "document_type"))   # every AR document stays in records too
 def _receivable_documents(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     docs, things, chains, owner = ar_open_docs(rd)
     so_recs = rd.records("SalesOrder", ())
     so_by_id = {r.object_id: t for t in rd.clusters("SalesOrder", so_recs) for r in t.members} if so_recs else {}
     ar_to_so = rd.linked(f"{AR_OPEN}.sales_order", docs, so_recs) if so_recs else {}
 
-    si_recs = rd.records("SalesInvoice", ())
-    si_by_id = {r.object_id: t for t in rd.clusters("SalesInvoice", si_recs) for r in t.members} if si_recs else {}
-    ar_to_si = rd.linked(f"{AR_OPEN}.sales_invoice", docs, si_recs) if si_recs else {}
+    heads = invoice_heads(rd)   # the invoices sales_invoices keeps: a link to a test invoice reaches no row
+    si_by_id = {oid: Thing(list(row.members)) for oid, row in heads.items()}
+    ar_to_si = rd.linked(f"{AR_OPEN}.sales_invoice", docs, heads) if heads else {}
 
     ship_recs = rd.records("Shipment", ())
     ship_by_id = {r.object_id: t for t in rd.clusters("Shipment", ship_recs) for r in t.members} if ship_recs else {}
     ar_to_ship = rd.linked(f"{AR_OPEN}.shipment", docs, ship_recs) if ship_recs else {}
+    keys = invoice_keys(heads)
 
     for oid in sorted(docs):
         rec = docs[oid]
@@ -88,10 +131,14 @@ def _receivable_documents(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         fill(row, thing, "customer_po", "idcustpo")
         add_chain(row, customer_link(row, thing, owner, things, ORDER_RECORD_SYSTEM), chains)
         set_col_handle(row, "order_handle", *single_linked_with_marks(ar_to_so.get(oid, ()), so_by_id))
-        set_col_handle(row, "invoice_handle", *single_linked_with_marks(ar_to_si.get(oid, ()), si_by_id))
         set_col_handle(row, "shipment_handle", *single_linked_with_marks(ar_to_ship.get(oid, ()), ship_by_id))
-        classify(row, rd, pilot=bc_only(thing.members),
-                 labels=("document_number", "order_number", "customer_po"), parties=("customer",))
+        record_class = classify(row, rd, pilot=bc_only(thing.members),
+                                labels=("document_number", "order_number", "customer_po"),
+                                parties=("customer",))
+        linked, marks = single_linked_with_marks(ar_to_si.get(oid, ()), si_by_id)
+        if not ar_to_si.get(oid):   # no stated link (it can lag the document): the key
+            linked = keyed_invoice(rec, row.values.get("document_type"), record_class, keys)
+        set_col_handle(row, "invoice_handle", linked, marks)
         yield row
 
 

@@ -103,7 +103,9 @@ class LateFamilyTest(unittest.TestCase):
         sql = pr.QUERIES["late_po_left_out"].sql
         for p, _cond in M.left_out_sql("late_purchase_orders"):
             self.assertIn(f"AS {p['id']}", sql)
-        self.assertIn("to_jsonb(p)", sql)
+        # the class is the plain column over the query's own alias, never a whole-row read
+        self.assertIn(M.record_class_sql("p"), sql)
+        self.assertNotIn("purchase_orders.record_class", sql)
         self.assertNotIn("to_jsonb(purchase_orders)", sql)
 
 

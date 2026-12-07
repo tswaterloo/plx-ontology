@@ -9,9 +9,11 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping, Optional
 
+from operating.pg import stock_reads
+
 from . import models as m
-from .page_sql import (_d, _hidden, _m, _n, _row_url, _t, account_url, clean_number_text,
-                       clean_text, find_url)
+from .page_sql import (_d, _hidden, _m, _n, _qty, _row_url, _t, _unstated, account_url,
+                       clean_number_text, clean_text, find_url)
 
 
 # the item page's QC section: its newest made batches
@@ -27,13 +29,28 @@ def reads(key: Mapping[str, Any]) -> list[dict[str, Any]]:
             {"name": "product_specs", "params": {**key, "limit": 50}}]
 
 
-def unit_disagrees(stated: Any, item_unit: Optional[str], what: str) -> Optional[str]:
+# the systems that state stock on hand (``stock.stock_source``), as a person names them
+SOURCES = {"sage": "Sage", "filemaker": "FileMaker", "portal": "The Portal"}
+
+
+def on_hand_basis(row: Mapping[str, Any]) -> Optional[str]:
+    """Where a stated quantity on hand comes from, from a ``stock`` row: the source and the
+    source's own day for it ("Sage, as of Dec 5, 2026"). The one statement of it: the item page
+    and the record summary both read it."""
+    from .presentation import date_words
+    source, day = SOURCES.get(str(row.get("stock_source") or "")), row.get("as_of")
+    said = date_words(str(day)[:10]) if day else None
+    return ", ".join(w for w in (source, f"as of {said}" if said else None) if w) or None
+
+
+def unit_disagrees(stated: Any, item_unit: Optional[str], what: str,
+                   source: str = "Business Central") -> Optional[str]:
     """A plain note when the unit a figure is stated in is not the item's own unit: the
     figure stays in the unit its source states (no conversion is held to restate it)."""
     stated = clean_text(stated) or None
     if not stated or not item_unit or stated.lower() == item_unit.lower():
         return None
-    return (f"Business Central states {what} per {stated}; the item's unit in the Portal "
+    return (f"{source} states {what} per {stated}; the item's unit in the Portal "
             f"is {item_unit}. No conversion between them is on record.")
 
 
@@ -165,7 +182,8 @@ def item_sections(h: Mapping[str, Any], rows: Mapping[str, Any]) -> list[m.BizTa
 
 
 def with_units(facts: list[m.BizFact], h: Mapping[str, Any],
-               stock: list[Mapping[str, Any]]) -> list[m.BizFact]:
+               stock: list[Mapping[str, Any]],
+               expired: list[Mapping[str, Any]] = ()) -> list[m.BizFact]:
     """``facts`` with the stock on hand first, in the unit its source states; the on hand and
     unit cost said with their unit when it is not the item's own (no conversion is held:
     the figure is not restated); a zero unit price reads "No price set"."""
@@ -175,16 +193,31 @@ def with_units(facts: list[m.BizFact], h: Mapping[str, Any],
             fact.value = m.BizCell(text="No price set")   # a zero price is no price
     if not stock:
         return facts
-    from .page_sql import _qty
-    on_hand = _qty(stock[0], "on_hand", stock[0].get("on_hand_unit"))
+    from operating.unjudged_words import reason_words
+    row = stock[0]
+    if row.get("on_hand") is None:
+        # never a blank or a 0: withheld when the reader's door masks it, else not stated
+        cell = _unstated(row, "on_hand", reason_words(row.get("status_reason")) or "Not stated.")
+        return [m.BizFact(label="On hand", value=cell), *facts]
+    on_hand = _qty(row, "on_hand", row.get("on_hand_unit"))
+    on_hand.why = " ".join(w for w in (on_hand_basis(row), reason_words(row.get("status_reason")))
+                           if w) or None
     facts = [m.BizFact(label="On hand", value=on_hand), *facts]
+    # the on hand counts expired lots (the one stock definition); the quantity of them, said
+    # beside it, never taken out of it
+    said_expired = stock_reads.expired_words(expired)
+    if said_expired:
+        facts.insert(1, m.BizFact(label="Expired stock", value=m.BizCell(text=said_expired)))
     item_unit = clean_text(h.get("uom")) or None
     for fact in facts:
         if fact.label in ("On hand", "Unit cost") and (fact.value.number is not None
                                                        or fact.value.money is not None):
-            fact.value.why = unit_disagrees(stock[0].get("on_hand_unit"), item_unit,
-                                            "this quantity" if fact.label == "On hand"
-                                            else "this cost")
+            on_hand_fact = fact.label == "On hand"
+            said = unit_disagrees(
+                row.get("on_hand_unit"), item_unit, "this quantity" if on_hand_fact else "this cost",
+                SOURCES.get(str(row.get("stock_source")), "The source") if on_hand_fact
+                else "Business Central")
+            fact.value.why = " ".join(w for w in (fact.value.why, said) if w) or None
     return facts
 
 

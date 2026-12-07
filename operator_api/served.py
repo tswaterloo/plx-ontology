@@ -291,7 +291,7 @@ def read(backend: Any, reader: Any, kind: str, key: str,
         with pool_for(conn_dsn).connection() as pg:
             return scoped_read(
                 pg, Door(door.grant), work, READ_SECONDS, person=True, lock_ms=LOCK_MS,
-                extra=comms, after=after if comms else None)
+                extra=comms, after=after if comms else None, raw=True)   # EXISTS_SQL: records
 
     try:
         if target != dsn:
@@ -702,14 +702,14 @@ def history(backend: Any, reader: Any, key: str, cursor: Optional[str] = None) -
             try:
                 with pool_for(target).connection() as pg:
                     return scoped_read(pg, Door(door.grant), work, READ_SECONDS, person=True,
-                                       lock_ms=LOCK_MS, extra=comms, after=after)
+                                       lock_ms=LOCK_MS, extra=comms, after=after, raw=True)
             except (PoolTimeout, Busy, ToolError, Exception) as exc:
                 if target == dsn or isinstance(exc, ToolError) and exc.code not in ("unavailable", "not_ready", "timeout"):
                     raise
                 standby_reads.mark_failed(target)
                 with pool_for(dsn).connection() as pg:
                     return scoped_read(pg, Door(door.grant), work, READ_SECONDS, person=True,
-                                       lock_ms=LOCK_MS, extra=comms, after=after)
+                                       lock_ms=LOCK_MS, extra=comms, after=after, raw=True)
         except (PoolTimeout, Busy):
             raise Unavailable("busy") from None
         except ToolError as exc:

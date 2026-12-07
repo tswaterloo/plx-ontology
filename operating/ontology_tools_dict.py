@@ -1,21 +1,26 @@
-"""One-call record-type dictionary read (Ask spec 20 G9 / S13, A6): for one record type
-(``plx.sql {"describe": "<Type>"}``) or every captured record type in one read
-(``plx.sql {"describe": "dictionary"}``), returns the type's declared date key, amount
-key(s), party key(s) and live links with counts as this reader may read them.
+"""One-call record-type dictionary read (Ask spec 20 G9 / S13, A6): every captured record
+type in one read (``plx.sql {"describe": "dictionary"}``; a single type is no describe of its
+own, contract census C9), returns the type's declared date key, amount key(s), party key(s)
+and live links with counts as this reader may read them.
 
 Derived strictly from the ontology catalog (``record_types``) and the reader's own
-guarded ``records`` / ``record_links`` views (no keyword lists, no shape guessing)."""
+guarded ``records`` / ``record_links`` views (no keyword lists, no shape guessing), read by
+this module's fixed statements as the internal role (``scoped_read(..., raw=True)``): the
+raw relations are no view a model's statement reads (``sql_views.RAW``), so a type's
+``tables`` names only the curated, communications or other_records views holding it (none:
+plx.search and plx.open reach its records)."""
 from __future__ import annotations
 
 import json
 import logging
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
 from operating import result_profile
 from operating.entity_resolution import PARTY_TYPES
 from operating.ontology_tools_identity import ToolError
 from operating.pg import generic_views as gv
+from operating.ontology_tools_sql_catalog import model_tables
 
 _LOG = logging.getLogger(__name__)
 
@@ -39,26 +44,6 @@ def _is_party_type(type_name: Any) -> bool:
     if not isinstance(type_name, str) or not type_name:
         return False
     return type_name.strip().lower() in PARTY_TYPES
-
-
-def _declared_link_types(entry: Mapping[str, Any]) -> list[str]:
-    """Distinct declared ``link_type`` names touching this catalog row."""
-    tname = str(entry.get("type") or "")
-    names: list[str] = []
-    seen: set[str] = set()
-    for key in ("links_out", "links_in"):
-        raw = _json_val(entry.get(key), field=key, type_name=tname) or []
-        if isinstance(raw, list):
-            for lk in raw:
-                lt = lk.get("link_type") if isinstance(lk, Mapping) else None
-                if isinstance(lt, str) and lt and lt not in seen:
-                    seen.add(lt)
-                    names.append(lt)
-    for lt in entry.get("identity_links") or ():
-        if isinstance(lt, str) and lt and lt not in seen:
-            seen.add(lt)
-            names.append(lt)
-    return names
 
 
 def type_keys(entry: Mapping[str, Any]) -> dict[str, Any]:
@@ -153,7 +138,7 @@ def type_keys(entry: Mapping[str, Any]) -> dict[str, Any]:
         "type": tname,
         "name": entry.get("name"),
         "systems": list(entry.get("systems") or ()),
-        "tables": list(entry.get("tables") or ()),
+        "tables": model_tables(tname, entry.get("tables")),
         "label_keys": label_fields,
         "date_key": date_key,
         "date_role": date_role,
@@ -170,57 +155,6 @@ def _link_sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
             str(item["other_type"] or ""), str(item["tier"] or ""))
 
 
-def link_counts_for_type(pg: Any, type_name: str,
-                         link_types: Sequence[str] | None = None) -> list[dict[str, Any]]:
-    """Every link type touching ``type_name`` in this reader's guarded ``record_links``,
-    with direction, far type, tier and exact count.
-
-    Filters on ``link_type = ANY(%s)`` when the catalog declares link types for
-    ``type_name`` so Postgres uses the ``(link_type)`` btree index in a single pass
-    instead of scanning ``record_links`` twice."""
-    if pg.execute("SELECT to_regclass('record_links')").fetchone()[0] is None:
-        return []
-    declared = [str(lt) for lt in (link_types or ()) if lt]
-    if declared:
-        rows = pg.execute(
-            "SELECT from_type, link_type, to_type, tier, count(*) AS n "
-            "FROM record_links "
-            "WHERE link_type = ANY(%s) AND (from_type = %s OR to_type = %s) "
-            "GROUP BY 1, 2, 3, 4",
-            (declared, type_name, type_name),
-        ).fetchall()
-    else:
-        rows = pg.execute(
-            "SELECT from_type, link_type, to_type, tier, count(*) AS n "
-            "FROM record_links "
-            "WHERE from_type = %s OR to_type = %s "
-            "GROUP BY 1, 2, 3, 4",
-            (type_name, type_name),
-        ).fetchall()
-    out: list[dict[str, Any]] = []
-    for ft, lt, tt, tier, n in rows:
-        cnt = int(n)
-        if ft == type_name:
-            out.append({"direction": "out", "link_type": lt, "other_type": tt,
-                        "tier": tier, "count": cnt})
-        if tt == type_name:
-            out.append({"direction": "in", "link_type": lt, "other_type": ft,
-                        "tier": tier, "count": cnt})
-    out.sort(key=_link_sort_key)
-    return out
-
-
-def for_type(pg: Any, entry: Mapping[str, Any], total: int) -> dict[str, Any]:
-    """One-call dictionary summary for a single record type."""
-    tname = str(entry.get("type") or "")
-    return {
-        **type_keys(entry),
-        "records": int(total),
-        "links_with_counts": link_counts_for_type(pg, tname,
-                                                  link_types=_declared_link_types(entry)),
-    }
-
-
 def all_types(tool: Any, conn: Any, scope: Any, actor: Any) -> dict[str, Any]:
     """``plx.sql {"describe": "dictionary"}``: every captured record type's date key,
     amount key, party key, record count and links with counts in ONE scoped read, stored
@@ -230,7 +164,7 @@ def all_types(tool: Any, conn: Any, scope: Any, actor: Any) -> dict[str, Any]:
     door = sql_mod.Door(sql_mod.reader_grant(scope, full=tool._full(actor)))
 
     def work(pg: Any) -> tuple[list[dict[str, Any]], dict[str, int],
-                               dict[str, list[dict[str, Any]]], str | None, dict[str, Any]]:
+                               dict[str, list[dict[str, Any]]], dict[str, Any]]:
         refused = [v for v in VIEWS if v in door.decided["refused"]]
         if refused:
             raise ToolError("not_ready", f"{', '.join(refused)} cannot be read here yet",
@@ -261,13 +195,17 @@ def all_types(tool: Any, conn: Any, scope: Any, actor: Any) -> dict[str, Any]:
                      "tier": tier, "count": cnt})
             for items in links_by.values():
                 items.sort(key=_link_sort_key)
-        built = sql_mod._built(pg, VIEWS)
         read_at = sql_mod.data_as_of(pg)
-        return entries, counts, links_by, built, read_at
+        return entries, counts, links_by, read_at
+
+    def stamps(pg: Any, _got: Any) -> Any:
+        # the build stamps, as the store's own role (``scoped_read``'s ``after``)
+        return sql_mod._built(pg, VIEWS)
 
     while True:
         try:
-            entries, counts, links_by, built, read_at = tool._scoped(conn, door, work)
+            (entries, counts, links_by, read_at), built = tool._scoped(
+                conn, door, work, after=stamps, raw=True)
             break
         except sql_mod._NoSlot:
             time.sleep(sql_mod.FULL_COSTLY_POLL_SECONDS)

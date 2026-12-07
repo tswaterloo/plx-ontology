@@ -870,7 +870,7 @@
   "salesQuotes.totalAmountExcludingTax": "money: currency from the record's currencyCode column (finance-marked)",
   "salesQuotes.totalAmountIncludingTax": "money: currency from the record's currencyCode column (finance-marked)",
   "salesQuotes.totalTaxAmount": "money: currency from the record's currencyCode column (finance-marked)",
-  "salesShipmentLines.unitPrice": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax); no measure or currency is declared",
+  "salesShipmentLines.unitPrice": "finance-marked decimal: the name reads as money (Sage abbreviates amount as amt; doctotal is a Sage document total, extended/extcancel/extreceive its extended amounts, taxbase1-5 its tax bases; tax_c is the FileMaker PO tax; commsn*, comminst, ordqtycomm and salesper1-5/salesplt1-5 are Sage commission rates, instructions, quantities and salesperson splits, finance in every relation and spared the rate/qty exemption); no measure or currency is declared",
   "bankAccounts.bankAccountNumber": "finance+l5-marked (relation_markings)",
   "bankAccounts.iban": "finance+l5-marked (relation_markings)",
   "fixedAssets.employeeNumber": "pii-marked (relation_markings)",

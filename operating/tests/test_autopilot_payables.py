@@ -13,6 +13,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from operating import autopilot as ap
 from operating import autopilot_reading
@@ -31,6 +32,7 @@ class Payables(World):
     def setUp(self) -> None:
         super().setUp()
         self.batch = 0
+        self.po_lines: dict[str, str] = {}
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.xwalk = Path(tmp.name) / "gl-crosswalk.json"
@@ -97,6 +99,7 @@ class Payables(World):
             if price:
                 values["unit_price"] = price
             pl = self.w.obj("PurchaseOrderLine", values, binding="portal.sage_po_detail")
+            self.po_lines[code] = pl
             self.w.link("PurchaseOrderLine.line_of", pl, po)
             product = self.w.obj("Product", {"code": code})
             self.w.link("PurchaseOrderLine.for_item", pl, product)
@@ -114,8 +117,18 @@ class Payables(World):
         self.w.link("RelSageApVendor.portal_supplier", v, self.supplier)
         return v
 
-    def prep(self, st, oid, registry=None):
+    def prep(self, st, oid, registry=None, prices=None):
+        """``prices``: item code -> the unit price the definition states for its PO line (the
+        view-backed reader, faked: this store is not Postgres, which states none)."""
         reg = registry or self.registry()
+        stated = {self.po_lines[c]: {"object_id": self.po_lines[c], "value": v,
+                                     "amount_basis": "stated", "l1_handle": f"cell-{c}"}
+                  for c, v in (prices or {}).items()}
+        with mock.patch.object(pay.po_price_reads, "stated",
+                               lambda _conn, ids: {o: r for o, r in stated.items() if o in ids}):
+            return self._prep(st, reg, oid)
+
+    def _prep(self, st, reg, oid):
         spec = next(s for s in reg["autopilots"] if s["id"] == pay.HANDLER)
         st.autopilot_people = people()          # as the cycle sets it
         event = next(e for e in pay.entry_events(st, reg, DAY, people(), force=True)
@@ -252,7 +265,7 @@ class Payables(World):
                                                                   "kg"),
                           (OTHER, "1.00")], po="SYN-PO-1", tax="0", due="2026-11-20")
         st = self.store()
-        work = self.prep(st, due)["work"]
+        work = self.prep(st, due, prices={"SYN-A": "2.50"})["work"]
         m = work["match"]
         self.assertEqual((m["status"], m["supplier"]), ("variance", "agrees"))
         a, b = m["lines"]
@@ -281,6 +294,7 @@ class Payables(World):
                        [(ACCT, "1.00", "SYN-A", "1", "kg")], due=f"2026-10-0{i + 1}")
         self.purchase_order("SYN-PO-2", [("SYN-A", "5", "5", "2.00")],
                             supplier=self.supplier, received_on="2026-10-01")
+        first_lines = dict(self.po_lines)       # SYN-PO-3 below states the same item code
         priced = self.entry("SYNV1", "SYN-INV-1", "2026-10-21",
                             [(ACCT, "18.00", "SYN-A", "6", "kg")], po="SYN-PO-2")
         stray = self.entry("SYNV1", "SYN-INV-2", "2026-10-21",
@@ -290,10 +304,19 @@ class Payables(World):
         foreign = self.entry("SYNV1", "SYN-INV-3", "2026-10-21",
                              [(ACCT, "2.00", "SYN-A", "1", "kg")], po="SYN-PO-3")
         st = self.store()
+        # a store stating no price (or an unverified migrated one): never judged on the raw 2.00
         line = self.prep(st, priced)["work"]["match"]["lines"][0]
         self.assertIn("bills 1 more than ordered", line["variance"])
         self.assertIn("1 not yet received", line["variance"])
+        self.assertNotIn("PO price not stated", line["variance"])
+        self.assertFalse([v for v in line["variance"] if v.startswith("price:")])
+        self.assertIsNone(line["po_unit_price"])
+        self.po_lines = first_lines
+        got = self.prep(st, priced, prices={"SYN-A": "2.00"})
+        line = got["work"]["match"]["lines"][0]
         self.assertIn("price: 18.00 billed, 12.00 at the PO price", line["variance"])
+        self.assertEqual(line["po_unit_price"], "2")
+        self.assertIn("cell-SYN-A", got["citations"])
         self.assertEqual(self.prep(st, stray)["work"]["match"]["status"], "po_not_found")
         got = self.prep(st, foreign)["work"]
         self.assertEqual(got["match"]["status"], "other_supplier")

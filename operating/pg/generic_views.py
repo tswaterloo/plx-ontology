@@ -1,7 +1,9 @@
 """Every captured type through the one door (ARCH addendum 9): ``record_types``, ``records``
 and ``record_links`` in the guarded schemas (``<biz schema>_sql`` for the AI, ``_page`` for a
-person's pages) beside the curated views, so the model and the pages can reach any record of
-any source by reading the catalog and writing SQL, with no per-type code.
+person's pages) beside the curated views, read by the repository's own fixed statements
+(record search by label, the chain of links, the dictionary, a page's labels and links) as
+the internal roles only: no statement a model or a person writes or saves reads them (contract
+census C9; ``sql_views.RAW``).
 
 * ``<biz schema>.record_types`` (a small table, ``build_catalog``): one row per type the
   served store holds records of, generated from the compiled schema and the store itself:
@@ -24,6 +26,11 @@ any source by reading the catalog and writing SQL, with no per-type code.
 * The catalog's view never shows how many records a type holds or when the newest came
   (count through ``records``, which the door scopes); a type whose own words name
   Freightcom is not listed.
+* None of the three is readable by the AI's or a person's reader role (``sql_views.RAW``,
+  migration 0116, contract census C9): no statement a model or a person writes or saves reads
+  them. They are granted to the internal roles the repository's own fixed statements read as
+  (``sql_views.INTERNAL_ROLE`` / ``PAGE_INTERNAL_ROLE``: the records search leg, plx.chain,
+  plx.dict, the packages' links, the pages' labels and links).
 
 A read of ``records``/``record_links`` is costed by ``plx.sql`` before it runs (``guard``): a
 plan reading more than ``MAX_RECORDS`` rows of the tables (a whole-table scan) is refused
@@ -407,8 +414,13 @@ class _Generic:
                  fallback: Mapping[str, str] | None = None, pages_only: bool = False,
                  also: Sequence[str] = (), extra: Sequence[tuple[str, str]] = (),
                  hidden_group: Sequence[str] = (), join: str = "",
-                 exprs: Mapping[str, str] | None = None) -> None:
+                 exprs: Mapping[str, str] | None = None, table: str | None = None,
+                 masks: Sequence[str] = (), dynamic: Callable[[Any, str], Any] | None = None
+                 ) -> None:
         self.name = name
+        self.table = table or name     # the relation it reads (``other_records``: records)
+        self.masks = tuple(masks)      # columns always masked, whatever the rows mark
+        self.dynamic = dynamic         # (write, schema) -> (exprs, also) decided when it is made
         self.hidden_group = tuple(hidden_group)   # a count-only ``<name>_hidden`` view, grouped by these
         self.pages_only = pages_only   # the person pages' schema only, never the AI's
         self.also = list(also)         # this table's own conditions over ``t``, beside UNDECIDED
@@ -422,10 +434,19 @@ class _Generic:
 def generic_views() -> list[_Generic]:
     from operating.pg import generic_records as gr
     from operating.pg import page_items as pi
+    from operating.pg import other_records as orr
     from operating.pg import plan_sections as ps
     return [_Generic("records", gr.RECORD_COLS, gr.FALLBACK, join=DATES_JOIN,
                      exprs={"record_date": 'COALESCE(d."day", t."record_date")'}),
             _Generic("record_links", gr.LINK_COLS),
+            # the records of the types no curated view holds, one row per thing, classed
+            # (``operating.pg.other_records``): plain views over the tables above
+            _Generic(orr.NAME, orr.RECORD_COLS, {"fields": "fields_open"}, join=orr.JOIN,
+                     table="records", masks=("fields",),
+                     dynamic=lambda w, s: (orr.record_exprs(orr.blank_sql(w, s, orr.held_types())),
+                                           orr.record_also(orr.held_types(), s))),
+            _Generic(orr.LINKS, gr.LINK_COLS, table="record_links",
+                     dynamic=lambda w, s: ({}, orr.link_also(orr.held_types()))),
             _Generic(pi.TABLE, pi.VIEW_COLS, pages_only=True,
                      hidden_group=("page_kind", "page_key", "section")),
             _Generic(ps.TABLE, ps.COLS, pages_only=True, also=[ps.needs_ddl(), ps.marked_ddl()],
@@ -463,6 +484,8 @@ def make_views(write: Any, biz: str | None = None, *,
         if w.execute("SELECT to_regclass(%s)", (f"{s}.{DATES_TABLE}",)).fetchone()[0] is None:
             w.execute(DATES_DDL.format(s=s))
             w.execute(DATES_GRANT.format(s=s))   # only when made: GRANT locks the table
+        from operating.pg import other_records
+        other_records.ensure(w, s)   # its side table and cursor, empty (a DDL when missing only)
     run(catalog, f"{s}.record_types")
     # the exclusion follow-up first (rows only, no view lock): a view made below reads
     # rows already decided against the set
@@ -488,15 +511,22 @@ def make_views(write: Any, biz: str | None = None, *,
                 if v.pages_only and ai:
                     w.execute(f"DROP VIEW IF EXISTS {dst}.{v.name}_hidden, {dst}.{v.name}")
                     return False   # the precomputed pages are a person's: the AI reads none
-                if w.execute("SELECT to_regclass(%s)", (f"{s}.{v.name}",)).fetchone()[0] \
-                        is None or not door.is_v2(w, s, v.name) or not _bounded(w, s, v.name):
+                if w.execute("SELECT to_regclass(%s)", (f"{s}.{v.table}",)).fetchone()[0] \
+                        is None or not door.is_v2(w, s, v.table) or not _bounded(w, s, v.table):
                     w.execute(f"DROP VIEW IF EXISTS {dst}.{v.name}_hidden, {dst}.{v.name}")
                     return False   # not built (or an old shape): no view, fail closed
                 if v.name == "plan_section_items":
                     from operating.pg import plan_sections as ps
                     ps.ensure_snapshot_col(w, s)
+                spec, own = v, list(v.also)
+                if v.dynamic is not None:   # decided now: the covered types, the blank rules
+                    import copy
+                    exprs, more = v.dynamic(w, s)
+                    spec = copy.copy(v)
+                    spec.exprs = {**v.exprs, **exprs}
+                    own += more
                 sql_views.put(w, f"{dst}.{v.name}",
-                              door.view_ddl(w, v, s, dst, ai_only=ai, also=[UNDECIDED, *(a.replace("{s}", s) for a in v.also)],
+                              door.view_ddl(w, spec, s, dst, ai_only=ai, also=[UNDECIDED, *(a.replace("{s}", s) for a in own)],
                               join=v.join.replace("{s}", s),
                               extra=[(n, e.replace("{s}", s)) for n, e in v.extra]))
                 _grant(w, role, f"{dst}.{v.name}")
@@ -528,8 +558,9 @@ def make_views(write: Any, biz: str | None = None, *,
 
 
 def _grant(write: Any, role: str, name: str) -> None:
-    write.execute("DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = "
-                  f"'{role}') THEN EXECUTE 'GRANT SELECT ON {name} TO {role}'; END IF; END $$")
+    """``name``'s grant on ``role``'s side (``sql_views.grant_select``: a raw relation, the
+    generic records, links and catalog, goes to the side's internal role only)."""
+    sql_views.grant_select(write, role, name)
 
 
 def _bounded(pg: Any, s: str, name: str) -> bool:
@@ -586,7 +617,7 @@ def guard(plan: Any, sql: str, sizes: Mapping[str, float] | None = None) -> None
     """Refuse a statement over ``records``/``record_links`` that would read past
     ``MAX_RECORDS``."""
     from operating.ontology_tools_identity import ToolError
-    if not re.search(r"\b(records|record_links)\b", sql, re.I):
+    if not re.search(r"\b(other_)?(records|record_links)\b|\bother_record_links\b", sql, re.I):
         return
     n = plan_reads(plan, sizes)
     if n > MAX_RECORDS:

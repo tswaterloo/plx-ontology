@@ -363,6 +363,12 @@ Changed:
 Changed:
 - The late card names what it leaves out by the measure's own words (Left out by default: Business Central pilot purchase orders), not the parameter id (bc pilot): one helper, measures.parameter_name, names a stated exclusion wherever it is shown.
 
+## Update 2026-12-07
+Changed:
+- Contract C2: declare cross-view twins once and share one trusted view reader
+- Contract C4/C5: structurally clear currency on NULL amount and add PO value snapshots (0117)
+- Contract C1/C2: collapse cross-system identical (code, name) party twins (customers v6, suppliers v5) and declare customers source code collision
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

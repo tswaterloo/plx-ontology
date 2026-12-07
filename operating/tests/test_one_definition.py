@@ -121,7 +121,7 @@ class EveryStatementSelectsWithTheMeasure(unittest.TestCase):
         self.assertEqual(pilot, f"{ms.record_class_sql('purchase_orders')} = 'pilot'")
         self.assertEqual(ms.where_sql(OPEN_PO),
                          f"((status = 'open') AND ({pilot}) IS NOT TRUE AND ({test}) IS NOT TRUE)")
-        self.assertEqual(test, f"{ms.record_class_sql('purchase_orders', 'test')} = 'test'")
+        self.assertEqual(test, f"{ms.record_class_sql('purchase_orders')} = 'test'")
         self.assertFalse(any(p["default"] for p in ms.parameters_of(m) if p["id"] == "bc_pilot"))
         self.assertEqual(ms.version(m), m["version"])
         self.assertTrue(ms.defined_on(m))
@@ -253,7 +253,7 @@ class NoSecondDefinition(unittest.TestCase):
         self.assertEqual([(p["id"], p["excludes_where"]) for p in ms.parameters_of(late)],
                          [("bc_pilot", f"{ms.record_class_sql('purchase_orders')} = 'pilot'"),
                           ("test_records",
-                           f"{ms.record_class_sql('purchase_orders', 'test')} = 'test'")])
+                           f"{ms.record_class_sql('purchase_orders')} = 'test'")])
         self.assertEqual([p["default"] for p in ms.parameters_of(late)], [False, False])
         self.assertTrue(gt.is_po_governed_late({"status": "open", "verdict": "late"}))
         # the mirror has no pilot guard of its own: the measure's default leaves a pilot

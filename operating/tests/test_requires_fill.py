@@ -74,38 +74,97 @@ class FillContract(unittest.TestCase):
 
     def test_every_measure_that_declares_reports_unfilled_really_reports_the_rows_it_leaves_out(self):
         """The flag is only honest where the measure's own read counts the rows it leaves out:
-        each flagged measure's statement runs on a throwaway Postgres holding orders of which
-        some state no total (NULL), and its result carries that count (the generic value path's
-        ``unread_cells``, a saved SQL's own ``..._unpriced``), beside a value that is the sum of
-        the priced orders only, never counting a NULL as 0."""
+        each flagged measure's statement runs on a throwaway Postgres holding rows of its own
+        view of which some state no value (NULL) in the measure's own value column, and its
+        result carries that count (the generic value path's ``unread_cells``, a saved SQL's own
+        ``..._unpriced``), beside a value that is the sum of the stated rows only, never
+        counting a NULL as 0. The flagged column is that value column or the column the value
+        is split by (its NULLs go with the value's)."""
         import psycopg
         from decimal import Decimal
         from operating.tests import pg_testdb
-        flagged = [(n, r["column"], m) for n, m in M.measures().items()
-                   for r in m.get("requires") or () if r.get("reports_unfilled") is True]
-        self.assertTrue({"purchases_ordered", "po_count_and_value_by_supplier"} <= {n for n, *_ in flagged})
+        flagged = {n: m for n, m in M.measures().items()
+                   if any(r.get("reports_unfilled") is True for r in m.get("requires") or ())}
+        self.assertTrue({"purchases_ordered", "po_count_and_value_by_supplier",
+                         "stock_on_hand"} <= set(flagged))
+        # per view: its table, its rows (value, then the rest), the value column's NULL rows
+        # the read must count and the sum of the stated ones
+        tables = {
+            "purchase_orders": (
+                "handle text, supplier text, supplier_handle text, purchaser text, status text, "
+                "verdict text, order_date date, total numeric, total_currency text, "
+                "header_lines_differ boolean, record_class text DEFAULT 'real'",
+                "INSERT INTO purchase_orders VALUES (%s, 'S', 'sh', 'P', 'open', 'on_time', "
+                "current_date - 1, %s, 'CAD', NULL)",
+                (("a", "10.50"), ("b", "4.00"), ("c", None), ("d", None)), "total", 2, Decimal("14.50")),
+            "stock": (
+                "handle text, name text, item_code text, item_type text, category text, "
+                "on_hand numeric, on_hand_unit text, status text, "
+                "record_class text DEFAULT 'real'",
+                "INSERT INTO stock VALUES (%s, 'N', %s, 'T', 'C', %s, 'EA', 'stated')",
+                (("a", "10.50"), ("b", "4.00"), ("c", None), ("d", None)), "on_hand", 2, Decimal("14.50")),
+        }
         name, dsn = pg_testdb.create_db()
         self.addCleanup(pg_testdb.drop_db, name)
         with psycopg.connect(dsn, autocommit=True) as pg:
-            pg.execute("CREATE TABLE purchase_orders (handle text, supplier text, "
-                       "supplier_handle text, purchaser text, status text, verdict text, "
-                       "order_date date, total numeric, total_currency text, "
-                       "header_lines_differ boolean)")
-            for h, total in (("a", "10.50"), ("b", "4.00"), ("c", None), ("d", None)):
-                pg.execute("INSERT INTO purchase_orders VALUES (%s, 'S', 'sh', 'P', 'open', "
-                           "'on_time', current_date - 1, %s, 'CAD', NULL)", (h, total))
-            for flagged_name, column, m in flagged:
-                self.assertEqual(column, "total", flagged_name)
-                sql = m["sql"] if m.get("sql") else M.statement(flagged_name, days=30)[0]
+            for view, (cols, insert, rows, *_rest) in tables.items():
+                pg.execute(f"CREATE TABLE {view} ({cols})")
+                for h, value in rows:
+                    pg.execute(insert, (h, value) if view == "purchase_orders" else
+                               (h, h, value))
+            for flagged_name, m in flagged.items():
+                _cols, _ins, _rows, value_col, nulls, total = tables[m["view"]]
+                for r in m["requires"]:
+                    if r.get("reports_unfilled") is True:
+                        self.assertIn(r["column"], {value_col, m.get("per")}, flagged_name)
+                window = {"days": 30} if m.get("date") else {}
+                sql = m["sql"] if m.get("sql") else M.statement(flagged_name, **window)[0]
                 cur = pg.execute(sql)
                 names = [d.name for d in cur.description]
-                rows = [dict(zip(names, r)) for r in cur.fetchall()]
+                got = [dict(zip(names, r)) for r in cur.fetchall()]
                 counts = [n for n in names if n == "unread_cells" or n.endswith("unpriced")]
                 self.assertEqual(len(counts), 1, (flagged_name, names))
-                self.assertEqual(sum(int(r[counts[0]]) for r in rows), 2, flagged_name)
+                self.assertEqual(sum(int(r[counts[0]]) for r in got), nulls, flagged_name)
                 value = next(n for n in names if n in ("value", "current", "po_value"))
-                self.assertEqual(sum(Decimal(str(r[value])) for r in rows), Decimal("14.50"),
-                                 flagged_name)
+                self.assertEqual(sum(Decimal(str(r[value])) for r in got
+                                     if r[value] is not None), total, flagged_name)
+
+    def test_the_stock_tile_says_how_many_items_no_source_states_beside_the_figure(self):
+        """An item no source states has no quantity (NULL), so it is in no unit: it must not
+        sit unsaid in a blank-unit group of the tile. The measure's stated exclusion counts
+        them (``not_stated``: the tile's "N left out" line, the measure read's own count), and
+        the figure itself counts only the items that state a quantity or say why not (mixed
+        units), the NULLs it keeps in ``unread_cells``."""
+        import psycopg
+        from decimal import Decimal
+        from operating.tests import pg_testdb
+        name, dsn = pg_testdb.create_db()
+        self.addCleanup(pg_testdb.drop_db, name)
+        with psycopg.connect(dsn, autocommit=True) as pg:
+            pg.execute("CREATE TABLE stock (handle text, name text, item_code text, "
+                       "item_type text, category text, on_hand numeric, on_hand_unit text, "
+                       "status text)")
+            for h, qty, unit, status in (("a", "10", "KG", "stated"), ("b", "-2", "KG", "negative"),
+                                         ("c", "7", "EA", "stated"),
+                                         ("d", None, "mixed: EA, KG", "mixed_units")) + tuple(
+                    (f"n{i}", None, None, "not_stated") for i in range(5)):
+                pg.execute("INSERT INTO stock VALUES (%s, 'N', %s, 'T', 'C', %s, %s, %s)",
+                           (h, h, qty, unit, status))
+            sql, _cite = M.statement("stock_on_hand")
+            cur = pg.execute(sql)
+            names = [d.name for d in cur.description]
+            figure = {r[names.index("on_hand_unit")]: dict(zip(names, r)) for r in cur.fetchall()}
+            self.assertEqual({u: Decimal(str(r["value"])) for u, r in figure.items()
+                              if r["value"] is not None}, {"KG": 8, "EA": 7})
+            self.assertNotIn(None, figure)            # no blank-unit group holds the unstated
+            self.assertEqual(int(figure["mixed: EA, KG"]["unread_cells"]), 1)   # said, not 0
+            (excl,) = M.excluded_statements("stock_on_hand")
+            p, left_sql = excl
+            cur = pg.execute(left_sql)
+            cols = [d.name for d in cur.description]
+            said = M.excluded_of(p, cols, [list(r) for r in cur.fetchall()])
+            self.assertEqual((said["parameter"], said["n"]), ("not_stated", 5))
+            self.assertIn("no quantity on hand", said["says"])
 
     def test_health_that_cannot_be_read_says_so_and_the_read_goes_on(self):
         from unittest import mock

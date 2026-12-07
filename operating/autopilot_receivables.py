@@ -34,12 +34,14 @@ from typing import Any, Mapping, Sequence
 from . import autopilot as ap
 from . import autopilot_handlers
 from . import autopilot_records
+from . import order_value
 
 CENT = Decimal("0.01")
 SHIP_HEAD = ("sage_shipment_number", "ship_date", "customer_po")
 SHIP_LINE = ("shipped_quantity",)
 ORDER_HEAD = ("order_number", "currency", "customer_po", "order_date")
-ORDER_LINE = ("sage_item_code", "ordered_quantity", "unit_price", "line_type")
+ORDER_LINE = ("sage_item_code", "ordered_quantity", "unit_price", "line_type",
+              order_value.LINE_DISCOUNT)
 INVOICE_HEAD = ("invoice_number", "invoice_date", "order_number", "currency", "subtotal",
                 "customer_number")
 OPEN_DOC = ("idinvc", "dateinvc", "datedue", "idshipnbr", "idcust")
@@ -136,6 +138,22 @@ def _event(handler: str, oid: str, otype: str, at: str, audience: str, handles: 
 
 
 # ----------------------------------------------------------------------------- order lines
+
+def shipped_amount(sl: Mapping[str, Any], ol: Mapping[str, Any]) -> Decimal | str:
+    """One shipped line's amount: shipped quantity x unit price net of the order line's
+    discount percent, by ``order_value._shipped_line_amount`` (the one shipped-line value, the
+    definition ``sales_order_lines.shipped_amount`` states). A line with no discount stated
+    is quantity x price as before; a stated discount that cannot be applied (a percent
+    outside 0 to 100, a quantity and price in other units) is a reason word, never the gross."""
+    discount = ol["row"].get(order_value.LINE_DISCOUNT)
+    if not discount or discount.get("value") in (None, ""):
+        return (sl["qty"] * ol["price"]).quantize(CENT, rounding=ROUND_HALF_UP)
+    got = order_value._shipped_line_amount(
+        {"shipped_quantity": [sl["row"].get("shipped_quantity") or {}],
+         "unit_price": [ol["row"].get("unit_price") or {}],
+         order_value.LINE_DISCOUNT: [discount]}, lambda _cell: None)
+    return got if isinstance(got, str) else got[0].quantize(CENT, rounding=ROUND_HALF_UP)
+
 
 def order_lines(ctx: Any, order: str) -> dict[str, Any]:
     """The accounting order's lines: line record -> {line number, item, ordered, price}."""
@@ -383,7 +401,10 @@ def prepare_invoice(ctx: Any, shipment: str, order: str | None = None,
             ol = match_line(by_line, sl)
             if ol is None or ol["price"] is None or not ol["item"]:
                 return [], "order_line_unknown"
-            got.append((sl, ol, (sl["qty"] * ol["price"]).quantize(CENT, rounding=ROUND_HALF_UP)))
+            amount = shipped_amount(sl, ol)
+            if isinstance(amount, str):
+                return [], amount
+            got.append((sl, ol, amount))
         return got, None
 
     lines, subtotal = [], Decimal(0)
@@ -401,7 +422,7 @@ def prepare_invoice(ctx: Any, shipment: str, order: str | None = None,
         for sl, ol, amount in got:
             subtotal += amount
             ctx.cite(sl["row"], "shipped_quantity")
-            ctx.cite(ol["row"], "sage_item_code", "unit_price")
+            ctx.cite(ol["row"], "sage_item_code", "unit_price", order_value.LINE_DISCOUNT)
             lines.append({"item": ol["item"], "quantity": _qty(sl["qty"]),
                           "unit_price": format(ol["price"].normalize(), "f"),
                           "amount": _money(amount)})

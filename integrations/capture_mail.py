@@ -505,6 +505,31 @@ _TRUNCATED_WHERE = ("superseded_at IS NULL AND attachments_status IN "
 # (3.3M messages, 2026-11-13) and ran Ask tools out of their time (plx.documents 40 s);
 # through this index, which holds no row but a cut listing, it is a probe. Building it is
 # one scan of the messages (70 s on that store), once, at the next writable open.
+# When the source last listed a stored version, kept apart from ``messages`` so a
+# version listed again unchanged writes one 16-byte row instead of rewriting the message
+# row and its whole record (measured 2026-12-07: every cycle re-wrote each listed message,
+# 1-3 GB/min of WAL). ``messages.last_seen_at`` stays the time it was stored.
+_SEEN_DDL = ("CREATE TABLE IF NOT EXISTS message_seen (version_id INTEGER PRIMARY KEY, "
+             "seen_at TEXT NOT NULL) WITHOUT ROWID")
+
+def mailbox_seen_to(conn: sqlite3.Connection, mailbox_ids: Sequence[str]) -> str | None:
+    """The latest time a capture run listed any stored message of these mailboxes (exact
+    ids): the larger of ``messages.last_seen_at`` (when a version was stored) and
+    ``message_seen.seen_at`` (each later sighting). None when there is no message. The one
+    read of "seen to"; a store from before ``message_seen`` reads by ``last_seen_at`` alone."""
+    ids = json.dumps(list(mailbox_ids))
+    stored = conn.execute("SELECT max(last_seen_at) FROM messages WHERE mailbox_id IN "
+                          "(SELECT value FROM json_each(?))", (ids,)).fetchone()[0]
+    try:
+        seen = conn.execute(
+            "SELECT max(seen_at) FROM message_seen WHERE version_id IN (SELECT version_id "
+            "FROM messages WHERE mailbox_id IN (SELECT value FROM json_each(?)))",
+            (ids,)).fetchone()[0]
+    except sqlite3.OperationalError:
+        seen = None
+    return max((v for v in (stored, seen) if v), default=None)
+
+
 _TRUNCATED_INDEX = ("CREATE INDEX IF NOT EXISTS messages_truncated_lists ON messages("
                     f"mailbox_id, folder_id) WHERE {_TRUNCATED_WHERE}")
 CAPPED_AFTER_ATTEMPTS = 2
@@ -711,6 +736,7 @@ class MailCaptureStore:
             # (measured before it: about 5 s per miss at 1M messages and 166 mailboxes).
             self.db.execute(_SENDER_INDEX)
             self.db.execute(_TRUNCATED_INDEX)
+            self.db.execute(_SEEN_DDL)
         if version != STORE_SCHEMA_VERSION:
             self.db.close()
             raise CaptureError("store_schema_outdated")
@@ -889,8 +915,13 @@ class MailCaptureStore:
         now = self.now()
         with self.db:
             if latest["superseded_at"] is None:
-                self.db.execute("UPDATE messages SET last_seen_at=?, folder_id=? "
-                                "WHERE version_id=?", (now, folder_id, latest["version_id"]))
+                if latest["folder_id"] != folder_id:
+                    self.db.execute("UPDATE messages SET folder_id=? WHERE version_id=?",
+                                    (folder_id, latest["version_id"]))
+                self.db.execute(
+                    "INSERT INTO message_seen VALUES (?, ?) ON CONFLICT(version_id) DO "
+                    "UPDATE SET seen_at=excluded.seen_at WHERE excluded.seen_at > seen_at",
+                    (latest["version_id"], now))
                 if latest["folder_id"] != folder_id:
                     self._mark_if_deferred(handle, latest["mailbox_id"], folder_id)
                 return "seen"
@@ -1897,8 +1928,11 @@ class MailCaptureStore:
         rows = self.db.execute(
             "SELECT DISTINCT message_id FROM messages WHERE mailbox_id=? AND folder_id=? AND "
             "superseded_at IS NULL AND last_seen_at < ? AND "
+            "COALESCE((SELECT seen_at FROM message_seen WHERE version_id="
+            "messages.version_id), '') < ? AND "
             "json_extract(record, '$.received_at') >= ?",
-            (mailbox_id, folder_id, round_started_at, received_since or "")).fetchall()
+            (mailbox_id, folder_id, round_started_at, round_started_at,
+             received_since or "")).fetchall()
         now = self.now()
         with self.db:
             for row in rows:

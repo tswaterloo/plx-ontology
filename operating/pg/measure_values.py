@@ -461,17 +461,21 @@ def _parse_iso_ts(value: Any) -> Any:
 
 def _view_newer_than_stored(conn: Any, view: str, stored_as_of: Any,
                             *, grace_seconds: float = 60.0) -> bool:
-    """True when ``view_state`` shows ``view`` was rebuilt strictly after ``stored_as_of``
+    """True when the build state shows ``view`` was rebuilt strictly after ``stored_as_of``
     (beyond ``grace_seconds``), meaning ``measure_values`` lags the underlying business view
-    and callers should fall back to the live statement rather than serve stale numbers."""
+    and callers should fall back to the live statement rather than serve stale numbers.
+    Read as the store's own role (``scoped_read``'s ``after``, ``_stale_after``): the build
+    stamps are no view a reader role reads (``sql_views.RAW``)."""
+    from operating.pg import business_views as bv
     stored_dt = _parse_iso_ts(stored_as_of)
     if stored_dt is None or not view:
         return False
     try:
-        if conn.execute("SELECT to_regclass('view_state')").fetchone()[0] is None:
+        if conn.execute("SELECT to_regclass(%s)", (f"{bv.SCHEMA}.state",)
+                        ).fetchone()[0] is None:
             return False
         row = conn.execute(
-            "SELECT built_at FROM view_state WHERE view = %s", (view,)
+            f"SELECT built_at FROM {bv.SCHEMA}.state WHERE view = %s", (view,)
         ).fetchone()
     except Exception:  # noqa: BLE001 - best-effort freshness guard; unreadable view_state keeps stored read
         return False
@@ -481,6 +485,17 @@ def _view_newer_than_stored(conn: Any, view: str, stored_as_of: Any,
     if built_dt is None:
         return False
     return (built_dt - stored_dt).total_seconds() > grace_seconds
+
+
+def _stale_after(view: str) -> Any:
+    """``scoped_read``'s ``after`` for a stored read: whether ``view`` was rebuilt after the
+    oldest stored row (``_view_newer_than_stored``, read as the store's own role)."""
+    def stale(conn: Any, got: Any) -> bool:
+        if not got:
+            return False
+        min_as_of = min((r[4] for r in got if r[4] is not None), default=None)
+        return _view_newer_than_stored(conn, view, min_as_of)
+    return stale
 
 
 def stored_compare(pg: Any, door: Any, measure_id: str, *, by: str | None = None,
@@ -552,16 +567,15 @@ def stored_compare(pg: Any, door: Any, measure_id: str, *, by: str | None = None
             f"SELECT period, dims, n, sum, as_of, cardinality(withheld) > 0 "
             f"FROM measure_values WHERE measure = %s AND version = %s AND period = ANY(%s) "
             f"{where_dim}", params).fetchall()
-        if got:
-            min_as_of = min((r[4] for r in got if r[4] is not None), default=None)
-            if _view_newer_than_stored(conn, m["view"], min_as_of):
-                return None
         return got
 
     scoped_door = Door(door.grant)
     try:
-        raw = scoped_read(pg, scoped_door, work, seconds, person=True)
+        raw, stale = scoped_read(pg, scoped_door, work, seconds, person=True,
+                                 after=_stale_after(m["view"]))
     except ToolError:
+        return None
+    if stale:
         return None
     if raw is None:
         return None
@@ -741,16 +755,15 @@ def stored_series(pg: Any, door: Any, measure_id: str, *, months: int = 12,
             "FROM measure_values WHERE measure = %s AND version = %s AND period = ANY(%s) "
             "AND (dims - '_per' - '_part') = '{}'::jsonb",
             (measure_id, ver, wanted_keys)).fetchall()
-        if got:
-            min_as_of = min((r[4] for r in got if r[4] is not None), default=None)
-            if _view_newer_than_stored(conn, m["view"], min_as_of):
-                return None
         return got
 
     scoped_door = Door(door.grant)
     try:
-        raw = scoped_read(pg, scoped_door, work, seconds, person=True)
+        raw, stale = scoped_read(pg, scoped_door, work, seconds, person=True,
+                                 after=_stale_after(m["view"]))
     except ToolError:
+        return None
+    if stale:
         return None
     if not raw or any(r[5] for r in raw):
         return None

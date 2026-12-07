@@ -576,6 +576,7 @@ class InvestigateTools(_StepsMixin, _EvidenceMixin, _OutputMixin):
                  | None = None,
                  held_markings: Callable[[Actor], Iterable[str]] | None = None,
                  landed_actuals: Callable[[Sequence[str]], Mapping[str, Any]] | None = None,
+                 line_prices: Callable[[Sequence[str]], Mapping[str, Any]] | None = None,
                  people: Callable[[], Any] | None = None,
                  documents: Callable[[str, Actor], Mapping[str, Any] | None] | None = None,
                  timer: Callable[[], float] | None = None,
@@ -603,6 +604,7 @@ class InvestigateTools(_StepsMixin, _EvidenceMixin, _OutputMixin):
         self.assumptions = assumptions
         self.held_markings = held_markings
         self.landed_actuals = landed_actuals
+        self.line_prices = line_prices
         self.people = people
         self.documents = documents
         self._hops: dict[tuple[str, str], list[list[dict[str, str]]]] = {}

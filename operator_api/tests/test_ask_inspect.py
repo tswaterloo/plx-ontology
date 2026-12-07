@@ -51,18 +51,21 @@ class SecondPath(unittest.TestCase):
         second, entry = measures.reconcile_statement(NOV)
         self.assertIn("FROM sales_invoices", second)
         self.assertIn("sum(subtotal)", second)
-        # the same window and the same stated exclusion as the measure's own statement: the
-        # pilot class of the one record-class rule (measures.bc_pilot_sql), over each path's
-        # own view, and gone from both when the call counts pilot records in
-        pilot = "= 'pilot'"
+        # the same window and the same stated exclusion as the measure's own statement: its
+        # class condition, read over each statement's own view
         for part in ("invoice_date >= '2026-11-01 00:00 America/New_York'",
-                     "invoice_date < '2026-12-01 00:00 America/New_York'", pilot):
+                     "invoice_date < '2026-12-01 00:00 America/New_York'"):
             self.assertIn(part, first)
             self.assertIn(part, second)
+        for sql, view in ((first, "sales_invoice_lines"), (second, "sales_invoices")):
+            self.assertIn(f"{measures.bc_pilot_sql(view)} IS NOT TRUE", sql)
+            self.assertNotIn("sales_invoice_lines.record_class" if view == "sales_invoices"
+                             else "sales_invoices.record_class", sql)
         self.assertTrue(entry["period"].startswith("2026-11"))
-        on = {**NOV, "parameters": {"bc_pilot": True}}
-        self.assertNotIn(pilot, measures.reconcile_statement(on)[0])
-        self.assertNotIn(pilot, measure_statement(on)[0])
+        on = measures.reconcile_statement({**NOV, "parameters": {"bc_pilot": True}})[0]
+        self.assertNotIn(f"{measures.bc_pilot_sql('sales_invoices')} IS NOT TRUE", on)
+        self.assertNotIn(f"{measures.bc_pilot_sql('sales_invoice_lines')} IS NOT TRUE",
+                         measure_statement({**NOV, "parameters": {"bc_pilot": True}})[0])
 
     def test_what_the_second_path_cannot_say_is_refused_by_name(self):
         for args in ({**NOV, "compare": True}, {**NOV, "by": "item_code"},

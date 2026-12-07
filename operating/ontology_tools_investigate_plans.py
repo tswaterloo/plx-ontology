@@ -419,6 +419,9 @@ class _Run:
     # property entries an engine withholds (a person the people exclusion withholds or cannot
     # clear): never in the answer nor its values
     withhold_entries: set[str] = field(default_factory=set)
+    # property entries an engine found not to state the record's verified figure: the entry
+    # stays (the record and its other properties), its figure and citation do not
+    unverified_entries: set[str] = field(default_factory=set)
     # the records those entries are of (never a root): withheld whole, so neither the
     # chain's objects nor its edges show them (``_evidence``)
     withheld_objects: set[str] = field(default_factory=set)

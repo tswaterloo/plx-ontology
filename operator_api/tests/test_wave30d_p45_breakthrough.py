@@ -97,8 +97,9 @@ class ProjectSourcesAndMCProjectViewTests(unittest.TestCase):
         class InsufficientPrivilege(Exception):
             pass
 
-        def fake_scoped_read(pg, door, work, seconds, *, person=False, lock_ms=2000, extra=None):
-            calls.append({"person": person, "lock_ms": lock_ms, "extra": extra})
+        def fake_scoped_read(pg, door, work, seconds, *, person=False, lock_ms=2000, extra=None,
+                             raw=False):
+            calls.append({"person": person, "lock_ms": lock_ms, "extra": extra, "raw": raw})
             if person:
                 raise InsufficientPrivilege("permission denied for role plx_page_reader")
             return work(pg)
@@ -130,6 +131,8 @@ class ProjectSourcesAndMCProjectViewTests(unittest.TestCase):
         self.assertEqual(used_fast, [1])
         self.assertEqual([c["person"] for c in calls], [True, False])
         self.assertTrue(all(c["extra"] is None for c in calls))
+        # the fixed reads over the raw records go as the internal role (C9)
+        self.assertTrue(all(c["raw"] for c in calls))
 
     def test_door_read_and_decide_door_handle_real_scoped_read_toolerror_translation(self) -> None:
         import psycopg
@@ -157,9 +160,9 @@ class ProjectSourcesAndMCProjectViewTests(unittest.TestCase):
                 if "set_config" in sql and params:
                     role = params[-1]
                     roles_tried.append(role)
-                    if role == "plx_page_reader":
+                    if role in ("plx_page_reader", "plx_page_internal"):
                         raise psycopg.errors.InsufficientPrivilege(
-                            'permission denied to set role "plx_page_reader"'
+                            f'permission denied to set role "{role}"'
                         )
                     return SimpleNamespace(fetchone=lambda: (role,))
                 if "current_user" in sql:
@@ -179,7 +182,8 @@ class ProjectSourcesAndMCProjectViewTests(unittest.TestCase):
             res, why = ps._door_read(SimpleNamespace(doors=doors), object(), lambda _pg: "ok-via-sql-role")
             self.assertEqual(res, "ok-via-sql-role")
             self.assertIsNone(why)
-            self.assertEqual(roles_tried, ["plx_page_reader", "plx_sql_reader"])
+            # the fixed reads over the raw records: each side's internal role (C9)
+            self.assertEqual(roles_tried, ["plx_page_internal", "plx_sql_internal"])
 
             # 2. PageReads._decide_door via REAL scoped_read
             roles_tried.clear()

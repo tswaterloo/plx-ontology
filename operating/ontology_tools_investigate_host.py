@@ -268,6 +268,22 @@ def read_scope(tools: Any) -> Callable[[str, str, Actor], bool]:
     return covers
 
 
+def line_prices(tools: Any) -> Callable[[Any], Mapping[str, Any]] | None:
+    """The landed-cost plan's reader of the purchase order lines' stated prices
+    (``operating.pg.po_line_reads.stated``, over the store's own Postgres connection), or None
+    for a store that is not Postgres (the typed prices then stand). A read that fails raises; the
+    plan names it (PO_LINE_DEFINITION_UNREADABLE) and prices no line."""
+    store = getattr(tools, "store", None)
+    if getattr(getattr(store, "conn", None), "postgres", False) is not True:
+        return None
+    from operating.pg import po_line_reads
+
+    def read(ids: Any) -> Mapping[str, Any]:
+        with store.lock:
+            return po_line_reads.stated(store.conn, ids)
+    return read
+
+
 def capture_claims(tools: Any) -> Callable[[str, str, Actor], bool | None]:
     """``captured`` over an ``OntologyTools``: whether ``store_meta.source_freshness`` holds a
     complete ``company=<id>`` claim on BC ``relation`` for the root's company (True), only

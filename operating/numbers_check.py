@@ -312,6 +312,9 @@ class Ctx:
     db: Any
     now: datetime
     invoice_reader: Any = None   # tests: the alarm's invoice reader, replaced
+    # standing disagreements a check counts (kind -> {noun, says, count, of}): information, not
+    # a difference; the run gives each its change since the last earlier day
+    disagreements: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def compare(self, id: str, label: str, route: str, kind: str,
                 page: Callable[[], Any], truth: Callable[[], Any]) -> Result:
@@ -348,8 +351,11 @@ def run_checks(ctx: Ctx, only: str = "") -> list[Result]:
     for base_id, fn in numbers_checks.REGISTRY:
         if only and not base_id.startswith(only):
             continue
+        before = set(ctx.disagreements)
         try:
             out.extend(fn(ctx))
+            for kind in set(ctx.disagreements) - before:
+                ctx.disagreements[kind]["check"] = base_id   # who states it, so an unread night can carry it
         except Exception as exc:  # noqa: BLE001 - the subjects could not be chosen: said
             reason = str(exc) if isinstance(exc, Unreadable) else \
                 f"{type(exc).__name__}: {excerpt(exc, 200)}"
@@ -410,11 +416,27 @@ def run(state: Optional[Path], *, api: Optional[Api] = None, db: Any = None,
         home = Path(state) / HOME
         home.mkdir(mode=0o700, parents=True, exist_ok=True)
         history: list[Any] = []
+        held: Any = {}
         try:
             held = json.loads((home / STATUS).read_text())
             history = list(held.get("history") or []) if isinstance(held, dict) else []
         except (OSError, ValueError):
             pass
+        # standing disagreements the checks count (stock that predates its history...): each
+        # with its change since the last earlier day's run, as the record-quality check's are
+        prior = held if isinstance(held, dict) else {}
+        # a check that could not be read tonight states no count: its standing disagreements carry
+        # their last baseline forward unread, so the next readable night compares with it
+        unread = {r.id for r in results if r.status == UNREADABLE}
+        for kind, was in (prior.get("disagreements") or {}).items():
+            if isinstance(was, dict) and was.get("check") in unread and kind not in ctx.disagreements:
+                ctx.disagreements[kind] = {k: was.get(k) for k in ("noun", "says", "check")} | {
+                    "count": None, "of": None, "share_pct": None}
+        for kind, d in ctx.disagreements.items():
+            record_quality.track(prior, kind, d,
+                                 now.date().isoformat())
+        if ctx.disagreements:
+            status["disagreements"] = ctx.disagreements
         if not only:   # a partial run never replaces the nightly's picture
             status["history"] = (history + [{"checked_at": status["checked_at"], **counts}]
                                  )[-HISTORY_KEEP:]

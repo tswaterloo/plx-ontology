@@ -22,6 +22,7 @@ from typing import Iterator, Mapping
 from operating.pg.business_views import (
     Reader, Rec, Row, Thing, customer_things, fill, money, party_handle, pick, to_date,
     to_decimal, view)
+from operating.pg.business_views_contract import RECORD_GRAIN
 from operating.pg.business_views_production import _join, _number, _one, _product, _thing_of
 from operating.pg.business_views_supply import product_things
 
@@ -59,10 +60,13 @@ PROJECT_TEXT = (
     ("spec_solids", "specsolids", "solids specification"),
 )
 PROJECT_NUMBERS = (
-    ("moq", "moq", "minimum order quantity of the brief"),
-    ("case_quantity", "packmcqty", "units per master case of the brief"),
+    ("moq", "moq", "minimum order quantity of the brief (NULL where the brief states 0, "
+     "its unfilled default)"),
+    ("case_quantity", "packmcqty", "units per master case of the brief (NULL where it states "
+     "0, the brief's unfilled default)"),
     ("target_price", "targetprice", "the customer's target price per unit (finance-marked; "
-     "FileMaker states no currency)"),
+     "FileMaker states no currency; NULL where it states 0 beside MOQ 0, the brief's unfilled "
+     "default)"),
 )
 
 
@@ -81,7 +85,8 @@ PROJECT_NUMBERS = (
        ("finished_product", "text", "the finished product the project became, when named"),
        ("finished_product_code", "text", "its item code"),
        ("finished_product_handle", "text", "that product (join products on handle)")],
-      reads=(PROJECT, "Customer", "Product"), memos=("customers", "products"), version=1)
+      reads=(PROJECT, "Customer", "Product"), memos=("customers", "products"), version=3,
+      grain=("project_number",))
 def _projects(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     props = tuple(p for _c, p, _d in PROJECT_TEXT + PROJECT_NUMBERS) + (
         "audittimestampcreated", "audittimestampmodified")
@@ -121,7 +126,9 @@ def _projects(rd: Reader, as_of: dt.date) -> Iterator[Row]:
 
 @view("selling_prices", "Every selling price of a product on a Sage price list once (the "
       "Portal's copy of Sage's price lists): the product, the price list code, the pricing "
-      "unit and the unit price in the list's currency. Sales prices are finance-marked.",
+      "unit and the unit price in the list's currency (one row per item, price list, pricing "
+      "unit and currency: a list prices an item in each of its currencies). Sales prices are "
+      "finance-marked.",
       [("product", "text", "the product"),
        ("item_code", "text", "its item code"),
        ("product_handle", "text", "the product (join products on handle)"),
@@ -129,7 +136,8 @@ def _projects(rd: Reader, as_of: dt.date) -> Iterator[Row]:
        ("pricing_unit", "text", "the unit the price is per (EA, CSE, DZ, KG, ...)"),
        ("unit_price", "money", "the price per pricing unit, in the list's currency"),
        ("last_changed_date", "date", "the day the Portal last copied the price")],
-      reads=(SELLING_PRICE, "Product"), memos=("products",), version=1)
+      reads=(SELLING_PRICE, "Product"), memos=("products",), version=2,
+      grain=("item_code", "price_list", "pricing_unit", "unit_price_currency"))
 def _selling_prices(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records(SELLING_PRICE, ("price_list_code", "qty_unit", "unit_price", "currency",
                                       "updated_at"), include_empty=True)
@@ -192,7 +200,7 @@ def _lot_items(rd: Reader, products: Mapping[str, Rec]) -> dict[str, tuple[str, 
        ("item_code", "text", "its item code"),
        ("product_handle", "text", "the item (join products on handle)"),
        ("recorded_by", "text", "the account that recorded the scan")],
-      reads=(MOVEMENT, BIN_STOCK, "Product"), memos=("products",), version=1)
+      reads=(MOVEMENT, BIN_STOCK, "Product"), memos=("products",), version=2, grain=RECORD_GRAIN)
 def _stock_movements(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records(MOVEMENT, ("audittimestampcreated", "typemove", "category", "idlab",
                                  "idloc", "qty", "itemname", "auditcreator"),
@@ -235,7 +243,7 @@ def _stock_movements(rd: Reader, as_of: dt.date) -> Iterator[Row]:
        ("unit", "text", "the unit FileMaker records for the line (EA, ...), when stated"),
        ("where_summary", "text", "FileMaker's summary of where the lot sits ('1 at C11-B01')"),
        ("last_changed_date", "date", "the day the line last changed")],
-      reads=(BIN_STOCK, "Product"), memos=("products",), version=1)
+      reads=(BIN_STOCK, "Product"), memos=("products",), version=2, grain=("bin", "lot"))
 def _bin_stock(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records(BIN_STOCK, ("idloc", "idlab", "category", "qty_c", "uom", "locqty_c",
                                   "audittimestampmodified"), include_empty=True)

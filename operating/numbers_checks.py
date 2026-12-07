@@ -28,10 +28,11 @@ from typing import Any, Callable, Iterable, Mapping, Optional
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
+from . import numbers_invariants
 from . import purchasing_events as _pe
 from .fx_rate import applied_sql as _rate_applied
 from .measures import pilot_or_test_sql as _pilot_or_test
-from .numbers_check import Api, ApiError, Ctx, Result, Unreadable, excerpt
+from .numbers_check import MATCH, Api, ApiError, Ctx, Result, Unreadable, excerpt
 
 ET = "America/New_York"
 SUBJECTS = 5            # suppliers, customers, invoices per run
@@ -1002,3 +1003,58 @@ def invoice_lines_reconcile(ctx: Ctx):
         return len([r for r in bad if r.get("subtotal") is not None])
     yield ctx.compare("invoice_lines_reconcile", "Invoices whose lines do not add up to the subtotal",
                       "database", "count", page, lambda: 0)
+
+
+# ---- the invariants (operating/numbers_invariants.py): one definition on every surface --------------
+# Their rules are counts judged by a RISING share (``ops_alarms_numbers.disagreement_worse``).
+for _id, _label, _fn in numbers_invariants.GROUPS:
+    check(_id, _label)(_fn)
+
+# Sage's inventory history, restated in each item's stocking unit, must add up to its on hand
+# (``stock_history.on_hand_change_stock_unit`` summed per item against
+# ``item_stock_by_location.on_hand`` summed over locations). The SQL reads the views' columns
+# only; the unit restating is the view's one definition (``business_views_stock``).
+STOCK_RECONCILE_SQL = (
+    "/* numbers_check:stock_reconcile */ SELECT cause, count(*) FROM (SELECT CASE "
+    "WHEN h.unconverted > 0 THEN 'unit_not_convertible' "
+    "WHEN abs(coalesce(h.converted, 0) - coalesce(s.on_hand, 0)) < 0.0005 THEN 'reconciles' "
+    "WHEN s.product_handle IS NULL THEN 'no_on_hand_record' "
+    "WHEN s.on_hand > coalesce(h.converted, 0) THEN 'opening_balance_before_history' "
+    "ELSE 'history_exceeds_on_hand' END AS cause "
+    "FROM (SELECT product_handle, sum(on_hand_change_stock_unit) AS converted, "
+    "count(*) FILTER (WHERE on_hand_change IS NOT NULL AND on_hand_change_stock_unit IS NULL) "
+    "AS unconverted FROM biz.stock_history WHERE ledger = 'Sage inventory history' "
+    "AND product_handle IS NOT NULL GROUP BY 1) h "
+    "FULL JOIN (SELECT product_handle, sum(on_hand) AS on_hand FROM biz.item_stock_by_location "
+    "WHERE product_handle IS NOT NULL GROUP BY 1) s USING (product_handle)) x GROUP BY 1")
+STOCK_CAUSES = {
+    "unit_not_convertible": "a history line's unit is blank or has no Sage conversion to the "
+                            "stocking unit",
+    "no_on_hand_record": "history nets to a quantity but Sage holds no stock record for the item",
+    "opening_balance_before_history": "on hand exceeds the history (stock that predates it)",
+    "history_exceeds_on_hand": "the history exceeds on hand (moves out the history does not hold)",
+}
+
+
+@check("stock_reconcile", "Sage stock history adds up to on hand, per item, in the stocking unit")
+def stock_reconcile(ctx: Ctx):
+    """Every Sage item: its history lines restated in the stocking unit against its on hand.
+    The items that do not add up, counted by cause, are information (about 229 are permanent:
+    stock that predates the history), not a difference that can never close: each cause is a
+    standing disagreement whose share the nightly run tracks (``Ctx.disagreements``), and the
+    alarm breaches only when a cause's share rises against the last earlier day
+    (``ops_alarms_numbers.disagreement_worse``)."""
+    rows = ctx.db.q(STOCK_RECONCILE_SQL)
+    if not rows:
+        raise Unreadable("no Sage stock history or on hand in the views")
+    found = {str(cause): int(n) for cause, n in rows}
+    total = sum(found.values())
+    for cause, said in STOCK_CAUSES.items():
+        ctx.disagreements[f"stock_{cause}"] = {"noun": "item", "says": said,
+                                               "count": found.get(cause, 0), "of": total}
+    bad = {c: n for c, n in found.items() if c != "reconciles"}
+    detail = "; ".join(f"{n} {c}: {STOCK_CAUSES.get(c, c)}" for c, n in sorted(bad.items()))
+    yield Result("stock_reconcile", "Items whose Sage stock history does not add up to on hand",
+                 "database", "count", MATCH, sum(bad.values()), sum(bad.values()),
+                 (f"information, not a difference: {sum(bad.values())} of {total} items: "
+                  + detail) if bad else "")

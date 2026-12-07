@@ -1156,33 +1156,6 @@
    ]
   },
   {
-   "id": "RelSageIcIoth",
-   "description": "Generated not_served type: the Portal table sage.ic_ioth. No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "sage.ic_ioth is read by 1 Portal API route (source registry route scan) but is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "sage.ic_ioth is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/mrp/3pl/runs/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/mrp/3pl/runs reads sage.ic_ioth (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    }
-   ]
-  },
-  {
    "id": "RelSageIcIval",
    "description": "Generated not_served type: the Portal table sage.ic_ival. No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
    "availability": {
@@ -1206,101 +1179,6 @@
      "path": "portal/src/app/api/mrp/3pl/runs/route.ts",
      "commit": "52c9116f77ab",
      "note": "Route /api/mrp/3pl/runs reads sage.ic_ival (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    }
-   ]
-  },
-  {
-   "id": "RelSageIcPricp",
-   "description": "Generated not_served type: the Portal table sage.ic_pricp. No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "sage.ic_pricp is read by 32 Portal API routes (source registry route scan) but is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "sage.ic_pricp is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/cron/bc-inbound-sync/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/cron/bc-inbound-sync reads sage.ic_pricp (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/cron/bc-sync/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/cron/bc-sync reads sage.ic_pricp (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/cron/projected-revenue-snapshot/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/cron/projected-revenue-snapshot reads sage.ic_pricp (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    }
-   ]
-  },
-  {
-   "id": "RelSageOyBtd",
-   "description": "Generated not_served type: the Portal table sage.oy_btd. No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "sage.oy_btd is read by 1 Portal API route (source registry route scan) but is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "sage.oy_btd is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/mrp/3pl/runs/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/mrp/3pl/runs reads sage.oy_btd (source registry route scan: the route file or a first-party module it imports names it in SQL)."
-    }
-   ]
-  },
-  {
-   "id": "RelSageOyBth",
-   "description": "Generated not_served type: the Portal table sage.oy_bth. No record is readable until the reporting API serves it (upstream ask Q3); a served column that references it is a plain reference value, never a link.",
-   "availability": {
-    "state": "not_served",
-    "reason": "sage.oy_bth is read by 1 Portal API route (source registry route scan) but is not an approved relation of the Portal reporting API (services/workbench-api/manifest/allowlist.json@52c9116f77ab): no record of it is readable.",
-    "upstream_ask": "Q3"
-   },
-   "bindings": [],
-   "properties": [],
-   "evidence": [
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "services/workbench-api/manifest/allowlist.json",
-     "commit": "52c9116f77ab",
-     "note": "sage.oy_bth is not an approved reporting-API relation."
-    },
-    {
-     "kind": "upstream_code",
-     "repo": "plx-customer-portal",
-     "path": "portal/src/app/api/mrp/3pl/runs/route.ts",
-     "commit": "52c9116f77ab",
-     "note": "Route /api/mrp/3pl/runs reads sage.oy_bth (source registry route scan: the route file or a first-party module it imports names it in SQL)."
     }
    ]
   },

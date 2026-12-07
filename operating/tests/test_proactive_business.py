@@ -10,9 +10,11 @@ from __future__ import annotations
 from datetime import timedelta
 import time
 import unittest
+from unittest import mock
 
 from operating import proactive_business as pb
 from operating import proactive_engine as pe
+from operating.pg import stock_reads
 from operating.tests.test_proactive_engine import AS_OF, ALL_MARKINGS, Engine, World
 
 LOTS = (("InventoryLot", "quantity_on_hand", "InventoryLot.of_item"),)
@@ -125,8 +127,8 @@ class BusinessAlerts(Engine):
         self.assertNotIn(late_po, event["inbound"])
         self.assertNotIn(undated, event["inbound"])
         self.assertEqual(event["shortfall"], "40")
-        # every figure is cited: both lots, both orders' lines and dates, the inbound line
-        self.assertGreaterEqual(len(gap["citations"]), 2 + 4 + 2)
+        # every figure is cited: the one stock figure, both orders' lines and dates, the inbound line
+        self.assertGreaterEqual(len(gap["citations"]), 1 + 4 + 2)
         self.assertNotIn(first, event["orders_hit"])
 
     def test_stock_out_fails_closed_on_units_and_unserved_on_hand(self):
@@ -303,6 +305,31 @@ class BusinessAlerts(Engine):
         (gap,) = self.kinds(pb.STOCK_OUT)
         self.assertEqual(gap["event"]["shortfall"], "20")
         self.assertIn("on hand 60 kg", gap["summary"])
+
+    def test_stock_out_reads_the_stock_definition_never_the_items_own_field(self):
+        """Home states an item's stock from the one definition (Sage, FileMaker, Portal; BC's
+        field is not stock): a BC item field of 100 kg is no stock where the definition states
+        none (not evaluated, never short), and where it states 0 the 100 kg is not counted."""
+        w = World()
+        bc = w.obj("Product", {"quantity_on_hand": ("100", "kg")}, binding="bc.items",
+                   audience="bc:items")
+        sales_order(w, bc, "50", "2026-10-25")
+        for stated, expect in (({}, "none"), ({bc: "0"}, "short")):
+            with self.subTest(definition=stated):
+                def definition(_conn, _kind, ids=None, *, object_type=None, rows=stated):
+                    return {o: {"object_id": o, "property": "quantity_on_hand", "value": v,
+                                "unit": "kg", "l1_handle": "h", "markings": "[]",
+                                "currency": None, "state": None, "expiry": None}
+                            for o, v in rows.items()}
+                with mock.patch.object(stock_reads, "stated", definition):
+                    summary = self.run_rules(w, on_hand=(("Product", "quantity_on_hand", None),))
+                gaps = self.kinds(pb.STOCK_OUT)
+                if expect == "none":
+                    self.assertEqual(gaps, [])
+                    self.assertEqual(summary["not_evaluated"][pb.STOCK_OUT],
+                                     {"on_hand_unknown": 1})
+                else:
+                    self.assertEqual([g["event"]["shortfall"] for g in gaps], ["50"])
 
     def test_each_alert_stops_at_its_own_window(self):
         w = World()

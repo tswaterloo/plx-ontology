@@ -57,7 +57,7 @@ class AssistJobSanitizationTests(unittest.TestCase):
     def test_stored_job_leaks_are_sanitized_on_read_and_failed_piece_is_dismissible(self) -> None:
         jid = "a" * 24
         owner = base_apa.OWNER[1]
-        aj.append(self.log, jid, owner, "requested", {"text": "Follow up on late POs"})
+        aj.append(self.log, jid, owner, "requested", {"text": "Follow up on late POs"}, origin="person")
         aj.append(self.log, jid, owner, "started", {})
         aj.append(self.log, jid, owner, "planned", {
             "summary": "Check the thread (teams-chat://r.7g2urkel4a) and mail://m-42",

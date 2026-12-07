@@ -23,8 +23,8 @@ from decimal import Decimal
 from typing import Any, Collection, Mapping, Optional, Sequence
 
 from operating import record_lists
-from . import models as m
-from .late_page import alert_late_pos, late_pos  # noqa: F401 - the late list's one read
+from . import models as m, page_expired
+from .late_page import alert_late_pos, late_page, late_pos  # noqa: F401 - the late list's one read
 from .late_po_rows import NO_VERIFIED_TOTAL, late_reason, late_value, unverified_lines_note
 from .page_core import (
     clean_alert_label,
@@ -861,11 +861,10 @@ def alert_home(backend: Any, reader: Any, *, limit: int = 25
              if t != "po_late" and routed(t, scope.routing)]
     from . import po_closing
     gone = po_closing.params(backend, reader)
-    reads: list[dict[str, Any]] = [
-        {"name": "alerts_late_po_count", "params": gone},
-        {"name": "alerts_late_po_list", "params": {**gone, "limit": limit, "offset": 0}},
-        {"name": "alerts_late_po_stale_count", "params": gone},
-        {"name": "alert_runs"}]
+    # the late card is the late list's own read (``late_page``: one count, one list, the groups):
+    # Home holds no count of its own. The rule not current: ``alerts_stale`` (raised) from there.
+    got = late_page(backend, reader, alerts=True, offset=0, limit=limit)
+    reads: list[dict[str, Any]] = [{"name": "alert_runs"}]
     if types:
         reads += [{"name": "alerts_count", "params": {"rules": ",".join(types),
                                                       "closed": gone["closed"]}},
@@ -874,11 +873,7 @@ def alert_home(backend: Any, reader: Any, *, limit: int = 25
                                                      "limit": limit, "offset": 0}}]
     rows, ids = read(backend, reader, reads, ids=True)
     runs = runs_state(rows["alert_runs"])
-    fresh, ok = runs.get("po_late", (False, None))
-    if not fresh:
-        raise alerts_stale("Late purchase orders", ok)
-    total = int(rows["alerts_late_po_count"][0]["late"])
-    late = [late_po(r, ids) for r in rows["alerts_late_po_list"]]
+    total, late = got.total, got.items
     counts_by_rule = {str(r["rule"]): int(r["open"]) for r in rows.get("alerts_count", ())}
     open_rows = _filter_reply_rows(rows.get("alerts_open", []), counts_by_rule)
     risk = []
@@ -893,8 +888,8 @@ def alert_home(backend: Any, reader: Any, *, limit: int = 25
     stale = {t: runs.get(t, (False, None))[1] for t in types
              if _paged(t) and not runs.get(t, (False, None))[0]}
     risk_total = sum(counts_by_rule.values())
-    return (total, late, _iso(ok), risk, stale, max(risk_total, len(risk)),
-            int(rows["alerts_late_po_stale_count"][0]["late"]))
+    quiet = sum(b.count for b in got.buckets if b.kind == "no_sign_of_life")
+    return (total, late, got.as_of, risk, stale, max(risk_total, len(risk)), quiet)
 
 
 def late_suppliers(backend: Any, reader: Any, *, limit: int = 10
@@ -1779,6 +1774,17 @@ def _n(row: Mapping[str, Any], col: str) -> m.BizCell:
     return m.BizCell(number=clean_number_text(v))
 
 
+# A quantity no source states reads "Not stated" (never blank or 0), unless the reader's door
+# masks it: then it is withheld, like every other cell the reader may not read.
+STATED_QUANTITIES = frozenset({"on_hand", "remaining_quantity"})
+
+
+def _unstated(row: Mapping[str, Any], col: str, why: Optional[str] = None) -> m.BizCell:
+    if _hidden(row, col):
+        return m.BizCell(hidden=True)
+    return m.BizCell(text="Not stated", why=why)
+
+
 def _m(row: Mapping[str, Any], amount: str, currency: Optional[str] = None, *,
        max_decimals: int = 2) -> m.BizCell:
     money = _money(row.get(amount), row.get(currency or f"{amount}_currency"),
@@ -2528,7 +2534,8 @@ def _cell(spec_col: Any, row: Mapping[str, Any], href: Optional[str]) -> m.BizCe
     if spec_col.kind == "date":
         return _d(row, name)
     if spec_col.kind == "number":
-        return _n(row, name)
+        return _unstated(row, name) if row.get(name) is None and name in STATED_QUANTITIES \
+            else _n(row, name)
     if spec_col.kind == "boolean":
         v = row.get(name)
         return m.BizCell(text=None if v is None else ("Yes" if v else "No"),
@@ -2572,7 +2579,8 @@ def record_list(backend: Any, reader: Any, view: str, *, filters: Optional[Mappi
     for name, value in (filters or {}).items():
         f = spec.filter(name)
         if f is None or len(value) > rl.MAX_FILTER_VALUE or (
-                f.kind == "boolean" and value not in ("", "yes", "no")) or (
+                f.kind == "boolean" and value not in ("", *(v for v, _l in rl.boolean_values(
+                    view, name)))) or (
                 f.kind == "scope" and value not in {v for v, _ in rl.SCOPE_OPTIONS}):
             raise NotFound(view)
         bound[rl.param(name)] = value
@@ -2669,6 +2677,7 @@ def record_list(backend: Any, reader: Any, view: str, *, filters: Optional[Mappi
         "sales_invoices": ("SalesInvoice", "invoice_number"),
         "supplier_invoices": ("SupplierInvoice", "document_number"),
     }
+    expired = page_expired.for_rows(read, backend, reader, raw_list) if view == "stock" else {}
     body = []
     for r in raw_list:
         href = _row_url(r, ids)
@@ -2692,6 +2701,7 @@ def record_list(backend: Any, reader: Any, view: str, *, filters: Optional[Mappi
             )
         cells = [_cell(c, r, href if c.name == link_col else None) for c in spec.columns]
         _say_why(spec, r, cells)
+        page_expired.say(spec, r, cells, expired)
         body.append(cells)
     offered: list[m.RecordFilter] = []
     if with_filters:
@@ -2709,8 +2719,8 @@ def record_list(backend: Any, reader: Any, view: str, *, filters: Optional[Mappi
                        [m.RecordFilterOption(value="", label="All")] + by_col.get(f.name, [])
                        if f.kind == "choice" else [
                 m.RecordFilterOption(value="", label="All"),
-                m.RecordFilterOption(value="yes", label="Yes"),
-                m.RecordFilterOption(value="no", label="No")])
+                *(m.RecordFilterOption(value=v, label=lab)
+                  for v, lab in rl.boolean_values(view, f.name))])
             offered.append(m.RecordFilter(key=f.name, label=f.label, options=options))
     built = _built(rows["views_as_of"]).get(view)
     after = offset + len(body)
@@ -2743,6 +2753,7 @@ def item(backend: Any, reader: Any, handle: str) -> m.BizPage:
     rows, ids = read(backend, reader, [
         {"name": "product", "params": key},
         {"name": "product_stock", "params": key},
+        {"name": "product_expired_lots", "params": key},
         {"name": "product_batches", "params": {**key, "limit": 25}},
         *page_item.reads(key),
         {"name": "views_as_of"}], ids=True)
@@ -2762,12 +2773,14 @@ def item(backend: Any, reader: Any, handle: str) -> m.BizPage:
         if h.get(col) is not None or _hidden(h, col):
             facts.append(m.BizFact(label=label, value=_m(h, col, max_decimals=4)))
     stock = rows["product_stock"]
-    facts = page_item.with_units(facts, h, stock) + page_item.item_facts(h)
+    facts = page_item.with_units(facts, h, stock, rows["product_expired_lots"]) + page_item.item_facts(h)
     batches = rows["product_batches"]
     built = _built(rows["views_as_of"])
     sections = [page_item.batches_section(batches, ids)]
     sections = page_item.item_sections(h, rows) + sections   # the business row's own first
-    note = None if stock else "No source states a quantity on hand for this item."
+    left = stock[0] if stock else {}
+    note = None if left.get("on_hand") is not None or _hidden(left, "on_hand") else (
+        "No source states a quantity on hand for this item.")
     return m.BizPage(
         kind="product", title=clean_text(h.get("name") or h.get("item_code")) or "Item",
         subtitle="Item", facts=facts, sections=sections,

@@ -724,7 +724,8 @@ class SqlTool:
 
     def _scoped(self, conn: Any, door: "Door | None", work: Any, *, role: bool = True,
                 extra: Mapping[str, str] | None = None, after: Any = None,
-                full: "bool | int" = False, seconds: Optional[float] = None) -> Any:
+                full: "bool | int" = False, seconds: Optional[float] = None,
+                raw: bool = False) -> Any:
         """``scoped_read`` on ONE connection of plx.sql's own pool for the whole call (the
         door decided, the query, its lineage). ``role`` False: this module's own fixed
         statements (``comms_search``), which read the text index beside the guarded views
@@ -737,7 +738,7 @@ class SqlTool:
             try:
                 with _lent(conn) as pg:
                     return scoped_read(pg, door, work, limit_s, as_role=role, extra=extra,
-                                       after=after)
+                                       after=after, raw=raw)
             except Busy:
                 # a view swap or a door re-decide ends within seconds: ask again, as a lock
                 # wait would
@@ -2108,8 +2109,7 @@ class SqlTool:
                 plan = plan if isinstance(plan, list) else json.loads(plan)
                 generic_views.guard(plan, sql, generic_views.table_sizes(pg))
                 return pg.execute(sql, bound).fetchall()
-            return self._scoped(conn, door, work,
-                                full=True)
+            return self._scoped(conn, door, work, full=True, raw=True)
 
         timed_out_legs: list[str] = []
         failed_legs: list[str] = []
@@ -2729,12 +2729,21 @@ class SqlTool:
 
     # ------------------------------------------------------------------ query
 
-    def _read(self, conn: Any, scope: Any, sql: str, actor: Any) -> dict[str, Any]:
+    def _read(self, conn: Any, scope: Any, sql: str, actor: Any, raw: bool = False
+              ) -> dict[str, Any]:
         """One checked statement read as ``actor`` through the door (the one read of
         ``plx.sql``: ``_query`` shows it, ``chain`` walks with it): its columns, every row,
         the profile, the sources and what the reader's door withheld."""
-        known = set(bv.VIEWS) | set(GENERIC) | set(COMMS_DERIVED) | set(_SNAPSHOT_VIEWS)
+        known = set(bv.VIEWS) | set(GENERIC) | set(COMMS_DERIVED) | set(_SNAPSHOT_VIEWS) \
+            | set(sql_views.RAW)
         referenced = _referenced_views(sql, known)
+        # the raw relations are no model view: only a repository-fixed statement reads them
+        # (``raw``, the internal role); the grants refuse them too (``sql_views.RAW``)
+        named_raw = sorted(set(referenced) & set(sql_views.RAW))
+        if named_raw and not raw:
+            raise ToolError("not_readable", f"{', '.join(named_raw)} is not a view you can "
+                            "read", "read the curated views (plx.sql {\"describe\": true}); "
+                            "a record no view holds: plx.search, then plx.open")
         base_views = [v for v in referenced if v in bv.VIEWS]
         derived = [v for v in referenced if v in COMMS_DERIVED]
         # the communications views read their own settings beside the door's: only when
@@ -2785,20 +2794,21 @@ class SqlTool:
                 cols, rows, stopped, profile = _fetch(pg, run, said=sql)
             with phase("sql.visible"):
                 seen = _visible(pg, views, cols, rows)
-            return (cols, rows, stopped, _built(pg, views), seen, profile, data_as_of(pg))
+            return (cols, rows, stopped, None, seen, profile, data_as_of(pg))
 
-        def lineage(pg: Any, got: Any) -> list[dict[str, Any]]:
+        def lineage(pg: Any, got: Any) -> Any:
+            # the build stamps are no view the statement's role reads (``sql_views.RAW``)
             with phase("sql.lineage"):
-                return _sources(pg, got[4])
+                return _sources(pg, got[4]), _built(pg, views)
 
         from operating.call_phases import phase
         read_timeout_ms = _sql_read_timeout_ms()
         read_timeout_s = (read_timeout_ms / 1000.0) if read_timeout_ms > 0 else 0.0
         while True:
             try:
-                (cols, rows, stopped, built, _seen, profile, read_at), sources = self._scoped(
-                    conn, door, work, extra=extra, after=lineage, full=True,
-                    seconds=read_timeout_s)
+                (cols, rows, stopped, _b, _seen, profile, read_at), (sources, built) = \
+                    self._scoped(conn, door, work, extra=extra, after=lineage, full=True,
+                                 seconds=read_timeout_s, raw=raw)
                 break
             except _NoSlot:
                 # the slot wait holds no pooled connection: the try's transaction ended
@@ -2871,6 +2881,10 @@ class SqlTool:
             out["meanings"] = told
         if MEETINGS_COVERAGE_VIEWS.intersection(views):
             out["coverage_note"] = MEETINGS_COVERAGE_NOTE
+        from operating.pg import business_views_twins as _twins
+        overlaps = _twins.overlap_between(views)
+        if overlaps:
+            out["twin_views"] = overlaps
         if got.get("sp_sql_gated") and (
             found == 0 or (len(rows) == 1 and rows[0] and all(v in (0, None, "0") for v in rows[0]))
         ):
@@ -2949,8 +2963,8 @@ class SqlTool:
                 for name, entry in doc["views"].items()}, **ins.listed()}
         if isinstance(what, str) and what in doc["views"]:
             return {**doc, "views": {what: doc["views"][what]}}
-        return {**doc, "views": {"records": doc["views"]["records"]},
-                "note": "SELECT type, name FROM record_types lists the record types"}
+        raise ToolError("unknown_view", f"no view {str(what)[:64]!r}",
+                        "plx.sql {\"describe\": true} lists the views").uncovered("view", str(what))
 
     def _describe(self, what: Any, actor: Any) -> dict[str, Any]:
         if isinstance(what, str) and what.startswith(ins.INSIGHT):
@@ -2970,23 +2984,14 @@ class SqlTool:
             conn, scope = self._reader(actor)
             from operating import ontology_tools_dict
             return ontology_tools_dict.all_types(self, conn, scope, actor)
-        if isinstance(what, str) and (what in GENERIC or what in COMMS_DERIVED
-                                      or what in SNAPSHOT_TABLES):
-            out = {**doc, "views": {what: doc["views"][what]}}
-            if what == "records":
-                sp_lists = self._sharepoint_lists_for_actor(actor, limit=40)
-                if sp_lists:
-                    out["sharepoint_lists"] = sp_lists
-                    out["sharepoint_lists_note"] = _SP_LISTS_NOTE
-                    out = _fit_sharepoint_lists(out)
-            return out
-        if isinstance(what, str) and what not in bv.listed() and \
-                re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", what):
-            return self._describe_type(what, actor, doc)
+        if isinstance(what, str) and (what in COMMS_DERIVED or what in SNAPSHOT_TABLES
+                                      or (what in GENERIC and what not in sql_views.RAW)):
+            # a contracted view over the generic tables (other_records) is described too
+            return {**doc, "views": {what: doc["views"][what]}}
+        # a raw relation or record type is no view the model may read (contract census C9)
         if not isinstance(what, str) or what not in bv.listed():
             raise ToolError("unknown_view", f"no view {str(what)[:64]!r}",
-                            "views: " + ", ".join(sorted(bv.listed())) + "; or a record "
-                            "type record_types lists").uncovered("view", str(what))
+                            "views: " + ", ".join(sorted(bv.listed()))).uncovered("view", str(what))
         conn, scope = self._reader(actor)
         v = bv.VIEWS[what]
         extra = self._comms_settings(scope, actor) if v.fill else None
@@ -3058,6 +3063,9 @@ class SqlTool:
         if health.get("columns"):
             sample_out["column_health"] = health["columns"]
             sample_out["column_health_note"] = health["note"]
+            for key in ("links", "units"):
+                if health.get(key):
+                    sample_out[key] = health[key]
             sparse = {c["column"]: c["fill"] for c in health["columns"]
                       if c.get("fill") is not None and c["fill"] < 0.5}
             if sparse:
@@ -3108,6 +3116,11 @@ class SqlTool:
 
         def fact(c: str, f: Any, d: Any, k: Any, at: Any, kind: Any, share: Any, lo: Any,
                  hi: Any) -> dict[str, Any]:
+            if kind == "grain":   # the view's declared grain (contract C1): does it hold
+                return {"grain": c.removeprefix("(grain) ").split(", "), "keys": d,
+                        "rows_missing_a_key_part": None if k is None else round(float(k), 4),
+                        "rows_sharing_a_key": None if share is None else round(float(share), 4),
+                        "holds": not k and not share, "measured": str(at)[:10]}
             out = {"column": c, "fill": None if f is None else round(float(f), 4),
                    "distinct": d, "cut_share": None if k is None else round(float(k), 4),
                    "measured": str(at)[:10]}
@@ -3120,85 +3133,22 @@ class SqlTool:
             if lo is not None or hi is not None:
                 out["range"] = [lo, hi]   # a date column's earliest and latest
             return out
-        return {"columns": [fact(*row) for row in got],
+        def share(x: Any) -> float | None:
+            return None if x is None else round(float(x), 4)
+        # a link's and a unit's reading (contract C6, C4) are no column: listed apart, each with
+        # its own meaning (a link's top_share is the share that resolves, never a commonest value)
+        links = [{"link": r[0].removeprefix("(link) "), "filled": share(r[1]),
+                  "resolves": share(r[6])} for r in got if r[5] == "link"]
+        units = [{"quantity": r[0].removeprefix("(unit) "), "unit_stated": share(r[1])}
+                 for r in got if r[5] == "unit" and r[1] is not None]
+        from operating.pg.business_views_zeros import ZERO_KIND, decision
+        zeros = [{"column": (c := r[0].removeprefix("(zero) ")), "zero_share": share(r[1]),
+                  "zero_means": getattr(decision(view, c), "decision", None)}
+                 for r in got if r[5] == ZERO_KIND and r[1]]
+        return {"columns": [fact(*row) for row in got if row[5] not in ("link", "unit",
+                                                                         ZERO_KIND)],
+                "links": links, "units": units, "zeros": zeros,
                 "note": "measured by the last refresh on a 2% sample of the rows"}
-
-    def _describe_type(self, what: str, actor: Any, doc: dict[str, Any]) -> dict[str, Any]:
-        """One record type as this reader may read it (through the door): its catalog
-        row, three records and the commonest values of its fields over the first
-        ``TYPE_SAMPLE`` records of it the reader may read."""
-        conn, scope = self._reader(actor)
-
-        def work(pg: Any) -> Any:
-            if pg.execute("SELECT to_regclass('records')").fetchone()[0] is None:
-                return None
-            cur = pg.execute("SELECT * FROM record_types WHERE type = %s", (what,))
-            cols = [d.name for d in cur.description]
-            got = cur.fetchone()
-            if got is None:
-                return None
-            entry = dict(zip(cols, got))
-            pg.execute("SELECT set_config('statement_timeout', '2500', true)")
-            try:
-                sample: list[Any] = []
-                try:
-                    with pg.transaction():
-                        sample = pg.execute(
-                            "SELECT handle, label, record_date, fields FROM records "
-                            "WHERE type = %s ORDER BY record_date DESC NULLS LAST "
-                            "LIMIT 3", (what,)).fetchall()
-                except Exception:  # noqa: BLE001 - fall back to unsorted sample if date sort stalls
-                    with pg.transaction():
-                        sample = pg.execute(
-                            "SELECT handle, label, record_date, fields FROM records "
-                            "WHERE type = %s LIMIT 3", (what,)).fetchall()
-                common: list[Any] = []
-                try:
-                    with pg.transaction():
-                        common = pg.execute(
-                            "SELECT e.key, e.value, count(*) FROM (SELECT fields FROM records WHERE "
-                            f"type = %s LIMIT {TYPE_SAMPLE}) r, jsonb_each_text(r.fields) e "
-                            "GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2", (what,)).fetchall()
-                except Exception:  # noqa: BLE001 - heavy jsonb sample timed out; keep schema & sample
-                    common = []
-                total: Optional[int] = None
-                try:
-                    with pg.transaction():
-                        (total,) = pg.execute("SELECT count(*) FROM records WHERE type = %s",
-                                              (what,)).fetchone()
-                except Exception:  # noqa: BLE001 - heavy count timed out; keep describe fast
-                    total = None
-                sp_lists = _sharepoint_lists_in(pg, limit=40) if what == "SharePointListItem" else []
-            finally:
-                pg.execute("SELECT set_config('statement_timeout', '0', true)")
-            from operating import ontology_tools_dict
-            summary = ontology_tools_dict.for_type(pg, entry, total or 0)
-            return entry, sample, common, total, summary, sp_lists
-
-        got = self._scoped(conn, Door(reader_grant(scope, full=self._full(actor))), work)
-        if got is None:
-            raise ToolError("unknown_view", f"no view or record type {what[:64]!r}",
-                            "plx.sql {\"describe\": true} lists the views; "
-                            "SELECT type, name FROM record_types lists the record types"
-                            ).uncovered("view", what)
-        entry, sample, common, total, summary, sp_lists = got
-        values: dict[str, list[Any]] = {}
-        for key, value, n in common:
-            if len(values.setdefault(key, [])) < SAMPLE_VALUES:
-                values[key].append([value, n])
-        head: dict[str, Any] = {"rules": RULES, "dictionary": summary, "record_type": {
-            k: (_cell(v)[0] if not isinstance(v, (list, dict)) else v)
-            for k, v in entry.items()}}
-        if sp_lists:
-            head["sharepoint_lists"] = sp_lists
-            head["sharepoint_lists_note"] = _SP_LISTS_NOTE
-        out = _fitted_type(head, total, sample, values)
-        if sp_lists and not _fits_response(out):
-            trimmed_head = _fit_sharepoint_lists(dict(head))
-            out = _fitted_type(trimmed_head, total, sample, values)
-            if not _fits_response(out):
-                out = _fit_sharepoint_lists(out)
-        return out
 
     def _sharepoint_lists_for_actor(
         self, actor: Any, *, query_words: Optional[Sequence[str]] = None, limit: int = 40
@@ -3220,8 +3170,9 @@ class SqlTool:
             finally:
                 pg.execute("SELECT set_config('statement_timeout', '0', true)")
 
-        try:
-            return self._scoped(conn, Door(reader_grant(scope, full=self._full(actor))), work)
+        try:   # a fixed statement over the raw records (the internal role, ``raw``)
+            return self._scoped(conn, Door(reader_grant(scope, full=self._full(actor))), work,
+                                raw=True)
         except Exception:  # noqa: BLE001 - never break describe/names on transient timeout
             return []
 
@@ -3254,18 +3205,6 @@ class SqlTool:
             return None
 
 
-# A record type's describe fits one response (``_fits_response``): a type
-# whose records carry many long fields (a certificate's extracted text) gave
-# result_too_large, and the reader saw none of its fields. Cut in this order, each said in
-# ``trimmed``: free text (each value once) out of the commonest values, then those values
-# and the sample's field texts shorter, then fewer sample rows, then fewer values per field;
-# when no cut fits, the whole sample (the host then sends it once as text, or refuses).
-
-
-DESCRIBE_STEPS = (("free_text", None), ("text", 160), ("rows", 1), ("text", 80),
-                  ("values", 3), ("text", 40), ("values", 1))
-
-
 def _fits_response(out: Mapping[str, Any]) -> bool:
     """Whether ``out`` fits one response as the host sends it (wrapped for a client,
     written twice: ``mcp_server._envelope_bytes``) and is shown whole by the client
@@ -3273,13 +3212,6 @@ def _fits_response(out: Mapping[str, Any]) -> bool:
     from operating import mcp_server
     return mcp_server._envelope_bytes(dict(out)) <= mcp_server.ASK_RESULT_BYTES \
         and mcp_server.value_shown_fits(dict(out), TOOL_NAME)
-
-
-def _short(value: Any, most: int | None) -> Any:
-    cell = _cell(value)[0]
-    if most is not None and isinstance(cell, dict) and len(cell["untrusted_text"]) > most:
-        return {"untrusted_text": cell["untrusted_text"][:most], "truncated": True}
-    return cell
 
 
 _DESCRIBE_SKIP_EXACT = frozenset({
@@ -3303,12 +3235,6 @@ def _describe_skip_col(name: str, distinct: Any = None) -> bool:
     return False
 
 
-_SP_LISTS_NOTE = (
-    "SharePoint lists visible to you in records (type = 'SharePointListItem'). "
-    "Filter by fields->>'sharepoint_ids_list_id' = '<list_id>' (or fields->>'list_title' / "
-    "fields->>'web_url'); item column values live inside (fields->>'fields')::jsonb (or top-level "
-    "fields keys)."
-)
 _SP_INTERNAL_COLS = frozenset({
     "ContentType", "Edit", "LinkTitleNoMenu", "LinkTitle", "ItemChildCount",
     "FolderChildCount", "Attachments", "ComplianceAssetId", "id",
@@ -3569,51 +3495,6 @@ def _fit_mission_control_summary(out: dict[str, Any]) -> dict[str, Any]:
     return dropped
 
 
-def _fitted_type(head: dict[str, Any], total: Optional[int], sample: Sequence[Any],
-                 values: Mapping[str, list[Any]]) -> dict[str, Any]:
-    """``head`` with its sample (``sample``: (handle, label, record_date, fields) rows;
-    ``values``: field -> [[value, count], ...] commonest first) cut to fit one response."""
-    most: int | None = None
-    rows, per, free = len(sample), SAMPLE_VALUES, False
-    trimmed: list[str] = []
-    steps = iter(DESCRIBE_STEPS)
-    while True:
-        kept = {k: [[_short(v, most), n] for v, n in vals[:per]] for k, vals in values.items()
-                if not (free and vals and all(n == 1 for _, n in vals))}
-        sample_block: dict[str, Any] = {
-            "rows": [{"handle": h, "label": _cell(lb)[0], "record_date": d,
-                      "fields": {k: _short(v, most) for k, v in (f or {}).items()}}
-                     for h, lb, d, f in sample[:rows]],
-            "commonest_values": kept,
-            "values_read_from": f"the first {TYPE_SAMPLE} records"}
-        if total is not None:
-            sample_block["records_you_can_read"] = total
-        out = {**head, "sample": sample_block}
-        if trimmed:
-            out["sample"]["trimmed"] = trimmed
-        if not trimmed:
-            first = out
-        if _fits_response(out):
-            return out
-        step = next(steps, None)
-        if step is None:
-            # no cut fits (the type's own catalog entry is the bulk): the whole sample as
-            # before, for the host to send as text once or refuse
-            return first
-        kind, n = step
-        if kind == "free_text":
-            free = True
-            trimmed.append("fields whose sampled values each occur once (free text) left "
-                           "out of commonest_values")
-        elif kind == "text":
-            most = n
-            trimmed.append(f"texts cut to {n} characters")
-        elif kind == "rows":
-            rows = min(rows, n)
-            trimmed.append(f"{n} sample row")
-        else:
-            per = n
-            trimmed.append(f"{n} commonest value(s) per field")
 
 
 def _teams_windows(base: Any, actor: Any) -> dict[str, str]:
@@ -3924,7 +3805,7 @@ def _door_audience(door: "Door | None", extra: Mapping[str, str] | None) -> tupl
 def scoped_read(pg: Any, door: Door | None, work: Any, seconds: float, *,
                 person: bool = False, as_role: bool = True,
                 extra: Mapping[str, str] | None = None, after: Any = None,
-                lock_ms: int = 2000) -> Any:
+                lock_ms: int = 2000, raw: bool = False) -> Any:
     """Run ``work(pg)`` on the idle connection ``pg`` (the caller holds it alone) in one
     REPEATABLE READ, READ ONLY transaction (one snapshot): ``door``'s door decided first
     (``_decide``: its stamp and the people exclusion read in this snapshot), its settings,
@@ -3938,6 +3819,9 @@ def scoped_read(pg: Any, door: Door | None, work: Any, seconds: float, *,
     ``person``: a person's page (``plx.page``, never a model tool) reads the person-only
     views (``sql_views.page_schema``, no ``ai_ok`` filter: Freightcom rows a person may
     see) as ``plx_page_reader``; the default, every model path, reads the AI's views.
+    ``raw``: this repository's own fixed statement that reads a raw relation
+    (``sql_views.RAW``), as the side's internal role; never a statement a model or a person
+    wrote or saved (those read as the reader role, which cannot read a raw relation).
 
     ``as_role`` False (``SqlTool.comms_search``/``comms_open`` only: this module's fixed
     statements, never a caller's SQL) runs as the store's own role, which reads the text
@@ -3952,6 +3836,7 @@ def scoped_read(pg: Any, door: Door | None, work: Any, seconds: float, *,
     from operating.crypto import comms
     from operating.pg import rls
     role = sql_views.PAGE_ROLE if person else sql_views.ROLE
+    role = sql_views.INTERNAL_OF[role] if raw else role
     where = sql_views.page_schema() if person else sql_views.guarded_schema()
     # comms keys (switch not off, a column taking part): this reader's own pack on this
     # connection, opened only by this transaction's settings (``comms.attach_door``); the
@@ -4212,11 +4097,12 @@ def _sources(pg: Any, seen: Mapping[str, list[str]]) -> list[dict[str, Any]]:
 
 
 def _built(pg: Any, views: list[str]) -> str | None:
-    """When the oldest view read was built (the views are rebuilt every 30 minutes)."""
+    """When the oldest view read was built (the views are rebuilt every 30 minutes), read
+    from the build state as the store's own role (``scoped_read``'s ``after``)."""
     if not views:
         return None
     from operating.pg.comms_identity import TABLE_OF   # a per-copy view: its table's build
-    got = pg.execute("SELECT min(built_at) FROM view_state WHERE view = ANY(%s)",
+    got = pg.execute(f"SELECT min(built_at) FROM {bv.SCHEMA}.state WHERE view = ANY(%s)",
                      ([TABLE_OF.get(v, v) for v in views],)).fetchone()
     return got[0] if got else None
 
@@ -4432,7 +4318,7 @@ def _referenced_views(sql: str, known: AbstractSet[str]) -> list[str]:
 
 from operating.ontology_tools_sql_catalog import (  # noqa: F401  (re-exported)
     RULES, RULES_GENERIC, RULES_TAIL, RULES_BASE, GENERIC_ABOUT, GENERIC, COMMS_DERIVED_ABOUT,
-    COMMS_DERIVED, SNAPSHOT_TABLES, GENERIC_TABLES, TYPE_SAMPLE, _CATALOG, CATALOG_KEYS,
+    COMMS_DERIVED, SNAPSHOT_TABLES, GENERIC_TABLES, _CATALOG, CATALOG_KEYS,
     catalog_keys, catalog_lines, _SERVED, SERVED_RECHECK_SECONDS, served_views, _dictionary)
 
 _SNAPSHOT_VIEWS = tuple(dict.fromkeys((*SNAPSHOT_TABLES, "daily_changes")))

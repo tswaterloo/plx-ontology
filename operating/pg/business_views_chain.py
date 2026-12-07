@@ -22,7 +22,8 @@ from operating.pg.business_views_links import (
     resolve_two_hop_po, set_col_handle, single_linked_with_marks,
 )
 from operating.pg.business_views_supply import (
-    PO_PROPS, hold_of, product_things, purchase_model, record_first, supplier_things)
+    ORDER_SUPPLIER_DOC, ORDER_SUPPLIER_MEMOS, ORDER_SUPPLIER_READS, PO_PROPS, billed_suppliers,
+    hold_of, order_supplier, product_things, purchase_model, record_first, supplier_things)
 
 # --------------------------------------------------------------------------- shared helpers
 
@@ -82,19 +83,41 @@ RECEIPT_PO_LINK = "Receipt.receives"
 RECEIPT_SUPPLIER_LINK = "Receipt.supplied_by"
 RECEIPT_LINE_LINK = "ReceiptLine.line_of"
 PO_SUPPLIER_LINK = "PurchaseOrder.ordered_from"
+RL_PO_LINE_LINK = "ReceiptLine.receives_line"
+PO_LINE_PO_LINK = "PurchaseOrderLine.line_of"
+
+
+def _po_of_lines(row: Row, line_oids: Sequence[str], rl_to_pol: Mapping[str, Sequence],
+                 pol_to_po: Mapping[str, Sequence], po_by_id: Mapping[str, Thing],
+                 pol_recs: Mapping[str, Rec]) -> Thing | None:
+    """The one purchase order a receipt's own lines were received against (each line's PO line,
+    that line's order: ``resolve_two_hop_po``), for a receipt naming no order itself (a
+    FileMaker receiving header that names no PO item): every line naming a PO line names that
+    one order's, else none. The PO lines and links read join the row's class."""
+    po_thing, marks, used = resolve_two_hop_po(dict.fromkeys(line_oids), rl_to_pol, pol_to_po,
+                                               po_by_id, pol_recs)
+    if po_thing is None:
+        return None
+    row.marks |= {m for m in marks if m}
+    for rec in used:
+        row.add_thing(Thing([rec]))
+    row.add_thing(po_thing)
+    return po_thing
 
 
 @view("receipts", "Every purchase receipt once (Sage PO, FileMaker and Business Central "
       "copies joined by settled identity links), with its received date, status, linked "
       "purchase order, supplier, currency, and line count / total received quantity. "
       "Business Central-only receipts carry pilot = true.",
-      [("receipt_number", "text", "receipt number (Sage sage_receipt_number, else BC bc_number)"),
+      [("receipt_number", "text", "receipt number (Sage sage_receipt_number, else BC bc_number); "
+        "NULL for a FileMaker receipt: FileMaker's receiving header (public.receipt) states no "
+        "number of its own"),
        ("received_date", "date", "the date the receipt was received"),
        ("status", "text", "receipt status as stated (FileMaker fm_status)"),
        ("po_number", "text", "purchase order number (from linked PO via Receipt.receives, "
         "else Sage po_reference, else BC bc_order_number)"),
        ("supplier", "text", "supplier name (via Receipt.supplied_by, else the linked PO's "
-        "supplier via PurchaseOrder.ordered_from)"),
+        "supplier: " + ORDER_SUPPLIER_DOC + ")"),
        ("vendor_number", "text", "vendor number as stated (BC vendor_number, else linked "
         "supplier's code)"),
        ("currency", "currency", "receipt currency, when stated"),
@@ -102,11 +125,15 @@ PO_SUPPLIER_LINK = "PurchaseOrder.ordered_from"
        ("total_received_qty", "numeric", "sum of received_quantity across linked receipt lines; "
         "NULL when no line states a numeric quantity"),
        ("po_handle", "text", "handle of the linked purchase order (join purchase_orders on "
-        "handle), when uniquely linked"),
+        "handle), when uniquely linked (Receipt.receives); else the one order its own lines "
+        "were received against (ReceiptLine.receives_line to PurchaseOrderLine.line_of), when "
+        "every line that names a PO line names that order's"),
        handle_col("supplier", f"the receipt's {RECEIPT_SUPPLIER_LINK} link (else linked PO's)")],
-      reads=("Receipt", "ReceiptLine", "PurchaseOrder", "Supplier"),
-      memos=("suppliers", "purchase_orders"),
-      covers=False, version=4, classed=True)   # keep Receipt in generic records too so source measures keep working
+      reads=("Receipt", "ReceiptLine", "PurchaseOrder", "PurchaseOrderLine", "Supplier",
+             *ORDER_SUPPLIER_READS),
+      memos=("suppliers", "purchase_orders", *ORDER_SUPPLIER_MEMOS),
+      covers=False, version=6, classed=True,
+      grain=("receipt_number",))   # keep Receipt in generic records too so source measures keep working
 def _receipts(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records("Receipt", RECEIPT_PROPS)
     if not recs:
@@ -121,9 +148,13 @@ def _receipts(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     po_recs = {r.object_id: r for po in po_orders.values() for r in po.thing.members}
     receives_po = rd.linked(RECEIPT_PO_LINK, recs, po_recs)
     po_ordered_from = rd.linked(PO_SUPPLIER_LINK, po_recs, suppliers)
+    po_billed = billed_suppliers(rd, po_recs)
 
     line_recs = rd.records("ReceiptLine", ("received_quantity",), include_empty=True)
     line_to_receipt = rd.linked(RECEIPT_LINE_LINK, line_recs, recs)
+    pol_recs = rd.records("PurchaseOrderLine", ())
+    rl_to_pol = rd.linked(RL_PO_LINE_LINK, line_recs, pol_recs) if pol_recs else {}
+    pol_to_po = rd.linked(PO_LINE_PO_LINK, pol_recs, po_recs) if (pol_recs and po_recs) else {}
     lines_by_receipt: dict[str, list[tuple[Rec, str]]] = defaultdict(list)
     for loid, ends in line_to_receipt.items():
         lrec = line_recs[loid]
@@ -138,8 +169,12 @@ def _receipts(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         fill(row, thing, "status", "fm_status")
         fill(row, thing, "currency", "currency", to_currency)
 
-        po_thing = _single_linked(
-            row, [e for m in thing.members for e in receives_po.get(m.object_id, ())], po_by_id)
+        named = [e for m in thing.members for e in receives_po.get(m.object_id, ())]
+        po_thing = _single_linked(row, named, po_by_id)
+        if not named and rl_to_pol:   # names no order (one it names two of states none)
+            po_thing = _po_of_lines(row, [lrec.object_id for m in thing.members
+                                          for lrec, _lm in lines_by_receipt.get(m.object_id, ())],
+                                    rl_to_pol, pol_to_po, po_by_id, pol_recs)
         if po_thing is not None:
             row.values["po_handle"] = _rep_handle(po_thing.rep)
             numbered_po = Thing(record_first(po_thing, po_pilot_by_rep.get(po_thing.rep.object_id, False)))
@@ -156,9 +191,7 @@ def _receipts(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         sup_ends = [e for m in thing.members for e in supplied_by.get(m.object_id, ())]
         sup = name_linked(row, sup_ends, sthings, "supplier")
         if sup is None and po_thing is not None:
-            po_sup_ends = [e for m in po_thing.members
-                           for e in po_ordered_from.get(m.object_id, ())]
-            sup = name_linked(row, po_sup_ends, sthings, "supplier")
+            sup = order_supplier(row, po_thing, po_ordered_from, po_billed, sthings)
         party_handle(row, "supplier", sup)
 
         if fill(row, thing, "vendor_number", "vendor_number") is None and sup is not None:
@@ -236,7 +269,8 @@ AO_BATCH_LINKS = ("AssemblyOrder.fills_from", "AssemblyOrder.for_batch")
        ("batch_handle", "text", "handle of the linked bulk batch (join batches on handle)")],
       reads=("AssemblyOrder", "Product", "Batch"),
       memos=("products",),
-      covers=False, version=2)   # keep AssemblyOrder in generic records too so source measures keep working
+      covers=False, version=4,
+      grain=("order_number",))   # keep AssemblyOrder in generic records too so source measures keep working
 def _assembly_orders(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records("AssemblyOrder", ASSEMBLY_ORDER_PROPS)
     if not recs:
@@ -502,8 +536,23 @@ def _fill_receipt(row: Row, rec_thing: Thing, link_marks: set[str]) -> None:
        ("qc_status", "text", "QC status as stated (Finished, Released, Expired, Quarantine, "
         "Rejected)"),
        ("on_hold", "boolean", "from qc_status: true when it says hold or quarantine, false "
-        "when it says released, empty for any other word"),
-       ("expiry_date", "date", "lot expiry date (Lot.expiry_date, else linked receipt line's)"),
+        "when it says released, empty (not recorded) for any other word"),
+       ("status", "text", "the lot's one state from QC and what is left: rejected, on_hold "
+        "(QC quarantine), consumed (nothing remains, or QC says finished), expired (QC says "
+        "expired), released; empty when QC states nothing or a word outside its enumeration. "
+        "Stored without the date: a released lot past its expiry reads expired when it is "
+        "read (record_lists.LOT_STATE_SQL), never from this column alone"),
+       ("status_reason", "text", "the data conflict or gap behind it, if any: "
+        "qc_status_unknown (a QC word outside its enumeration), "
+        "finished_quantity_remains (QC says finished, the ledger shows quantity), "
+        "expiry_before_receipt (the expiry is before the receipt, kept as stated), "
+        "expiry_placeholder (the stated expiry was a 'does not expire' date and reads as none)"),
+       ("remaining_quantity", "numeric", "quantity remaining: the net of the FileMaker "
+        "raw-material ledger's moves of the lot's lab ID; NULL when no ledger states the lot "
+        "(packaging and bulk lots, a lab ID with a move naming no item), never 0"),
+       ("remaining_unit", "text", "unit of remaining_quantity (the ledger's, else the item's)"),
+       ("expiry_date", "date", "lot expiry date (Lot.expiry_date, else linked receipt line's); "
+        "a date over 30 years away is a placeholder and reads as none (status_reason says so)"),
        ("received_date", "date", "receipt date (from linked receipt, same-PO receipt, or "
         "Petra's YYDDD-N QC receiving code)"),
        ("receipt_number", "text", "linked receipt number (Sage sage_receipt_number, else BC "
@@ -513,9 +562,11 @@ def _fill_receipt(row: Row, rec_thing: Thing, link_marks: set[str]) -> None:
        ("receipt_handle", "text", "handle of the linked receipt (join receipts on handle)"),
        ("receipt_line_handle", "text", "handle of the linked receipt line (join receipt_lines on handle)"),
        ("po_handle", "text", "handle of the linked purchase order (via receipt line or receipt)")],
-      reads=("Lot", "Product", "Receipt", "ReceiptLine", "PurchaseOrderLine", "PurchaseOrder"),
-      memos=("products", "lots"),
-      covers=False, version=4)   # keep Lot in generic records too so source measures keep working
+      reads=("Lot", "Product", "Receipt", "ReceiptLine", "PurchaseOrderLine", "PurchaseOrder",
+             "RelPublicInventoryItem"),
+      memos=("products", "lots", "lot_ledgers"),
+      covers=False, version=7, classed=True,
+      grain=("lot_number", "item_code"))   # keep Lot in generic records too so source measures keep working
 def _lots(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs, collapsed_things, _ = lot_things(rd)
     if not recs:
@@ -565,6 +616,8 @@ def _lots(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                 po_receipts[po_t.rep.object_id].append((rt, rdate, lmarks))
 
     max_lab_date = as_of + dt.timedelta(days=7)
+    from operating.pg import business_views_stock as stock
+    ledgers = stock.lot_ledgers(rd)
 
     for thing in collapsed_things:
         row = Row(thing)
@@ -710,6 +763,24 @@ def _lots(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                     pdate, _, pcell, prec = best_pkg
                     row.read(pcell, "received_date", pdate, rec=prec)
 
+        placeholder = stock.expiry_is_placeholder(row.values.get("expiry_date"), as_of)
+        if placeholder:
+            row.values["expiry_date"] = None
+        remaining = stock.fill_remaining(row, ledgers, row.values.get("lab_id"), product)
+        expiry, received = row.values.get("expiry_date"), row.values.get("received_date")
+        row.values["status"] = stock.lot_status(qc, remaining)
+        row.values["status_reason"] = stock.lot_reason(qc, expiry, received, remaining,
+                                                       placeholder)
+        if "qc_status" in row.cites:
+            row.cites["status"] = row.cites["qc_status"]
+        # each derived column carries the lineage of every input it is read from: the state
+        # reads QC and the ledger's remaining quantity (and, at read time, the expiry); the
+        # reason also the dates. A reader who may not read an input may not learn it from them.
+        for src in ("qc_status", "remaining_quantity", "expiry_date"):
+            row.derive("status", row, src)
+        for src in ("qc_status", "remaining_quantity", "expiry_date", "received_date"):
+            row.derive("status_reason", row, src)
+
         # Canonical receipt_line_handle (prefer lab_best's receipt line, else first sorted)
         best_rl_oid = lab_best[3].object_id if lab_best is not None else (rl_oids[0] if rl_oids else None)
         best_rl_thing = rl_by_id.get(best_rl_oid) if best_rl_oid is not None else None
@@ -735,6 +806,8 @@ def _lots(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         else:
             row.values["po_handle"] = None
 
+        classify(row, rd, pilot=bc_only(thing.members),
+                 labels=("lot_number", "item_code", "product"))
         yield row
 
 

@@ -1,5 +1,6 @@
-"""Sage credit notes as negative sales: the rows ``sales_invoices`` and ``sales_invoice_lines``
-add to the invoices the order-entry records hold.
+"""Sage credit notes as negative sales, and the invoices booked straight into AR: the rows
+``sales_invoices`` (and, for credit notes, ``sales_invoice_lines``) add to the invoices the
+order-entry records hold.
 
 Sage's order-entry invoices carry no credit note (none of them is negative); a credit note
 lives only in the AR ledger as a document of type 3 (``RelSageArOpenDocument``: its total
@@ -9,7 +10,15 @@ enters as one negative sales invoice (subtotal = total less tax, as stated, neve
 with one negative line, so revenue, its trends, the margin's currency conversion and the Ask
 all read it through the same views. A credit note states no cost: its line has
 ``margin_basis = 'credit_note'`` and no margin, said by the measure, never a cost made up.
-Registered by import from ``business_views`` (the builders call in lazily)."""
+
+An invoice keyed straight into AR (type 1, no order-entry record of its number and customer:
+14 open ones, CA$294k and US$263k, and 718 settled on 12-07) is a Sage invoice all the same: one
+row of ``sales_invoices`` from its AR document (``ar_invoices``: its amounts, ``remaining`` from
+the same document) and, like a credit note, one line of ``sales_invoice_lines`` (revenue = its
+subtotal; Sage holds no item for it, so no quantity unit, cost or margin:
+``margin_basis = 'no_items'``), so revenue by line equals revenue by invoice. Two documents of
+one number are two rows, never one dropped: the grain check (``column_health``) counts the
+number held twice. Registered by import from ``business_views`` (the builders call in lazily)."""
 
 from __future__ import annotations
 
@@ -24,7 +33,10 @@ from operating.pg.business_views import (
 CREDIT_NOTE = "credit note"
 LINE_TYPE = "credit_note"
 BASIS = "credit_note"
+INVOICE_LINE_TYPE = "ar_invoice"
+INVOICE_BASIS = "no_items"   # Sage holds no item, quantity or cost for an invoice keyed into AR
 CREDIT_KIND = "credit_note"
+AR_INVOICE = "invoice"   # the AR document kind (SAGE_AR_DOC) and the row's document_kind
 RATE_PLACES = Decimal("0.0000001")
 
 
@@ -40,17 +52,22 @@ def _stated_rate(row: Row, rec: Any, home: Any, total: Any) -> None:
 
 
 def _head(rd: Reader, oid: str, rec: Any, things: Any, chains: Any, owner: Any,
-          taken: set[str]) -> tuple[Row, Thing, dict[str, Any]] | None:
+          taken: set[Any], want: str = CREDIT_NOTE) -> tuple[Row, Thing, dict[str, Any]] | None:
+    """The invoice head of AR document ``rec`` when it is a ``want`` (credit note or invoice)
+    ``taken`` does not hold; None otherwise. ``taken``: a credit note's invoice numbers, an
+    invoice's (number, customer code) pairs (a pair with no code holds the number for any)."""
     thing = Thing([rec])
     kind, _krec = pick(thing, "trxtypetxt")
-    if kind is None or SAGE_AR_DOC.get(_text(kind.value) or "") != CREDIT_NOTE:
+    if kind is None or SAGE_AR_DOC.get(_text(kind.value) or "") != want:
         return None
     row = Row(thing)
-    row.values["document_kind"] = CREDIT_KIND
+    row.values["document_kind"] = CREDIT_KIND if want == CREDIT_NOTE else AR_INVOICE
     number = fill(row, thing, "invoice_number", "idinvc")
-    if number is None or number in taken:
-        return None   # an invoice the order-entry records already hold is never added twice
     fill(row, thing, "customer_code", "idcust")
+    code = row.values.get("customer_code")
+    held = number in taken if want == CREDIT_NOTE else (number, code) in taken or (number, None) in taken
+    if number is None or held:
+        return None   # an invoice the order-entry records already hold is never added twice
     add_chain(row, customer_link(row, thing, owner, things, ORDER_RECORD_SYSTEM), chains)
     fill(row, thing, "invoice_date", "dateinvc", to_date)
     fill(row, thing, "due_date", "datedue", to_date)
@@ -77,21 +94,25 @@ def _head(rd: Reader, oid: str, rec: Any, things: Any, chains: Any, owner: Any,
     _stated_rate(row, rec, home, gross)
     for column in ("status", "remaining", "order_handle", "shipment_handle"):
         row.values.setdefault(column, None)
+    if want == AR_INVOICE:
+        remaining_from_receivable(row, rd)   # its own document: open: due, settled: 0
     parts = {"net": (g - t) if g is not None and t is not None else None, "code": code,
              "cells": [(gross, grec), (tax, trec), (cur_cell, crec)], "number": number}
     return row, thing, parts
 
 
 def _line(head: Row, thing: Thing, parts: dict[str, Any]) -> Row:
+    credit = head.values["document_kind"] == CREDIT_KIND
     line = Row(thing)
     line.inherit(head, (("invoice_number", "invoice_number"), ("invoice_date", "invoice_date"),
                         ("customer", "customer"), ("customer_chain", "customer_chain"),
                         ("customer_handle", "customer_handle"),
                         ("customer_code", "customer_code"), *CLASS_INHERIT))
     line.values["invoice_handle"] = head.handle
-    line.values["line_type"] = LINE_TYPE
-    line.values["document_kind"] = CREDIT_KIND
-    line.values["description"] = f"Credit note {parts['number']}"
+    line.values["line_type"] = LINE_TYPE if credit else INVOICE_LINE_TYPE
+    line.values["document_kind"] = head.values["document_kind"]
+    line.values["description"] = (f"Credit note {parts['number']}" if credit
+                                  else f"Invoice {parts['number']} (keyed in AR)")
     if parts["net"] is not None and parts["code"] is not None:
         _money_cell(line, "revenue", parts["net"], parts["code"], parts["cells"])
     else:
@@ -99,7 +120,7 @@ def _line(head: Row, thing: Thing, parts: dict[str, Any]) -> Row:
     for column in ("cost", "margin"):
         _money_cell(line, column, None, None, ())
     line.values["margin_pct"] = None
-    line.values["margin_basis"] = BASIS
+    line.values["margin_basis"] = BASIS if credit else INVOICE_BASIS
     for column in ("item_code", "item_name", "category", "quantity", "quantity_unit",
                    "unit_price", "unit_price_currency", "unit_cost", "unit_cost_currency",
                    "product_handle"):
@@ -125,6 +146,26 @@ def credit_notes(rd: Reader, taken: Iterable[str] = ()) -> list[tuple[Row, Row]]
         return out
     return rd.memo("credit_notes", make)
 
+
+
+def ar_invoices(rd: Reader) -> list[tuple[Row, Row]]:
+    """(head row, line row) of every Sage invoice keyed straight into AR (type 1) that the
+    order-entry invoices of ``sales_invoices`` (test-class ones are no row) do not hold by
+    number and customer code, oldest record first; memoised for the invoice view and its lines
+    view. Every document is a row: two of one number (two customers, or one key twice) stay two
+    rows and the grain check says so, never one dropped."""
+    def make() -> list[tuple[Row, Row]]:
+        from operating.pg.business_views import invoice_heads
+        held = {(row.values.get("invoice_number"), row.values.get("customer_code"))
+                for row in invoice_heads(rd).values()}
+        docs, things, chains, owner = ar_open_docs(rd)
+        out: list[tuple[Row, Row]] = []
+        for oid in sorted(docs):
+            got = _head(rd, oid, docs[oid], things, chains, owner, held, AR_INVOICE)
+            if got is not None:
+                out.append((got[0], _line(got[0], got[1], got[2])))
+        return out
+    return rd.memo("ar_invoices", make)
 
 
 _AMBIGUOUS = object()

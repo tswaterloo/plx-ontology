@@ -17,17 +17,20 @@ from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from operating.pg.record_class import CLASS_INHERIT, bc_only, classify, pilot_binding
 from operating.pg.business_views import (
-    CATEGORY_DOC, Cell, MERGE_RULES_DOC, doc_type_doc, PARTY_MERGE, Reader, Rec, Row, Thing, _rep_handle, _text,
-    aging_bucket, binding_rank, cents, fill, fill_category, handle_col, money, money_of, name_linked,
+    CATEGORY_DOC, Cell, MERGE_RULES_DOC, PARTY_MERGE, Reader, Rec, Row, Thing, _rep_handle, _text,
+    binding_rank, cents, fill, fill_category, handle_col, money, money_of, name_linked,
     party_codes, party_handle, pick, to_currency, to_date, to_decimal,
     numbers_copy, unique_things, view)
+from operating.pg.business_views_contract import RECORD_GRAIN
 from operating.pg import business_views as _bv
-from operating.pg import party_keys, payee_class
+from operating.pg import party_keys
+from operating.pg.business_views_supply_lines import add_uncarried_lines
 from operating.pg.business_views_supply_pricing import (
-    MIGRATED_UNVERIFIED, cell_dec, line_money, origin_price, settle_total)
+    MIGRATED_UNVERIFIED, OUTSTANDING_DOC, RECEIVED_DOC, cell_dec, line_money, origin_price,
+    settle_total)
 from operating.pg.business_views_links import (
     build_unique_index, extract_ref_tokens, norm_upper, resolve_solid_then_lead,
-    set_col_handle, set_col_handles, single_linked_with_marks,
+    set_col_handle, set_col_handles,
 )
 
 log = logging.getLogger(__name__)
@@ -41,7 +44,7 @@ from operating.pg.business_views_product_merge import (  # noqa: E402,F401
 
 PRODUCT_PROPS = ("code", "erp_code", "name", "product_type", "bc_item_type", "item_category",
                  "uom", "bc_base_uom", "is_active", "blocked", "bc_unit_cost",
-                 "bc_unit_price", "quantity_on_hand")
+                 "bc_unit_price")
 
 
 def product_things(rd: Reader) -> tuple[dict[str, Rec], dict[str, Thing]]:
@@ -62,24 +65,6 @@ def _product_row(thing: Thing) -> Row:
     return row
 
 
-def _on_hand(row: Row, thing: Thing) -> Rec | None:
-    """``on_hand`` and its unit from the first copy stating a readable quantity; returns the
-    source record stating it (or None when unstated)."""
-    cell, rec = pick(thing, "quantity_on_hand")
-    amount = to_decimal(cell.num if cell is not None and cell.num is not None else
-                        cell.value if cell is not None else None)
-    if amount is None:
-        row.values["on_hand"] = row.values["on_hand_unit"] = None
-        return None
-    row.read(cell, "on_hand", amount, rec=rec)
-    unit = _text(cell.unit)
-    if unit is not None:
-        row.read(cell, "on_hand_unit", unit.upper(), rec=rec)
-    else:
-        row.values["on_hand_unit"] = None
-    return rec
-
-
 PRODUCT_COLS = [
     ("name", "text", "item name (without FileMaker's trailing hint)"),
     ("hint", "text", "FileMaker's hint on the item's name (a trade or common name), as written"),
@@ -89,8 +74,10 @@ PRODUCT_COLS = [
     ("uom", "text", "unit of measure"),
     ("active", "text", "Portal active flag"), ("blocked", "text", "blocked flag"),
     ("unit_cost", "money", "unit cost (BC)"), ("unit_price", "money", "unit price (BC)"),
-    ("on_hand", "numeric", "quantity on hand, all locations (BC)"),
-    ("on_hand_unit", "text", "unit of on_hand"),
+    ("on_hand", "numeric", "quantity on hand: the stock view's figure (Sage, else FileMaker, "
+     "else the Portal's lots); NULL when no source states it, never 0"),
+    ("on_hand_unit", "text", "unit of on_hand; 'mixed: ...' when the source's lots state "
+     "different units (then on_hand is NULL)"),
     ("current_formula_code", "text", "a bulk's approved formula version (the highest formula "
      "number its source states approved: Portal APPROVED, FileMaker Final; join formulations "
      "on formula_code), empty when none is approved"),
@@ -126,12 +113,18 @@ PRODUCT_COLS = [
       PRODUCT_COLS,
       reads=("Product", "Batch", "BatchSheet", "RelPublicAppFormulation",
              "RelPublicAppFormulationIngredient", "RelPublicFormula", "RelPublicFormulaItem",
-             "RelPublicRawsupp", "Lot", "SalesOrder", "SalesOrderLine", "SupplierItem"),
-      memos=("products", "formulations", "batch_rows", "lots", "sales_orders"), version=5)
+             "RelPublicRawsupp", "Lot", "SalesOrder", "SalesOrderLine", "SupplierItem",
+             "RelSageIcItemLocation", "RelPublicInventoryRaw", "RelPublicPackagingInventory",
+             "RelPublicBulkInventory", "RelPublicFinishedProductInventory",
+             "RelPublicAppInventoryLot"),
+      memos=("products", "formulations", "batch_rows", "lots", "sales_orders",
+             "stock_statements"), version=9, grain=("item_code",), master=("item_code",))
 def _products(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from operating.pg import business_views_product_facts as pf
     _recs, things = product_things(rd)
+    from operating.pg.business_views_stock import fill_on_hand, stock_statements
     facts = pf.product_facts(rd, as_of, things)
+    statements = stock_statements(rd)
     for thing in unique_things(things):
         row = _product_row(thing)
         if fill(row, thing, "uom", "uom") is None:
@@ -140,7 +133,7 @@ def _products(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         fill(row, thing, "blocked", "blocked")
         money_of(row, thing, "unit_cost", "bc_unit_cost")
         money_of(row, thing, "unit_price", "bc_unit_price")
-        _on_hand(row, thing)
+        fill_on_hand(row, statements.get(thing.rep.object_id), full=False)
         pf.fill_row(row, thing, facts)
         yield row
 
@@ -224,7 +217,8 @@ def hold_of(status: str | None) -> bool | None:
        ("order_handles", "list", "handles of linked sales orders (join sales_orders on handle = ANY(order_handles))")],
       reads=("Batch", "BatchSchedule", "BatchAllocation", "SalesOrderLine", "SalesOrder", "Product",
              "BatchSheet", FORMULATION, FM_FORMULA),
-      memos=("products", "formulations_by_fm_id"), version=7)
+      memos=("products", "formulations_by_fm_id"), version=9, grain=("batch_code",),
+      labels=("batch_code", "lot_number", "item_code", "product"))
 def _batches(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from operating.pg.business_views_production import join_batch_formula  # imports this one
     recs = rd.records("Batch", BATCH_PROPS)
@@ -401,31 +395,43 @@ def _batches(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         yield row
 
 
-@view("stock", "Stock on hand: every item whose record states a quantity on hand (BC states "
-      "it per item over all its locations; no served source states stock per location), in "
-      "its own unit. A quantity of 0 is stated stock of 0. Join sales_order_lines or products "
-      "on product_handle (equals handle) or canonical item_code; use products for catalog items "
-      "that have no BC stock.",
+@view("stock", "Stock on hand, one row per item, as its system of record states it: Sage's "
+      "item stock by location (summed over locations), else FileMaker's latest month-start "
+      "count, else the Portal's warehouse lots, in the unit that source states. An item no "
+      "source states has on_hand NULL (status 'not_stated'), never 0; a negative quantity is "
+      "kept as stated (status 'negative'); lots in different units are not added (status "
+      "'mixed_units', on_hand NULL, the units said in on_hand_unit). Business Central's on-hand "
+      "figure is a pilot system's and is not read. as_of is the source's own day for the "
+      "figure. Join sales_order_lines or products on product_handle (equals handle) or "
+      "canonical item_code.",
       [("name", "text", "item name"), ("item_code", "text", "canonical item code"),
        ("item_type", "text", "item type"), ("category", "text", "item category"),
-       ("on_hand", "numeric", "quantity on hand, all locations"),
+       ("on_hand", "numeric", "quantity on hand, all locations; NULL when not stated"),
        ("on_hand_unit", "text", "unit of on_hand (sums only within one unit)"),
-       ("stock_source", "text", "source system stating on_hand (e.g. 'bc')"),
+       ("status", "text", "stated, negative (stated below 0), mixed_units (lots in different "
+        "units, not added) or not_stated (no source states stock: on_hand is NULL, not 0)"),
+       ("status_reason", "text", "why the status is not plain 'stated' (no_source_states_stock, "
+        "negative_as_stated, units_differ, unit_not_stated)"),
+       ("stock_source", "text", "system stating on_hand: sage, filemaker or portal"),
        ("product_handle", "text", "canonical product handle (equals handle and products.handle; "
         "join sales_order_lines.product_handle)"),
-       ("as_of", "date", "the day the view was built")],
-      reads=("Product",), memos=("products",), version=3)
+       ("as_of", "date", "the source's own day for the figure: Sage's last change of the "
+        "record, FileMaker's count month, the Portal's last change of its lots; NULL when the "
+        "source dates none")],
+      reads=("Product", "RelSageIcItemLocation", "RelPublicInventoryRaw",
+             "RelPublicPackagingInventory", "RelPublicBulkInventory",
+             "RelPublicFinishedProductInventory", "RelPublicAppInventoryLot"),
+      memos=("products", "stock_statements"), version=6, classed=True, grain=("item_code",),
+      stated={"status": ("on_hand",)})
 def _stock(rd: Reader, as_of: dt.date) -> Iterator[Row]:
+    from operating.pg.business_views_stock import fill_on_hand, stock_statements
     _recs, things = product_things(rd)
+    statements = stock_statements(rd)
     for thing in unique_things(things):
         row = _product_row(thing)
-        src_rec = _on_hand(row, thing)
-        if src_rec is None:
-            continue
-        row.values["stock_source"] = _bv.system_of(src_rec.binding) or "unknown"
-        row.derive("stock_source", row, "on_hand")
+        fill_on_hand(row, statements.get(thing.rep.object_id))
         row.values["product_handle"] = row.handle
-        row.values["as_of"] = as_of
+        classify(row, rd, pilot=bc_only(thing.members), labels=("name", "item_code"))
         yield row
 
 
@@ -529,7 +535,8 @@ SUPPLIER_PROPS = ("name", "code", "currency", "status", "bc_blocked", "incoterms
        ("email", "text", "rep email, else the BC email"),
        ("phone", "text", "BC phone number"), ("website", "text", "stated website"),
        ("party_handles", "list", party_keys.HANDLES_DOC.format(kind="supplier"))],
-      reads=("Supplier",), memos=("suppliers",), version=2)
+      reads=("Supplier",), memos=("suppliers",), version=5, grain=("supplier_code",),
+      master=("supplier_code", "party_handles"))
 def _suppliers(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     rows = list(_supplier_rows(rd))
     party_keys.fill(rows)
@@ -569,13 +576,122 @@ def supplier_things(rd: Reader) -> tuple[dict[str, Rec], dict[str, Thing]]:
     return rd.memo("suppliers", make)
 
 
+PO_INVOICE = "RelSagePoInvh1"
+PO_INVOICE_ORDER, PO_INVOICE_VENDOR = f"{PO_INVOICE}.purchase_order", f"{PO_INVOICE}.vendor"
+ORDER_SUPPLIER_READS = (PO_INVOICE, "RelSageApVendor")   # every view an order's supplier joins
+ORDER_SUPPLIER_MEMOS = ("vendor_suppliers", "po_invoice_vendors")
+ORDER_SUPPLIER_DOC = (
+    "the PO's PurchaseOrder.ordered_from link; for an order none of whose copies is linked to "
+    "a supplier (a Sage order whose vendor code no Portal supplier holds), the one supplier "
+    "its Sage PO invoices' vendor is linked to (RelSagePoInvh1.purchase_order and .vendor, "
+    "then the vendor's settled supplier links); those invoices are finance-marked and mark "
+    "the supplier columns only")
+SUPPLIER_COLUMNS = ("supplier", "supplier_handle", "vendor_number")
+
+
+@dataclass(frozen=True)
+class Billed:
+    """The supplier an order's Sage PO invoices name (``billed_suppliers``)."""
+    supplier: str                  # a record id of the one supplier
+    via: tuple[str, ...]           # the PO invoices and AP vendors it was reached through
+    marks: frozenset[str]          # those links' markings
+
+
+def _invoice_vendors(rd: Reader) -> tuple[dict[str, Rec], dict[str, Thing],
+                                          dict[str, list[tuple[str, str]]],
+                                          dict[str, list[tuple[str, str]]]]:
+    """The Sage PO invoices, the suppliers, AP vendor -> its supplier ends and invoice -> its
+    vendor ends (memoised: independent of which orders a view reads)."""
+    def make() -> tuple[dict[str, Rec], dict[str, Thing], dict[str, list[tuple[str, str]]],
+                        dict[str, list[tuple[str, str]]]]:
+        from operating.pg.business_views_supply_ap import vendor_suppliers
+        invoices = rd.records(PO_INVOICE, ("ponumber", "vdcode"))
+        _suppliers, things, of_vendor = vendor_suppliers(rd)
+        to_vendor = rd.linked(PO_INVOICE_VENDOR, invoices, of_vendor) if invoices else {}
+        return invoices, things, of_vendor, to_vendor
+    return rd.memo("po_invoice_vendors", make)
+
+
+def billed_suppliers(rd: Reader, po_recs: Mapping[str, Rec]) -> dict[str, Billed]:
+    """Order record id -> the one supplier its Sage PO invoices' vendors are linked to: each
+    invoice's ``RelSagePoInvh1.purchase_order`` and ``RelSagePoInvh1.vendor`` links (verified,
+    finance-marked), then the vendor's settled supplier links (``vendor_suppliers``, the ones
+    ``supplier_invoices`` reads). Two different suppliers: none. Measured 2026-12-07 (live,
+    read-only): of the 4,598 Sage orders reached both ways the two suppliers agree on all
+    4,598; of the 201 Sage orders with no ``PurchaseOrder.ordered_from`` link it reaches one
+    supplier for 171."""
+    if not po_recs:
+        return {}   # no orders: no invoice is read
+    invoices, things, of_vendor, to_vendor = _invoice_vendors(rd)
+    if not invoices:
+        return {}
+    found: dict[str, dict[str, tuple[str, set[str], set[str]]]] = defaultdict(dict)
+    for inv, orders in rd.linked(PO_INVOICE_ORDER, invoices, po_recs).items():
+        for vendor, vmarks in to_vendor.get(inv, ()):
+            for sup, smarks in of_vendor.get(vendor, ()):
+                if sup not in things:
+                    continue
+                for po, pmarks in orders:
+                    _s, via, marks = found[po].setdefault(things[sup].rep.object_id,
+                                                          (sup, set(), set()))
+                    via |= {inv, vendor}
+                    marks |= {pmarks, vmarks, smarks}
+    return {po: Billed(sup, tuple(sorted(via)), frozenset(marks))
+            for po, got in found.items() if len(got) == 1 for sup, via, marks in got.values()}
+
+
+def order_supplier_of(thing: Thing, ordered_from: Mapping[str, Sequence[tuple[str, str]]],
+                      billed: Mapping[str, Billed], things: Mapping[str, Thing]
+                      ) -> tuple[Thing, tuple[str, ...], frozenset[str]] | None:
+    """An order's one supplier (``ORDER_SUPPLIER_DOC``), the records it was reached through
+    beyond the order's own link, and the links' markings; None when none, or two (an order
+    linked to two suppliers is never settled by its invoices)."""
+    ends = [(c, m) for r in thing.members for c, m in ordered_from.get(r.object_id, ())
+            if c in things]
+    if ends:
+        if len({things[c].rep.object_id for c, _m in ends}) != 1:
+            return None
+        return things[ends[0][0]], (), frozenset(m for _c, m in ends)
+    got = [b for r in thing.members
+           if (b := billed.get(r.object_id)) is not None and b.supplier in things]
+    if len({things[b.supplier].rep.object_id for b in got}) != 1:
+        return None
+    return (things[got[0].supplier], tuple(sorted({o for b in got for o in b.via})),
+            frozenset().union(*(b.marks for b in got)))
+
+
+def order_supplier(row: Row, thing: Thing, ordered_from: Mapping[str, Sequence[tuple[str, str]]],
+                   billed: Mapping[str, Billed], things: Mapping[str, Thing],
+                   columns: Sequence[str] = SUPPLIER_COLUMNS) -> Thing | None:
+    """``supplier`` (the name) from the order's one supplier, read into the row as
+    ``name_linked`` reads a linked party; one reached through the order's PO invoices
+    (``billed_suppliers``) is read with those invoices, vendors and links into ``columns``
+    only: a finance-marked invoice marks the supplier columns, never the order's row."""
+    ends = [e for r in thing.members for e in ordered_from.get(r.object_id, ())]
+    if any(c in things for c, _m in ends):
+        return name_linked(row, ends, things, "supplier")
+    got = order_supplier_of(thing, {}, billed, things)
+    if got is None:
+        row.values["supplier"] = None
+        return None
+    sup, via, marks = got
+    name_linked(row, [(sup.rep.object_id, "[]")], things, "supplier")
+    for col in columns:
+        for oid in via:
+            row.read_record(oid, "*", column=col)
+        row.col_link_marks[col] |= marks
+    return sup
+
+
 PO_PROPS = ("po_number", "fm_po_number", "sage_po_number", "fm_generated_po_id", "order_date",
             "expected_date", "vendor_number", "vendor_name", "currency", "total_cost",
             "purchaser_code", "requisitioner", "incoterms", "tracking_number", "status",
-            "fm_status", "bc_status", "sage_is_complete", "fm_created_at")
+            "fm_status", "bc_status", "sage_is_complete", "fm_created_at", "outstanding_cost",
+            "received_cost")
 PO_LINE_PROPS = ("ordered_quantity", "received_quantity", "invoiced_quantity", "unit_price",
                  "line_total", "bc_direct_unit_cost", "bc_amount_excluding_tax", "fm_item_cost",
-                 "uom", "description", "item_code", "bc_expected_receipt_date", "line_type")
+                 "uom", "description", "item_code", "bc_expected_receipt_date", "line_type",
+                 "outstanding_cost")
 
 
 @dataclass
@@ -1143,11 +1259,16 @@ def receipt_note(found: Sequence[Any]) -> tuple[str | None, "Sources"]:
         "(header_lines_differ) the value is in dispute and the row says so. NULL (never 0) "
         "when the source states 0 and no line is priced: no price is on record, and a sum "
         "counts such a row as unread, not as free. Also NULL when the lines are the only source "
-        "and some line is unverified (total_basis lines_unverified)"),
+        "and some line is unverified (total_basis lines_unverified). Sage keeps only the "
+        "outstanding amount on a PO and clears it on close, so closed Sage POs predating "
+        "po_value_snapshots hold NULL total (not stated, never 0); history before the earliest "
+        "snapshot_date in po_value_snapshots is not stated"),
        ("total_basis", "text", "header (a copy's stated total) or lines (carrier header "
         "zero/absent and every carrier line priced and trusted: the sum of the lines, before "
         "tax and charges); lines_unverified without a total when the lines would be its only "
-        "source and some line is unverified; NULL without a total (no price on record)"),
+        "source and some line is unverified; NULL without a total (no price on record; for "
+        "closed Sage POs, Sage keeps only outstanding amount so history before "
+        "po_value_snapshots is not stated)"),
        ("lines_total", "money", "the sum of the PO's lines' line_total (the lines "
         "purchase_order_lines shows, a FileMaker line's quantity x item cost), when every "
         "line has one trusted amount in one currency; NULL when any line is unverified or "
@@ -1164,22 +1285,36 @@ def receipt_note(found: Sequence[Any]) -> tuple[str | None, "Sources"]:
         "is the header and this says so, never a silent choice (the data check lists these "
         "orders); false when they agree; NULL (unknown) when either side is not stated or "
         "trusted, never false for a total no line checks"),
+       ("outstanding", "money", OUTSTANDING_DOC + "; the sum of its lines' (purchase_order_lines."
+        "outstanding), which the nightly invariants reconcile it with"),
+       ("received_value", "money", RECEIVED_DOC),
        ("purchaser", "text", "purchaser code"),
        ("line_count", "integer", "PO lines (of the copy that holds them: the issuing "
-        "system's, a BC posting's only when no other copy holds lines)"),
+        "system's, a BC posting's only when no other copy holds lines; plus another copy's "
+        "line of a product the holding copy has no line of)"),
        ("as_of", "date", "the day the verdict was computed"),
-       handle_col("supplier", "the PO's PurchaseOrder.ordered_from link")],
+       handle_col("supplier", ORDER_SUPPLIER_DOC)],
        reads=("PurchaseOrder", "PurchaseOrderLine", "SupplierConfirmation", "SupplierInvoice",
-              "Supplier", "RelSilverPurchaseOrders", "Receipt", "Product"),
-       memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products"), version=13,
-       classed=True)
+              "Supplier", "RelSilverPurchaseOrders", "Receipt", "Product", *ORDER_SUPPLIER_READS),
+       memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products",
+              "purchase_orders_billed", *ORDER_SUPPLIER_MEMOS), version=19,
+       classed=True, grain=("po_number",))
 def _purchase_orders(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     model = purchase_model(rd, as_of)
     suppliers, things = supplier_things(rd)
     ordered_from, num_fallbacks, lines, held, numbers, prices = _po_shared(rd, model, suppliers)
+    billed = _po_billed(rd, model)
     for top, po in model["orders"].items():
         yield _po_row(po, things, ordered_from, as_of, lines, held,
-                      num_fallbacks=num_fallbacks, numbers=numbers, prices=prices, rd=rd)
+                      num_fallbacks=num_fallbacks, numbers=numbers, prices=prices, rd=rd,
+                      billed=billed)
+
+
+def _po_billed(rd: Reader, model: Mapping[str, Any]) -> dict[str, Billed]:
+    """``billed_suppliers`` of the model's orders (memoised across ``purchase_orders`` and
+    ``purchase_order_lines``)."""
+    return rd.memo("purchase_orders_billed", lambda: billed_suppliers(
+        rd, {r.object_id: r for p in model["orders"].values() for r in p.thing.members}))
 
 
 def _po_shared(
@@ -1288,8 +1423,11 @@ def _po_number_fallbacks(
 def _held_lines(rd: Reader, model: Mapping[str, Any]) -> tuple[dict[str, Rec], Counter]:
     """Every PO line record, and how many orders hold each (a line two hold is shown by
     neither)."""
-    return (rd.records("PurchaseOrderLine", PO_LINE_PROPS),
-            Counter(ln for p in model["orders"].values() for ln, _m in p.lines))
+    lines = rd.records("PurchaseOrderLine", PO_LINE_PROPS)
+    products, pthings = product_things(rd)
+    for_item = rd.linked("PurchaseOrderLine.for_item", lines, products)
+    add_uncarried_lines(model, lines, for_item, pthings)
+    return lines, Counter(ln for p in model["orders"].values() for ln, _m in p.lines)
 
 
 def _shown_lines(po: Purchase, lines: Mapping[str, Rec], held: Counter,
@@ -1353,10 +1491,7 @@ def _lines_total(
             continue
         row.cites[col] = [first.handle, first.field_path]
         for rec, cell, link_marks in used:
-            row.read_record(rec.object_id, cell.handle, column=col)
-            row.col_link_marks[col].add(link_marks or "[]")
-            if cell.marks not in ("", "[]"):
-                row.col_link_marks[col].add(cell.marks)
+            row.read_cell(col, cell, rec.object_id, link_marks=link_marks)
         if order_cur is not None and col.endswith("_currency"):
             row.read_record(carrier.object_id, column=col)
 
@@ -1380,7 +1515,8 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
             as_of: dt.date, lines: Mapping[str, Rec], held: Counter,
             num_fallbacks: tuple[dict[str, Rec], dict[str, list[tuple[Rec, str]]]] | None = None,
             numbers: Mapping[str, tuple[Rec, str]] | None = None,
-            prices: Mapping[str, Rec] | None = None, rd: Any = None) -> Row:
+            prices: Mapping[str, Rec] | None = None, rd: Any = None,
+            billed: Mapping[str, Billed] | None = None) -> Row:
     thing = po.thing
     numbers = numbers or {}
     row = Row(thing)
@@ -1445,9 +1581,8 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
                     row.marks.add(lm)
                 row.read(rcell, "po_number", rval, rec=rrec)
                 row.read(rcell, "supplier_po_number", rval, rec=rrec)
-    sup = party_handle(row, "supplier", name_linked(
-        row, [e for r in thing.members for e in ordered_from.get(r.object_id, ())],
-        things, "supplier"))
+    sup = party_handle(row, "supplier", order_supplier(row, thing, ordered_from, billed or {},
+                                                       things))
     if row.values.get("supplier") is None:
         fill(row, thing, "supplier", "vendor_name")
     if fill(row, thing, "vendor_number", "vendor_number") is None and sup is not None:
@@ -1523,6 +1658,8 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
     settle_total(row)
     row.values.setdefault("total_basis", "header" if row.values.get("total") is not None
                           else None)
+    money_of(row, thing, "outstanding", "outstanding_cost")
+    money_of(row, thing, "received_value", "received_cost")
     if fill(row, thing, "purchaser", "purchaser_code") is None:
         fill(row, thing, "purchaser", "requisitioner")
     row.values["line_count"] = len(po.lines)
@@ -1570,18 +1707,21 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
         "Portal line holds no edit time of its own). Without that line the line is "
         "migrated_unverified and line_total is NULL (stated_line_total): it is unpriced for "
         "every reader, never a trusted wrong figure"),
-       ("amount_basis", "text", "how unit_price and line_total were read: stated (the line's "
-        "own), origin_item_cost (the origin system's own item cost x quantity, the migration's "
-        "figures set aside) or migrated_unverified (a migrated copy of more than one unit with "
-        "no single origin line to check it, or one that states no quantity: unit_price may hold "
-        "the extended amount, so unit_price and line_total are NULL and stated_* hold the "
-        "source's figures)"),
+       ("amount_basis", "text", "how unit_price and line_total were read: not_stated (the "
+        "line's system states neither: a Sage line, its mirror serving no unit cost; both "
+        "NULL, never 0), stated (the line's own), origin_item_cost (the origin system's own item cost x quantity: the migration's "
+        "figures set aside, or a FileMaker line's own, which states no total) or "
+        "migrated_unverified (a migrated copy of more than one unit with no single origin "
+        "line to check it, or one that states no quantity: unit_price may hold the extended "
+        "amount, so unit_price and line_total are NULL and stated_* hold the source's figures); "
+        "NULL when the line states no unit price"),
        ("stated_unit_price", "money", "the SOURCE'S OWN unit price of a migrated_unverified "
         "line, NOT VERIFIED (it may be the extended amount): kept apart so no sum or price "
         "reads it; NULL on every other line"),
        ("stated_line_total", "money", "the SOURCE'S OWN line total of a migrated_unverified "
         "line, NOT VERIFIED (the migration may have multiplied it by the quantity twice): kept "
         "apart so no sum reads it; NULL on every other line"),
+       ("outstanding", "money", OUTSTANDING_DOC.replace("the order", "the line")),
        ("expected_date", "date", "the line's expected receipt date: BC's own "
         "(expected_basis bc_expected_receipt_date), else, for an unreceived line of an order "
         "no record or supplier dates (purchase_orders.date_basis supplier_lead_time or NULL), "
@@ -1594,17 +1734,19 @@ def _po_row(po: Purchase, things: Mapping[str, Thing], ordered_from: Mapping[str
         "purchase_orders on handle)"),
        ("product_handle", "text", "handle of linked item (PurchaseOrderLine.for_item; join "
         "products on handle)"),
-       handle_col("supplier", "its PO's PurchaseOrder.ordered_from link (the PO's "
-                  "supplier_handle)")],
+       handle_col("supplier", "its PO's supplier_handle: " + ORDER_SUPPLIER_DOC)],
       reads=("PurchaseOrderLine", "PurchaseOrder", "SupplierConfirmation", "SupplierInvoice",
-             "Supplier", "Product", "RelSilverPurchaseOrders", "Receipt", "SupplierItem"),
-      memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products"), version=13,
-      classed=True)
+             "Supplier", "Product", "RelSilverPurchaseOrders", "Receipt", "SupplierItem",
+             *ORDER_SUPPLIER_READS),
+      memos=("suppliers", "purchase_orders", "purchase_orders_shared", "products",
+             "purchase_orders_billed", *ORDER_SUPPLIER_MEMOS), version=18,
+      classed=True, grain=RECORD_GRAIN, stated={"amount_basis": ("unit_price",)})
 def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from operating import po_status
     model = purchase_model(rd, as_of)
     suppliers, things = supplier_things(rd)
     ordered_from, num_fallbacks, lines, held, numbers, prices = _po_shared(rd, model, suppliers)
+    billed = _po_billed(rd, model)
     products, pthings = product_things(rd)
     for_item = rd.linked("PurchaseOrderLine.for_item", lines, products)
     for_item_lead = rd.linked("PurchaseOrderLine.for_item", lines, products, ("lead",))
@@ -1612,7 +1754,8 @@ def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         if not po.lines:
             continue
         head = _po_row(po, things, ordered_from, as_of, lines, held,
-                       num_fallbacks=num_fallbacks, numbers=numbers, prices=prices, rd=rd)
+                       num_fallbacks=num_fallbacks, numbers=numbers, prices=prices, rd=rd,
+                       billed=billed)
         carrier = _carrier(po, lines)
         for ln, link_marks in po.lines:
             rec = lines.get(ln)
@@ -1670,6 +1813,7 @@ def _purchase_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                 money(row, f"stated_{col}" if unpriced else col, cell, nrec, cur)
                 money(row, col if unpriced else f"stated_{col}", None, None, cur)
             row.values["amount_basis"] = basis
+            money(row, "outstanding", *pick(lthing, "outstanding_cost"), cur)
             if fill(row, lthing, "expected_date", "bc_expected_receipt_date",
                     to_date) is not None:
                 row.values["expected_basis"] = "bc_expected_receipt_date"
@@ -1708,282 +1852,7 @@ def _supplier_lead_line(row: Row, src: Any, po: "Purchase", line: str,
     read.into(row)
 
 
-AP_OPEN = "RelSageApOpenDocument"
-GL_CHART = ("RelSageGlAccount", "RelSageGlAcgrp", "RelSageApDsd")   # the payee class's records
-VENDOR_SUPPLIER_LINKS = ("RelSageApVendor.portal_supplier_by_sage_id",
-                         "RelSageApVendor.portal_supplier", "RelSageApVendor.bc_vendor")
-# Sage AP's due date is ``dateinvcdu`` (APOBL; AR's ARODOC field is ``datedue``, which AP
-# rows do not hold: 0 of 73,437 live on 11-21, every AP due date and aging was empty)
-AP_PROPS = ("idinvc", "sage_pk", "idvend", "txttrxtype", "dateinvc", "dateinvcdu", "datedue",
-            "amtduetc", "amtinvctc", "codecurn", "swpaid", "idponbr", "descinvc")
-SAGE_AP_DOC = {"1": "invoice", "2": "debit note", "3": "credit note", "4": "interest",
-               "5": "unapplied cash", "10": "prepayment", "11": "payment"}
-AP_DOC_TYPE_DOC = doc_type_doc(SAGE_AP_DOC, "payments, prepayments, unapplied cash and "
-                               "credit notes") + "; a Business Central purchase invoice is an invoice"
-PURCHASE_INVOICE_PROPS = ("bc_number", "vendor_invoice_number", "order_number",
-                          "vendor_number", "invoice_date", "due_date", "status", "currency",
-                          "subtotal", "total_amount", "remaining_amount")
-
-
-def _ap_vendors(rd: Reader) -> dict[str, Thing]:
-    recs = rd.records("RelSageApVendor", ("vendname", "vendorid", "shortname", "idgrp",
-                                          "glaccnt", "distsetid"))
-    return {oid: Thing([rec]) for oid, rec in recs.items()}
-
-
-def _gl_chart(rd: Reader) -> tuple[dict[str, tuple], dict[str, tuple[str, tuple[Any, ...]]]]:
-    def make() -> tuple[dict[str, tuple], dict[str, tuple[str, tuple[Any, ...]]]]:
-        accounts = payee_class.chart(
-            rd.records("RelSageGlAccount", payee_class.ACCOUNT_PROPS),
-            rd.records("RelSageGlAcgrp", payee_class.GROUP_PROPS))
-        dist_sets = payee_class.distsets(
-            rd.records("RelSageApDsd", payee_class.DISTSET_PROPS), accounts)
-        return accounts, dist_sets
-    return rd.memo("gl_chart", make)
-
-
-def _payee(rd: Reader, row: Row, vendor: Thing | None) -> None:
-    """``payee_class`` (``payee_class.classify_vendor``): the vendor's default account, or
-    its AP distribution set when no default account is set, and the referenced GL records
-    are read into that column."""
-    if vendor is None:
-        row.values["payee_class"] = "unknown"
-        return
-    accounts, dist_sets = _gl_chart(rd)
-    cls, refs = payee_class.classify_vendor(vendor.rep, accounts, dist_sets)
-    row.values["payee_class"] = cls
-    row.used(vendor.rep, vendor.rep.cell("glaccnt"))
-    row.used(vendor.rep, vendor.rep.cell("distsetid"))
-    for rec in refs:
-        row.read_record(rec.object_id, "*", column="payee_class")
-
-
-def _ap_row(rd: Reader, rec: Rec, vendors: Mapping[str, Thing],
-            owner: Mapping[str, list], as_of: dt.date) -> Row:
-    thing = Thing([rec])
-    row = Row(thing)
-    fill(row, thing, "supplier_code", "idvend")
-    if fill(row, thing, "document_number", "idinvc") is None:
-        pk_cell, pk_rec = pick(thing, "sage_pk")
-        raw_pk = _text(pk_cell.value) if pk_cell is not None else None
-        if raw_pk and "|" in raw_pk:
-            doc_num = raw_pk.split("|", 1)[1].strip() or None
-            if doc_num is not None:
-                row.read(pk_cell, "document_number", doc_num, rec=pk_rec)
-    kind, krec = pick(thing, "txttrxtype")
-    row.read(kind, "document_type", SAGE_AP_DOC.get(_text(kind.value) or "", "other")
-             if kind else None, rec=krec)
-    fill(row, thing, "document_date", "dateinvc", to_date)
-    if fill(row, thing, "due_date", "dateinvcdu", to_date) is None:
-        fill(row, thing, "due_date", "datedue", to_date)
-    cur = pick(thing, "codecurn")
-    cell, crec = pick(thing, "amtduetc")
-    if cell is None:
-        cell, crec = rec.cell("amtduetc"), rec   # a zero balance is a value
-    money(row, "amount_due", cell, crec, cur)
-    money(row, "original_amount", *pick(thing, "amtinvctc"), cur)
-    fill(row, thing, "po_number", "idponbr")
-    fill(row, thing, "description", "descinvc")
-    vendor = name_linked(row, owner.get(rec.object_id) or [], vendors, "supplier", "vendname")
-    if vendor is not None:
-        fill(row, vendor, "vendor_group", "idgrp")
-    _payee(rd, row, vendor)
-    suppliers, things, of_vendor = vendor_suppliers(rd)
-    party_handle(row, "supplier", one_party(
-        row, of_vendor.get(vendor.rep.object_id, []) if vendor is not None else [], things))
-    return row
-
-
-def vendor_suppliers(rd: Reader) -> tuple[dict[str, Rec], dict[str, Thing],
-                                          dict[str, list[tuple[str, str]]]]:
-    """The suppliers, their things and Sage AP vendor id -> its supplier link ends (the
-    vendor's settled links to a Portal or BC supplier; memoised)."""
-    def make() -> tuple[dict[str, Rec], dict[str, Thing], dict[str, list[tuple[str, str]]]]:
-        suppliers, things = supplier_things(rd)
-        vendors = _ap_vendors(rd)
-        out: dict[str, list[tuple[str, str]]] = defaultdict(list)
-        for link_type in VENDOR_SUPPLIER_LINKS:
-            for vid, ends in rd.linked(link_type, vendors, suppliers).items():
-                out[vid].extend(ends)
-        return suppliers, things, out
-    return rd.memo("vendor_suppliers", make)
-
-
-def one_party(row: Row, ends: Sequence[tuple[str, str]], things: Mapping[str, Thing]
-              ) -> Thing | None:
-    """The one real party ``ends`` reach (its copies' audience keys and the links'
-    markings join the row), else None (none, or two different parties)."""
-    held = [(c, marks) for c, marks in ends if c in things]
-    if len({things[c].rep.object_id for c, _ in held}) != 1:
-        return None
-    for _c, marks in held:
-        row.marks.add(marks)
-    thing = things[held[0][0]]
-    row.add_thing(thing)
-    return thing
-
-
-VENDOR_GROUP_DOC = ("the Sage AP vendor group of the document's vendor (idgrp: DEF, USD, PAY, PAYACH, "
-                    "CONTU). It is how Sage books and pays the vendor, NOT a trade flag: trade "
-                    "suppliers and non-trade payees (card issuers, tax bodies, utilities, "
-                    "individuals' expenses) share DEF and USD, PAYACH pays by ACH, PAY is "
-                    "payroll. The trade / non-trade split is payee_class")
-
-
-def ap_open_docs(rd: Reader) -> tuple[dict[str, Rec], dict[str, Thing],
-                                      dict[str, list[tuple[str, str]]]]:
-    """All held Sage AP documents, AP vendors and AP->Vendor links, memoised under
-    ``'ap_open'`` so ``supplier_invoices`` and ``supplier_balances`` scan
-    ``RelSageApOpenDocument`` once when co-located."""
-    def make() -> tuple[dict[str, Rec], dict[str, Thing], dict[str, list[tuple[str, str]]]]:
-        docs = rd.records(AP_OPEN, AP_PROPS)
-        vendors = _ap_vendors(rd)
-        owner = rd.linked(f"{AP_OPEN}.vendor", docs, vendors)
-        return docs, vendors, owner
-    return rd.memo("ap_open", make)
-
-
-@view("supplier_invoices", "Every supplier document once: Sage AP documents of every kind "
-      "(invoices, debit and credit notes, interest, prepayments, payments; paid or not: "
-      "document_type tells them apart, an invoice count is document_type = 'invoice') and "
-      "Business Central's purchase invoices (pilot = true). Amounts in "
-      "the document's own currency.",
-      [("supplier", "text", "supplier name"), ("supplier_code", "text", "vendor code"),
-       ("document_number", "text", "the supplier's document number"),
-       ("document_type", "text", AP_DOC_TYPE_DOC),
-       ("document_date", "date", "document date"), ("due_date", "date", "due date"),
-       ("original_amount", "money", "document amount"),
-       ("amount_due", "money", "still to pay (0 once paid)"),
-       ("paid", "boolean", "fully paid: Sage swpaid 1, else (BC) amount_due 0"),
-       ("po_number", "text", "the PO it bills, when stated"),
-       ("description", "text", "Sage document description (descinvc)"),
-       ("vendor_group", "text", VENDOR_GROUP_DOC),
-       ("payee_class", "text", payee_class.DOC + "; a Business Central invoice: unknown"),
-       ("po_handle", "text", "handle of linked purchase order (RelSageApOpenDocument.purchase_order / "
-        "PurchaseInvoice.invoices, else exact po_number match; join purchase_orders on handle)"),
-       handle_col("supplier", "a Sage document's vendor (its RelSageApOpenDocument.vendor link) "
-                  "and that vendor's settled link to a Portal or BC supplier "
-                  f"({', '.join(VENDOR_SUPPLIER_LINKS)}); a BC invoice's "
-                  "PurchaseInvoice.billed_by link")],
-      reads=(AP_OPEN, "RelSageApVendor", "PurchaseInvoice", "PurchaseOrder", "Supplier", *GL_CHART),
-      memos=("suppliers", "vendor_suppliers", "gl_chart", "ap_open"), version=5, classed=True)
-def _supplier_invoices(rd: Reader, as_of: dt.date) -> Iterator[Row]:
-    docs, vendors, owner = ap_open_docs(rd)
-    po_recs = rd.records("PurchaseOrder", ("po_number", "sage_po_number", "fm_po_number"))
-    po_things = rd.clusters("PurchaseOrder", po_recs) if po_recs else []
-    po_by_id = {r.object_id: t for t in po_things for r in t.members}
-    po_by_num = build_unique_index(
-        po_things, ("po_number", "sage_po_number", "fm_po_number"), min_len=4, require_digit=True)
-    ap_to_po = rd.linked(f"{AP_OPEN}.purchase_order", docs, po_recs) if po_recs else {}
-
-    for oid in sorted(docs):
-        rec = docs[oid]
-        row = _ap_row(rd, rec, vendors, owner, as_of)
-        paid = rec.cell("swpaid")
-        row.used(rec, paid)
-        row.values["paid"] = None if paid is None else (_text(paid.value) or "") == "1"
-        classify(row, rd, pilot=bc_only([rec]), labels=("document_number", "po_number"),
-                 parties=("supplier",))
-        po_thing, po_lmarks = single_linked_with_marks(ap_to_po.get(oid, ()), po_by_id)
-        po_from_text = False
-        if po_thing is None:
-            po_key = norm_upper(row.values.get("po_number"))
-            if len(po_key) >= 4:
-                po_thing = po_by_num.get(po_key)
-                po_from_text = po_thing is not None
-        set_col_handle(row, "po_handle", po_thing, po_lmarks)
-        if po_from_text:
-            row.derive("po_handle", row, "po_number")
-        yield row
-    suppliers, things = supplier_things(rd)
-    bc = rd.records("PurchaseInvoice", PURCHASE_INVOICE_PROPS)
-    billed_by = rd.linked("PurchaseInvoice.billed_by", bc, suppliers)
-    bc_to_po = rd.linked("PurchaseInvoice.invoices", bc, po_recs) if (bc and po_recs) else {}
-    bc_to_po_lead = rd.linked("PurchaseInvoice.names_order", bc, po_recs, ("lead",)) if (bc and po_recs) else {}
-    for thing in rd.clusters("PurchaseInvoice", bc):
-        row = Row(thing)
-        party_handle(row, "supplier", name_linked(
-            row, [e for r in thing.members for e in billed_by.get(r.object_id, ())],
-            things, "supplier"))
-        fill(row, thing, "supplier_code", "vendor_number")
-        if fill(row, thing, "document_number", "vendor_invoice_number") is None:
-            fill(row, thing, "document_number", "bc_number")
-        row.values["document_type"] = "invoice"
-        fill(row, thing, "document_date", "invoice_date", to_date)
-        fill(row, thing, "due_date", "due_date", to_date)
-        money_of(row, thing, "original_amount", "total_amount")
-        money_of(row, thing, "amount_due", "remaining_amount")
-        left = row.values.get("amount_due")
-        row.values["paid"] = None if left is None else left == 0
-        fill(row, thing, "po_number", "order_number")
-        row.values["description"] = None
-        classify(row, rd, pilot=bc_only(thing.members), labels=("document_number", "po_number"),
-                 parties=("supplier",))
-        row.values["payee_class"] = "unknown"
-        po_thing, po_lmarks = resolve_solid_then_lead(
-            [e for r in thing.members for e in bc_to_po.get(r.object_id, ())],
-            [e for r in thing.members for e in bc_to_po_lead.get(r.object_id, ())],
-            po_by_id,
-        )
-        po_from_text = False
-        if po_thing is None:
-            po_key = norm_upper(row.values.get("po_number"))
-            if len(po_key) >= 4:
-                po_thing = po_by_num.get(po_key)
-                po_from_text = po_thing is not None
-        set_col_handle(row, "po_handle", po_thing, po_lmarks)
-        if po_from_text:
-            row.derive("po_handle", row, "po_number")
-        yield row
-
-
-@view("supplier_balances", "What PLX owes suppliers now: every open (unpaid) Sage AP "
-      "document with its remaining balance, aged by due date, in its own currency "
-      "(prepayments and credit notes negative). Business Central's aged payables are not "
-      "in this view.",
-      [("supplier", "text", "supplier name"), ("supplier_code", "text", "vendor code"),
-       ("document_number", "text", "the supplier's document number"),
-       ("document_type", "text", AP_DOC_TYPE_DOC),
-       ("document_date", "date", "document date"), ("due_date", "date", "due date"),
-       ("amount_due", "money", "remaining balance, Sage AP amtduetc in codecurn; only documents "
-        "Sage marks unpaid (swpaid 0)"),
-       ("original_amount", "money", "document amount"),
-       ("days_overdue", "integer", "as_of - due_date in days (Sage AP dateinvcdu); 0 or less: "
-        "not yet due. Overdue = owed and past due: amount_due > 0 and days_overdue > 0; a "
-        "credit, receipt or prepayment (amount_due < 0) is never overdue whatever its date "
-        "(net it in only when a net balance is asked for)"),
-       ("aging_bucket", "text", "days_overdue in buckets: current (0 or less), 1-30, "
-        "31-60, 61-90, over 90"),
-       ("po_number", "text", "the PO it bills, when stated"),
-       ("description", "text", "Sage document description (descinvc)"),
-       ("vendor_group", "text", VENDOR_GROUP_DOC),
-       ("payee_class", "text", payee_class.DOC),
-       ("as_of", "date", "the day the aging was computed"),
-       handle_col("supplier", "a Sage document's vendor (its RelSageApOpenDocument.vendor link) "
-                  "and that vendor's settled link to a Portal or BC supplier "
-                  f"({', '.join(VENDOR_SUPPLIER_LINKS)}); a BC invoice's "
-                  "PurchaseInvoice.billed_by link")],
-      reads=(AP_OPEN, "RelSageApVendor", "Supplier", *GL_CHART),
-      memos=("suppliers", "vendor_suppliers", "gl_chart", "ap_open"), covers=False, version=4,
-      classed=True)   # the open documents only
-def _supplier_balances(rd: Reader, as_of: dt.date) -> Iterator[Row]:
-    docs, vendors, owner = ap_open_docs(rd)
-    for oid in sorted(docs):
-        rec = docs[oid]
-        paid = rec.cell("swpaid")
-        if paid is None or (_text(paid.value) or "") != "0":
-            continue   # paid (or no paid flag stated): not open
-        row = _ap_row(rd, rec, vendors, owner, as_of)
-        row.used(rec, paid)
-        days, bucket = aging_bucket(row.values.get("due_date"), as_of)
-        row.values["days_overdue"], row.values["aging_bucket"] = days, bucket
-        for col in ("days_overdue", "aging_bucket"):
-            row.derive(col, row, "due_date")
-        row.values["as_of"] = as_of
-        classify(row, rd, pilot=bc_only([rec]), labels=("document_number", "po_number"),
-                 parties=("supplier",))
-        yield row
-
-
+# the supplier-document views (their own module: module size); registered in this order
+from operating.pg import business_views_supply_ap  # noqa: E402,F401
 from operating.pg import business_views as _bv  # noqa: E402
 _bv._register_submodules()

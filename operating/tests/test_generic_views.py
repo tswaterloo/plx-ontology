@@ -1,6 +1,8 @@
 """The generic door (``operating.pg.generic_views`` over ``operating.pg.generic_records``,
 DOOR v2 with range-shaped class settings): record_types, records and record_links read
-through ``plx.sql`` as the NOLOGIN reader role, checked at the boundary.
+as the repository's fixed statements read them (``_read(..., raw=True)``, the NOLOGIN
+internal role: the model's plx.sql refuses them, ``test_raw_door_store``), checked at the
+boundary.
 
 A store with records of several systems (Portal customers held twice and joined by an
 identity link, a finance-marked customer, an invoice whose amount is finance-marked and one
@@ -187,6 +189,7 @@ class Fixture:
                 time.sleep(0.5 * (attempt + 1))
         with psycopg.connect(cls.dsn, autocommit=True) as c:
             c.execute(f"GRANT {sql_views.ROLE} TO CURRENT_USER")
+            c.execute(f"GRANT {sql_views.INTERNAL_ROLE} TO CURRENT_USER")
         cls.types = gv.build_catalog(cls.dsn, SCHEMA)
         cls.built = gr.build(cls.dsn, workers=2)
 
@@ -220,11 +223,38 @@ class Fixture:
                                 schema=SCHEMA, grammar=None, contracts=ev.CONTRACTS,
                                 clock=lambda: ev.NOW)
 
-    def call(self, args, actor=FULL, owner=False):
+    def call(self, args, actor=FULL, owner=False, model=False):
+        """plx.sql as ``actor``; a statement over a raw relation (``sql_views.RAW``) is read
+        the way the repository's own fixed statements read it (``internal``: the door's
+        semantics they keep), unless ``model`` (the model's plx.sql, which refuses it)."""
+        from operating.pg import sql_views
         full = (lambda base, a: TAG if a is FULL else "")
+        if not model and "sql" in args and sql_views.reads_raw(args["sql"]):
+            return self.internal(args, actor, owner)
         with mock.patch("operating.pg.people_excluded.full_reader", full):
             out = ts.SqlTool(self.base(owner)).call("plx.sql", args, actor)
         if "error" not in out and "sql" in args:
+            self.assertEqual(validate(out, ts._CONTRACT["output"], root=ev.CONTRACTS), [],
+                             json.dumps(out)[:1500])
+        return out
+
+    def internal(self, args, actor=FULL, owner=False):
+        """``args["sql"]`` read as an internal reader reads it (``_read(..., raw=True)``, as
+        plx.chain does: the internal role through the same door), shown as plx.sql shows a
+        read."""
+        import time
+        full = (lambda base, a: TAG if a is FULL else "")
+        tool = ts.SqlTool(self.base(owner))
+
+        def run(a, who):
+            conn, scope = tool._reader(who)
+            sql = tool._statement(conn, a["sql"])
+            started = time.monotonic()
+            return tool._present(sql, tool._read(conn, scope, sql, who, raw=True), who,
+                                 started)
+        with mock.patch("operating.pg.people_excluded.full_reader", full):
+            out = tool.guarded(run, args, actor)
+        if "error" not in out:
             self.assertEqual(validate(out, ts._CONTRACT["output"], root=ev.CONTRACTS), [],
                              json.dumps(out)[:1500])
         return out
@@ -357,8 +387,11 @@ class GenericViews(Fixture, unittest.TestCase):
         self.assertEqual(self.rows("SELECT count(*) FROM record_types", NOBODY), [["5"]])
         for actor, want in ((FULL, 2), (OPS, 2), (NOBODY, 0)):
             described = self.call({"describe": "SalesInvoice"}, actor)
-            self.assertEqual(described["sample"]["records_you_can_read"], want, actor)
-            self.assertNotIn("4444.44", json.dumps(described) if actor is not FULL else "")
+            # a record type is no view the model describes (C9): no sample, no count
+            self.assertEqual(described["error"]["code"], "unknown_view", actor)
+            self.assertNotIn("4444.44", json.dumps(described))
+            self.assertEqual(self.rows("SELECT count(*) FROM records WHERE type = "
+                                       "'SalesInvoice'", actor), [[str(want)]], actor)
         out = self.call({"sql": "SELECT count(*) FROM records WHERE type = 'SalesInvoice'"},
                         OPS)
         self.assertEqual([r["cells"] for r in out["rows"]], [["2"]])
@@ -369,7 +402,7 @@ class GenericViews(Fixture, unittest.TestCase):
         import psycopg
         from operating.pg import door
         with psycopg.connect(self.dsn) as pg:
-            pg.execute(f"SET LOCAL ROLE {gv.sql_views.ROLE}")
+            pg.execute(f"SET LOCAL ROLE {gv.sql_views.INTERNAL_ROLE}")
             for view in ("records", "record_links"):
                 self.assertEqual(pg.execute(f"SELECT count(*) FROM biz_sql.{view}"
                                             ).fetchone()[0], 0)
@@ -377,7 +410,7 @@ class GenericViews(Fixture, unittest.TestCase):
             # ranges and lists empty or unparsable: nothing (fail closed)
             for held in ("{}", ""):
                 _settings(pg, {door.HELD: held, "plx.classes": "{}"})
-                pg.execute(f"SET LOCAL ROLE {gv.sql_views.ROLE}")
+                pg.execute(f"SET LOCAL ROLE {gv.sql_views.INTERNAL_ROLE}")
                 self.assertEqual(pg.execute("SELECT count(*) FROM biz_sql.records"
                                             ).fetchone()[0], 0)
                 pg.execute("RESET ROLE")
@@ -412,9 +445,8 @@ class GenericViews(Fixture, unittest.TestCase):
                      {"sql": "SELECT * FROM biz_page.records"},
                      {"sql": "SELECT * FROM records; DELETE FROM records"}):
             self.assertIn("error", self.call(args, OPS), args)
-        described = self.call({"describe": "MCTask"})
-        self.assertEqual(described["record_type"]["type"], "MCTask")
-        self.assertIn(ODD, described["sample"]["commonest_values"])
+        described = self.call({"describe": "MCTask"})   # a record type: no raw describe
+        self.assertEqual(described["error"]["code"], "unknown_view")
         self.assertEqual(self.rows("SELECT count(*) FROM records WHERE type = 'MCTask'"),
                          [["71"]])   # nothing dropped
 
@@ -434,9 +466,28 @@ class GenericViews(Fixture, unittest.TestCase):
         self.assertEqual(counts["MCTask"], 71)      # the excluded person's not counted
         self.assertEqual(counts["SalesInvoice"], 2)  # the source-deleted one not counted
         text = "\n".join(lines)
-        self.assertIn("- mission_control: MCTask (", text)
-        self.assertNotIn("Email", text)             # held by no table: not offered
+        # never offered in the raw records (C9): a type they alone hold is offered in
+        # other_records when no curated view holds it, else not at all
+        from operating.pg import other_records as orr
+        self.assertNotRegex(text, r"\brecords\b")
+        if "MCTask" in orr.held_types():
+            self.assertNotIn("MCTask", text)
+        else:
+            self.assertIn("in other_records", text.split("MCTask (", 1)[1].split(")")[0])
+        self.assertNotIn("Email", text)
         self.assertNotIn("71", text)                # no count in the prompt
+        # a type a curated view holds is offered with that view, never with ``records``
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            c.execute("UPDATE biz.record_types SET tables = ARRAY['records', "
+                      "'mission_control_items'] WHERE type = 'MCTask'")
+            try:
+                held = "\n".join(ts.catalog_lines(c))
+            finally:
+                c.execute("UPDATE biz.record_types SET tables = ARRAY['records'] "
+                          "WHERE type = 'MCTask'")
+        self.assertIn("- mission_control: MCTask (", held)
+        self.assertIn("in mission_control_items", held)
+        self.assertNotRegex(held, r"\brecords\b")
         with psycopg.connect(self.dsn) as c:
             keyed = {t: ts.catalog_keys(f) for t, f in c.execute(
                 "SELECT type, fields FROM biz.record_types WHERE cardinality(tables) > 0")}
@@ -528,10 +579,10 @@ class TeamsRecords(Fixture, unittest.TestCase):
             self.assertNotIn("Chat topic", listed)
             self.assertNotIn("Chat line", listed)
             described = self.call({"describe": "TeamsChat"}, actor)
-            self.assertEqual(described["sample"]["records_you_can_read"], 0, actor)
+            self.assertEqual(described["error"]["code"], "unknown_view", actor)
             self.assertNotIn("Chat topic", json.dumps(described))
-        self.assertEqual(self.call({"describe": "TeamsChat"}, FULL)["sample"][
-            "records_you_can_read"], 1)
+        self.assertEqual(self.rows("SELECT count(*) FROM records WHERE type = 'TeamsChat'",
+                                   FULL), [["1"]])
 
 
 SCOPED_DOMAIN = dict(DOMAIN, object_types=DOMAIN["object_types"] + [
@@ -1480,8 +1531,9 @@ class LinkIdIndexes(Fixture, unittest.TestCase):
         # the shape the catalog tells the model to use reads the links by that index
         # through the guarded view (a JOIN between the two security-barrier views cannot)
         from operating import ontology_tools_sql_catalog as cat
-        self.assertIn("from_id (or to_id) = ANY(ARRAY(SELECT record_id FROM records",
-                      cat.RULES_GENERIC)
+        # the raw links are the internal readers' shape: the model is told other_record_links
+        self.assertNotRegex(cat.RULES_GENERIC.replace("not record_links", ""),
+                            r"\brecord_links\b")
         shape = ("SELECT link_type, count(*) FROM record_links WHERE from_id = ANY(ARRAY("
                  "SELECT record_id FROM records WHERE type = 'Customer')) GROUP BY 1")
         joined = ("SELECT l.link_type, count(*) FROM records r JOIN record_links l ON "
@@ -1501,15 +1553,12 @@ class LinkIdIndexes(Fixture, unittest.TestCase):
                 c.execute("SET LOCAL enable_seqscan = off")
                 c.execute(f"SET LOCAL search_path = {sql_views.guarded_schema('biz')}, "
                           "pg_catalog")
-                c.execute(f"SET LOCAL ROLE {sql_views.ROLE}")
+                c.execute(f"SET LOCAL ROLE {sql_views.INTERNAL_ROLE}")
                 plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + shape).fetchall())
         self.assertRegex(plan, r"Index (Only )?Scan using \S*from_id\S* on record_links|"
                                r"Bitmap Index Scan on \S*from_id", plan)
         # the fenced lateral the catalog tells the model for a row-by-row join (two hops:
         # the link, then the record at its other end): the join's rows, each read by index
-        self.assertIn("LEFT JOIN LATERAL (SELECT l.to_id FROM record_links l WHERE l.from_id "
-                      "= r.record_id AND l.link_type = '<link>' OFFSET 0) l ON true",
-                      cat.RULES_GENERIC)
         fenced = ("SELECT r.label, l.link_type, o.label FROM records r JOIN LATERAL (SELECT "
                   "l.link_type, l.to_id FROM record_links l WHERE l.from_id = r.record_id "
                   "OFFSET 0) l ON true JOIN LATERAL (SELECT o.label FROM records o WHERE "
@@ -1525,7 +1574,7 @@ class LinkIdIndexes(Fixture, unittest.TestCase):
                     c.execute("SELECT set_config(%s, %s, true)", (k, v))
                 c.execute(f"SET LOCAL search_path = {sql_views.guarded_schema('biz')}, "
                           "pg_catalog")
-                c.execute(f"SET LOCAL ROLE {sql_views.ROLE}")
+                c.execute(f"SET LOCAL ROLE {sql_views.INTERNAL_ROLE}")
                 c.execute("SET LOCAL enable_seqscan = off")   # the fixture is tiny
                 plan = "\n".join(r[0] for r in c.execute("EXPLAIN " + fenced).fetchall())
         self.assertRegex(plan, r"Index (Only )?Scan using \S*from_id\S* on record_links", plan)

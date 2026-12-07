@@ -366,6 +366,7 @@ def _merge_col_marks(row: Row, column: str, cells: Sequence[Cell]) -> None:
         row.col_marks[column] = json.dumps(sorted(marks), separators=(",", ":"))
 
 
+# why its rows carry no record class (contract C3)
 @view(
     "sharepoint_list_items",
     "Every captured SharePoint list item (SharePointListItem, ExpenseReceipt, "
@@ -396,7 +397,8 @@ def _merge_col_marks(row: Row, column: str, cells: Sequence[Cell]) -> None:
     ],
     reads=("SharePointListItem", "ExpenseReceipt", "VendorInvoiceEntry"),
     covers=False,
-    version=2,
+    version=3,
+    grain=("list_id", "item_id"),
 )
 def _sharepoint_list_items(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     # 1. Generic SharePointListItem rows
@@ -521,6 +523,13 @@ def _mc_project_from_audience(audience_key: str | None) -> str | None:
     return None
 
 
+# why its rows carry no record class (contract C3)
+MISSION_CONTROL_ITEMS_UNCLASSED = (
+    "Mission Control and Planner work items: PLX's own task tracking, never a record a "
+    "business system issued (no Business Central copy, no document number a test rule "
+    "reads)")
+
+
 @view(
     "mission_control_items",
     "Every Mission Control project (MCProject), task (MCTask), approval gate (MCApproval), and "
@@ -553,6 +562,8 @@ def _mc_project_from_audience(audience_key: str | None) -> str | None:
     reads=("MCProject", "MCTask", "MCApproval", "PlannerTask"),
     covers=False,
     version=2,
+    unclassed=MISSION_CONTROL_ITEMS_UNCLASSED,
+    grain=("item_kind", "item_id"),
 )
 def _mission_control_items(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     # 0. Mission Control Projects

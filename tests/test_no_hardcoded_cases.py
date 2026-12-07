@@ -362,7 +362,8 @@ class HardcodedCaseGateTests(unittest.TestCase):
             def execute(self, sql, *args):
                 rows = {"to_regclass": [("biz.record_types",)],
                         "max(built_at)": [("x",)],
-                        "FROM": [("T", "t", ["s"], ["name"], ["date"], ["records"])]}
+                        "FROM": [("T", "t", ["s"], ["name"], ["date"],
+                                  ["records", "t_view"])]}
                 key = next(k for k in rows if k in sql)
                 return type("C", (), {"fetchone": lambda _s: rows[key][0],
                                       "fetchall": lambda _s: rows[key]})()

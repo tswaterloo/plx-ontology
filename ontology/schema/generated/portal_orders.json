@@ -3167,6 +3167,209 @@
    ]
   },
   {
+   "id": "RelPublicShipmentItem",
+   "description": "FileMaker legacy shipment item: an item of a FileMaker 2017 shipment: finished product, boxes and total quantity, status. Generated raw type: one record of the Portal reporting-API relation public.shipment_item. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
+   "availability": {
+    "state": "served"
+   },
+   "bindings": [
+    {
+     "id": "gen.public.shipment_item",
+     "source": "portal_api",
+     "relation": "public.shipment_item",
+     "key": [
+      "id"
+     ],
+     "lineage": {
+      "default": "fm_bronze"
+     },
+     "evidence": [
+      {
+       "kind": "live_trace",
+       "ref": "live GET /v1/relations@2026-12-04",
+       "note": "public.shipment_item is listed by GET /v1/relations (domain orders); it is not in the pinned manifest."
+      },
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ],
+     "note": "Lineage is the unconfirmed per-schema default; curated bindings add row-level lineage rules."
+    }
+   ],
+   "properties": [
+    {
+     "name": "auditcreator",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.shipment_item",
+       "path": "auditcreator",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "auditeditor",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.shipment_item",
+       "path": "auditeditor",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampcreated",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.shipment_item",
+       "path": "audittimestampcreated",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "audittimestampmodified",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.shipment_item",
+       "path": "audittimestampmodified",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "description",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.shipment_item",
+       "path": "description",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "id",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.shipment_item",
+       "path": "id",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idfinproduct",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.shipment_item",
+       "path": "idfinproduct",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "idshipment",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.shipment_item",
+       "path": "idshipment",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "qtybox",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.shipment_item",
+       "path": "qtybox",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "qtytotal",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.shipment_item",
+       "path": "qtytotal",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "status",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.shipment_item",
+       "path": "status",
+       "parser": "as_is"
+      }
+     ]
+    },
+    {
+     "name": "status_c",
+     "value_type": "text",
+     "sources": [
+      {
+       "binding": "gen.public.shipment_item",
+       "path": "status_c",
+       "parser": "as_is"
+      }
+     ]
+    }
+   ],
+   "identity_keys": [
+    {
+     "name": "source_key",
+     "properties": [
+      "id"
+     ],
+     "tier": "lead",
+     "unique": false,
+     "scope": "within_binding",
+     "evidence": [
+      {
+       "kind": "upstream_code",
+       "repo": "plx-customer-portal",
+       "path": "services/workbench-api/src/core/catalog.mjs",
+       "commit": "52c9116f77ab",
+       "symbol": "chooseKey",
+       "note": "Pagination key ['id'] (key source: not recorded)."
+      }
+     ]
+    }
+   ],
+   "evidence": [
+    {
+     "kind": "live_trace",
+     "ref": "live GET /v1/relations@2026-12-04",
+     "note": "public.shipment_item is listed by GET /v1/relations (domain orders); it is not in the pinned manifest."
+    }
+   ],
+   "display": [
+    "id",
+    "idshipment",
+    "idfinproduct"
+   ]
+  },
+  {
    "id": "RelSageOeInvoiceDetail",
    "description": "Generated raw type: one record of the Portal reporting-API relation sage.oe_invoice_detail. Raw source records with every approved column; curated types in ontology/schema/domains/ shadow it.",
    "availability": {
@@ -3378,6 +3581,9 @@
        "path": "comminst",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -3894,6 +4100,9 @@
        "path": "ordqtycomm",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -6220,6 +6429,9 @@
        "path": "salesper1",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -6231,6 +6443,9 @@
        "path": "salesper2",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -6242,6 +6457,9 @@
        "path": "salesper3",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -6253,6 +6471,9 @@
        "path": "salesper4",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -6264,6 +6485,9 @@
        "path": "salesper5",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -6275,6 +6499,9 @@
        "path": "salesplt1",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -6286,6 +6513,9 @@
        "path": "salesplt2",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -6297,6 +6527,9 @@
        "path": "salesplt3",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -6308,6 +6541,9 @@
        "path": "salesplt4",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -6319,6 +6555,9 @@
        "path": "salesplt5",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -7376,6 +7615,9 @@
        "path": "comminst",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -9893,6 +10135,9 @@
        "path": "salesper1",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -9904,6 +10149,9 @@
        "path": "salesper2",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -9915,6 +10163,9 @@
        "path": "salesper3",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -9926,6 +10177,9 @@
        "path": "salesper4",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -9937,6 +10191,9 @@
        "path": "salesper5",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -9948,6 +10205,9 @@
        "path": "salesplt1",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -9959,6 +10219,9 @@
        "path": "salesplt2",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -9970,6 +10233,9 @@
        "path": "salesplt3",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -9981,6 +10247,9 @@
        "path": "salesplt4",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -9992,6 +10261,9 @@
        "path": "salesplt5",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -10796,6 +11068,9 @@
        "path": "comminst",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -11228,6 +11503,9 @@
        "path": "ordqtycomm",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -13368,6 +13646,9 @@
        "path": "salesper1",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -13379,6 +13660,9 @@
        "path": "salesper2",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -13390,6 +13674,9 @@
        "path": "salesper3",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -13401,6 +13688,9 @@
        "path": "salesper4",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -13412,6 +13702,9 @@
        "path": "salesper5",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -13423,6 +13716,9 @@
        "path": "salesplt1",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -13434,6 +13730,9 @@
        "path": "salesplt2",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -13445,6 +13744,9 @@
        "path": "salesplt3",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -13456,6 +13758,9 @@
        "path": "salesplt4",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {
@@ -13467,6 +13772,9 @@
        "path": "salesplt5",
        "parser": "as_is"
       }
+     ],
+     "markings": [
+      "finance"
      ]
     },
     {

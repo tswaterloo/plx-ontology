@@ -5,8 +5,10 @@ records. Prints n of m and exits non-zero on any difference.
 
     python3 evals/genie_source_truth.py --dsn "host=/run/plx-standby-pg dbname=plx user=plx_api"
 
-Not covered: the door (a reader's access classes, ``records`` guard); it reads ``biz.records``
-with the declared day joined as the door does (``operating.source_health.RECORDS``).
+Not covered: the door (a reader's access classes). The measures read the business views
+(``measure_sources``); the hand statements still read the raw ``biz.records``, an independent
+check that differs where a view keeps one row per thing (copies joined) or states a date the
+raw record does not.
 """
 from __future__ import annotations
 
@@ -21,14 +23,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import psycopg
 
 from operating import measures as M
-from operating import source_health as H
 
 
 def run(conn, name: str, **kw):
     m = M.measures()[name]
     sql, _cite = M.statement(name, unchecked=True, **kw)
-    sql = sql.replace(M.from_of(m), M.from_of(m).replace("FROM records r", f"FROM {H.RECORDS} r"))
-    cur = conn.execute(sql)
+    cur = conn.execute(sql)   # the measure reads the business views (search_path biz)
     cols = [d.name for d in cur.description]
     return [dict(zip(cols, r)) for r in cur.fetchall()]
 
@@ -103,8 +103,6 @@ def main(argv=None) -> int:
         check("receipt lead time last year: average days", round(Decimal(str(rl[0]["value"])), 2), round(Decimal(str(hl[1])), 2))
         # the stated exclusions count what they leave out (a NULL in a condition must not drop a row from its own count)
         for p_, sql in M.excluded_statements("receipt_lead_time", period=f"{y - 1}"):
-            m = M.measures()["receipt_lead_time"]
-            sql = sql.replace(M.from_of(m), M.from_of(m).replace("FROM records r", f"FROM {H.RECORDS} r"))
             got_n = c.execute(sql).fetchone()
             cols = [d.name for d in c.execute(sql).description]
             n = got_n[cols.index("row_count")]

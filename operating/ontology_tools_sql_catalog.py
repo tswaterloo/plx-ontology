@@ -8,6 +8,7 @@ import json
 import time
 from typing import Any, Sequence
 
+from operating import record_lists
 from operating.pg import business_views as bv
 from operating.pg import sql_views
 
@@ -37,7 +38,9 @@ RULES = (
     "Joins: sales_invoices.order_handle = sales_orders.handle; sales_invoices.shipment_handle "
     "= shipments.handle; stock.product_handle = sales_order_lines.product_handle (LEFT JOIN, "
     "COALESCE(on_hand, 0)). Withheld columns read NULL. Select handle to cite.")
-# the generic views' rule (``records``), said only while they are served (``served_views``)
+# the curated views that hold what was once read from the raw records: the raw relations
+# (``sql_views.RAW``) are no model view (only repository-fixed reads use them); a type no
+# curated view holds is read through the contracted other_records / other_record_links
 RULES_GENERIC = (
     " SharePoint lists (attendance, QA/QC logs, schedules, warehouse tasks, bug trackers, "
     "expense/invoice lists): query sharepoint_list_items FIRST (columns: list_name, site, "
@@ -48,33 +51,26 @@ RULES_GENERIC = (
     "health, target, description, priority, owner, assigned_to, due_date, completed_at, "
     "updated_at, source_system, fields JSONB). Vendor Certificates of Analysis (CoAs): query "
     "certificates_of_analysis FIRST (product, product_code, lot, manufacture_date, document_date, "
-    "supplier, customer). EVERY other captured record of every system "
-    "(FileMaker, Portal, BC and Sage tables, records read out of "
-    "mail ...) is in the generic views: record_types (the catalog of types: plain name, "
-    "systems, fields with kind and meaning, label and date fields, links out/in), records "
-    "(one row per record) and record_links (one row per link between two records). Filter "
-    "records on type = '<Type>' and read a field as fields->>'name' (numbers: "
-    "(fields->>'name')::numeric; money beside fields->>'name_currency', quantities beside "
-    "fields->>'name_unit'). The same thing held by two systems is two records joined by an "
-    "identity link (record_types.identity_links, in record_links). {describe: '<Type>'} "
-    "shows a type's fields, sample records and commonest values. records.label ILIKE is "
-    "indexed, and type = '<Type>' first is fast; fields::text ILIKE over every type "
-    "reads every record and runs past the time limit: find a word in any record with "
-    "plx.search (sources records). A record's links: record_links WHERE from_id (or "
-    "to_id) = ANY(ARRAY(SELECT record_id FROM records WHERE type = '<Type>' AND ...)) "
-    "reads them by index. To join views row by row (records to "
-    "record_links, a link to the record at its other end, records to a business view), "
-    "read the other side in a fenced lateral: LEFT JOIN LATERAL (SELECT l.to_id FROM "
-    "record_links l WHERE l.from_id = r.record_id AND l.link_type = '<link>' OFFSET 0) l "
-    "ON true (OFFSET 0 is what makes each row's match an index read); a "
-    "plain JOIN, IN (SELECT ...) or a lateral without OFFSET 0 between these views reads "
-    "every row of the other one (past the time limit). "
+    "supplier, customer). Posted general-ledger lines: gl_postings; an item's units of measure "
+    "and their conversions: unit_conversions; finished products (pack, lead time, minimum "
+    "stock): finished_products. A record type no curated view holds: other_records, not "
+    "records (one row per real thing, twins collapsed, classed: record_type, label, fields "
+    "jsonb, source_systems, record_class; filter record_type = '<Type>' first, read a field as "
+    "fields->>'name', numbers (fields->>'name')::numeric with money beside "
+    "fields->>'name_currency'), and its settled links: other_record_links, not record_links "
+    "(from_handle / to_handle join other_records.handle or any view's handle; join them in a "
+    "fenced lateral: LEFT JOIN LATERAL (SELECT l.to_handle FROM other_record_links l WHERE "
+    "l.from_handle = r.handle OFFSET 0) l ON true). Prefer a curated view to other_records. "
+    "One record in full: plx.search, then plx.open. "
     "Mail and Teams: a count or list within a received_at / created_at window reads its "
     "index; over the whole table it reads every message.")
 RULES_TAIL = " Mail text, chats and documents: plx.search."
 RULES_BASE = RULES
 RULES = RULES_BASE + RULES_GENERIC + RULES_TAIL
 
+# the generic relations' docs: the raw ones (``sql_views.RAW``) known to the internal readers'
+# lineage (``ontology_tools_sql``'s ``known``), never offered to the model (``_dictionary``
+# leaves them out); the contracted views over them (other_records, below) are offered
 GENERIC_ABOUT = {
     "record_types": ("Catalog of captured record types. Generated from the ontology "
                      "(new sources and fields appear automatically).", {
@@ -121,6 +117,17 @@ GENERIC_ABOUT = {
         "to_handle": "text", "tier": "text: verified/reviewed/corroborated (solid), "
         "stored_by_text_join, lead (a guess)"}),
 }
+# the contracted views over the generic tables (``operating.pg.other_records``): no biz table
+# of their name, only the guarded views
+from operating.pg import other_records as _orr  # noqa: E402
+GENERIC_ABOUT.update({
+    _orr.NAME: (_orr.DOC, dict(_orr.COLUMN_DOCS)),
+    _orr.LINKS: (_orr.LINK_DOC, {
+        "from_id": "text: the record's id", "from_type": "text", "from_handle": "text: join "
+        "other_records.handle", "link_type": "text", "to_id": "text", "to_type": "text",
+        "to_handle": "text: the record at the other end (joins any view's handle)",
+        "tier": "text: verified/reviewed/corroborated (solid) or stored_by_text_join; "
+        "never a lead"})})
 GENERIC = tuple(GENERIC_ABOUT)
 # views over the communications views (``operating.pg.comms_findings``): a statement naming
 # one reads with the communications settings (its rows are those of messages the reader's
@@ -206,7 +213,7 @@ def _identity_about() -> dict[str, tuple[str, dict[str, str]]]:
 
 COMMS_DERIVED_ABOUT.update(_identity_about())
 # derived views no business table carries the name of: served when the guarded schema has them
-_GUARDED_ONLY = tuple(_identity_about())
+_GUARDED_ONLY = tuple(_identity_about()) + (_orr.NAME, _orr.LINKS)
 COMMS_DERIVED = tuple(COMMS_DERIVED_ABOUT)
 SNAPSHOT_ABOUT = {
     "ar_daily_snapshots": (
@@ -227,10 +234,32 @@ SNAPSHOT_ABOUT = {
                                 "in currency (amount_due > 0)",
             "overdue_amount_due": "numeric: overdue positive remaining balance on snapshot_date "
                                   "in currency (amount_due > 0 and days_overdue > 0)"}),
+    "po_value_snapshots": (
+        "Change-tracked purchase order value snapshots going forward (from purchase_orders): one "
+        "row per PO when first observed with a stated non-zero total and whenever its total, "
+        "currency, basis or status changes on a later day. Sage clears a PO's amount when "
+        "closed, so PO value history before the earliest snapshot_date in this view is NOT "
+        "stated (never inferred as 0). One po_handle may have multiple rows across snapshot_date: "
+        "always deduplicate to one row per po_handle (e.g. SELECT DISTINCT ON (po_handle) ... "
+        "ORDER BY po_handle, snapshot_date DESC for latest, or WHERE snapshot_date <= <date> for "
+        "point-in-time) before joining purchase_orders on po_handle = purchase_orders.handle or "
+        "summing; filter record_class = 'real' for business totals.", {
+            "snapshot_date": "date: the business day (America/New_York) this PO value was recorded; "
+                             "history before the earliest snapshot_date is not stated",
+            "po_handle": "text: the purchase_orders row this snapshot belongs to (join "
+                         "purchase_orders on handle)",
+            "po_number": "text: canonical PO number at snapshot_date",
+            "supplier": "text: supplier name at snapshot_date",
+            "vendor_number": "text: vendor number on the PO at snapshot_date",
+            "status": "text: PO status at snapshot_date (open, closed, draft, unknown)",
+            "total": "numeric: stated PO total recorded on snapshot_date (never NULL, never 0)",
+            "total_currency": "text: ISO currency of total (sums never mix currencies)",
+            "total_basis": "text: how total was stated on snapshot_date (header, lines)",
+            "source_systems": "text: comma-separated source systems of the PO at snapshot_date",
+            "record_class": "text: record class at snapshot_date (real, pilot, test)"}),
 }
 SNAPSHOT_TABLES = tuple(SNAPSHOT_ABOUT)
 GENERIC_TABLES = ("records", "record_links")
-TYPE_SAMPLE = 500
 
 
 _CATALOG: dict[str, Any] = {}
@@ -265,10 +294,23 @@ def date_bit(dates: Sequence[str], stamp: Any) -> str:
         f" ({', '.join(marked)}: last-write stamp, not a business date)" if marked else "")
 
 
+def model_tables(rtype: str, tables: Sequence[str] | None,
+                 covered: frozenset[str] | None = None) -> list[str]:
+    """The relations holding ``rtype`` that the model reads: ``tables`` less the raw ones
+    (``sql_views.RAW``), and ``other_records`` where the raw ``records`` holds a type no
+    curated view holds (``other_records.held_types``: from the registry, never a list)."""
+    held = [t for t in tables or () if t not in sql_views.RAW]
+    covered = _orr.held_types() if covered is None else covered
+    if "records" in (tables or ()) and rtype not in covered and _orr.NAME not in held:
+        held.append(_orr.NAME)
+    return held
+
+
 def catalog_lines(pg: Any = None) -> list[str]:
-    """The record types the door holds as prompt lines, one per system: each type with its
-    plain name, the fields that label and date it and, when a curated or communications
-    view holds it instead of ``records``, that view; generated from the served
+    """The record types a model-readable view holds as prompt lines, one per system: each
+    type with its plain name, the fields that label and date it and the curated or
+    communications view holding it (a type the raw ``records`` alone holds is no line: the
+    model reads no raw relation, ``sql_views.RAW``); generated from the served
     catalog (``<biz>.record_types``, read by the store's role: no row of any record, no
     count). Kept per process until the catalog is built again; none when it cannot be read
     (the prompt then lists the views alone)."""
@@ -296,16 +338,20 @@ def catalog_lines(pg: Any = None) -> list[str]:
     except Exception:  # noqa: BLE001 - no catalog: the views alone
         return []
     by_system: dict[str, list[str]] = {}
+    covered = _orr.held_types()
     for row in rows:
         tid, name, systems, labels, dates, tables = row[:6]
         fields = row[6] if len(row) > 6 else None
         # the date of record says what it is when it is only the system's last-write stamp
         stamp = {d.get("field") for d in (row[7] if len(row) > 7 and row[7] else [])
                  if d.get("role") == "stamp"}
-        # a type held by a curated or comms view is named with it (records lacks it)
+        # the views holding it the model may read; a type held by none is no line
+        held = model_tables(tid, tables, covered)
+        if not held:
+            continue
         bits = [f"label {'/'.join(labels[:2])}" if labels else "",
                 date_bit(dates, stamp),
-                "in " + "/".join(tables) if list(tables) != ["records"] else "",
+                "in " + "/".join(held),
                 # the fields that say what kind of record a row is (field names only)
                 "kinds by " + "/".join(keys) if (keys := catalog_keys(fields)) else ""]
         shown = f"{tid} ({name}" + "".join(f"; {b}" for b in bits if b) + ")"
@@ -440,9 +486,20 @@ DOC_UNTIL_TRAIN: dict[tuple[str, str], str] = {
         'money: billed freight amount (sparse: ~5% filled; check carrier invoices in '
         'supplier_invoices too)',
     ('lots', 'qc_status'):
-        'text: QC disposition (Released, Quarantine, Rejected, Expired, Finished); raw items '
-        'on quarantine/hold use qc_status = \'Quarantine\' or on_hold = true (note: '
-        'received_date is ~5% filled)',
+        'text: QC disposition as FileMaker states it (Released, Quarantine, Rejected, Expired, '
+        'Finished): a source word, not the lot\'s state; read status for that. on_hold is NULL '
+        '(not recorded) for Finished, Expired and Rejected, so filter on_hold = true for holds '
+        'and say how many are NULL',
+    ('lots', 'status'):
+        'text: the lot\'s one state from QC and what is left: rejected, on_hold, consumed '
+        '(nothing remains, or QC says finished), expired (QC says expired), released; NULL = '
+        'QC states nothing or a word not known (status_reason says which). The stored value '
+        'does not judge the expiry date (it ages between rebuilds): for "available" or '
+        '"expired" lots read the state as ' + record_lists.LOT_STATE_SQL + ', never status '
+        'alone or qc_status',
+    ('lots', 'remaining_quantity'):
+        'numeric: quantity remaining (net of the FileMaker raw-material ledger for the lot\'s '
+        'lab ID); NULL = no source states it (packaging and bulk lots), NOT zero',
     ('meeting_transcripts', ''):
         'Teams meeting transcripts. Currently 0 rows captured when Teams transcription '
         'access is not captured: absence of rows here never means no meetings or promises occurred.',
@@ -655,15 +712,24 @@ DOC_UNTIL_TRAIN: dict[tuple[str, str], str] = {
         "rtal' (one system's rows: source_systems LIKE '%bc%'); the row's other columns a"
         "re the joined thing's. 'bc,portal' is held in Business Central and the Portal",
     ('stock', ''):
-        'Stock on hand: every item whose record states a quantity on hand (BC on_hand across '
-        'locations, in its own unit). Join sales_order_lines or products on product_handle '
-        '(equals handle) or canonical item_code; use LEFT JOIN stock (or products) so non-BC '
-        'catalog items without BC stock are not silently dropped.',
+        'Stock on hand, one row per item, as its system of record states it: Sage (summed '
+        'over locations), else FileMaker latest month-start count, else Portal warehouse '
+        'lots, in that source\'s unit. on_hand is NULL (status not_stated), never 0, when no '
+        'source states it; negative is kept as stated (status negative); lots in different '
+        'units are not added (status mixed_units). BC\'s pilot figure is not read. Never sum '
+        'on_hand across on_hand_unit. Use LEFT JOIN stock from products and say how many '
+        'items are not_stated beside any total.',
     ('stock', 'product_handle'):
         'text: canonical product handle (equals handle and products.handle; join '
         'sales_order_lines.product_handle or products.handle)',
     ('stock', 'stock_source'):
-        'text: source system stating on_hand (e.g. \'bc\')',
+        'text: system stating on_hand: sage, filemaker or portal (NULL when not stated)',
+    ('stock', 'on_hand'):
+        'numeric: quantity on hand in on_hand_unit; NULL = not stated (NOT zero); may be '
+        'negative as the source states it',
+    ('stock', 'as_of'):
+        'date: the source\'s own day for the figure (Sage last change of the record, FileMaker '
+        'count month, Portal last lot change), NOT the day the view was built',
     ('stock', 'source_systems'):
         'text: the systems holding a copy of this row, sorted and comma separated: bc (Bu'
         "siness Central), filemaker, portal (the Portal app), sage; e.g. 'bc,filemaker,po"
@@ -776,7 +842,11 @@ def _dictionary() -> dict[str, Any]:
         entry = {**entry, "about": DOC_UNTIL_TRAIN.get((name, ""), entry["about"])}
         for cname, kind, cdoc in sql_views.SHOWN_COMMON:
             cols[cname] = f"{kind}: {cdoc}"
-        out[name] = {"about": entry["about"], "columns": cols}
+        doc_entry: dict[str, Any] = {"about": entry["about"], "columns": cols}
+        for key in ("stands_for", "stood_for_by"):
+            if key in entry:
+                doc_entry[key] = entry[key]
+        out[name] = doc_entry
     # the Ask's mail and meetings are one row per message and per meeting
     # (``comms_identity``): their own documentation replaces the tables' (per copy)
     from operating.pg import comms_identity
@@ -787,10 +857,12 @@ def _dictionary() -> dict[str, Any]:
         for cname, kind, cdoc in sql_views.SHOWN_COMMON:
             cols.setdefault(cname, f"{kind}: {cdoc}")
         out[name] = {"about": about, "columns": cols}
-    for name, (about, cols) in {**GENERIC_ABOUT, **COMMS_DERIVED_ABOUT, **SNAPSHOT_ABOUT}.items():
+    # the raw relations (``sql_views.RAW``) are no view the model reads; the contracted
+    # views over them (``other_records``, ``other_record_links``) are
+    offered = {n: e for n, e in GENERIC_ABOUT.items() if n not in sql_views.RAW}
+    for name, (about, cols) in {**offered, **COMMS_DERIVED_ABOUT, **SNAPSHOT_ABOUT}.items():
         cols = dict(cols)
-        if name != "record_types":
-            for cname, kind, cdoc in sql_views.SHOWN_COMMON:
-                cols[cname] = f"{kind}: {cdoc}"
+        for cname, kind, cdoc in sql_views.SHOWN_COMMON:
+            cols[cname] = f"{kind}: {cdoc}"
         out[name] = {"about": about, "columns": cols}
     return out

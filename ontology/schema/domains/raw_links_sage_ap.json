@@ -1192,6 +1192,80 @@
    ]
   },
   {
+   "id": "RelSageApPym.gl_account_idacct",
+   "from": "RelSageApPym",
+   "to": "RelSageGlAccount",
+   "name": "gl_account_idacct",
+   "reverse_name": "sage_ap_pym_rows_by_idacct",
+   "cardinality": "N:1",
+   "description": "sage.ap_pym.idacct = sage.gl_account.acctfmttd: the formatted Sage GL account an AR/AP row carries, compared with every account's formatted number (a number two accounts share is ambiguous) (verified; scripts/gen_raw_links.py).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.sage.ap_pym",
+     "to_binding": "gen.sage.gl_account",
+     "pairs": [
+      {
+       "from": "idacct",
+       "to": "acctfmttd",
+       "compare": "identifier",
+       "identifier_kind": "gl_account"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "sage.ap_pym.idacct: the formatted Sage GL account an AR/AP row carries, compared with every account's formatted number (a number two accounts share is ambiguous)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelSageApPym.vendor",
+   "from": "RelSageApPym",
+   "to": "RelSageApVendor",
+   "name": "vendor",
+   "reverse_name": "sage_ap_pym_rows_by_idvend",
+   "cardinality": "N:1",
+   "description": "sage.ap_pym.idvend = sage.ap_vendor.vendorid: the Sage vendor number (AP IDVEND / VENDORID) of the row (verified; scripts/gen_raw_links.py).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.sage.ap_pym",
+     "to_binding": "gen.sage.ap_vendor",
+     "pairs": [
+      {
+       "from": "idvend",
+       "to": "vendorid",
+       "compare": "identifier",
+       "identifier_kind": "supplier_code"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "sage.ap_pym.idvend: the Sage vendor number (AP IDVEND / VENDORID) of the row."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
    "id": "RelSageApRdc.gl_account_idglacct",
    "from": "RelSageApRdc",
    "to": "RelSageGlAccount",
@@ -1407,6 +1481,42 @@
        "kind": "workbench_code",
        "path": "scripts/gen_raw_links.py",
        "note": "sage.ap_rpho.idvend: the Sage vendor number (AP IDVEND / VENDORID) of the row."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelSageApRtb.terms",
+   "from": "RelSageApRtb",
+   "to": "RelSageApTerm",
+   "name": "terms",
+   "reverse_name": "sage_ap_rtb_rows_by_terms",
+   "cardinality": "N:1",
+   "description": "sage.ap_rtb: termscode = sage.ap_term.termscode: the terms the row belongs to (its Sage key) (measured 2026-12-06: 13 of 13 rows, 100.0%) (verified; declared in ontology/schema/overrides/business.json).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.sage.ap_rtb",
+     "to_binding": "gen.sage.ap_term",
+     "pairs": [
+      {
+       "from": "termscode",
+       "to": "termscode",
+       "compare": "text_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "sage.ap_rtb (termscode = sage.ap_term.termscode): the terms the row belongs to (its Sage key) (measured 2026-12-06: 13 of 13 rows, 100.0%) (ontology/schema/overrides/business.json)."
       },
       {
        "kind": "workbench_code",
@@ -1771,6 +1881,80 @@
        "kind": "workbench_code",
        "path": "scripts/gen_raw_links.py",
        "note": "sage.ap_tcu (batchtype = sage.ap_tcr.btchtype, cntbtch = sage.ap_tcr.cntbtch, cntrmit = sage.ap_tcr.cntentr): the batch type, batch and entry of the adjustment (ontology/schema/overrides/business.json)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelSageApTrk.gl_account_idacct",
+   "from": "RelSageApTrk",
+   "to": "RelSageGlAccount",
+   "name": "gl_account_idacct",
+   "reverse_name": "sage_ap_trk_rows_by_idacct",
+   "cardinality": "N:1",
+   "description": "sage.ap_trk.idacct = sage.gl_account.acctfmttd: the formatted Sage GL account an AR/AP row carries, compared with every account's formatted number (a number two accounts share is ambiguous) (verified; scripts/gen_raw_links.py).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.sage.ap_trk",
+     "to_binding": "gen.sage.gl_account",
+     "pairs": [
+      {
+       "from": "idacct",
+       "to": "acctfmttd",
+       "compare": "identifier",
+       "identifier_kind": "gl_account"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "sage.ap_trk.idacct: the formatted Sage GL account an AR/AP row carries, compared with every account's formatted number (a number two accounts share is ambiguous)."
+      },
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "the relation's columns in the pinned reporting-API catalog"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "RelSageApTrk.vendor",
+   "from": "RelSageApTrk",
+   "to": "RelSageApVendor",
+   "name": "vendor",
+   "reverse_name": "sage_ap_trk_rows_by_idvend",
+   "cardinality": "N:1",
+   "description": "sage.ap_trk.idvend = sage.ap_vendor.vendorid: the Sage vendor number (AP IDVEND / VENDORID) of the row (verified; scripts/gen_raw_links.py).",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "gen.sage.ap_trk",
+     "to_binding": "gen.sage.ap_vendor",
+     "pairs": [
+      {
+       "from": "idvend",
+       "to": "vendorid",
+       "compare": "identifier",
+       "identifier_kind": "supplier_code"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "scripts/gen_raw_links.py",
+       "note": "sage.ap_trk.idvend: the Sage vendor number (AP IDVEND / VENDORID) of the row."
       },
       {
        "kind": "workbench_code",

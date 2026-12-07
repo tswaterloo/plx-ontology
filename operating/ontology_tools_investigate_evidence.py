@@ -82,7 +82,29 @@ class _EvidenceMixin:
             held |= {oid for oid, ref in run.objects.items()
                      if _ref_handle(ref) in handles}
             run.withheld_objects |= held - roots
+        if run.unverified_entries:
+            answer, cited = self._blank_unverified(run.unverified_entries, answer, cited)
         return answer, cited
+
+    @staticmethod
+    def _blank_unverified(names: set[str], answer: list[dict[str, Any]],
+                          cited: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Property entries an engine named as not the verified figure: no value, no citation,
+        and no cited tool value of theirs, so no figure of them reaches the answer or its
+        narration; the entry and its record stay, and the engine's gap says why."""
+        cells: set[tuple[Any, Any]] = set()
+        out = []
+        for e in answer:
+            if e["name"] in names and e.get("kind") == "property":
+                cite = e.get("citation")
+                if isinstance(cite, Mapping):
+                    cells.add((cite.get("l1_handle"), cite.get("field_path")))
+                e = {k: v for k, v in e.items() if k not in ("value", "citation", "review")}
+                e.update(value=None, check="not_applicable")
+            out.append(e)
+        cited = [v for v in cited if not isinstance(v.get("citation"), Mapping) or (
+            v["citation"].get("l1_handle"), v["citation"].get("field_path")) not in cells]
+        return out, cited
 
     @staticmethod
     def _lead_only(run: _Run) -> set[str]:
@@ -761,6 +783,8 @@ class _EvidenceMixin:
                 extra["assumptions"] = self._assumptions(run, roots)
             if "landed_actuals" in takes and self.landed_actuals is not None:
                 extra["landed_actuals"] = self._actuals_reader(run)
+            if "line_prices" in takes and self.line_prices is not None:   # by name only
+                extra["line_prices"] = self.line_prices
             if "people" in takes:   # by name only; None: the engine names nobody
                 extra["people"] = self.people
             if "documents" in takes:   # by name only; None: the engine reads no text
@@ -793,6 +817,7 @@ class _EvidenceMixin:
         run.withhold_entries.update(n for n in out.get("withhold") or () if isinstance(n, str)
                                     and any(e["name"] == n and e.get("kind") == "property"
                                             for done in produced.values() for e in done))
+        run.unverified_entries.update(n for n in out.get("unverified") or () if isinstance(n, str))
         self._engine_conflicts(run, out.get("conflicts") or (), produced)
         entries = list(out["entries"])
         computed = {e["name"]: e for e in [*(e for done in produced.values() for e in done

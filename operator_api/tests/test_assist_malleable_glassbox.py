@@ -85,7 +85,7 @@ class InPlaceRefineAndMalleableEditsTests(jobs_base.Jobs):
 
     def _quote_job(self, person=OWNER[1]) -> str:
         jid = "q" * 24
-        aj.append(self.log, jid, person, "requested", {"text": "Prepare customer quote for C-100"})
+        aj.append(self.log, jid, person, "requested", {"text": "Prepare customer quote for C-100"}, origin="person")
         aj.append(self.log, jid, person, "started", {})
         aj.append(
             self.log,

@@ -73,6 +73,7 @@ class PageDoor(unittest.TestCase):
         with psycopg.connect(cls.dsn, autocommit=True) as c:
             c.execute(f"GRANT {sql_views.ROLE} TO CURRENT_USER")
             c.execute(f"GRANT {sql_views.PAGE_ROLE} TO CURRENT_USER")
+            c.execute(f"GRANT {sql_views.PAGE_INTERNAL_ROLE} TO CURRENT_USER")
 
     def base(self):
         return tbv.BusinessViews.base(self)
@@ -365,7 +366,9 @@ class PageDoor(unittest.TestCase):
 
         def spy(pg, reader, work, seconds, **kw):
             seen.append(reader)
-            self.assertEqual(kw, {"person": True})   # a person's page: the page views
+            # a person's page: the page views; its freshness check reads the build stamps,
+            # a raw relation, so the page's internal role (C9)
+            self.assertEqual(kw, {"person": True, "raw": True})
             return real(pg, reader, work, seconds, **kw)
         with mock.patch.object(door, "scoped_read", spy):
             self.assertNotIn("error", self.page({"reads": [{"name": "late_po_count", "params": {"closed": "", "alive": ""}}]},
@@ -1483,6 +1486,38 @@ class AlertNextStep(unittest.TestCase):
                              "Open the record and check it.")
 
 
+def _late_none(*a, **k):
+    from operator_api.late_page import LatePage
+    return LatePage(0, [], None, [])
+
+
+class HomeLateCardIsTheListsRead(unittest.TestCase):
+    """Home's late card holds no count of its own: its total, its listed orders, its as-of and
+    its no-sign-of-life count are the late list's one read (``late_page``)."""
+
+    def test_the_card_states_what_late_page_states(self):
+        from operator_api import models as m
+        from operator_api.late_page import LatePage
+        now = dt.datetime.now(dt.timezone.utc)
+        calls = []
+
+        def page(backend, reader, **kw):
+            calls.append(kw)
+            return LatePage(43, ["po"], "2026-12-06T00:00:00+00:00", [
+                m.LateBucket(id="stale", label="No sign of life", count=7, kind="no_sign_of_life")])
+        rows = {"alert_runs": [{"rule": r, "ok_at": now} for r in RULES], "late_po_candidates": [],
+                "alerts_count": [], "alerts_open": []}
+        scope = SimpleNamespace(enabled=(), routing=None)
+        with mock.patch.object(ps, "reader_scope", lambda *a: scope), \
+                mock.patch.object(ps, "alert_types", lambda *a, **k: ["po_late"]), \
+                mock.patch.object(ps, "late_page", page), \
+                mock.patch.object(ps, "read", lambda *a, **k: (rows, {})):
+            got = ps.alert_home(None, None, limit=5)
+        self.assertEqual((got[0], got[1], got[2], got[6]),
+                         (43, ["po"], "2026-12-06T00:00:00+00:00", 7))
+        self.assertEqual([(c["alerts"], c["offset"], c["limit"]) for c in calls], [(True, 0, 5)])
+
+
 class HomeRefreshingTypes(unittest.TestCase):
     """Live 11-21 walk: Home said "Refreshing" for good and the app asked for it again
     every few seconds: needs_my_reply (a mail rule, which this page path never pages, so
@@ -1493,7 +1528,7 @@ class HomeRefreshingTypes(unittest.TestCase):
         now = dt.datetime.now(dt.timezone.utc)
         ok = [{"rule": r, "ok_at": now} for r in RULES]   # every rule just finished
         rows = {"alerts_late_po_count": [{"late": 0}], "alerts_late_po_list": [],
-                "alerts_late_po_stale_count": [{"late": 0}], "late_po_candidates": [],
+                "late_po_candidates": [],
                 "alert_runs": ok, "alerts_count": [], "alerts_open": []}
         scope = SimpleNamespace(enabled=(), routing=None)
         types = ["needs_my_reply", "lot_on_hold", "po_late"]
@@ -1501,6 +1536,7 @@ class HomeRefreshingTypes(unittest.TestCase):
         with mock.patch.object(ps, "reader_scope", lambda *a: scope), \
                 mock.patch.object(ps, "alert_types", lambda *a, **k: types), \
                 mock.patch.object(ps, "routed", lambda *a: True), \
+                mock.patch.object(ps, "late_page", _late_none), \
                 mock.patch.object(ps, "read", lambda *a, **k: (rows, {})):
             stale = ps.alert_home(None, None, limit=5)[4]
             self.assertEqual(stale, {})
@@ -1520,7 +1556,7 @@ class HomeAtRiskTotal(unittest.TestCase):
                    "handle": f"h{i}", "topic": "", "why": "w", "since": now, "first_seen": now,
                    "subject": "S"} for i in range(5)]
         rows = {"alerts_late_po_count": [{"late": 0}], "alerts_late_po_list": [],
-                "alerts_late_po_stale_count": [{"late": 0}], "late_po_candidates": [],
+                "late_po_candidates": [],
                 "alert_runs": ok, "alerts_open": listed,
                 "alerts_count": [{"rule": "price_below_cost", "open": 67, "oldest": now},
                                  {"rule": "lot_on_hold", "open": 4, "oldest": now}]}
@@ -1529,6 +1565,7 @@ class HomeAtRiskTotal(unittest.TestCase):
                 mock.patch.object(ps, "alert_types",
                                   lambda *a, **k: ["price_below_cost", "lot_on_hold", "po_late"]), \
                 mock.patch.object(ps, "routed", lambda *a: True), \
+                mock.patch.object(ps, "late_page", _late_none), \
                 mock.patch.object(ps, "read", lambda *a, **k: (rows, {})):
             got = ps.alert_home(None, None, limit=5)
         self.assertEqual((len(got[3]), got[5]), (5, 71))
@@ -1536,6 +1573,7 @@ class HomeAtRiskTotal(unittest.TestCase):
         with mock.patch.object(ps, "reader_scope", lambda *a: scope), \
                 mock.patch.object(ps, "alert_types", lambda *a, **k: ["price_below_cost", "po_late"]), \
                 mock.patch.object(ps, "routed", lambda *a: True), \
+                mock.patch.object(ps, "late_page", _late_none), \
                 mock.patch.object(ps, "read", lambda *a, **k: (rows, {})):
             self.assertEqual(ps.alert_home(None, None, limit=5)[5], 5)
 
@@ -1586,3 +1624,103 @@ class RoutingLatenessAndCosAlerts(unittest.TestCase):
         )
         self.assertTrue(item.new_since_visit)
         self.assertEqual(item.first_seen, t_since.isoformat())
+
+
+class StatedQuantitiesAreSaidOrWithheld(unittest.TestCase):
+    """A stock or lot quantity no source states reads "Not stated"; one the reader's door masks
+    reads withheld like every other masked cell, in the lists and on the item page alike."""
+
+    def cell(self, col, **row):
+        from operating import record_lists as rl
+        return ps._cell(rl.Column(col, col, "number"), {"withheld": [], **row}, None)
+
+    def test_a_list_cell_says_not_stated_or_withheld_never_blank(self):
+        for col in ("on_hand", "remaining_quantity"):
+            said = self.cell(col, **{col: None})
+            self.assertEqual((said.text, said.hidden), ("Not stated", False), col)
+            masked = self.cell(col, **{col: None, "withheld": [col]})
+            self.assertEqual((masked.text, masked.hidden), (None, True), col)
+            self.assertEqual(self.cell(col, **{col: 12}).number, "12")
+
+    def test_the_item_page_says_the_same_and_the_source_and_day_of_a_stated_quantity(self):
+        from operator_api import page_item
+        base = {"on_hand_unit": "KG", "stock_source": "sage", "as_of": dt.date(2026, 12, 5)}
+        (no_fact,) = page_item.with_units([], {"uom": "KG"}, [{
+            **base, "on_hand": None, "status_reason": "no_source_states_stock", "withheld": []}])
+        self.assertEqual((no_fact.value.text, no_fact.value.hidden), ("Not stated", False))
+        self.assertTrue(no_fact.value.why)
+        (masked,) = page_item.with_units([], {"uom": "KG"}, [{
+            **base, "on_hand": None, "status_reason": None, "withheld": ["on_hand"]}])
+        self.assertEqual((masked.value.text, masked.value.hidden), (None, True))
+        (stated,) = page_item.with_units([], {"uom": "KG"}, [{
+            **base, "on_hand": 12, "status_reason": None, "withheld": []}])
+        self.assertEqual(stated.value.number, "12 KG")
+        self.assertEqual(stated.value.why, "Sage, as of Dec 5, 2026")
+        # expired lots are said beside the figure, which is unchanged; none, no line
+        row = {**base, "on_hand": 12, "status_reason": None, "withheld": []}
+        none = page_item.with_units([], {"uom": "KG"}, [row], [])
+        self.assertEqual([f.label for f in none], ["On hand"])
+        both = page_item.with_units([], {"uom": "KG"}, [row], [
+            {"unit": "KG", "quantity": 4}, {"unit": "L", "quantity": 2}])
+        self.assertEqual([f.label for f in both], ["On hand", "Expired stock"])
+        self.assertEqual((both[0].value.number, both[1].value.text),
+                         ("12 KG", "4 KG and 2 L in expired lots"))
+
+
+
+class StockListSaysExpiredLots(unittest.TestCase):
+    """The stock list says, beside an item's on hand, how much of it sits in expired lots: one
+    read for the whole page, the figure unchanged, nothing said where none or not known."""
+
+    def spec(self):
+        from operating import record_lists as rl
+        return rl.specs()["stock"]
+
+    def read(self, rows, asked):
+        def read(_backend, _reader, reads):
+            asked.extend(reads)
+            return {"stock_expired_lots": rows}, {}
+        return read
+
+    def test_one_batched_read_names_the_items_with_a_figure_and_says_each_unit(self):
+        from operator_api import page_expired
+        asked: list = []
+        lines = page_expired.for_rows(self.read([
+            {"handle": "h1", "unit": "kg", "quantity": 4}, {"handle": "h1", "unit": "L", "quantity": 2},
+            {"handle": "h2", "unit": "kg", "quantity": 0}], asked), None, None, [
+            {"handle": "h1", "on_hand": 20}, {"handle": "h2", "on_hand": 3},
+            {"handle": "h3", "on_hand": None}, {"handle": "h4", "on_hand": 1}])
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(asked[0]["params"]["handles"], "h1\nh2\nh4")   # no figure, not asked
+        self.assertEqual(lines, {"h1": "4 kg and 2 L in expired lots"})
+
+    def test_the_words_go_on_the_on_hand_cell_beside_the_unchanged_figure(self):
+        from operator_api import page_expired
+        spec = self.spec()
+        cells = [ps._cell(c, {"handle": "h1", "on_hand": 20, "withheld": []}, None)
+                 for c in spec.columns]
+        at = [c.name for c in spec.columns].index("on_hand")
+        page_expired.say(spec, {"handle": "h1"}, cells, {"h1": "4 kg in expired lots"})
+        self.assertEqual((cells[at].number, cells[at].why), ("20", "4 kg in expired lots"))
+        again = [ps._cell(c, {"handle": "h2", "on_hand": 20, "withheld": []}, None)
+                 for c in spec.columns]
+        page_expired.say(spec, {"handle": "h2"}, again, {"h1": "4 kg in expired lots"})
+        self.assertIsNone(again[at].why)             # an item with none expired: no line
+
+    def test_a_masked_or_unstated_figure_carries_no_expired_line(self):
+        from operator_api import page_expired
+        spec = self.spec()
+        at = [c.name for c in spec.columns].index("on_hand")
+        for row in ({"handle": "h1", "on_hand": None, "withheld": ["on_hand"]},
+                    {"handle": "h1", "on_hand": None, "withheld": []}):
+            cells = [ps._cell(c, row, None) for c in spec.columns]
+            page_expired.say(spec, row, cells, {"h1": "4 kg in expired lots"})
+            self.assertIsNone(cells[at].why)
+
+    def test_a_failed_read_says_nothing_and_the_list_stands(self):
+        from operator_api import page_expired
+
+        def broken(*_a, **_k):
+            raise RuntimeError("down")
+        self.assertEqual(page_expired.for_rows(broken, None, None,
+                                               [{"handle": "h1", "on_hand": 1}]), {})

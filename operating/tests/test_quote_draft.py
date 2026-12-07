@@ -10,6 +10,7 @@ import json
 import unittest
 from decimal import Decimal
 
+from operating import quote_document as qdoc
 from operating import quote_draft as qd
 from operating import quote_evidence as qe
 from operating import quote_finish as qf
@@ -39,7 +40,7 @@ def found(**over):
     got = {
         "customer": {"name": "Harbor Naturals", "customer_code": "HARB01",
                      "codes": "sage:HARB01, bc:HARB01", "currency": "USD", "email": None,
-                     "contact_person": "Dana Reyes", "handle": "h:cust"},
+                     "contact_person": "Dana Reyes", "salesperson": "SB", "handle": "h:cust"},
         "product": {"item_code": "FM-ZZ-1G", "sage_item": "ZZ-100", "name": "Zed Wash Gallons",
                     "handle": "h:prod", "uom": "cse"},
         "fm": fm, "fm_all": [{"fm_code": "FM-ZZ-1G"}],
@@ -80,7 +81,48 @@ def found(**over):
                    "as_of": "2026-06-10", "handle": "h:fx", "label": "BC rate table"},
                   {"basis": "sage_posted", "rate": "1.25", "as_of": "2026-06-14",
                    "handle": "h:fx2", "label": "Sage posted rate"}],
+        "documents": documents(),
+        "letterhead": ["Petra Hygienic Systems", "90 Moyal Crt", "Concord, ON L4K 4R8"],
     }
+    got.update(over)
+    return got
+
+
+def _head(no, date, sub, total, cur="USD", **parties):
+    return {"invoice_number": no, "invoice_date": date, "subtotal": sub,
+            "subtotal_currency": cur, "total": total, "total_currency": cur,
+            "handle": f"h:{no}", **parties}
+
+
+def _ln(no, kind, revenue, cur="USD", **more):
+    return {"invoice_number": no, "line_type": kind, "revenue": revenue,
+            "revenue_currency": cur, **more}
+
+
+SOLD = {"bill_to_name": "Harbor Naturals", "bill_to_city": "Lake Louise",
+        "bill_to_province": "AB", "bill_to_postal_code": "T0L 1E0", "bill_to_country": "CA",
+        "ship_to_name": "Harbor Naturals Dock", "ship_to_city": "Banff",
+        "ship_to_province": "AB", "ship_to_postal_code": "T1L 1J3", "ship_to_country": "CA",
+        "tax_group": "GST"}
+SURG = {"misc_charge": "SURG", "description": "Transportation surcharge",
+        "tax_authority": "GST", "tax_rate": 5}
+
+
+def documents(**over):
+    """Harbor's Sage invoices as the views hold them (``quote_evidence.customer_documents``,
+    whole rows; numbers as JSON gives them): the newest bills 1,000.00 of items with SURG
+    80.00 (8%) and GST 5% on 1,080.00; an older one 8% too over another item total; a CAD
+    one (another currency: not read for a USD quote)."""
+    got = {"customer": {"city": "Lake Louise", "province": "AB", "country": "CA",
+                        "tax_group": "GST", "address_line1": None},
+           "invoices": [_head("IN-30", "2026-06-10", 1080.0, 1134.0, **SOLD),
+                        _head("IN-20", "2026-05-10", 540.0, 567.0),
+                        _head("IN-10", "2026-05-01", 200.0, 210.0, cur="CAD")],
+           "lines": [_ln("IN-30", "item", 600.0, tax_authority="GST", tax_rate=5),
+                     _ln("IN-30", "item", 400.0, tax_authority="GST", tax_rate=5),
+                     _ln("IN-30", "misc", 80.0, **SURG),
+                     _ln("IN-20", "item", 500.0), _ln("IN-20", "misc", 40.0, **SURG),
+                     _ln("IN-10", "item", 200.0, cur="CAD")]}
     got.update(over)
     return got
 
@@ -156,7 +198,7 @@ class BuildAndFigures(unittest.TestCase):
         self.assertTrue(any("not compared" in w for w in rec["why"]))
         d = qd.apply(d, [{"op": "select_option", "option": "B"}], today=TODAY, by="ana")[0]
         with self.assertRaises(qd.QuoteRefused) as no:
-            qf.document_content(d, qd.figures(d), today=TODAY)
+            qf.priced_rows(d, qd.figures(d))
         self.assertEqual(no.exception.code, "not_priced")
         # a component of the product as last made with no price: its fill can't be stated
         # either, so no option has a cost and none is recommended
@@ -403,22 +445,134 @@ class Changes(unittest.TestCase):
         self.assertTrue(change["after"]["making_money"])
 
 
+class CustomerDocument(unittest.TestCase):
+    """What the customer's quotation prints besides its items (``quote_document``), read
+    from their own records. Fail-before (12-06): a draft carried only its lines, so the
+    quotation lost its letterhead, Sold To / Ship To, salesperson, terms, the surcharge and
+    the tax (Fairmont, QT1000004282)."""
+
+    def test_header_surcharge_and_tax_as_their_newest_invoice_applies_them(self):
+        d = draft()
+        head, rule = d["document"]["header"], d["document"]["charges"]
+        self.assertEqual(head["company"]["letterhead"][:2], ["Petra Hygienic Systems",
+                                                             "90 Moyal Crt"])
+        self.assertEqual({k: head["sold_to"][k] for k in ("name", "city", "postal_code")},
+                         {"name": "Harbor Naturals", "city": "Lake Louise",
+                          "postal_code": "T0L 1E0"})
+        self.assertEqual((head["ship_to"]["name"], head["ship_to"]["postal_code"]),
+                         ("Harbor Naturals Dock", "T1L 1J3"))
+        self.assertIn("IN-30", head["sold_to"]["basis"])
+        self.assertEqual((head["customer_no"], head["currency"]), ("HARB01", "USD"))
+        # what no record holds is said, never a blank: the street and the terms code
+        self.assertIn(qdoc.STREET_GAP, head["gaps"])
+        self.assertIn(qdoc.TERMS_GAP, head["gaps"])
+        (surg,) = rule["charges"]
+        self.assertEqual((surg["code"], surg["how"], surg["share"]), ("SURG", "share",
+                                                                      "0.080000"))
+        self.assertIn("2 of their 2 USD invoices", surg["basis"])
+        self.assertEqual([(t["authority"], t["rate"]) for t in rule["taxes"]], [("GST", "5")])
+        got = qdoc.totals(Decimal("2041.00"), rule)
+        self.assertEqual((got["charges"][0]["extended"], got["subtotal"], got["tax"],
+                          got["total"]),
+                         (Decimal("163.28"), Decimal("2204.28"), Decimal("110.21"),
+                          Decimal("2314.49")))
+        # the Fairmont's quotation, as Sage printed it: 2 x 185.00, SURG 29.60, GST 19.98
+        got = qdoc.totals(Decimal("370"), rule)
+        self.assertEqual((got["subtotal"], got["tax"], got["total"]),
+                         (Decimal("399.60"), Decimal("19.98"), Decimal("419.58")))
+
+    def test_a_customer_row_without_address_tax_group_or_misc_fields_lists_gaps(self):
+        """Before the address columns are served (no migration): the row has none of
+        address_line1/2, city, postal code, tax group or misc fields. A quote is made, the
+        gaps say what is missing; nothing raises."""
+        for bare in ({}, None, {"name": "Harbor Naturals"}):
+            docs = {"customer": bare, "invoices": [], "lines": []}
+            head = qdoc.header(docs, {"name": "Harbor Naturals", "customer_code": "HARB01"},
+                               [], "USD")
+            self.assertIn(qdoc.STREET_GAP, head["gaps"])
+            self.assertIn(qdoc.TERMS_GAP, head["gaps"])
+            self.assertTrue(any(g.startswith("postal code") for g in head["gaps"]))
+            self.assertTrue(any(g.startswith("salesperson") for g in head["gaps"]))
+            self.assertEqual((head["sold_to"]["street"], head["sold_to"]["postal_code"],
+                              head["tax_group"], head["sold_to"]["name"]),
+                             ([], None, None, "Harbor Naturals"))
+            rule = qdoc.charge_rule(docs, "USD")
+            self.assertEqual((rule["charges"], rule["taxes"]), ([], []))
+            self.assertTrue(rule["gaps"])
+        d = draft(documents=documents(customer={}))
+        self.assertIn(qdoc.STREET_GAP, d["document"]["header"]["gaps"])
+
+    def test_a_flat_charge_varying_shares_and_no_invoice_are_each_said(self):
+        flat = documents(invoices=[_head("IN-2", "2026-06-02", 525.0, 525.0),
+                                   _head("IN-1", "2026-06-01", 225.0, 225.0)],
+                         lines=[_ln("IN-2", "item", 500.0), _ln("IN-2", "misc", 25.0, **SURG),
+                                _ln("IN-1", "item", 200.0), _ln("IN-1", "misc", 25.0, **SURG)])
+        rule = qdoc.charge_rule(flat, "USD")
+        self.assertEqual((rule["charges"][0]["how"], rule["charges"][0]["amount"]),
+                         ("flat", "25.00"))
+        self.assertEqual(rule["taxes"], [{"authority": None, "rate": "0",
+                                          "basis": "no tax on invoice IN-2 (2026-06-02)"}])
+        self.assertEqual(qdoc.totals(Decimal("1000"), rule)["total"], Decimal("1025.00"))
+        vary = documents(lines=[*documents()["lines"][:3], _ln("IN-20", "item", 500.0),
+                                _ln("IN-20", "misc", 60.0, **SURG)])
+        said = qdoc.charge_rule(vary, "USD")["charges"][0]
+        self.assertEqual(said["share"], "0.080000")   # the newest invoice's, and said so
+        self.assertIn("it varies", said["basis"])
+        none = qdoc.charge_rule(documents(invoices=[], lines=[]), "USD")
+        self.assertEqual((none["charges"], none["taxes"]), ([], []))
+        self.assertIn("no surcharge or tax is added", none["gaps"][0])
+        # a CAD quote reads only CAD invoices: IN-10 has items and no charge
+        cad = qdoc.charge_rule(documents(), "CAD")
+        self.assertEqual((cad["charges"], cad["invoice"]), ([], "IN-10"))
+
+    def test_a_withheld_amount_is_never_read_as_no_charge(self):
+        hidden = documents(lines=[dict(ln, revenue=None, withheld=["revenue"])
+                                  if ln["invoice_number"] == "IN-30" else ln
+                                  for ln in documents()["lines"]])
+        rule = qdoc.charge_rule(hidden, "USD")
+        self.assertEqual(rule["invoice"], "IN-20")   # the next invoice they may read
+        self.assertIn("IN-30: its line amounts are withheld from you", rule["gaps"][0])
+        no_total = documents(invoices=[dict(i, total=None, withheld=["total"])
+                                       for i in documents()["invoices"]])
+        rule = qdoc.charge_rule(no_total, "USD")
+        self.assertEqual(rule["taxes"], [])
+        self.assertIn("withheld", rule["gaps"][-1])
+
+    def test_each_authority_at_the_rate_sage_applied(self):
+        two = documents(invoices=[_head("IN-5", "2026-06-05", 100.0, 112.0)],
+                        lines=[_ln("IN-5", "item", 100.0, tax_authority="GST", tax_rate=5),
+                               _ln("IN-5", "item", 0.0, tax_authority="PST", tax_rate=7)])
+        rule = qdoc.charge_rule(two, "USD")
+        self.assertEqual([(t["authority"], t["rate"]) for t in rule["taxes"]],
+                         [("GST", "5"), ("PST", "7")])
+        got = qdoc.totals(Decimal("250"), rule)
+        self.assertEqual([t["amount"] for t in got["taxes"]], [Decimal("12.50"),
+                                                               Decimal("17.50")])
+
+    def test_one_to_sixty_invoices_each_read_once(self):
+        for n in (1, 10, 60):
+            heads = [_head(f"IN-{k}", f"2026-{1 + k % 12:02d}-01", 108.0, 113.4)
+                     for k in range(n)]
+            lines = [x for k in range(n) for x in (_ln(f"IN-{k}", "item", 100.0),
+                                                   _ln(f"IN-{k}", "misc", 8.0, **SURG))]
+            rule = qdoc.charge_rule(documents(invoices=heads, lines=lines), "USD")
+            self.assertIn(f"{n} of their {n} USD invoices", rule["charges"][0]["basis"])
+
+
 class Finish(unittest.TestCase):
-    def test_customer_document_shows_prices_in_the_plx_layout_never_costs(self):
+    def test_finish_says_its_reference_email_and_sage_lines_never_costs(self):
         d = draft()
         figs = qd.figures(d)
         tpl = qf.template()
         self.assertEqual(tpl["template_id"], "plx_customer_quote")
-        doc = qf.document_content(d, figs, today=TODAY, tpl=tpl)
-        text = doc["content"]
-        self.assertTrue(text.startswith("# PLX QUOTE - Harbor Naturals"))
-        self.assertIn("US$20.41", text)
+        doc = qf.reference(d, today=TODAY, tpl=tpl)
         self.assertEqual(doc["valid_until"], "2026-07-15")
-        for leak in ("20.0000", "margin", "cost", "1.4000", "PO-9"):
-            self.assertNotIn(leak, text.lower() if leak.islower() else text)
         mail = qf.email(d, figs, doc, sender="Ana", to=["buyer@example.com"], tpl=tpl)
         self.assertIn(doc["quote_number"], mail["subject"])
         self.assertTrue(mail["body"].startswith("Hi Dana,"))
+        self.assertIn("US$20.41", mail["body"])
+        for leak in ("20.0000", "margin", "cost", "1.4000", "PO-9"):
+            self.assertNotIn(leak, mail["body"].lower() if leak.islower() else mail["body"])
         sage = qf.sage_entry(d, figs, doc)
         self.assertEqual(sage["lines"], [{"item_number": "ZZ-100", "quantity": "100",
                                           "unit": "CSE", "unit_price": "20.41"}])
@@ -426,7 +580,7 @@ class Finish(unittest.TestCase):
     def test_bc_quote_only_for_exactly_one_bc_customer_and_item(self):
         d = draft()
         figs = qd.figures(d)
-        doc = qf.document_content(d, figs, today=TODAY)
+        doc = qf.reference(d, today=TODAY)
         one = {"customers": [{"number": "HARB01", "company_id": "c1", "handle": "h:bcc"}],
                "items": [{"number": "FM-ZZ-1G", "company_id": "c1", "handle": "h:bci"}]}
         got = qf.bc_change(d, figs, doc, one, today=TODAY)

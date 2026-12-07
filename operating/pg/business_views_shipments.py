@@ -64,7 +64,8 @@ SHIPMENT_CUSTOMER_LINK = "Shipment.shipped_to"
         handle_col("customer", f"the shipment's {SHIPMENT_CUSTOMER_LINK} link")],
       reads=("Shipment", "SalesOrder", "Customer"),
       memos=("customers", "chains"),
-      covers=False, version=3, classed=True)   # keep Shipment in generic records too so source measures keep working
+      covers=False, version=3, classed=True,
+      grain=("shipment_number",))   # keep Shipment in generic records too so source measures keep working
 def _shipments(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from operating import order_cover
     from operating import po_status

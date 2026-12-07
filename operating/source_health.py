@@ -1,15 +1,16 @@
-"""How full the columns of the catalogue's measures over records are (``source`` in
-``operating/measures.json``; master plan G5 for sources the typed views do not hold).
+"""How full the columns of the catalogue's measures over a source table are (``source`` in
+``operating/measures.json``: one business view's rows with columns of the views it joins by
+handle; master plan G5).
 
 ``python3 -m operating.source_health export [--dsn DSN] [--out PATH]`` reads each such
-measure's derived table (``measure_sources.from_sql`` over ``biz.records``/``biz.record_links``,
-every row of the type, no row filter) on a database that holds the business tables (the
+measure's derived table (``measure_sources.from_sql`` over the business views in ``biz``,
+every row of the view, no row filter) on a database that holds the business tables (the
 standby), and writes the source-health report JSON (default ``fill_contract.SOURCE_HEALTH``)::
 
     {"measured_at": ..., "sources": {"source:<measure id>": {<column>: {"fill", "rows",
       "filled", "distinct_n"}}}}
 
-``fill`` is the share of the type's records whose column holds a value; the measure's
+``fill`` is the share of the view's rows whose column holds a value; the measure's
 ``requires`` lines read it (``fill_contract``). A column is measured on what is stored, never
 on a sample. Reads only counts; no cell value is written.
 """
@@ -25,16 +26,10 @@ from typing import Any, Mapping
 from operating import fill_contract, measure_sources as srcs
 
 
-# the door's ``records`` reads a record's day as COALESCE(declared day, stored day)
-# (generic_views.DATES_DDL); the same here, so a declared date is measured as it is read
-RECORDS = ("(SELECT x.handle, x.type, x.fields, COALESCE(d.day, x.record_date) AS record_date "
-           "FROM biz.records x LEFT JOIN biz.record_dates d ON d.type = x.type AND d.rid = x.rid)")
-
-
 def measure(conn: Any, m: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """The fill of every column of measure ``m``'s source, one pass over its rows."""
     cols = srcs.columns_of(m)
-    base = srcs.from_sql(m, records=RECORDS, links="biz.record_links")
+    base = srcs.from_sql(m, schema="biz")
     sel = ", ".join(["count(*)"] + [f"count({c}), count(DISTINCT {c})" for c in cols])
     got = conn.execute(f"SELECT {sel} FROM {base}").fetchone()
     rows = int(got[0])

@@ -733,7 +733,7 @@ class PurchaseOrderTotalsSayWhatTheyLeaveOut(unittest.TestCase):
         self.addCleanup(pg_testdb.drop_db, name)
         with psycopg.connect(dsn, autocommit=True) as c:
             c.execute("CREATE TABLE purchase_orders (handle text, supplier_handle text, "
-                      "status text, total numeric, total_currency text)")
+                      "status text, total numeric, total_currency text, record_class text)")
             for h, total in (("a", "10"), ("b", "5.5"), ("c", None), ("d", None), ("e", None)):
                 c.execute("INSERT INTO purchase_orders VALUES (%s, 's1', 'open', %s, 'CAD')",
                           (h, total))

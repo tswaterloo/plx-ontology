@@ -775,7 +775,7 @@ class ScreensMixin:
             except Exception:  # noqa: BLE001
                 pass
             try:
-                from .assist_jobs import is_test_artifact_job
+                from .assist_jobs import is_test_job
                 jobs_cnt: Optional[int] = None
                 jobs_fn = getattr(self, "assist_jobs", None)
                 if callable(jobs_fn):
@@ -788,12 +788,7 @@ class ScreensMixin:
                     if raw_jobs is not None:
                         jobs_cnt = 0
                         for j in raw_jobs:
-                            if isinstance(j, Mapping) and is_test_artifact_job(j):
-                                continue
-                            if not isinstance(j, Mapping) and is_test_artifact_job({
-                                "text": getattr(j, "text", ""),
-                                "pieces": [],
-                            }):
+                            if is_test_job(j):
                                 continue
                             pieces = j.get("pieces") if isinstance(j, Mapping) else getattr(j, "pieces", ())
                             if any(
@@ -1790,8 +1785,8 @@ class ScreensMixin:
             # SELECT on ``biz_page.*``; ``plx_api`` does not).
             with pool_for(conn_dsn).connection() as pg:
                 return scoped_read(
-                    pg, Door(door.grant), _read_rec, 5.0, person=True, as_role=True, lock_ms=500
-                )
+                    pg, Door(door.grant), _read_rec, 5.0, person=True, as_role=True, lock_ms=500,
+                    raw=True)
 
         found: Optional[dict[str, Any]] = None
         try:

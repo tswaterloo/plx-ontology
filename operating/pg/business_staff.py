@@ -126,6 +126,12 @@ def staff_rows(org: Mapping[str, Mapping[str, Any]],
         yield row
 
 
+# why staff rows carry no record class (contract C3)
+STAFF_UNCLASSED = (
+    "the org chart: people of the tenant directory, never a record a business system issued"
+    " (no Business Central copy, no document number a test rule reads)")
+
+
 @view("staff", "Our staff and the org chart, one row per person (the tenant directory, "
       "read daily, joined to the staff people the mail capture knows): name, job title, "
       "department, office, work address, their manager and the people who report to "
@@ -155,7 +161,8 @@ def staff_rows(org: Mapping[str, Mapping[str, Any]],
        ("reports", "list", "display names of the people who report directly to them"),
        ("reports_count", "integer", "how many people report directly to them")],
       reads=("Person",), covers=False, reads_links=False,
-      version=2)   # 2 (12-05): active, from the directory account's enabled flag. staff only: every Person stays in records; reads no links
+      version=2, unclassed=STAFF_UNCLASSED,
+      grain=("person_id",))   # 2 (12-05): active, from the directory account's enabled flag. staff only: every Person stays in records; reads no links
 def _staff(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from integrations.capture_org import current_rows
     org = current_rows(org_db())

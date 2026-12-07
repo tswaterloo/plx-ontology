@@ -31,8 +31,10 @@ import time
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from operating import record_lists as _record_lists
 from operating.measures import (bc_pilot_sql, exclusions_sql, flagged_sql, left_out_sql,
-                                pilot_or_test_sql, where_sql)
+                                on_alias, pilot_or_test_sql, where_sql)
+from operating.pg import stock_reads as _stock_reads
 from operating.po_pilot import bc_pilot_po_sql, bc_pilot_record_sql
 from operating.pg.order_state import legacy_late_sql
 
@@ -42,6 +44,7 @@ FILES_OK = "plx.reader_files_ok"   # the linked files this reader's item gate al
 ITEMS_GATE_MOST = 500   # handles one ``items_gate`` call decides (the caller sends the rest next)
 MAX_READS = 12
 MAX_ROWS = 500
+MAX_HANDLES_TEXT = 12000   # a list page's item handles, one per line (100 rows)
 MAX_OFFSET = 20000
 
 
@@ -74,6 +77,13 @@ class Query:
 
     def text(self) -> str:
         return (_DAY + self.sql) if self.with_day else self.sql
+
+    @property
+    def raw(self) -> bool:
+        """Whether it reads a raw relation (``sql_views.reads_raw``): the page's internal role
+        reads it, never a page statement a person wrote or saved."""
+        from operating.pg import sql_views
+        return sql_views.reads_raw(self.text())
 
 
 # a customer-side row of the account: the customer's own (``handle``) or any store of the
@@ -989,9 +999,11 @@ QUERIES: dict[str, Query] = {
         "WHERE material_handle = %(handle)s ORDER BY supplier NULLS LAST, handle "
         "LIMIT %(limit)s", ("handle", "limit"), MAX_ROWS),
     "product_stock": Query(
-        "SELECT s.on_hand, s.on_hand_unit, s.as_of, s.handle, s.withheld FROM stock s "
-        "WHERE s.item_code = (SELECT p.item_code FROM products p WHERE p.handle = %(handle)s) "
-        "AND s.item_code IS NOT NULL", ("handle",)),
+        "SELECT s.on_hand, s.on_hand_unit, s.as_of, s.status, s.status_reason, s.stock_source, "
+        "s.handle, s.withheld FROM stock s WHERE s.product_handle = %(handle)s", ("handle",)),
+    "product_expired_lots": Query(_stock_reads.expired_in_lots_sql(), ("handle",), 8),
+    # the same for the items of one list page (``handles``: their handles, one per line)
+    "stock_expired_lots": Query(_stock_reads.expired_in_lots_by_handle_sql(), ("handles",), MAX_ROWS),
     # a batch makes the item when it states the item's code, or (a batch that states no code)
     # when its schedule names the item as the bulk it makes (``BatchSchedule.for_bulk_product``
     # then ``BatchSchedule.for_batch_record``), the item read by any copy of its code
@@ -1076,7 +1088,9 @@ QUERIES: dict[str, Query] = {
         "WHERE batch_code = %(code)s LIMIT 2",
         ("code",), 2),
     "lot_by_handle_or_number": Query(
-        "SELECT lot_number, product, item_code, qc_status, on_hold, expiry_date, "
+        "SELECT lot_number, product, item_code, qc_status, on_hold, "
+        + _record_lists.LOT_STATE_SQL + " AS status, status_reason, "
+        "remaining_quantity, remaining_unit, expiry_date, "
         "received_date, receipt_number, lab_id, product_handle, receipt_handle, "
         "source_systems, handle, withheld FROM lots "
         "WHERE handle = NULLIF(%(handle)s, '') OR lot_number = NULLIF(%(lot_number)s, '') "
@@ -1142,7 +1156,7 @@ QUERIES.update(_late_family("late_po", "purchase_orders p",
 # the card and the list say what they left out; closed orders are in no group (as the lists)
 QUERIES["late_po_left_out"] = Query(
     "SELECT " + ", ".join(
-        f"count(DISTINCT p.handle) FILTER (WHERE {cond.replace('to_jsonb(purchase_orders)', 'to_jsonb(p)')}) "
+        f"count(DISTINCT p.handle) FILTER (WHERE {on_alias(cond, 'purchase_orders', 'p')}) "
         f"AS {param['id']}" for param, cond in left_out_sql("late_purchase_orders"))
     + " FROM purchase_orders p WHERE " + CLOSED, ("closed",))
 
@@ -1211,7 +1225,7 @@ def _wanted(arguments: Mapping[str, Any]) -> list[tuple[str, Query, dict[str, An
             if k == "as_of" and not (isinstance(v, str) and _ISO_DAY.match(v)):
                 raise PageReadError("invalid_request", "as_of is a day (YYYY-MM-DD)")
             if not isinstance(v, (str, int)) or isinstance(v, bool) \
-                    or (isinstance(v, str) and len(v) > 200):
+                    or (isinstance(v, str) and len(v) > (MAX_HANDLES_TEXT if k == "handles" else 200)):
                 raise PageReadError("invalid_request", f"{k} is a string or an integer")
         out.append((read["name"], q, dict(params)))
     return out
@@ -1462,7 +1476,7 @@ class PageReads:
                     has_live_path = any(name in LIVE_FALLBACK for name, _, _ in wanted)
                     reads = scoped_read(pg, door if door is not None else reader_door(
                                             self.base, actor), work, _seconds(),
-                                        person=True,
+                                        person=True, raw=any(q.raw for _n, q, _p in wanted),
                                         **({"lock_ms": LOCK_MS} if has_live_path else {}))
                     out: dict[str, Any] = {"reads": reads}
                     if arguments.get("ids"):
@@ -1663,8 +1677,6 @@ def door_stamp(dsn: str) -> int | None:
 
 # Records' lists: one set of reads per business view, from its own metadata
 # (``operating.record_lists``), never written per view
-from operating import record_lists as _record_lists  # noqa: E402
-
 QUERIES.update(_record_lists.queries())
 
 __all__ = ["TOOL_NAME", "QUERIES", "Query", "PageReads", "PageReadError", "pool_for",

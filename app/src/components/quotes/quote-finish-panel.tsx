@@ -106,7 +106,7 @@ export function QuoteFinishPanel({
           </h3>
           {!isFinished && (
             <p className="mt-1 text-[12.5px] text-muted" data-testid="quote-finish-reassurance">
-              Finishing generates the PDF and prepares draft email and Business Central quote cards; nothing is sent or written to Business Central until you confirm.
+              Finishing designs the customer&apos;s quotation from this draft and its PDF (about a minute), and prepares the email and Business Central quote cards; nothing is sent or written to Business Central until you confirm.
             </p>
           )}
         </div>
@@ -220,6 +220,20 @@ export function QuoteFinishPanel({
                 {output.document.size
                   ? ` · ${Math.max(1, Math.round(output.document.size / 1024))} KB`
                   : ""}
+                {safeHref(output.document.page_url) && (
+                  <>
+                    {" · "}
+                    <a
+                      href={safeHref(output.document.page_url) ?? undefined}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid="quote-page-open"
+                      className="font-medium text-accent hover:underline"
+                    >
+                      Open the quotation page
+                    </a>
+                  </>
+                )}
               </p>
             ) : (
               <div className="space-y-2">

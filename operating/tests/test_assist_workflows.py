@@ -254,6 +254,7 @@ class WorkflowPgCase(unittest.TestCase):
         self.pg.execute("DROP SCHEMA IF EXISTS ontology CASCADE; CREATE SCHEMA ontology")
         self.pg.execute("DROP SCHEMA IF EXISTS search CASCADE; CREATE SCHEMA search")
         self.pg.execute((MIGRATIONS_DIR / "0082_assist_job_log.sql").read_text(encoding="utf-8"))
+        self.pg.execute((MIGRATIONS_DIR / "0114_assist_job_origin.sql").read_text(encoding="utf-8"))
         self.pg.execute((MIGRATIONS_DIR / "0083_assist_workflows.sql").read_text(encoding="utf-8"))
         # Minimal event-source tables matching production schema columns
         self.pg.execute("""

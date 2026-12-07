@@ -31,6 +31,12 @@ Sources, each by what the record itself says (never by its name's shape):
   that customer's invoice lines for the item, by the same identity rules as the customer.
 * **Exchange rate**: the newest dated USD rate in Business Central's exchange-rate table and the
   rate Sage posted on its newest USD invoice.
+* **What the customer's document prints** (``customer_documents``: the header, the charge
+  and tax lines): the customer's row (its code, salesperson, currency and the address and
+  tax group the records state) and every one of its Sage invoices with its lines, whole
+  rows as the views hold them (``to_jsonb``: a column the served view does not hold yet is
+  absent, never an error), test (pilot) records left out; ``quote_draft.document_header`` and
+  ``charge_rule`` read them.
 * **A cost someone adds** (freight, a supplier's quote): the row its handle names in
   ``freight_bills``, ``quotes``, ``purchase_order_lines`` or ``supplier_invoices``, so the amount
   in the draft is the record's.
@@ -360,6 +366,34 @@ def variant_option_inputs(q: Q, fm_row: Mapping[str, Any]) -> dict[str, Any]:
     return {"bom": bom, "units": units(q, code) if code else [], "selling": selling}
 
 
+def customer_documents(q: Q, customer: Mapping[str, Any]) -> dict[str, Any]:
+    """What the customer's quotation prints besides its items, as the records state it:
+    ``customer`` (the customer's own row by its handle), ``invoices`` (every Sage invoice of
+    the customer, newest first) and ``lines`` (every line of those invoices), each a whole
+    row of the view as a dict (``to_jsonb``: the columns the served view holds; a finance
+    cell the reader may not read is NULL and named in ``withheld``). Nothing is cut: a
+    customer's invoices are read whole (Guardrail 1)."""
+    code = str(customer.get("customer_code") or "")
+    handle = str(customer.get("handle") or "")
+    own = [r.get("r") for r in _rows(q, "SELECT to_jsonb(c) AS r FROM customers c "
+                                        "WHERE c.handle = %(h)s", {"h": handle})] if handle else []
+    if not code:
+        return {"customer": own[0] if own else None, "invoices": [], "lines": []}
+    test = pilot_or_test_sql("i")
+    invoices = [r.get("r") for r in _rows(
+        q, "SELECT to_jsonb(i) AS r FROM sales_invoices i WHERE i.customer_code = %(c)s "
+           f"AND i.document_kind = 'invoice' AND NOT {test} "
+           "ORDER BY i.invoice_date DESC NULLS LAST, i.invoice_number DESC", {"c": code})]
+    test = pilot_or_test_sql("l")
+    lines = [r.get("r") for r in _rows(
+        q, "SELECT to_jsonb(l) AS r FROM sales_invoice_lines l WHERE l.customer_code = %(c)s "
+           f"AND l.document_kind = 'invoice' AND NOT {test} "
+           "ORDER BY l.invoice_date DESC NULLS LAST, l.invoice_number DESC", {"c": code})]
+    return {"customer": own[0] if own else None,
+            "invoices": [r for r in invoices if isinstance(r, Mapping)],
+            "lines": [r for r in lines if isinstance(r, Mapping)]}
+
+
 def gather(q: Q, request: Mapping[str, Any], *, today: str) -> dict[str, Any]:
     """Everything ``quote_draft.build`` needs for ``request`` (``customer``, ``product``,
     optional ``options``: more item codes to offer; optional ``price_like``: the customer whose
@@ -446,9 +480,10 @@ def gather(q: Q, request: Mapping[str, Any], *, today: str) -> dict[str, Any]:
             "price_like": like,
             "price_like_lines": invoice_lines(q, item, str(like.get("customer_code") or ""))
             if like else [],
-            "rates": exchange_rates(q, today)}
+            "rates": exchange_rates(q, today),
+            "documents": customer_documents(q, customer)}
 
 
-__all__ = ["bc_targets", "gather", "item_records", "newest_order_prices", "order_components", "variant_option_inputs", "COMPONENT_ROLE", "COST_SOURCES", "bill_of_materials", "cost_source", "customers",
+__all__ = ["bc_targets", "customer_documents", "gather", "item_records", "newest_order_prices", "order_components", "variant_option_inputs", "COMPONENT_ROLE", "COST_SOURCES", "bill_of_materials", "cost_source", "customers",
            "exchange_rates", "finished_products", "invoice_lines", "products",
            "purchase_lines", "siblings", "units"]

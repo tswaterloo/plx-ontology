@@ -211,6 +211,13 @@ _AS_MEASURE = {("batches", "on_hold"): "batches_on_hold"}
 # out (a BC pilot order), so the list's own late (2 on 11-23) disagreed with Home's 1. A row
 # the measure leaves out reads "<value> (not counted)" in the list, its filter and its count.
 _CHOICE_AS_MEASURE = {("purchase_orders", "verdict", "late"): "late_purchase_orders"}
+
+
+def measured_filters() -> list[tuple[str, str, str, str]]:
+    """(view, filter column, filter value, measure) for each filter that IS a measured fact (a
+    yes/no filter selects with value ``yes``): the list's count for it is that measure's count."""
+    return ([(v, c, "yes", m) for (v, c), m in _AS_MEASURE.items()]
+            + [(v, c, value, m) for (v, c, value), m in _CHOICE_AS_MEASURE.items()])
 # The days a row is late, as the list reads and sorts them: only the days of a row the late
 # measure counts (live: open, not stale, not a copy, not a quote), never the raw column, so a
 # sort by lateness puts the live rows first however many dead rows are older.
@@ -218,9 +225,40 @@ _LIVE_DAYS = {("sales_orders", "days_late"): "late_orders",
               ("purchase_orders", "days_late"): "late_purchase_orders"}
 
 
-def _shown(view: str, column: str) -> str:
+# A lot's state is stored without the date (``business_views_stock.lot_status``): a released
+# lot whose expiry has passed is "expired" from that day, judged when it is read (the
+# company's day), so a lot never reads "released" for the days between two rebuilds. The one
+# statement every reader of ``lots.status`` uses: the lists, their filters and choices, the
+# lot's page and the Ask dictionary.
+LIVE_STATE = frozenset({("lots", "status")})
+
+
+def lot_state_sql(status: str = '"status"', expiry: str = '"expiry_date"') -> str:
+    return (f"(CASE WHEN {status} = 'released' AND {expiry} < "
+            f"(now() AT TIME ZONE 'America/New_York')::date THEN 'expired' ELSE {status} END)")
+
+
+LOT_STATE_SQL = lot_state_sql()
+
+
+# A yes/no column a row may leave empty (NULL: not recorded) offers a third choice, never
+# dropping those rows from "yes" and "no" silently; a measured fact (above) has no empty.
+UNKNOWN = "unknown"
+UNKNOWN_LABEL = "Not recorded"
+
+
+def boolean_values(view: str, name: str) -> tuple[tuple[str, str], ...]:
+    """The choices of a yes/no filter: yes, no and, for a stored column, not recorded."""
+    base = (("yes", "Yes"), ("no", "No"))
+    return base if (view, name) in _AS_MEASURE or name == PILOT else base + (
+        (UNKNOWN, UNKNOWN_LABEL),)
+
+
+def shown_sql(view: str, column: str) -> str:
     """The SQL for a column as the list reads it: the stored column, or its measured value."""
     from operating import measures
+    if (view, column) in LIVE_STATE:
+        return LOT_STATE_SQL
     live = _LIVE_DAYS.get((view, column))
     if live is not None:
         return (f"(CASE WHEN coalesce({measures.where_sql(live)}, false) "
@@ -283,9 +321,10 @@ def _where(spec: ListSpec, scoped: bool = True) -> str:
             terms.append(f"(%({p})s = '' OR coalesce({measures.where_sql(measure)}, false) = "
                          f"(%({p})s = 'yes'))")
             continue
-        terms.append(f"(%({p})s = '' OR {_shown(spec.view, f.name)} = %({p})s)"
+        terms.append(f"(%({p})s = '' OR {shown_sql(spec.view, f.name)} = %({p})s)"
                      if f.kind == "choice" else
-                     f"(%({p})s = '' OR \"{f.name}\" IS NOT DISTINCT FROM (%({p})s = 'yes'))")
+                     f"(%({p})s = '' OR (%({p})s = '{UNKNOWN}' AND \"{f.name}\" IS NULL) OR "
+                     f"(%({p})s IN ('yes', 'no') AND \"{f.name}\" = (%({p})s = 'yes')))")
     return " AND ".join(terms) or "true"
 
 
@@ -308,7 +347,7 @@ def queries() -> dict[str, Any]:
     from operating.page_reads import MAX_ROWS, Query
     out: dict[str, Any] = {}
     for spec in specs().values():
-        shown = {c.name: _shown(spec.view, c.name) for c in spec.columns}
+        shown = {c.name: shown_sql(spec.view, c.name) for c in spec.columns}
         select = ", ".join(f'"{n}"' if x == f'"{n}"' else f'{x} AS "{n}"'
                            for n, x in shown.items()) + "".join(
             f', "{c.currency}"' for c in spec.columns if c.currency) + "".join(
@@ -340,7 +379,7 @@ def queries() -> dict[str, Any]:
             # the counts beside each option are of the rows the list shows: the same scope
             scope = f" AND {_scope_term(spec)}" if spec.scoped else ""
             out[f"list__{spec.view}__choices"] = Query(" UNION ALL ".join(
-                f"(SELECT '{f.name}' AS col, {_shown(spec.view, f.name)}::text AS value, "
+                f"(SELECT '{f.name}' AS col, {shown_sql(spec.view, f.name)}::text AS value, "
                 f"count(*) AS n FROM {spec.view} WHERE \"{f.name}\" IS NOT NULL{scope} GROUP BY 2 "
                 f"ORDER BY 3 DESC, 2 "
                 f"LIMIT {MAX_FILTER_CHOICES})" for f in choices), scope_params(spec),

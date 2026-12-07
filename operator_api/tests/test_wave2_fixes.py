@@ -32,11 +32,12 @@ class _FakeJobPG:
                 "at": dt.datetime.now(dt.timezone.utc),
                 "what": params[2],
                 "detail": json.loads(params[3]),
+                "origin": params[4] if len(params) > 4 else None,
             })
             return self
         if "from assist.job_log where job_id = %s" in sql_l:
             self._cur = [
-                (r["seq"], r["job_id"], r["person"], r["at"], r["what"], r["detail"])
+                (r["seq"], r["job_id"], r["person"], r["at"], r["what"], r["detail"], r["origin"])
                 for r in self.rows if r["job_id"] == params[0]
             ]
             return self
@@ -54,7 +55,7 @@ class _FakeJobPG:
 class Wave2FixesTest(unittest.TestCase):
     def test_dag_step_chaining_runs_dependencies_first_and_passes_file_id(self) -> None:
         pg = _FakeJobPG()
-        jid = aj.request(pg, "ana@plx.example", "Build late PO Excel and email it to buying")
+        jid = aj.request(pg, "ana@plx.example", "Build late PO Excel and email it to buying", origin="person")
         order: list[int] = []
         seen_ctx: dict[int, str] = {}
 

@@ -100,6 +100,7 @@ from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 import functools
 import json
+import re
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 TYPE = "SalesOrder"
@@ -201,17 +202,24 @@ NO_CURRENCY = "no_currency_stated"
 CURRENCY_MISMATCH = "currency_mismatch"
 
 
+_SAGE_WORD = re.compile(r"(?:^|[._])sage(?:[._]|$)")
+
+
 def record_system(binding: str | None) -> str:
     """The system a binding's records come from: bc, sage, filemaker, portal or the
-    binding's first part (the business views' ``system_of``)."""
+    binding's first part (the business views' ``system_of``). A generic relation's binding
+    (``gen.<schema>.<table>``) is read as its schema's: ``gen.silver`` is FileMaker's silver
+    mirror, ``gen.public`` the Portal's database, ``gen.bc`` and ``gen.sage`` their own."""
     b = binding or ""
+    if b.startswith("gen."):
+        b = b[4:]
     if b.startswith("bc."):
         return "bc"
-    if "sage" in b:
+    if _SAGE_WORD.search(b):   # a word of the binding, never inside one ("messages")
         return "sage"
-    if "fm_" in b:
+    if "fm_" in b or b.startswith("silver."):
         return "filemaker"
-    if b.startswith("portal."):
+    if b.startswith(("portal.", "public.")):
         return "portal"
     return b.split(".", 1)[0] or "unknown"
 

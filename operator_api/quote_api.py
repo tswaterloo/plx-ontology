@@ -7,10 +7,18 @@
 * **change**: structured changes (``quote_draft.OPS``): the model turns the person's words
   ("I don't like this packaging", "use last quarter's box price", "add freight") into them;
   no words are parsed here. Each answer says what moved and the margin before and after.
-* **finish**: the customer's document in the checked-in PLX layout (``quote_finish``) made
-  into a file for the person, the email to the customer and the BC sales quote prepared on
-  the prepared-writes desk for their two-step confirm, and the Sage lines to key in (Sage
-  has no write path). Nothing is sent or written here.
+* **results**: every answer about one priced draft carries its customer document as
+  results a page binds to (``quote_results``: ``header`` with Sold To, Ship To, customer
+  no., salesperson, terms; ``lines`` with the items and the surcharge Sage applies to the
+  customer; ``taxes``; ``totals``), so the customer's document is a page the model
+  designs in the company's own quotation layout (``plx.make_document``, purpose quote, or
+  ``quote_design`` on the app's finish) with every figure a reference to the draft, never
+  a fixed template.
+* **finish**: the designed document attached to the email to the customer, and the BC
+  sales quote prepared on the prepared-writes desk for their two-step confirm, and the
+  Sage lines to key in (Sage has no write path). The Ask finishes with the page its model
+  made (``file_id``); the app's Quotes page has the same page designed for it
+  (``quote_design``). Nothing is sent or written here.
 
 A draft is the person's own: another reader's id reads as not found. The store is a 0600 JSON
 file per draft under the state directory (in memory without one).
@@ -70,10 +78,29 @@ SPEC = {
         "person's words into these; 'last quarter' is a period with its dates. The result says "
         "what moved and the margin before and after: tell them that. "
         "action get (id) and list. "
-        "action finish (id, to?: customer email addresses, bc_customer?: a BC customer number "
-        "when BC holds several): makes the customer's quote document in the PLX template, "
-        "prepares the email with it attached and a Business Central sales quote for the "
-        "person to confirm, and lists the lines to key into Sage (Sage cannot be written). "
+        "THE CUSTOMER'S DOCUMENT is a page you design with plx.make_document (kind pdf, "
+        "purpose quote) in the company's own quotation layout (its Sage quotation: "
+        "letterhead, Sold To and Ship To, a row of Customer No., Salesperson, Terms, the "
+        "lines, then the tax summary and the subtotal, tax and total), never a fixed "
+        "template. Every answer about a priced draft carries results (results[]: each "
+        "part's result id sql://<id>): header (customer, customer_no, salesperson, terms, "
+        "currency, sold_to_* and ship_to_* name, street_1, street_2, city, province, "
+        "postal_code, country, tax_group, basis, not_in_records), lines (per tier: the item, "
+        "then each charge Sage applies to this customer, as SURG Transportation surcharge, "
+        "with item_code, description, quantity, uom, unit_price, extended_price, currency), "
+        "taxes (per tier each tax: authority, rate, taxable, amount) and totals (per tier "
+        "items, charges, subtotal, tax, total, currency). Bind every figure "
+        "({{sql://<id>#row=0.extended_price|money}}) and every header field to them; put "
+        "<div data-plx-letterhead></div> where the letterhead goes. Where not_in_records "
+        "names a field no record holds (a Sage street line, the terms code), read the "
+        "company's own last quotation or invoice to this customer (plx.search, "
+        "plx.read_document) and write it as that document prints it; never invent one, "
+        "and leave it out when no document holds it. "
+        "action finish (id, file_id: the quote document you made with plx.make_document, "
+        "to?: customer email addresses, bc_customer?: a BC customer number when BC holds "
+        "several): prepares the email with that document attached and a Business Central "
+        "sales quote for the person to confirm, and lists the lines to key into Sage (Sage "
+        "cannot be written). Make the document first: finish without it is refused. "
         "Nothing is sent or written until the person confirms each card."),
     "inputSchema": {
         "type": "object", "additionalProperties": False, "required": ["action"],
@@ -91,6 +118,7 @@ SPEC = {
             "text": {"type": "string", "maxLength": 2000},
             "changes": {"type": "array", "items": {"type": "object"}},
             "to": {"type": "array", "items": {"type": "string", "maxLength": 200}},
+            "file_id": {"type": "string", "maxLength": 40},
             "bc_customer": {"type": "string", "maxLength": 40}}},
     "annotations": {"readOnlyHint": False, "destructiveHint": False},
 }
@@ -165,9 +193,137 @@ def _today() -> str:
 
 
 def view(draft: Mapping[str, Any]) -> dict[str, Any]:
-    """What the person and the model see: the draft, its figures now and the headline."""
+    """What the person and the model see: the draft, its figures now, the headline and its
+    customer document as results a page binds to (``quote_results``: ``results``, the
+    ``lines`` among them; why not, when the draft is not priced)."""
     figs = qd.figures(draft)
-    return {"draft": dict(draft), "figures": figs, "headline": qd.headline(draft, figs)}
+    out = {"draft": dict(draft), "figures": figs, "headline": qd.headline(draft, figs)}
+    try:
+        parts = quote_results(draft, figs)
+    except qd.QuoteRefused as refused:
+        out["lines_why"] = refused.message
+        return out
+    out["results"] = parts
+    out["lines"] = next(r for r in parts if r["part"] == "lines")
+    doc = draft.get("document")
+    if not isinstance(doc, Mapping):
+        out["document_why"] = ("This draft was made before a quote read its customer's "
+                               "header, surcharge and tax from the records: start it again "
+                               "to have them.")
+    else:
+        gaps = list((doc.get("header") or {}).get("gaps") or []) + list(
+            (doc.get("charges") or {}).get("gaps") or [])
+        if gaps:
+            out["document_gaps"] = gaps
+    return out
+
+
+# the customer document's results (``quote_results``): each part's columns; the money ones
+# typed money in the quote's currency by the profile
+PARTS = {
+    "header": ["customer", "customer_no", "salesperson", "terms", "currency",
+               *(f"{side}_{p}" for side in ("sold_to", "ship_to") for p in (
+                   "name", "street_1", "street_2", "city", "province", "postal_code",
+                   "country")), "tax_group", "basis", "not_in_records"],
+    "lines": ["tier", "line", "item_code", "description", "quantity", "uom", "unit_price",
+              "extended_price", "currency", "basis", "notes"],
+    "taxes": ["tier", "authority", "rate", "taxable", "amount", "currency", "basis"],
+    "totals": ["tier", "items", "charges", "subtotal", "tax", "total", "currency"],
+}
+MONEY = {"unit_price", "extended_price", "taxable", "amount", "items", "charges", "subtotal",
+         "tax", "total"}
+NUMBERS = MONEY | {"quantity", "rate", "tier"}
+ABOUT = {"header": "the quote's header: customer, Sold To, Ship To, salesperson, terms",
+         "lines": "the quote draft's priced lines: its items and the charges Sage applies",
+         "taxes": "the quote's taxes, each at the rate Sage applies to this customer",
+         "totals": "the quote's subtotal, tax and total per quantity quoted"}
+
+
+def _result(draft: Mapping[str, Any], part: str, cells: list[list[Any]]) -> dict[str, Any]:
+    """One part as a ``plx.sql``-shaped result: its id names the draft, its version and the
+    part (a changed draft is a new result); numbers profiled exactly, money typed money in
+    the quote's currency."""
+    from decimal import Decimal
+    cols = PARTS[part]
+    ccy = str(draft.get("quote_currency") or "")
+    rid = "sql://" + hashlib.sha256(
+        f"plx.quote:{draft.get('id')}:{draft.get('version')}:{part}".encode()).hexdigest()[:20]
+
+    def prof(i: int, c: str) -> dict[str, Any]:
+        vals = [row[i] for row in cells]
+        held = [v for v in vals if v is not None]
+        out: dict[str, Any] = {"column": c, "nulls": len(vals) - len(held),
+                               "distinct": len(set(held))}
+        if c in NUMBERS and held:
+            nums = [Decimal(v) for v in held]
+            total = format(sum(nums, Decimal(0)), "f")
+            out.update({"min": format(min(nums), "f"), "max": format(max(nums), "f"),
+                        "sum": [{"currency": ccy, "sum": total}] if c in MONEY else total})
+        if c in MONEY:
+            out["kind"] = "money"
+        return out
+    return {"result": rid, "part": part, "about": ABOUT[part], "columns": list(cols),
+            "row_count": len(cells),
+            "rows": [{"cite": f"{rid}#row={n}", "cells": c} for n, c in enumerate(cells)],
+            "profile": {"rows": len(cells), "exact": True,
+                        "columns": [prof(i, c) for i, c in enumerate(cols)]},
+            "as_of": draft.get("updated_at")}
+
+
+def quote_results(draft: Mapping[str, Any], figs: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The customer document of a priced draft as results (``ask_refs.results_of`` reads
+    them from a ``plx.quote`` answer; ``quote_design`` from the draft): ``header`` (one row),
+    ``lines`` (per tier its item and each charge Sage applies to the customer), ``taxes`` (per
+    tier each tax) and ``totals`` (per tier items, charges, subtotal, tax, total), every
+    amount Decimal to the cent from ``quote_document``. Refused when a tier has no price."""
+    from decimal import Decimal
+    from operating import quote_document as qdoc
+    rows = qf.priced_rows(draft, figs)
+    product = rows["option"]["product"]
+    cust = draft.get("customer") or {}
+    ccy = str(draft.get("quote_currency") or "")
+    notes = "; ".join(str(n) for n in draft.get("notes") or [] if str(n).strip()) or None
+    doc = draft.get("document") if isinstance(draft.get("document"), Mapping) else {}
+    head = doc.get("header") or {}
+    rule = doc.get("charges") or {"charges": [], "taxes": []}
+    lines, taxes, sums = [], [], []
+    for qty, price in rows["prices"]:
+        q, pr = Decimal(qty), Decimal(price)
+        figs_t = qdoc.totals(q * pr, rule)
+        lines.append([qty, "item", product.get("item_code"), product.get("name"), qty,
+                      product.get("selling_unit"), price, format(figs_t["items"], "f"), ccy,
+                      None, notes])   # never how it was priced: no margin reaches a customer
+        for c in figs_t["charges"]:
+            lines.append([qty, "charge", c.get("code"), c.get("description"), None, None,
+                          None, format(c["extended"], "f"), ccy, c.get("basis"), None])
+        for t in figs_t["taxes"]:
+            taxes.append([qty, t.get("authority"), t.get("rate"),
+                          format(figs_t["subtotal"], "f"), format(t["amount"], "f"), ccy,
+                          t.get("basis")])
+        sums.append([qty, format(figs_t["items"], "f"),
+                     format(figs_t["subtotal"] - figs_t["items"], "f"),
+                     format(figs_t["subtotal"], "f"), format(figs_t["tax"], "f"),
+                     format(figs_t["total"], "f"), ccy])
+    out = [_result(draft, "lines", lines), _result(draft, "taxes", taxes),
+           _result(draft, "totals", sums)]
+    if head:
+        sold, ship = head.get("sold_to") or {}, head.get("ship_to") or {}
+
+        def party(p: Mapping[str, Any]) -> list[Any]:
+            street = list(p.get("street") or []) + [None, None]
+            return [p.get("name"), street[0], street[1], p.get("city"), p.get("province"),
+                    p.get("postal_code"), p.get("country")]
+        basis = "; ".join(x for x in (
+            f"Sold To {sold.get('basis')}" if sold.get("basis") else None,
+            f"Ship To {ship.get('basis')}" if ship.get("basis") else None,
+            f"letterhead {(head.get('company') or {}).get('basis')}"
+            if (head.get("company") or {}).get("letterhead") else None,
+            f"charges and taxes as on {rule.get('basis')}" if rule.get("basis") else None) if x)
+        out.insert(0, _result(draft, "header", [[
+            cust.get("name"), head.get("customer_no"), head.get("salesperson"),
+            head.get("terms"), ccy, *party(sold), *party(ship), head.get("tax_group"),
+            basis or None, "; ".join(head.get("gaps") or []) or None]]))
+    return out
 
 
 class QuoteMixin:
@@ -209,8 +365,9 @@ class QuoteMixin:
             return work(q)
         try:
             with pool_for(dsn).connection() as pg:
+                # ``quote_evidence``'s fixed statements read the raw records and links
                 return scoped_read(pg, Door(door_obj.grant), run, READ_SECONDS, person=False,
-                                   extra=comms if isinstance(comms, Mapping) else None)
+                                   extra=comms if isinstance(comms, Mapping) else None, raw=True)
         except ToolError as exc:
             LOG.warning("quote read failed: %s", exc.code)
             raise qd.QuoteRefused("read_failed", "The records could not be read right now "
@@ -255,6 +412,10 @@ class QuoteMixin:
                     "candidates": [{k: c.get(k) for k in ("name", "customer_code", "item_code",
                                                           "codes", "currency", "source_systems")
                                     if c.get(k) is not None} for c in found["candidates"]]}
+        if "documents" in found:
+            # the company's letterhead as its own last sent quotation prints it
+            from .report_page import letterhead_lines
+            found = {**found, "letterhead": letterhead_lines(getattr(self, "state_dir", None))}
         draft = qd.build(req, found, today=today, owner=reader.key)
         if found.get("options_not_found"):
             draft["assumptions"].append(
@@ -298,7 +459,12 @@ class QuoteMixin:
         store.put(reader.key, new)
         return {"status": "ok", "change": change, **view(new)}
 
-    def quote_finish(self, reader: Any, draft_id: str, args: Mapping[str, Any]) -> dict[str, Any]:
+    def quote_finish(self, reader: Any, draft_id: str, args: Mapping[str, Any], *,
+                     need_document: bool = False) -> dict[str, Any]:
+        """The finished quote: its designed document attached to the email, the BC quote
+        prepared and the Sage lines. ``need_document`` (the Ask): the page the model made
+        (``file_id``), refused without it, the draft left open for it; the app's finish
+        (no ``file_id``): the page designed now (``quote_design.design``)."""
         store = self.quote_store()
         draft = store.get(reader.key, draft_id)
         if draft is None:
@@ -306,10 +472,21 @@ class QuoteMixin:
         today = _today()
         figs = qd.figures(draft)
         tpl = qf.template()
-        doc = qf.document_content(draft, figs, today=today, tpl=tpl)
+        qf.priced_rows(draft, figs)   # every tier priced, or refused before anything
+        doc = qf.reference(draft, today=today, tpl=tpl)
         out: dict[str, Any] = {"status": "ok", "quote_number": doc["quote_number"],
                                "valid_until": doc["valid_until"]}
-        made = self._quote_document(reader, doc)
+        file_id = str(args.get("file_id") or "").strip()
+        made = self._quote_document(reader, file_id)
+        if need_document and not made.get("made"):
+            raise qd.QuoteRefused("needs_document", made["why"])
+        if not file_id and not need_document:
+            # the app's finish: the page designed now over this draft (``quote_design``),
+            # the same page and checks the Ask's plx.make_document makes
+            from . import quote_design
+            made = quote_design.design(self, reader, draft)
+            if not made.get("made"):   # the draft stays open: finish again to retry
+                raise qd.QuoteRefused("not_made", made["why"])
         out["document"] = made
         cust = draft.get("customer") or {}
         codes = [c.split(":", 1)[-1].strip() for c in str(cust.get("codes") or "").split(",")
@@ -328,11 +505,12 @@ class QuoteMixin:
         mail = qf.email(draft, figs, doc, sender=_display_name(reader), to=to, tpl=tpl)
         out["email"] = self._quote_prepare(reader, {
             "system": "mail", "operation": "send_email", "target": {},
-            "change": {**mail, **({"attachments": [made["file_id"]]}
-                                  if made.get("file_id") else {})},
+            "change": {**mail, "attachments": [made["file_id"]]},
             "reason": f"Send quote {doc['quote_number']} to {cust.get('name')}."},
-            draft) if to else {"prepared": False, "why": "No email address for the customer is "
-                               "in the records: give one (to) to prepare the email."}
+            draft) if to and made.get("made") else {
+                "prepared": False, "why": made["why"] if not made.get("made") else
+                "No email address for the customer is in the records: give one (to) to "
+                "prepare the email."}
         out["email"]["draft"] = mail
         bc_req = qf.bc_change(draft, figs, doc, bc, today=today)
         out["bc"] = (self._quote_prepare(reader, bc_req["request"], draft)
@@ -351,18 +529,27 @@ class QuoteMixin:
         out["draft_id"] = draft["id"]
         return out
 
-    def _quote_document(self, reader: Any, doc: Mapping[str, Any]) -> dict[str, Any]:
-        guard_of = getattr(self, "_instruct_guard", None)
-        make = getattr(self, "_prepare_document", None)
-        guard = guard_of() if callable(guard_of) else None
-        if guard is None or not callable(make):
-            return {"made": False, "why": "The document maker is paused on this server; the "
-                                          "quote's text is below.", "content": doc["content"]}
-        made = make(reader, {"kind": "pdf", "content": doc["content"], "name": doc["name"]},
-                    [], guard)
-        return {"made": True, "file_id": made.download_url.rsplit("/", 1)[-1],
-                "name": made.name, "kind": made.kind, "size": made.size,
-                "download_url": made.download_url}
+    def _quote_document(self, reader: Any, file_id: str) -> dict[str, Any]:
+        """The customer's quote document: a file this reader made (``plx.make_document``,
+        the page designed in the company's quotation layout over the draft's ``lines``),
+        or why there is none. Never a document made here from a fixed template."""
+        how = ("The customer's quote is a page designed in the company's own quotation "
+               "layout: in Ask, make it with plx.make_document (kind pdf, purpose quote) "
+               "over this draft's lines, then finish with its file_id.")
+        if not file_id:
+            return {"made": False, "why": how}
+        uploads = getattr(self, "_uploads", None)
+        desk = uploads() if callable(uploads) else None
+        row = None
+        if desk is not None and re.fullmatch(r"f_[0-9a-f]{24}", file_id):
+            row = next((r for r in reversed(desk._rows()) if r.get("event") == "prepared"
+                        and r.get("reader") == reader.key and r.get("file_id") == file_id),
+                       None)
+        if row is None:
+            return {"made": False, "why": f"{file_id} is no file you made here. " + how}
+        return {"made": True, "file_id": file_id, "name": row.get("name"),
+                "kind": row.get("kind"), "size": row.get("size"),
+                "download_url": f"/api/instruct/files/{file_id}"}
 
     def _quote_prepare(self, reader: Any, request: Mapping[str, Any],
                        draft: Mapping[str, Any]) -> dict[str, Any]:
@@ -393,7 +580,8 @@ class QuoteMixin:
             if action == "list":
                 return self.quote_list(reader)
             if action == "finish":
-                return self.quote_finish(reader, str(args.get("id") or ""), args)
+                return self.quote_finish(reader, str(args.get("id") or ""), args,
+                                         need_document=True)
         except qd.QuoteRefused as refused:
             return {"status": "refused", "code": refused.code, "why": refused.message}
         return {"status": "refused", "code": "bad_action",
@@ -481,6 +669,7 @@ class QuoteChangeBody(BaseModel):
 class QuoteFinishBody(BaseModel):
     to: list[str] = Field(default_factory=list)
     bc_customer: str = Field(default="", max_length=40)
+    file_id: str = Field(default="", max_length=40)
 
 
 def install(app: Any, backend: Any, reader: Callable[..., Any]) -> None:

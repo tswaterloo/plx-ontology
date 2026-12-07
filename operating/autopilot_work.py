@@ -37,6 +37,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from integrations import capture_mail
 from ontology.measure import money_text
 
 from . import autopilot as ap
@@ -134,7 +135,7 @@ class CaptureTexts:
 
     def mailbox_seen_to(self, mailbox: str) -> Any:
         """Until when the capture saw this mailbox: the last time a capture run read any of
-        its messages (``messages.last_seen_at``); None when it holds none (unknown: the
+        its messages (``capture_mail.mailbox_seen_to``); None when it holds none (unknown: the
         caller sets no bound). A mailbox whose capture stopped (access withdrawn) ends there
         while other mailboxes go on."""
         try:
@@ -146,12 +147,10 @@ class CaptureTexts:
                     (str(mailbox).strip().lower(),)).fetchall()]
                 if not ids:
                     return None
-                row = conn.execute(
-                    "SELECT max(last_seen_at) FROM messages WHERE mailbox_id IN "
-                    "(SELECT value FROM json_each(?))", (json.dumps(ids),)).fetchone()
+                latest = capture_mail.mailbox_seen_to(conn, ids)
         except sqlite3.OperationalError:
             return None
-        return ap._instant(row[0]) if row and row[0] else None
+        return ap._instant(latest) if latest else None
 
     def close(self) -> None:
         # Connections are opened and closed per query; nothing stays pinned.
@@ -681,20 +680,17 @@ def item_available(ctx: Any, items: Sequence[str], need: Decimal,
     nothing: ``ap.supply_flows``); ``None`` with the reason when the data does not say,
     or when the stock, the PO lines and the need are not in one stated unit."""
     from ontology.units import unit_token
-    from operating import canonical_truth as ct
-    rows = ctx.read(items, ("quantity_on_hand",))
+    rows = ctx.read_stock(items)
     stated = [
-        (ct.erp_rank(oid), d, autopilot_handlers._qty_unit(r, "quantity_on_hand"))
-        for oid, r in rows.items()
+        (d, autopilot_handlers._qty_unit(r, "quantity_on_hand"))
+        for r in rows.values()
         if (d := autopilot_records._decimal(autopilot_records._v(r, "quantity_on_hand"))) is not None
     ]
     if not stated:
         return {"date": None, "basis": "not checked: no on-hand figure in the records"}
-    # Canonical ERP precedence: BC > Portal > Sage > FileMaker; within the same ERP tier,
-    # take the highest stated on-hand figure (matching prior single-tier behavior).
-    best_rank = min(s[0] for s in stated)
-    same_tier = [(d, u) for rank, d, u in stated if rank == best_rank]
-    on_hand, stock_unit = max(same_tier, key=lambda s: s[0])
+    # The one stock definition states an item's figure (Sage, else FileMaker, else Portal);
+    # the records of one item state the same one. Distinct figures: the highest.
+    on_hand, stock_unit = max(stated, key=lambda s: s[0])
     unit = unit_token(unit) if unit else None
     if unit is None or stock_unit != unit:
         return {"date": None, "basis": "not checked: the order's unit "

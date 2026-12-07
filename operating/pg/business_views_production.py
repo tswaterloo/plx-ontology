@@ -22,6 +22,7 @@ from typing import Any, Iterator, Mapping, Sequence
 
 from operating.pg.business_views import (
     Reader, Rec, Row, Thing, _text, fill, fill_item_name, pick, to_date, to_decimal, view)
+from operating.pg.business_views_contract import RECORD_GRAIN
 from operating.pg.business_views_links import set_col_handle
 from operating.pg.business_views_supply import (
     FM_FORMULA, FM_LINE, FORMULATION, product_things, supplier_things)
@@ -125,7 +126,7 @@ LAB_LOT_PROPS = ("idlab", "lotno", "status_c", "expdate_c", "lasttestdate")
         "supplier)"),
        ("supplier_handle", "text", "the supplier (join suppliers on handle)")],
       reads=(MATERIAL, "Batch", LAB_LOT, "SupplierItem", "Supplier", "Product"),
-      memos=("products", "suppliers"), version=2)
+      memos=("products", "suppliers"), version=3, head="batches", grain=RECORD_GRAIN)
 def _batch_materials(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     lines = rd.records(MATERIAL, MATERIAL_PROPS, include_empty=True)
     if not lines:
@@ -351,13 +352,16 @@ def _percent(row: Row, thing: Thing, column: str, prop: str, scale: Decimal) -> 
 
 @view("formulations", "Every formulation version once: the Portal's formulations and the "
       "FileMaker formulas no Portal record copies (source says which; each formula number "
-      "F-YY-NNNN is one fixed version of a bulk product; a change takes a new number), with "
+      "F-YY-NNNN is one fixed version of a bulk product; a change takes a new number, though "
+      "FileMaker holds a few numbers on more than one formula record: version_number tells "
+      "them apart), with "
       "its bulk product, status, the version before it and the FileMaker formula id batches "
       "name (the batches made to this version: batches.formula_handle = handle). Its "
       "ingredient lines: formulation_ingredients.",
       [("formula_code", "text", "formula number (F-YY-NNNN), one per version"),
        ("name", "text", "formulation name as the Portal states it (FileMaker states none)"),
-       ("version_number", "text", "the version number field as stated"),
+       ("version_number", "text", "the version number field as stated (the Portal's version; "
+        "FileMaker's formula id number): with formula_code, one per row"),
        ("status", "text", "status as the source states it: the Portal DRAFT, APPROVED or "
         "OBSOLETE; FileMaker R&D, Final or Revised"),
        ("source", "text", "Portal (a Portal formulation, a copy of a FileMaker formula when "
@@ -374,7 +378,8 @@ def _percent(row: Row, thing: Thing, column: str, prop: str, scale: Decimal) -> 
        ("project_key", "text", "the R&D project it belongs to, as the Portal states it"),
        ("created_date", "date", "the day the record was made")],
       reads=(FORMULATION, INGREDIENT, FM_FORMULA, FM_LINE, "Product"),
-      memos=("products", "formulations"), version=3)
+      memos=("products", "formulations"), version=4,
+      labels=("formula_code", "item_code", "name"), grain=("formula_code", "version_number"))
 def _formulations(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     got = formulation_versions(rd)
     recs, makes, pthings, previous = got["recs"], got["makes"], got["pthings"], got["previous"]
@@ -464,7 +469,8 @@ def _ingredient_lines(rd: Reader, frecs: Mapping[str, Rec], products: Mapping[st
         "version (summed when it has several lines there)"),
        ("change", "text", "first, added, changed or same against the previous version")],
       reads=(INGREDIENT, FORMULATION, FM_LINE, FM_FORMULA, "Product"),
-      memos=("products", "formulations"), version=3)
+      memos=("products", "formulations"), version=4, head="formulations",
+      labels=("formula_code",), grain=RECORD_GRAIN)
 def _formulation_ingredients(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     got = formulation_versions(rd)
     frecs, previous = got["recs"], got["previous"]
@@ -552,18 +558,23 @@ SPEC_COLS = (("appearance_spec", "appearance", "appearance specification"),
 
 
 @view("raw_material_specs", "Every raw material as one supplier supplies it once (FileMaker's "
-      "material-supplier records) with the specifications QC tests a received lot of it "
-      "against: appearance, pH, specific gravity, viscosity, solids, melting point and up to "
-      "three further tests, as written, with the INCI and trade names.",
+      "material-supplier records, each numbered by its part number: one supplier may supply "
+      "one material under two part numbers and trade names) with the specifications QC tests "
+      "a received lot of it against: appearance, pH, specific gravity, viscosity, solids, "
+      "melting point and up to three further tests, as written, with the INCI and trade names.",
       [("material", "text", "raw material name"),
        ("material_code", "text", "raw material item code"),
        ("material_handle", "text", "the raw material (join products on handle)"),
        ("supplier", "text", "the supplier"),
        ("supplier_handle", "text", "the supplier (join suppliers on handle)"),
+       ("part_number", "text", "FileMaker's part number of the material as this supplier "
+        "supplies it (with the material and supplier, one per record)"),
        *((c, "text", d) for c, _p, d in SPEC_COLS)],
-      reads=(SPEC, "Product", "Supplier"), memos=("products", "suppliers"), version=2)
+      reads=(SPEC, "Product", "Supplier"), memos=("products", "suppliers"), version=4,
+      grain=("material_handle", "supplier_handle", "part_number"))
 def _raw_material_specs(rd: Reader, as_of: dt.date) -> Iterator[Row]:
-    recs = rd.records(SPEC, tuple(p for _c, p, _d in SPEC_COLS), include_empty=True)
+    recs = rd.records(SPEC, ("part_number", *(p for _c, p, _d in SPEC_COLS)),
+                      include_empty=True)
     if not recs:
         return
     products, pthings = product_things(rd)
@@ -585,6 +596,7 @@ def _raw_material_specs(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             set_col_handle(row, "supplier_handle", supplier)
         else:
             row.values.update(supplier=None, supplier_handle=None)
+        fill(row, thing, "part_number", "part_number")
         for column, prop, _d in SPEC_COLS:
             fill(row, thing, column, prop)
         yield row
@@ -593,6 +605,8 @@ def _raw_material_specs(rd: Reader, as_of: dt.date) -> Iterator[Row]:
 # --------------------------------------------------------------------------- R&D samples
 
 RD_COLS = (("formula_code", "formulacode", "formula number as written"),
+           ("version_number", "formulaidno", "FileMaker's id number of the formula record: it "
+            "tells apart the formula records FileMaker holds under one formula number"),
            ("name", "name", "the record's name"), ("status", "status", "status as stated"),
            ("reason", "reason", "why the formula was made or revised"),
            ("project", "projectdescrp", "the project it was made for"),
@@ -628,7 +642,8 @@ RD_DATES = (("sample_date", "datesample", "the day the sample was made"),
        ("product_handle", "text", "the bulk product (join products on handle)"),
        *((c, "text", d) for c, _p, d in RD_COLS),
        *((c, "date", d) for c, _p, d in RD_DATES)],
-      reads=(RD_FORMULA, "Product"), memos=("products",), version=3)
+      reads=(RD_FORMULA, "Product"), memos=("products",), version=5,
+      grain=("formula_code", "version_number"))
 def _rd_samples(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     props = tuple(p for _c, p, _d in RD_COLS) + tuple(p for _c, p, _d in RD_DATES)
     recs = rd.records(RD_FORMULA, props, include_empty=True)
@@ -647,6 +662,59 @@ def _rd_samples(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             fill(row, thing, column, prop)
         for column, prop, _d in RD_DATES:
             fill(row, thing, column, prop, to_date)
+        yield row
+
+
+# --------------------------------------------------------------------------- finished packs
+
+FINISHED = "RelSilverFinishedProducts"
+FINISHED_TEXT = (("code", "code", "FileMaker's finished product code"),
+                 ("name", "name", "the finished product's name"),
+                 ("erp_code", "erp_code", "the ERP (Sage) item code it carries, as stated"),
+                 ("size", "size", "the pack size as written"),
+                 ("status", "status", "FileMaker's status of the product"))
+FINISHED_NUMBERS = (("units_per_box", "units_per_box", "pieces in one box (NULL: not stated "
+                                                       "as a number)"),
+                    ("lead_time_days", "lead_time", "FileMaker's lead time in days (NULL: not "
+                                                    "stated as a number)"),
+                    ("min_inventory", "min_inventory", "the minimum inventory FileMaker sets"))
+
+
+@view("finished_products", "Every FileMaker finished product once (the Portal's copy of "
+      "FileMaker's finished products): its code, name, the ERP (Sage) item code it carries, "
+      "pack size, pieces per box, lead time in days, minimum inventory and status, and the "
+      "product it is (join products on product_handle). A number FileMaker states as no "
+      "number is NULL, never 0. Every row carries its record_class.",
+      [*((c, "text", d) for c, _p, d in FINISHED_TEXT),
+       *((c, "numeric", d) for c, _p, d in FINISHED_NUMBERS),
+       ("product_handle", "text", "the product (join products on handle)")],
+      reads=(FINISHED, "Product"), memos=("products",), version=1, classed=True,
+      grain=("code",))
+def _finished_products(rd: Reader, as_of: dt.date) -> Iterator[Row]:
+    from operating.pg.record_class import bc_only, classify
+    props = tuple(p for _c, p, _d in FINISHED_TEXT) + tuple(p for _c, p, _d in FINISHED_NUMBERS)
+    recs = rd.records(FINISHED, props, include_empty=True)
+    if not recs:
+        return
+    products, pthings = product_things(rd)
+    of_product = _one(rd, f"{FINISHED}.fm_record", recs, products)
+    for oid, rec in recs.items():
+        thing = Thing([rec])
+        row = Row(thing)
+        for column, prop, _d in FINISHED_TEXT:
+            fill(row, thing, column, prop)
+        for column, prop, _d in FINISHED_NUMBERS:
+            _number(row, thing, column, prop)
+        p_oid, p_marks = of_product.get(oid, (None, None))
+        product = _thing_of(pthings, p_oid)
+        _join(row, product, p_marks)
+        if product is not None:
+            for member in product.members:
+                row.read_record(member.object_id, "*")
+            set_col_handle(row, "product_handle", product)
+        else:
+            row.values["product_handle"] = None
+        classify(row, rd, pilot=bc_only(thing.members), labels=("code", "name", "erp_code"))
         yield row
 
 

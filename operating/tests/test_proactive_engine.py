@@ -33,6 +33,9 @@ from ontology.core import Actor
 from ontology import store as ostore
 from ontology.store import StoreBuilder
 from operating import po_status
+from operating.pg import po_line_reads, receivable_reads, stock_reads
+from operating.tests.po_line_world import world_po_lines
+from operating.tests.receivable_world import world_receivables
 from operating import alert_kinds as ak
 from operating import proactive_engine as pe
 from operating import proactive_engine_budget
@@ -57,6 +60,39 @@ T0 = "2026-10-01T00:00:00.000000Z"
 QC_LINK = "RelPublicAppIncomingQcRecord.inspects"
 ON_HAND = ("InventoryLot", "quantity_on_hand", "InventoryLot.of_item")   # not served yet
 OPS = Actor("plx", frozenset({"ops"}))
+
+
+def world_stock(conn, kind, object_ids=None, *, object_type=None, require_quantity=True):
+    """Stand-in for ``stock_reads.stated`` over a fixture store: what the records hold as
+    ``quantity_on_hand`` (an item's own, else its lots' in one unit; a lot's own, with its expiry
+    and state; ``require_quantity`` False: any lot with an expiry). None held: none stated."""
+    wanted = None if object_ids is None else set(object_ids)
+    held = {(o, p): (v, u, h) for o, p, v, u, h in conn.execute(
+        "SELECT object_id, property, value, unit, l1_handle FROM object_values WHERE property IN "
+        "('quantity_on_hand', 'expiry_date', 'qc_status') AND superseded_at IS NULL")}
+
+    def figures(prefix, listed=True, bare=False):
+        got = {}
+        for oid, prop in held:
+            if not oid.startswith(prefix + ":") or (listed and wanted and oid not in wanted):
+                continue
+            q = held.get((oid, "quantity_on_hand"), (None, None, None))
+            if prop == "quantity_on_hand" or (bare and prop == "expiry_date" and q[0] is None):
+                got[oid] = {"object_id": oid, "property": "quantity_on_hand", "value": q[0],
+                            "unit": q[1], "l1_handle": held[(oid, prop)][2],
+                            "markings": "[]", "currency": None, "expiry": held.get((oid, "expiry_date"), (None,))[0],
+                            "state": (held.get((oid, "qc_status"), ("",))[0] or "").lower() or None}
+        return got
+    if kind == stock_reads.LOT:
+        return figures(object_type or "InventoryLot", bare=not require_quantity)
+    out, lots, in_lots = figures(object_type or "Product"), figures("InventoryLot", False), {}
+    for frm, to in conn.execute("SELECT from_object, to_object FROM links WHERE link_type = "
+                                "'InventoryLot.of_item'"):
+        if frm in lots and to not in out and (wanted is None or to in wanted):
+            in_lots.setdefault(to, []).append(lots[frm])
+    out.update({i: dict(r[0], object_id=i, value=str(sum(Decimal(x["value"]) for x in r)))
+                for i, r in in_lots.items() if len({x["unit"] for x in r}) == 1})
+    return out
 
 
 def handle(n: int) -> str:
@@ -303,6 +339,11 @@ class Engine(unittest.TestCase):
         gate = mock.patch.object(pe._MemoryGate, "for_process", unlimited)
         gate.start()
         self.addCleanup(gate.stop)
+        for module, stand_in in ((stock_reads, world_stock), (receivable_reads, world_receivables),
+                                 (po_line_reads, world_po_lines)):
+            stated = mock.patch.object(module, "stated", stand_in)   # definitions live in PG views
+            stated.start()
+            self.addCleanup(stated.stop)
 
     def run_engine(self, world: World, coverage=None, *, at=None, **options) -> dict:
         world.build(self.store)
@@ -2265,7 +2306,6 @@ class PermissionTest(Engine):
 
 
 
-
 def single_query_links(self, types, tiers=None, *, held=True):
     """The engine's link read before it read each type once in rowid ranges side by side:
     one query over the ``links`` view per call (``held``: both ends not removed)."""
@@ -2312,7 +2352,6 @@ def view_quantity_rows(st):
         "v.l1_handle, v.markings FROM objects o JOIN object_values v ON v.object_id = o.object_id "
         "WHERE v.value_type = 'quantity' AND v.superseded_at IS NULL AND NOT "
         + ostore.removed_at_sql("o.object_id"))]
-
 
 
 

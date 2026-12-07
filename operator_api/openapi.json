@@ -29849,6 +29849,12 @@
             "title": "Bc Customer",
             "type": "string"
           },
+          "file_id": {
+            "default": "",
+            "maxLength": 40,
+            "title": "File Id",
+            "type": "string"
+          },
           "to": {
             "items": {
               "type": "string"

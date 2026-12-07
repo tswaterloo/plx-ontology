@@ -154,8 +154,8 @@ class LateOrdersOnEitherLayout(unittest.TestCase):
         """Code lands before the order view rebuilds (12-05 review): a table without
         ``undated`` has the old open_state, which calls a 2020 order live, so the late-order
         page keeps the 365-day legacy cut there (``order_state.legacy_late_sql``, the alert's
-        too); on the rebuilt table the stored open_state decides alone. A test order (is_test
-        on the old table) is out on both."""
+        too); on the rebuilt table the stored open_state decides alone. A test order (its
+        record_class, a column of both layouts) is out on both."""
         try:
             import psycopg
             from operating.tests import pg_testdb
@@ -168,20 +168,17 @@ class LateOrdersOnEitherLayout(unittest.TestCase):
         self.addCleanup(c.close)
         c.execute("CREATE TABLE sales_orders (handle text, status text, order_type text, "
                   "of_record boolean, days_late int, source_systems text, open_state text, "
-                  "required_date date, order_date date, is_test boolean)")
+                  "required_date date, order_date date, record_class text)")
         today = dt.date.today()
-        for h, late, required, test in (
-                ("recent", 16, today - dt.timedelta(days=16), False),
-                ("legacy", 2100, today - dt.timedelta(days=2100), False),
-                ("trial", 16, today - dt.timedelta(days=16), True)):
+        for h, late, required, cls in (
+                ("recent", 16, today - dt.timedelta(days=16), "real"),
+                ("legacy", 2100, today - dt.timedelta(days=2100), "real"),
+                ("trial", 16, today - dt.timedelta(days=16), "test")):
             c.execute("INSERT INTO sales_orders VALUES (%s, 'open', 'standard', true, %s, "
-                      "'sage', 'live', %s, %s, %s)", (h, late, required, required, test))
+                      "'sage', 'live', %s, %s, %s)", (h, late, required, required, cls))
         count = pr.QUERIES["late_order_count"].sql
         self.assertEqual(c.execute(count).fetchone()[0], 1)          # recent only
-        c.execute("ALTER TABLE sales_orders ADD COLUMN undated boolean, "
-                  "ADD COLUMN record_class text")
-        c.execute("UPDATE sales_orders SET record_class = CASE WHEN is_test THEN 'test' "
-                  "ELSE 'real' END")
+        c.execute("ALTER TABLE sales_orders ADD COLUMN undated boolean")
         # rebuilt: a live order is late however old its date (the view has judged it worked)
         self.assertEqual(c.execute(count).fetchone()[0], 2)          # recent and legacy
 

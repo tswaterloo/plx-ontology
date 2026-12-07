@@ -1265,8 +1265,8 @@ def _flag(text: str) -> Optional[tuple[str, bool]]:
             toks = toks[:-2]
         else:
             break
-    if re.search(r"'record_class'", " ".join(t.text for t in toks)) and \
-            re.search(r"=\s*'pilot'$", " ".join(t.text for t in toks)):
+    if any(t.kind in ("word", "qident") and t.text.strip('"').lower() == "record_class" for t in toks) \
+            and re.search(r"=\s*'pilot'$", " ".join(t.text for t in toks)):
         return "pilot", want   # the record class that is pilot (``measures.bc_pilot_sql``): the pilot flag's words
     parts = [t for t in toks if not (t.kind == "punct" and t.text == ".")]
     if parts and len(parts) <= 2 and len(toks) == 2 * len(parts) - 1 and \

@@ -15,6 +15,7 @@ from operating import briefing
 from operating import cash_forecast as cf
 from operating import proactive_cash as pc
 from operating import proactive_engine as pe
+from operating.tests import cash_world
 from operating.tests.test_proactive_engine import AS_OF, Engine, World
 
 FIN = '["finance"]'
@@ -78,6 +79,9 @@ def payment(w: World, vend: str, number: str, day: int, amount: str, pays: str,
 
 
 class CashAlerts(Engine):
+    def setUp(self) -> None:
+        super().setUp()
+        cash_world.patch(self)
 
     def run_rules(self, w: World, **options) -> dict:
         return self.run_engine(w, only=list(pc.RULES), **options)
@@ -336,6 +340,9 @@ class CashAlerts(Engine):
 
 
 class Forecast(Engine):
+    def setUp(self) -> None:
+        super().setUp()
+        cash_world.patch(self)
 
     def book(self, w: World) -> dict:
         w.build(self.store)

@@ -3632,8 +3632,10 @@ def _po_number_of(oid: str, label: str = "", values: Sequence[Mapping[str, Any]]
 def _po_open_late_lines(backend: WorkspaceBackend, view: Any, oid: str,
                         label: str = "") -> list[m.LateLine]:
     """Open/unreceived PO lines for Chase drafts when the late-PO plan produced no line-level
-    item facts. Reads door-scoped ``po_lines_by_number`` first (~5 ms, ACL-enforced), falling
-    back to ``plx.around`` + ``plx.object`` when Postgres page reads are unavailable."""
+    item facts. Reads door-scoped ``po_lines_by_number`` (``biz.purchase_order_lines``,
+    ACL-enforced), the one definition of a line's received quantity and expected date. When it
+    is unavailable, or states no open line, there are no late lines: the raw ``plx.object`` card
+    values (a migrated copy's own received quantity) are never read as a second answer."""
     today = backend.today() if backend.today is not None else date.today()
     po_num = _po_number_of(oid, label)
     if po_num:
@@ -3718,120 +3720,7 @@ def _po_open_late_lines(backend: WorkspaceBackend, view: Any, oid: str,
         except Exception:  # noqa: BLE001
             pass
 
-    candidates: list[str] = [oid]
-    try:
-        with view._request():
-            for direction in ("forward", "reverse"):
-                twins = view._call("plx.around", {
-                    "from": oid, "tier_floor": "verified", "limit": 6,
-                    "path": [{"link_type": "PurchaseOrder.same_record_as", "direction": direction}],
-                }) or {}
-                for obj in twins.get("objects") or ():
-                    if isinstance(obj, Mapping) and isinstance(obj.get("object_id"), str):
-                        if obj["object_id"] not in candidates:
-                            candidates.append(obj["object_id"])
-            line_ids: list[str] = []
-            seen: set[str] = set()
-            for po_oid in candidates:
-                got = view._call("plx.around", {
-                    "from": po_oid, "tier_floor": "verified", "limit": 20,
-                    "path": [{"link_type": "PurchaseOrderLine.line_of", "direction": "reverse"}],
-                }) or {}
-                for obj in got.get("objects") or ():
-                    if not isinstance(obj, Mapping):
-                        continue
-                    loid = obj.get("object_id")
-                    if isinstance(loid, str) and loid not in seen:
-                        seen.add(loid)
-                        line_ids.append(loid)
-                if line_ids:
-                    break
-            overdue_lines: list[m.LateLine] = []
-            open_lines: list[m.LateLine] = []
-            for loid in line_ids[:proposals.MAX_LINES * 2]:
-                lcard = view._call("plx.object", {"object_id": loid}) or {}
-                lvals = [v for v in lcard.get("values") or () if isinstance(v, Mapping)]
-                if not lvals:
-                    continue
-                by_p: dict[str, Any] = {}
-                lhandle: Optional[str] = None
-                for v in lvals:
-                    prop = str(v.get("property") or "")
-                    val = plain(v.get("value"))
-                    if prop and val not in (None, "") and prop not in by_p:
-                        by_p[prop] = val
-                    if lhandle is None:
-                        h = citation_handle(v.get("citation"))
-                        if isinstance(h, str):
-                            lhandle = h
-                if not lhandle:
-                    continue
-                ord_raw = by_p.get("ordered_quantity") or by_p.get("quantity") or by_p.get("qty")
-                rec_raw = by_p.get("received_quantity") or by_p.get("quantity_received")
-                ord_dec = rec_dec = None
-                try:
-                    if ord_raw not in (None, ""):
-                        ord_dec = Decimal(str(ord_raw).split()[0].replace(",", ""))
-                    if rec_raw not in (None, ""):
-                        rec_dec = Decimal(str(rec_raw).split()[0].replace(",", ""))
-                except (InvalidOperation, ValueError):
-                    pass
-                if ord_dec is not None and rec_dec is not None and ord_dec > 0 and rec_dec >= ord_dec:
-                    continue  # fully received
-                due_raw = (by_p.get("expected_date") or by_p.get("requested_receipt_date")
-                           or by_p.get("promised_receipt_date") or by_p.get("expected_receipt_date"))
-                due_day: Optional[str] = None
-                days_late: Optional[int] = None
-                if isinstance(due_raw, str):
-                    m_day = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", due_raw)
-                    if m_day:
-                        due_day = m_day.group(1)
-                        try:
-                            delta = (today - date.fromisoformat(due_day)).days
-                            if delta > 0:
-                                days_late = delta
-                        except ValueError:
-                            pass
-                code_part = str(by_p.get("item_code") or by_p.get("item_number") or "").strip()
-                desc_part = str(
-                    by_p.get("description") or by_p.get("item_description")
-                    or by_p.get("item_name") or ""
-                ).strip()
-                if code_part and desc_part and code_part.lower() not in desc_part.lower():
-                    item_name = f"{code_part} - {desc_part}"
-                else:
-                    item_name = desc_part or code_part or str(
-                        plain((lcard.get("object") or {}).get("display")) or ""
-                    ).strip()
-                uom = str(by_p.get("uom") or by_p.get("unit_of_measure") or "").strip()
-                qty_text = ""
-                if ord_dec is not None and rec_dec is not None and rec_dec > 0:
-                    rem = ord_dec - rec_dec
-                    qty_text = (
-                        f"{_fmt_qty(rem)} of {_fmt_qty(ord_dec)} {uom} remaining "
-                        f"({_fmt_qty(rec_dec)} {uom} received)"
-                    ).replace("  ", " ").strip()
-                elif ord_dec is not None:
-                    qty_text = f"{_fmt_qty(ord_dec)} {uom} ordered (0 received)".replace("  ", " ").strip()
-                elif ord_raw not in (None, ""):
-                    qty_text = f"{ord_raw} {uom}".strip()
-                if not item_name and not qty_text:
-                    continue
-                line_label = item_name or qty_text
-                ll = m.LateLine(
-                    line=line_label[:240],
-                    item=item_name[:200] if item_name else None,
-                    quantity=qty_text[:100] if qty_text else None,
-                    due_date=due_day,
-                    days_late=days_late,
-                    sources=[backend._source(view, lhandle)],
-                )
-                open_lines.append(ll)
-                if days_late is not None and days_late > 0:
-                    overdue_lines.append(ll)
-            return (overdue_lines or open_lines)[:proposals.MAX_LINES]
-    except Exception:  # noqa: BLE001 - best-effort fallback; fail closed on unreadable lines
-        return []
+    return []   # no door read states them: the late lines are unavailable, never a second answer
 
 
 def read_page(backend: WorkspaceBackend, view: Any, oid: str) -> m.ObjectPage:

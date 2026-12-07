@@ -13,7 +13,11 @@ A draft holds, for one customer and one product:
 * **the exchange rate** used (CAD per USD), with its source and date, and the other rates
   the records state, so "are we making money" is answered in CAD and USD at a stated rate;
 * **the recommendation** among the options and why, and every assumption;
-* **history**: each change the person asked for, what moved and the margin before and after.
+* **history**: each change the person asked for, what moved and the margin before and after;
+* **document**: what the customer's quotation prints besides the items, read from their
+  records when the draft is made (``operating.quote_document``: letterhead, Sold To / Ship
+  To, customer number, salesperson, terms, and the surcharge and tax lines their Sage
+  invoices apply).
 
 Cost of one unit of an option (an "each", the unit FileMaker builds; ``each_per_unit`` turns
 it into the item's selling unit by Sage's own unit conversions):
@@ -732,6 +736,13 @@ def build(request: Mapping[str, Any], found: Mapping[str, Any], *, today: str,
                  for k, v in fill.items()},
         "fm_products": found.get("fm_all") or [],
     }
+    if "documents" in found:
+        # what the customer's document prints besides the items (operating.quote_document)
+        from operating import quote_document as qdoc
+        docs = found.get("documents") or {}
+        draft["document"] = {
+            "header": qdoc.header(docs, customer, found.get("letterhead") or [], currency),
+            "charges": qdoc.charge_rule(docs, currency)}
     draft["assumptions"] = assumptions(draft)
     return draft
 

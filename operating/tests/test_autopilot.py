@@ -26,7 +26,9 @@ from operating import autopilot_events
 from operating import autopilot_handlers
 from operating import autopilot_queue
 from operating import autopilot_reading
-from operating.tests.test_proactive_engine import EXCLUDED_OID, OURS_OID, World
+from operating.pg import stock_reads
+from operating.tests import po_line_world, receivable_world
+from operating.tests.test_proactive_engine import EXCLUDED_OID, OURS_OID, World, world_stock
 from operating.tests.test_proactive_threads import (APPROVER, APPROVER_OID, BOSS, OURS,
                                                     OUTSIDE, mail, people)
 from operating import proactive_engine as pe
@@ -47,6 +49,11 @@ def opens_all(handles):
 
 class Fixture(unittest.TestCase):
     def setUp(self) -> None:
+        stock = mock.patch.object(stock_reads, "stated", world_stock)   # fixture-held stock
+        stock.start()
+        self.addCleanup(stock.stop)
+        receivable_world.patch(self)                                    # fixture-held balances
+        po_line_world.patch(self)                                       # fixture-held PO lines
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)

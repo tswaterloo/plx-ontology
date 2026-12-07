@@ -321,11 +321,14 @@ class SessionTest(unittest.TestCase):
             self.assertEqual(f"- {view}: " in system, view in some, view)
         self.assertNotIn("- bc: X (y)", system)
         self.assertIn(sql.RULES_BASE + sql.RULES_TAIL, system)
-        with mock.patch.object(sql, "served_views", return_value=some | {"records"}), \
+        # a raw relation is never listed, even while the served schema holds it (C9)
+        from operating.pg import sql_views
+        with mock.patch.object(sql, "served_views", return_value=some | set(sql_views.RAW)), \
                 mock.patch.object(sql, "catalog_lines", return_value=["- bc: X (y)"]):
             system = sa.system_prompt()
-        self.assertNotIn("- bc: X (y)", system)   # the record types: describe records
-        self.assertIn("- records: ", system)
+        self.assertNotIn("- bc: X (y)", system)
+        for name in sql_views.RAW:
+            self.assertNotIn(f"- {name}: ", system, name)
         with mock.patch.object(sql, "served_views", return_value=None):
             system = sa.system_prompt()
         for view in views:

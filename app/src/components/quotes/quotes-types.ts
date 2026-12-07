@@ -228,6 +228,9 @@ export interface QuoteFinishDocument {
   kind?: string | null;
   size?: number | null;
   download_url?: string | null;
+  /** the designed quotation page the PDF was printed from */
+  page_url?: string | null;
+  pdf_url?: string | null;
   why?: string | null;
   content?: string | null;
 }

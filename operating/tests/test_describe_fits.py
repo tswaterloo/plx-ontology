@@ -1,10 +1,9 @@
-"""plx.sql {"describe": "<record type>"} fits one response (isolated fixture: an ephemeral
-Postgres store through the generic views' door, as ``test_generic_views``).
-
-A record type whose records carry many long free-text fields (a certificate's extracted
-text, live 11-21: ``result_too_large`` and the reader saw none of its fields) is described
-with its fields named, its categorical fields' commonest values kept and what was cut said
-in ``trimmed``; a type that fits keeps its whole sample, as before.
+"""plx.sql {"describe": "<record type>"} is refused unread (contract census C9; isolated
+fixture: an ephemeral Postgres store through the generic views' door, as
+``test_generic_views``): a record type, even one whose records carry many long free-text
+fields (a certificate's extracted text), is no view the model describes, so no sample row,
+commonest value or count of its records reaches the model; the internal readers still read
+its records through the door.
 """
 
 from __future__ import annotations
@@ -14,7 +13,6 @@ import unittest
 from unittest import mock
 
 from operating import ontology_tools as ot
-from operating import ontology_tools_sql as ts
 from operating.tests import test_generic_views as gvt
 from operating.tests import test_ontology_tools_table as tab
 from tests import test_ontology_tools_evidence as ev
@@ -59,32 +57,17 @@ class DescribeFits(gvt.Fixture, unittest.TestCase):
         for patch in cls.patches:
             patch.stop()
 
-    def test_a_wide_type_is_described_within_one_response(self):
-        # the case tools' bound (48,000 bytes): the Ask's own (800,000) holds this type whole
-        with mock.patch("operating.mcp_server.ASK_RESULT_BYTES", 48000):
-            out = self.call({"describe": "CertificateOfAnalysis"}, tab.FULL)
-            self.assertNotIn("error", out, str(out)[:500])
-            self.assertTrue(ts._fits_response(out))
-        sample = out["sample"]
-        self.assertEqual(sample["records_you_can_read"], 60)
-        self.assertTrue(sample["trimmed"])
-        # the categorical field keeps its values; free text is left out of the commonest
-        common = sample["commonest_values"]
-        self.assertEqual(sorted(v[0] for v in common["supplier"]), sorted(SUPPLIERS))
-        self.assertFalse(set(FREE) & set(common))
-        # every field is still named by the sample row(s)
-        self.assertTrue(sample["rows"])
-        self.assertLessEqual(set(FREE) | {"lot", "supplier"}, set(sample["rows"][0]["fields"]))
-        # a reader who may read none of it gets no row and no value
-        none = self.call({"describe": "CertificateOfAnalysis"}, tab.NOBODY)
-        self.assertEqual((none["sample"]["records_you_can_read"], none["sample"]["rows"]),
-                         (0, []))
-        self.assertNotIn("assay within limits", json.dumps(none))
-
-    def test_a_type_that_fits_keeps_its_whole_sample(self):
-        out = self.call({"describe": "MCTask"}, tab.FULL)
-        self.assertNotIn("trimmed", out["sample"])
-        self.assertEqual(len(out["sample"]["rows"]), 3)
+    def test_a_wide_type_is_refused_unread_for_every_reader(self):
+        for actor in (tab.FULL, tab.NOBODY):
+            for what in ("CertificateOfAnalysis", "MCTask"):
+                out = self.call({"describe": what}, actor)
+                self.assertEqual(out["error"]["code"], "unknown_view", (what, out))
+                self.assertNotIn("assay within limits", json.dumps(out))
+                self.assertNotIn("sample", out)
+        # the door still holds the records for the internal readers, reader by reader
+        sql = "SELECT count(*) FROM records WHERE type = 'CertificateOfAnalysis'"
+        self.assertEqual(self.rows(sql, tab.FULL), [["60"]])
+        self.assertEqual(self.rows(sql, tab.NOBODY), [["0"]])
 
 
 if __name__ == "__main__":

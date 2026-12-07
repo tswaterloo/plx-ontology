@@ -17,12 +17,34 @@ from dataclasses import replace as dc_replace
 from decimal import Decimal
 from typing import Sequence
 
-from operating.pg.business_views import Cell, Rec, Row, Thing, _text, cents, pick, to_currency, to_decimal
+from operating.pg.business_views import (
+    Cell, Rec, Row, Thing, _text, cents, clear_money, pick, to_currency, to_decimal)
+from operating.pg.business_views_contract import _pop_col_meta
 
 # how a line's money was read (``purchase_order_lines.amount_basis``)
 STATED = "stated"                          # the line's own unit price and total
-ORIGIN_PRICED = "origin_item_cost"         # the origin system's item cost x its quantity
+ORIGIN_PRICED = "origin_item_cost"         # the origin system's item cost x its quantity (a
+#                                            migrated line's twin, or a FileMaker line's own)
 MIGRATED_UNVERIFIED = "migrated_unverified"   # a migration's copy no origin line checks
+NOT_STATED = "not_stated"                  # the line's system states no unit price and no total
+
+# What Sage states of an order's money (source mirror, 2026-12-07): its PO line serves no unit
+# cost, and its line ``extended`` is the cost of the quantity still OUTSTANDING (0 on all 10,912
+# completed lines, set on 153 of 159 open ones), the header ``extended`` their sum (5,329 of
+# 5,329 orders) and ``doctotal`` that plus tax; ``extreceive`` is the cost received (equal to the
+# sum of the order's receipts' extended on 4,825 of 5,120 completed orders that have receipts).
+# So a completed Sage order and its lines state no price; what it received is said apart.
+OUTSTANDING_DOC = ("what is still to receive on the order, before tax, as the ordering system "
+                   "states it: Sage's outstanding extended cost (oqoutstand x its unit cost; 0 "
+                   "once complete), WITHOUT tax: Sage's document total (doctotal, which "
+                   "purchase_orders.total reads) is the header's outstanding plus tax. NULL "
+                   "where the system states none (Portal, FileMaker and BC state no "
+                   "outstanding figure), never 0")
+RECEIVED_DOC = ("the cost received against the order, before tax, as the ordering system states "
+                "it: Sage's extended received cost (extreceive). It is the value of a completed "
+                "Sage order, whose total and lines state no price (Sage zeroes a completed "
+                "order's document total and line costs, and its mirror serves no unit cost); it "
+                "is never the order's total. NULL where the system states none, never 0")
 
 # a PO line's unit price, in the order each system states it (Portal, BC, FileMaker)
 UNIT_PRICE_PROPS = ("unit_price", "bc_direct_unit_cost", "fm_item_cost")
@@ -112,7 +134,8 @@ def line_money(rec: Rec, origin: Rec | None) -> tuple[Cell | None, Cell | None, 
     states (else the order's). Else the line's own; a migrated copy of more than one unit, or of
     an unstated quantity, with no origin line to check it against is ``MIGRATED_UNVERIFIED``:
     its stated unit price may hold the extended amount, so what it states is no trusted money
-    figure (the caller carries it as stated, not as price)."""
+    figure (the caller carries it as stated, not as price). A line stating neither a unit price
+    nor a total is ``NOT_STATED``, never ``STATED``."""
     up, lt = unit_price_cell(rec), line_total_cell(rec)
     if origin is not None:
         cost = origin.cell("fm_item_cost")
@@ -127,6 +150,11 @@ def line_money(rec: Rec, origin: Rec | None) -> tuple[Cell | None, Cell | None, 
     qty = cell_dec(rec.cell("ordered_quantity"))
     if migrated and priced and (qty is None or qty != 1):
         return up, lt, MIGRATED_UNVERIFIED
+    if up is None and lt is None:
+        return None, None, NOT_STATED   # no price is on record: never read as one
+    if up is not None and stated(rec, "unit_price", "bc_direct_unit_cost") is None \
+            and stated(rec, "line_total", "bc_amount_excluding_tax") is None:
+        return up, lt, ORIGIN_PRICED   # the origin system's own item cost, its total derived
     return up, lt, STATED
 
 
@@ -134,7 +162,8 @@ def settle_total(row: Row) -> None:
     """The one order value and whether its two sources agree.
 
     A source that states a total of 0 and prices no line states no price: ``total`` is NULL
-    (never 0, which a sum would count as a free order). A total built from the lines is stated
+    (never 0, which a sum would count as a free order); lines that all state 0 sum to no price
+    too: ``lines_total`` is NULL, never 0. A total built from the lines is stated
     only when every line is trusted (``lines_total`` is NULL when any line is unverified): where
     some line is unverified and no header states a price, ``total`` is NULL and its basis says
     ``lines_unverified``. ``header_lines_differ`` is true when the header and the priced lines
@@ -143,10 +172,16 @@ def settle_total(row: Row) -> None:
     (unknown) when either side is not stated, and never False for a total no line checks."""
     total, lines = row.values.get("total"), row.values.get("lines_total")
     if total is not None and total == 0 and not (lines is not None and lines > 0):
-        row.values["total"] = row.values["total_basis"] = None
-        row.cites.pop("total", None)
-        row.col_marks.pop("total", None)
+        clear_money(row, "total")
+        row.values["total_basis"] = None
+        _pop_col_meta(row, "total_basis")
         total = None
+    if lines is not None and lines <= 0:
+        # lines that all state a total of 0 state no price either: NULL, never a sum of zeros
+        clear_money(row, "lines_total")
+        row.values["lines_basis"] = None
+        _pop_col_meta(row, "lines_basis")
+        lines = None
     if total is None and row.values.get("lines_basis") == "unverified":
         row.values["total_basis"] = "lines_unverified"
     if total is None or total <= 0 or lines is None or lines <= 0:

@@ -66,6 +66,7 @@ def _setup_guarded_views(
         conn.execute(f"DROP VIEW IF EXISTS biz_sql.{name} CASCADE")
         conn.execute(f"DROP TABLE IF EXISTS biz.{name} CASCADE")
         conn.execute(f"CREATE TABLE biz.{name} ({cols_ddl})")
+        pg_testdb.class_rows_from_pilot(conn, name, {c.name for c in v.cols})
         ddl = door.view_ddl(conn, v, "biz", "biz_sql")
         if name not in comms_identity.COPIES:
             conn.execute(ddl)

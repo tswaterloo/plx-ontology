@@ -116,7 +116,8 @@ def _store():
     assert len(shared) == 2
 
     spec = obj(s, "RelPublicRawsupp", "gen.public.rawsupp", "pq-spec", {
-        "ph": "5.0 - 7.0", "specificgravity": "1.26", "viscosity": "NaN"})
+        "ph": "5.0 - 7.0", "specificgravity": "1.26", "viscosity": "NaN",
+        "part_number": "RS-GLY-01"})
     s.link("pq-spec-m", "RelPublicRawsupp.material", spec, glycerin, "verified")
     s.link("pq-spec-s", "RelPublicRawsupp.supplier", spec, supplier, "verified")
     # FileMaker's own formula records: 3783 is the one the Portal copies (v2: one version,
@@ -346,19 +347,25 @@ class ProductionViews(unittest.TestCase):
         self.assertEqual([int(r["spec_suppliers"]) for r in gly], [1])
 
     def test_material_specs_and_rd_samples(self):
-        spec = self.rows("SELECT material_code, supplier, ph_spec, specific_gravity_spec, "
-                         "viscosity_spec FROM raw_material_specs WHERE material_code = 'RM-GLY'")
+        spec = self.rows("SELECT material_code, supplier, part_number, ph_spec, "
+                         "specific_gravity_spec, viscosity_spec FROM raw_material_specs WHERE "
+                         "material_code = 'RM-GLY'")
+        # the material-supplier record's own part number: with material and supplier, its key
         self.assertEqual(spec, [{"material_code": "RM-GLY", "supplier": "Univar",
+                                 "part_number": "RS-GLY-01",
                                  "ph_spec": "5.0 - 7.0", "specific_gravity_spec": "1.26",
                                  "viscosity_spec": None}])
-        rd = self.rows("SELECT item_code, formula_code, sample_ph, sample_ph_comment, ph_spec "
-                       "FROM rd_samples WHERE item_code LIKE 'DVS-9001%' ORDER BY formula_code")
-        # every FileMaker formula, the ones the Portal copies too (one R&D record each)
+        rd = self.rows("SELECT item_code, formula_code, version_number, sample_ph, "
+                       "sample_ph_comment, ph_spec FROM rd_samples WHERE item_code LIKE "
+                       "'DVS-9001%' ORDER BY formula_code")
+        # every FileMaker formula, the ones the Portal copies too (one R&D record each); the
+        # formula's id number tells apart records FileMaker holds under one formula number
         self.assertEqual(rd, [{"item_code": "DVS-9001", "formula_code": "F-26-1167",
-                               "sample_ph": "6.2", "sample_ph_comment": "drifted to 6.0 in 24 h",
-                               "ph_spec": None},
+                               "version_number": None, "sample_ph": "6.2",
+                               "sample_ph_comment": "drifted to 6.0 in 24 h", "ph_spec": None},
                               {"item_code": "DVS-9001", "formula_code": "F-26-1203",
-                               "sample_ph": "5.8", "sample_ph_comment": None, "ph_spec": None}])
+                               "version_number": "1398", "sample_ph": "5.8",
+                               "sample_ph_comment": None, "ph_spec": None}])
 
 
 if __name__ == "__main__":

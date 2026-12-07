@@ -27,6 +27,14 @@ A PERSON's pages (``plx.page``, never a model tool) read a second set of views,
 holds no grant on that schema, so no statement of the model's can read a Freightcom row.
 ``create`` and ``drop`` keep both sets in step.
 
+Neither reader role reads the raw relations (``RAW``: the generic records, links and type
+catalog, the build stamps; migration 0116_internal_readers, contract census C9): every
+statement a model or a person writes or saves reads as one of them. Each raw relation is
+granted to the side's internal role instead (``INTERNAL_ROLE``, ``PAGE_INTERNAL_ROLE``: a
+member of its reader, so it reads the curated views too), which only this repository's fixed
+statements set (``ontology_tools_sql.scoped_read(..., raw=True)``). ``grant_select`` is the one
+place a guarded view is granted, so no caller can grant a raw relation to a reader role.
+
 ``python3 -m operating.pg.sql_views install`` (re)creates the schemas, the roles' grants
 and every view over the tables built so far (after migrations 0042 and 0043, or for a
 scratch schema ``PLX_BIZ_SCHEMA``). It runs on the live store while people ask: each step
@@ -40,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import sys
 import time
 from typing import Any, Callable, Sequence
@@ -59,6 +68,19 @@ PERSON_READERS = ("plx_api", "plx_rls_reader")
 # the communications views' reader settings (``business_comms.view_ddl``)
 SETTINGS = ("plx.reader_audience", "plx.reader_marks", "plx.reader_hidden")
 PAGE_ROLE = "plx_page_reader"
+# The raw relations of the guarded schemas: the generic records, their links and type catalog
+# (``generic_views``: every captured row, copies uncollapsed, raw source values, no record
+# class) and the build stamps (``view_state``). No model-facing or saved read (plx.sql, a
+# measure, a custom or saved insight, a saved answer, a report page, a person's page
+# statement) may read them (contract census C9): they are no curated business view.
+RAW = ("records", "record_links", "record_types", "view_state")
+# the roles a raw relation is granted to (migration 0116): a member of the side's reader role
+INTERNAL_ROLE = "plx_sql_internal"
+PAGE_INTERNAL_ROLE = "plx_page_internal"
+INTERNAL_OF = {ROLE: INTERNAL_ROLE, PAGE_ROLE: PAGE_INTERNAL_ROLE}
+# a raw relation named after FROM or JOIN, bare or schema-qualified (``reads_raw``)
+_RAW_READ = re.compile(r'\b(?:FROM|JOIN)\s+(?:[\w"{}]+\.)?"?(?:' + "|".join(RAW) + r')"?\b',
+                       re.IGNORECASE)
 # the old-shape (v1) permission and lineage columns: never in a v2 table
 INTERNAL = ("object_ids", "audience_keys", "rec_marks", "col_marks", "cites")
 # install's lock budget per step: a reader queued behind a step's lock request waits at
@@ -96,10 +118,40 @@ def _literal(text: str) -> str:
 
 
 def _grant(write: Any, roles: Sequence[str], what: str) -> None:
-    """``GRANT <what> TO`` each of ``roles`` that exists (idempotent)."""
+    """``GRANT <what> TO`` each of ``roles`` that exists (idempotent). A ``SELECT ON`` a raw
+    relation (``RAW``) meant for a reader role goes to that side's internal role instead
+    (``reader_of``): no grant path of any module can hand a reader role a raw relation."""
+    target = what[len("SELECT ON "):] if what.startswith("SELECT ON ") else None
     for role in roles:
-        write.execute("DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = "
+        if target is not None:
+            role = reader_of(role, target)
+        write.execute(f"DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = "
                       f"'{role}') THEN EXECUTE 'GRANT {what} TO {role}'; END IF; END $$")
+
+
+def reader_of(role: str, name: str) -> str:
+    """The role a guarded view ``name`` (``[schema.]view``) of reader ``role``'s schema is
+    granted to: the side's internal role for a raw relation (``RAW``), else ``role``."""
+    leaf = name.rsplit(".", 1)[-1].strip('"')
+    return INTERNAL_OF.get(role, role) if leaf in RAW else role
+
+
+def reads_raw(sql: str) -> bool:
+    """Whether this repository's fixed statement ``sql`` reads a raw relation (``RAW``, named
+    after FROM or JOIN): such a statement reads as the side's internal role
+    (``scoped_read(..., raw=True)``); every other one as the reader role."""
+    return bool(_RAW_READ.search(sql or ""))
+
+
+def grant_select(write: Any, role: str, name: str) -> None:
+    """``GRANT SELECT ON name`` to the role that may read it (``reader_of``): the one place
+    a guarded view of a reader's schema is granted. A raw relation's grant to the reader role
+    itself is revoked (the view kept from before 0116 holds it until made again)."""
+    to = reader_of(role, name)
+    _grant(write, (to,), f"SELECT ON {name}")
+    if to != role:
+        write.execute(f"DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = "
+                      f"'{role}') THEN EXECUTE 'REVOKE ALL ON {name} FROM {role}'; END IF; END $$")
 
 
 def short(write: Any, step: Callable[[Any], Any], what: str, *,
@@ -199,6 +251,11 @@ def drop(write: Any, name: str, schema: str | None = None) -> None:
                      ).fetchone()[0] is not None:
         write.execute(f"DROP VIEW IF EXISTS {person_schema(schema)}.{name}")
     write.execute(f"DROP VIEW IF EXISTS {page_schema(schema)}.{name}")
+    from operating.pg import generic_views   # a generic view over this table (``other_records``)
+    for over in generic_views.generic_views():   # goes with it: it would block the table's drop
+        if over.table == name and over.name != name:
+            for where in (guarded_schema(schema), page_schema(schema)):
+                write.execute(f"DROP VIEW IF EXISTS {where}.{over.name}")
     _drop_sealed(write, name, schema)
 
 
@@ -410,6 +467,10 @@ def ensure(write: Any, schema: str | None = None) -> None:
     _grant(write, PERSON_READERS, f"USAGE ON SCHEMA {person}")
     ddl = (MIGRATIONS_DIR / "0043_page_reader.sql").read_text(encoding="utf-8")
     write.execute(ddl.replace("biz_page", page_schema(schema)))
+    # the internal roles that alone read the raw relations (``RAW``)
+    ddl = (MIGRATIONS_DIR / "0116_internal_readers.sql").read_text(encoding="utf-8")
+    write.execute(ddl.replace("biz_sql", guarded_schema(schema))
+                  .replace("biz_page", page_schema(schema)))
 
 
 class InstallFailed(RuntimeError):
@@ -445,7 +506,7 @@ def install(dsn: str, schema: str | None = None) -> list[str]:
             def state(w: Any, where: str = where, role: str = role) -> None:
                 put(w, f"{where}.view_state",
                     f"CREATE VIEW {where}.view_state AS SELECT view, built_at FROM {src}.state")
-                _grant(w, (role,), f"SELECT ON {where}.view_state")
+                grant_select(w, role, f"{where}.view_state")   # a raw relation: internal only
             step(write, state, f"{where}.view_state")
         for name, v in bv.VIEWS.items():
             if write.execute("SELECT to_regclass(%s)", (f"{src}.{name}",)
@@ -483,6 +544,14 @@ def install(dsn: str, schema: str | None = None) -> list[str]:
                        f"{dst}.ar_daily_snapshots")
             if res and res.get("sql"):
                 made.append(f"{dst}.ar_daily_snapshots")
+        # PO value snapshots (migration 0117): guarded views when the table exists
+        if write.execute("SELECT to_regclass(%s)",
+                         (f"{src}.po_value_snapshots",)).fetchone()[0] is not None:
+            from operating.pg import po_value_snapshots
+            res = step(write, lambda w: po_value_snapshots.ensure_views(w, schema=src),
+                       f"{dst}.po_value_snapshots")
+            if res and res.get("sql"):
+                made.append(f"{dst}.po_value_snapshots")
     if failed:
         raise InstallFailed("; ".join(failed))
     return made
@@ -538,6 +607,34 @@ def follow(dsn: str, schema: str | None = None) -> list[str]:
         if made and step(write, lambda w: sql_narrow.install(w, schema),
                          f"{dst} narrow/mentions"):
             made.append(f"{dst}.narrow, {dst}.mentions")
+        # snapshot tables (migrations 0087, 0117): ensure guarded views when base table exists
+        # and either guarded view is missing so views_named_exist stays green across deploys
+        page = page_schema(src)
+        has_page = write.execute("SELECT to_regnamespace(%s)", (page,)).fetchone()[0] is not None
+        from operating.pg import ar_daily_snapshots, po_value_snapshots
+        for mod in (ar_daily_snapshots, po_value_snapshots):
+            tbl = mod.TABLE
+            if write.execute("SELECT to_regclass(%s)", (f"{src}.{tbl}",)).fetchone()[0] is None:
+                continue
+            missing_sql = write.execute(
+                "SELECT to_regclass(%s) IS NULL", (f"{dst}.{tbl}",)).fetchone()[0]
+            missing_page = has_page and write.execute(
+                "SELECT to_regclass(%s) IS NULL", (f"{page}.{tbl}",)).fetchone()[0]
+            if missing_sql or missing_page:
+                res = step(write, lambda w, m=mod: m.ensure_views(w, schema=src), f"{dst}.{tbl}")
+                if res and res.get("sql"):
+                    made.append(f"{dst}.{tbl}")
+        # ``other_records``' class decisions: the next bounded window (``other_records.refresh``:
+        # at most ``SCAN`` record ids and ``SECONDS`` a run, every refresh and release)
+        if write.execute("SELECT to_regclass(%s)", (f"{src}.records",)).fetchone()[0] is not None:
+            from operating.pg import other_records
+            try:   # the views never depend on it: a failure is logged and the next run retries
+                other_records.refresh(write, src)
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).warning(
+                    "%s.other_records refresh: %s: %s", src, type(exc).__name__,
+                    str(exc).strip())
     if failed:
         raise InstallFailed("; ".join(failed))
     return made

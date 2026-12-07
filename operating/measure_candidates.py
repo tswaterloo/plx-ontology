@@ -674,12 +674,12 @@ def _governed_entry_from_candidate(
                 raise CandidateError("invalid_measure", f"Dimension '{d}' is not a column on '{view}'.")
         # Honor the catalogue's pilot / of_record conventions when the view carries those columns.
         parameters: list[dict[str, Any]] = []
-        if "pilot" in vcols and "pilot" not in where:
+        if "record_class" in vcols and not re.search(r"\b(pilot|record_class)\b", where):
             parameters.append({
                 "id": "bc_pilot",
                 "default": False,
-                "excludes_where": "pilot",
-                "says": "Business Central pilot records (the view's pilot)",
+                "excludes_where": _measures_mod.bc_pilot_sql(view),
+                "says": "Business Central pilot records (the view's record_class is pilot)",
             })
         if "of_record" in vcols and "of_record" not in where:
             where = f"({where}) AND of_record" if where else "of_record"

@@ -1,43 +1,37 @@
-"""A catalogue measure over records no typed business view holds yet (Receipt, Shipment,
-AssemblyOrder, the Sage GL lines ...): ASK-GENIE 17.4 G2, master plan G2.
+"""A catalogue measure whose rows are one curated business view's, with columns of the views
+its rows join by handle (ASK-GENIE 17.4 G2, master plan G2; contract census C9: a measure reads
+the curated views and never the generic ``records``).
 
-A measure entry names ``source``: ``{"type": <record type>, "columns": {<name>: <how>}}``.
-The measure's statement is then made over one derived table built here from the door's
-``records`` view (so the reader's door decides every row, as for any statement), never over
-a business view. The columns are the entry's own definition, stated in the catalogue:
+A measure entry names ``source``: ``{"view": <business view>, "columns": {<name>: <how>}}``.
+The measure's statement is then made over one derived table built here from that view (so the
+reader's door decides every row, as for any statement). The columns are the entry's own
+definition, stated in the catalogue:
 
-* ``{"field": f, "kind": "text"}``: the field's text, trimmed, blank = NULL;
-* ``{"field": f, "kind": "number"}``: the field as a number; a cell that is not one reads
-  NULL (counted by the statement as an unread cell, never coerced, never an error);
-* ``{"field": f, "kind": "date"}``: the field's first ten characters as a day when it has
-  the shape of one, else NULL;
-* ``{"kind": "declared_date"}``: the record's declared day (``records.record_date``, which the
-  door reads as the declaration's day: biz.record_dates, ASK12), valid only for a type whose
-  declaration names a field that says when the thing happened (``declared_field``);
-* ``{"link": "<link type>", "to": "<business view>", "column": c, "as": <fn>}``: a column of
-  the business record this one links to (min of it over its links).
+* ``{"column": c}``: the view's own column ``c``, as the view states it (its type, its NULL);
+  with ``"only": {"column": b, "is": v}`` the value is kept only on rows whose own column
+  ``b`` states ``v`` (else NULL): a column the view fills from more than one basis (a stated
+  date beside an estimated one) is read on the basis the definition means, so an estimate is
+  never counted as what the measure states, and the column's fill stays its true fill;
+* ``{"via": h, "to": <business view>, "column": c, "as": <fn>}``: column ``c`` of the row of
+  view ``to`` whose ``handle`` is this row's ``h`` (a handle column of the view), ``fn`` of it
+  (min, max or bool_or) when more than one row answers.
 
 ``derived``: columns computed from the others (plain SQL over the names above). Fill of every
 column is measured on the data (``operating/source_health.py``) and a measure's ``requires``
 lines read it: a thin column reads "not measurable" with its fill, never a number.
+
+A source names a view the business views declare and columns those views have, or it is
+refused when the catalogue loads: a raw record type is no source (the generic ``records`` is
+no relation a model-facing or saved read may name, ``operating.pg.sql_views.RAW``).
 """
 from __future__ import annotations
 
-import json
 import re
-from functools import lru_cache
-from pathlib import Path
 from typing import Any, Mapping
 
-DECLARATIONS = Path(__file__).resolve().parent / "pg" / "date_declarations.json"
 _NAME = re.compile(r"^[a-z][a-z_0-9]{0,40}$")
-_FIELD = re.compile(r"^[A-Za-z][A-Za-z_0-9]{0,60}$")
-_TYPE = re.compile(r"^[A-Za-z][A-Za-z0-9]{0,60}$")
-_LINK = re.compile(r"^[A-Za-z]+\.[a-z_]+$")
-_VIEW = re.compile(r"^[a-z_]+$")
-KINDS = ("text", "number", "date", "declared_date")
-NUMBER = r"^-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$"
-DAY = r"^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"
+_VIEW = re.compile(r"^[a-z][a-z_0-9]{0,60}$")
+AGGREGATES = ("min", "max", "bool_or")
 
 
 class SourceError(ValueError):
@@ -45,16 +39,12 @@ class SourceError(ValueError):
     loads, never guessed."""
 
 
-@lru_cache(maxsize=1)
-def declarations() -> Mapping[str, Any]:
-    return json.loads(DECLARATIONS.read_text(encoding="utf-8"))["types"]
-
-
-def declared_field(rtype: str) -> str:
-    """The field the type's date declaration names (what its day says when it happened), or
-    "" when the type has no declaration."""
-    dates = (declarations().get(rtype) or {}).get("dates") or []
-    return str(dates[0].get("field") or "") if dates else ""
+def _columns(view: str) -> frozenset[str] | None:
+    """The declared columns of business view ``view`` (with ``handle``), None when no
+    business view has that name."""
+    from operating.pg import business_views as bv
+    v = bv.VIEWS.get(view)
+    return None if v is None else frozenset(c.name for c in v.cols) | {"handle"}
 
 
 def columns_of(m: Mapping[str, Any]) -> list[str]:
@@ -62,32 +52,52 @@ def columns_of(m: Mapping[str, Any]) -> list[str]:
     return [*src["columns"], *(src.get("derived") or {})]
 
 
+def views_of(m: Mapping[str, Any]) -> list[str]:
+    """The business views measure ``m``'s source reads: its own view, then each joined one."""
+    src = m["source"]
+    out = [src["view"]]
+    for how in src["columns"].values():
+        if "via" in how and how["to"] not in out:
+            out.append(how["to"])
+    return out
+
+
 def check(m: Mapping[str, Any]) -> None:
-    """Refuse (``SourceError``) a source that is not a plain, declared one."""
+    """Refuse (``SourceError``) a source that is not a plain one over declared views."""
     mid, src = m.get("id"), m.get("source")
-    if not isinstance(src, Mapping) or not _TYPE.match(str(src.get("type", ""))):
-        raise SourceError(f"measure {mid}: source needs a record type")
+    if not isinstance(src, Mapping) or "type" in src:
+        raise SourceError(f"measure {mid}: a source reads a business view, never a record "
+                          "type (the generic records are no measure's source)")
+    view = str(src.get("view", ""))
+    own = _columns(view) if _VIEW.match(view) else None
+    if own is None:
+        raise SourceError(f"measure {mid}: source view {view!r} is no business view")
     cols = src.get("columns")
     if not isinstance(cols, Mapping) or not cols:
         raise SourceError(f"measure {mid}: source has no columns")
     for name, how in cols.items():
         if not _NAME.match(name) or not isinstance(how, Mapping):
             raise SourceError(f"measure {mid}: column {name!r} is not plain")
-        if "link" in how:
-            if not (_LINK.match(str(how["link"])) and _VIEW.match(str(how.get("to", "")))
-                    and _NAME.match(str(how.get("column", "")))
-                    and how.get("as") in ("min", "max", "bool_or")):
-                raise SourceError(f"measure {mid}: link column {name!r} is not plain")
-            continue
-        kind = how.get("kind")
-        if kind not in KINDS:
-            raise SourceError(f"measure {mid}: column {name!r} kind {kind!r} is not one of {KINDS}")
-        if kind == "declared_date":
-            if not declared_field(src["type"]):
-                raise SourceError(f"measure {mid}: {src['type']} has no date declaration "
-                                  "(ASK12): its day is not a stated one, name a field instead")
-        elif not _FIELD.match(str(how.get("field", ""))):
-            raise SourceError(f"measure {mid}: column {name!r} names no field")
+        if set(how) - {"column", "via", "to", "as", "only"}:
+            raise SourceError(f"measure {mid}: column {name!r} says more than a column")
+        only = how.get("only")
+        if only is not None and ("via" in how or not isinstance(only, Mapping)
+                                 or set(only) != {"column", "is"}
+                                 or str(only["column"]) not in own
+                                 or not isinstance(only["is"], str)
+                                 or not _NAME.match(only["is"])):
+            raise SourceError(f"measure {mid}: column {name!r} is kept only where a column "
+                              "of its own view states a plain value")
+        col = str(how.get("column", ""))
+        if "via" in how:
+            to = str(how.get("to", ""))
+            theirs = _columns(to) if _VIEW.match(to) else None
+            if theirs is None or str(how["via"]) not in own or col not in theirs \
+                    or how.get("as") not in AGGREGATES:
+                raise SourceError(f"measure {mid}: joined column {name!r} is not a column of "
+                                  "a business view reached by one of the view's handles")
+        elif col not in own or "to" in how or "as" in how:
+            raise SourceError(f"measure {mid}: column {name!r} is no column of {view}")
     for name, expr in (src.get("derived") or {}).items():
         if not _NAME.match(name) or name in cols or not isinstance(expr, str) \
                 or ";" in expr or "--" in expr:
@@ -97,41 +107,34 @@ def check(m: Mapping[str, Any]) -> None:
         if m.get(field) and m[field] not in known:
             raise SourceError(f"measure {mid}: {field} {m[field]!r} is not a source column")
     if m.get("date"):
-        how = cols.get(m["date"]) or {}
-        if how.get("kind") not in ("date", "declared_date") and m["date"] not in (src.get("derived") or {}):
+        how = cols.get(m["date"])
+        from operating.pg import business_views as bv
+        target = bv.VIEWS[how["to"]] if how and "via" in how else bv.VIEWS[view]
+        kinds = {c.name: c.kind for c in target.cols}
+        if how is None or kinds.get(how["column"]) not in ("date", "timestamp", "timestamptz"):
             raise SourceError(f"measure {mid}: date {m['date']!r} is not a date column")
     for d in m.get("dimensions") or ():
         if d not in known:
             raise SourceError(f"measure {mid}: dimension {d!r} is not a source column")
 
 
-def _cell(how: Mapping[str, Any], r: str = "r.") -> str:
-    kind = how["kind"]
-    if kind == "declared_date":
-        return f"CASE WHEN {r}record_date ~ '{DAY}' THEN substr({r}record_date, 1, 10)::date END"
-    f = f"{r}fields->>'{how['field']}'"
-    if kind == "text":
-        return f"NULLIF(btrim({f}), '')"
-    if kind == "number":
-        return f"CASE WHEN btrim({f}) ~ '{NUMBER}' THEN btrim({f})::numeric END"
-    return f"CASE WHEN {f} ~ '{DAY}' THEN substr({f}, 1, 10)::date END"
-
-
-def from_sql(m: Mapping[str, Any], records: str = "records", links: str = "record_links") -> str:
-    """The derived table of measure ``m``: one row per record of its type, ``handle`` and
-    each column; ``records``/``links`` name the relations read (the door's by default)."""
+def from_sql(m: Mapping[str, Any], schema: str = "") -> str:
+    """The derived table of measure ``m``: one row per row of its view, ``handle`` and each
+    column; ``schema`` qualifies the views read (none: the reader's own, the door's)."""
     src = m["source"]
+    q = f"{schema}." if schema else ""
     cells, joins = ["r.handle"], []
     for name, how in src["columns"].items():
-        if "link" in how:
+        if "via" in how:
             joins.append(f" LEFT JOIN LATERAL (SELECT {how['as']}(t.{how['column']}) AS {name} "
-                         f"FROM {links} l JOIN {how['to']} t ON t.handle = l.to_handle WHERE "
-                         f"l.from_handle = r.handle AND l.link_type = '{how['link']}') j_{name} ON true")
+                         f"FROM {q}{how['to']} t WHERE t.handle = r.{how['via']}) j_{name} ON true")
             cells.append(f"j_{name}.{name}")
+        elif "only" in how:
+            cells.append(f"CASE WHEN r.{how['only']['column']} = '{how['only']['is']}' "
+                         f"THEN r.{how['column']} END AS {name}")
         else:
-            cells.append(f"{_cell(how)} AS {name}")
-    base = (f"SELECT {', '.join(cells)} FROM {records} r" + "".join(joins)
-            + f" WHERE r.type = '{src['type']}'")
+            cells.append(f"r.{how['column']} AS {name}")
+    base = f"SELECT {', '.join(cells)} FROM {q}{src['view']} r" + "".join(joins)
     derived = src.get("derived") or {}
     alias = f"src_{m['id']}"
     if not derived:

@@ -1428,9 +1428,9 @@ class BriefsMixin:
 
         try:
             with pool_for(dsn).connection() as pg:
-                (gap_rows, _staff), id_map = scoped_read(
+                (gap_rows, _staff), id_map = scoped_read(   # MC approvals: raw records
                     pg, Door(door_obj.grant), _read_fn, 3.0,
-                    person=True, as_role=True, lock_ms=200, after=_after_ids,
+                    person=True, as_role=True, lock_ms=200, after=_after_ids, raw=True,
                 )
         except Exception:  # noqa: BLE001 - fall back cleanly if door/pool busy
             return None

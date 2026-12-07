@@ -140,6 +140,10 @@ class _Resolver:
         self.problems: list[str] = []
         self.used: list[str] = []   # results the current section reads, in order
         self.dated = False          # the page printed its date of issue ({{today}})
+        # where money is in play by the writer's own say (a customer document, or a part
+        # that says its currency, data-plx-currency): every figure printed there says what
+        # it is (``ask_refs.money_unsaid``), so no amount loses its cents
+        self.money_context = False
 
     def problem(self, where: str, why: str) -> None:
         self.problems.append(f"{where}: {why}")
@@ -167,6 +171,8 @@ class _Resolver:
             return ""
         if TODAY_REF.search(raw):
             raw = TODAY_REF.sub(lambda _m: self.issued(), raw)
+        for body in ask_refs._REF.findall(raw):
+            self.unsaid(body, where)
         printed, bad = ask_refs.print_refs(raw, (), results_only=True, found=self.found,
                                            today=self.today, bare=bare)
         for b in bad:
@@ -177,7 +183,28 @@ class _Resolver:
                     self._use(rid)
         return re.sub(r"\s+", " ", self.clean(printed)).strip()
 
-    def ref(self, raw: Any, where: str) -> Optional[tuple[Any, Optional[int]]]:
+    def unsaid(self, body: str, where: str) -> None:
+        """A problem when the reference ``body`` prints a number in a money context without
+        its format (``ask_refs.money_unsaid``: "185" for an amount of 185.00). A reference
+        that does not resolve is said where it is printed, not here."""
+        from operator_api import ask_refs
+        body = " ".join(str(body or "").split())
+        if not ask_refs.results_named(body) or ask_refs.source_mark(body) is not None \
+                or ask_refs.block(body, self.found) is not None:
+            return
+        try:
+            got = ask_refs.read_ref(body, self.found, self.today)
+        except ask_refs.RefError:
+            return
+        if ask_refs.money_unsaid(got, context=self.money_context):
+            self.problem(where, f"{{{{{body}}}}} prints a number where money is in play "
+                                "without saying what it is: " + ask_refs.MONEY_FIX)
+
+    def ref(self, raw: Any, where: str, *, printed: bool = False
+            ) -> Optional[tuple[Any, Optional[int]]]:
+        """One reference's value (``printed``: a figure the page prints as words, checked
+        for its format where money is in play; a chart's point or a drawing's size is
+        drawn, formatted by the chart)."""
         from operator_api import ask_refs
         body = str(raw or "").strip()
         if body.startswith("{{") and body.endswith("}}"):
@@ -198,6 +225,8 @@ class _Resolver:
         except ask_refs.RefError as exc:
             self.problem(where, f"{{{{{body}}}}} does not resolve: {exc}")
             return None
+        if printed:
+            self.unsaid(body, where)
         for rid in named:
             self._use(rid)
         return got
@@ -348,6 +377,30 @@ class _Resolver:
         return {"kind": "chart", "chart": chart, "note": self.words(raw.get("note"), where)}
 
 
+    def _money_columns(self, src: Source, picks: Sequence[tuple[int, str]],
+                       declared: Sequence[tuple[Any, Any]],
+                       columns: Sequence[Mapping[str, Any]]) -> list[str]:
+        """The table's number columns printed where money is in play without a type (the
+        writer's ``type``, or a money column of a view): the same rule as a reference's
+        (``ask_refs.money_unsaid``), read off the result's own columns and rows."""
+        from operator_api import ask_refs
+        res = self.found.get(src.rid)
+        if res is None:
+            return []
+        out = []
+        for k, (i, head) in enumerate(picks):
+            ctype = declared[k][0] if k < len(declared) else None
+            if ctype is not None or columns[k]["type"] not in ("integer", "number"):
+                continue
+            col = src.columns[i]
+            if ask_refs._money_col(res, col) or ask_refs.is_quantity(res, col) \
+                    or ask_refs._infer_col_unit(col) == "pct":
+                continue
+            if self.money_context or any(ask_refs.row_currency(res, row, col)
+                                         for row in src.all_rows()):
+                out.append(head)
+        return out
+
     def table(self, raw: Any, where: str) -> Optional[dict[str, Any]]:
         if not isinstance(raw, Mapping):
             self.problem(where, "a table is an object")
@@ -402,6 +455,16 @@ class _Resolver:
         idx = [at[names[i]] for i, _ in picks]
         columns = [{**whole["columns"][j], "name": head} for j, (_, head) in zip(idx, picks)]
         rows = [[r[j] for j in idx] for r in whole["rows"]]
+        unsaid = self._money_columns(src, picks, declared, columns)
+        if unsaid:
+            self.problem(where, ", ".join(repr(c) for c in unsaid) + (
+                " is a number" if len(unsaid) == 1 else " are numbers") + " where money is in "
+                "play, and the table does not say what " + ("it is" if len(unsaid) == 1 else
+                                                           "they are") + ": list the table's "
+                "columns and give each number its type: \"type\": \"money\" for an amount "
+                "(printed to the cent, grouped; \"currency\" when its rows state none), "
+                "\"integer\" or \"number\" for a count or measure, \"id\" for a code or year")
+            return None
         for k, (ctype, cur) in enumerate(declared):   # the writer's type for a column
             if ctype and ctype != columns[k]["type"]:
                 columns[k] = rm.column(columns[k]["name"], ctype, cur)
@@ -587,72 +650,82 @@ def sources_from_events(events: Sequence[Mapping[str, Any]],
     (``doc_tables.read_all`` through their door) when a table or chart needs more than the
     answer saw."""
     from operator_api import ask_refs
-    from operator_api.simple_ask import _cell_text, _worked
     out: dict[str, Source] = {}
     for event in events:
-        name = str(event.get("name") or "")
-        if event.get("type") != "tool_call" or event.get("is_error") \
-                or name not in (ask_refs.SQL_TOOL, ask_refs.DOC_TOOL):
-            continue
-        got = ask_refs._parsed(event.get("result"))
-        if not isinstance(got, Mapping) or not isinstance(got.get("result"), str) \
-                or got.get("error") or not str(got["result"]).startswith(("sql://", "doc://")):
-            continue
-        rid = str(got["result"])
-        cols = [_cell_text(c) or "" for c in got.get("columns") or ()]
-        shown = {}
-        for row in got.get("rows") or ():
-            m = re.search(r"#row=([0-9]+)$", str(row.get("cite") or "")) \
-                if isinstance(row, Mapping) else None
-            if m and isinstance(row.get("cells"), list):
-                shown[int(m.group(1))] = [ask_refs._plain(c) for c in row["cells"]]
-        src = out.get(rid)
-        if src is not None:   # another page of the same result
-            for i in sorted(shown):
-                if i == len(src.rows):
-                    src.rows.append(shown[i])
-            total = src.profile.get("rows")
-            src.complete = isinstance(total, int) and len(src.rows) >= total
-            continue
-        if str(got["result"]).startswith("doc://"):
-            # a table read from a document (an invoice PDF, a spreadsheet): its rows as read,
-            # said as the document it came from
-            rows = [shown[i] for i in sorted(shown)]
-            total = got.get("row_count")
-            label = _cell_text(got.get("name")) or "a document"
-            out[rid] = Source(rid=rid, about=label, columns=cols, rows=rows, as_of=None,
-                              profile=dict(got.get("profile") or {}), read="records",
-                              complete=isinstance(total, int) and len(rows) >= total)
-            continue
-        query, measure = _worked(event, got)
-        args = ask_refs._event_args(event)
-        profile = dict(got.get("profile") or {}) if isinstance(got.get("profile"), Mapping) else {}
-        rows = [shown[i] for i in sorted(shown) if i == sorted(shown).index(i)]
-        total = profile.get("rows")
-        if isinstance(got.get("measure"), Mapping):
-            read = "measure"
-        elif ask_refs.one_aggregate_row(got, args) or (query and _one_row(query)):
-            read = "totals"
-        elif query and _union_of_totals(query):
-            read = "groups"   # each row a total of its own (a UNION of one-row totals)
-        elif query and _top_level_group_by(query):
-            read = "groups"
-        else:
-            read = "records"
-        views = [str(v) for v in got.get("views") or ()]
-        about = ", ".join(v.replace("_", " ") for v in views) or "business records"
-
-        def fetch(q: Optional[str] = query) -> tuple[list[str], list[list[Any]]]:
-            if not q:
-                raise LayoutRefused([f"{rid}: its statement is not known, so its rows "
-                                     "cannot be read again"])
-            whole = read_all(q)
-            return ([str(c) for c in whole.get("columns") or ()],
-                    [list(r) for r in whole.get("rows") or ()])
-        out[rid] = Source(
-            rid=rid, about=about, columns=cols, rows=rows,
-            as_of=_read_time(got), profile=profile,
-            statement=query or "", read=read,
-            measure=str((measure or {}).get("name") or "") if read == "measure" else "",
-            complete=isinstance(total, int) and len(rows) >= total, fetch=fetch)
+        for got in ask_refs.results_of(event):
+            if str(got["result"]).startswith(("sql://", "doc://")):
+                _add_source(out, event, got, read_all)
     return out
+
+
+def _add_source(out: dict[str, Source], event: Mapping[str, Any], got: Mapping[str, Any],
+                read_all: Callable[[str], Mapping[str, Any]]) -> None:
+    """One result of an event as a report source (``sources_from_events``)."""
+    from operator_api import ask_refs
+    from operator_api.simple_ask import _cell_text, _worked
+    rid = str(got["result"])
+    cols = [_cell_text(c) or "" for c in got.get("columns") or ()]
+    shown = {}
+    for row in got.get("rows") or ():
+        m = re.search(r"#row=([0-9]+)$", str(row.get("cite") or "")) \
+            if isinstance(row, Mapping) else None
+        if m and isinstance(row.get("cells"), list):
+            shown[int(m.group(1))] = [ask_refs._plain(c) for c in row["cells"]]
+    src = out.get(rid)
+    if src is not None:   # another page of the same result
+        for i in sorted(shown):
+            if i == len(src.rows):
+                src.rows.append(shown[i])
+        total = src.profile.get("rows")
+        src.complete = isinstance(total, int) and len(src.rows) >= total
+        return
+    if ask_refs.is_quote(event):
+        # a priced quote draft's document (``quote_api.quote_results``): every row given,
+        # worked out by the draft (no statement to read again)
+        out[rid] = Source(rid=rid, about=_cell_text(got.get("about")) or "a quote draft",
+                          columns=cols, rows=[shown[i] for i in sorted(shown)],
+                          as_of=_read_time(got),
+                          profile=dict(got.get("profile") or {}), read="records",
+                          complete=True)
+        return
+    if str(got["result"]).startswith("doc://"):
+        # a table read from a document (an invoice PDF, a spreadsheet): its rows as read,
+        # said as the document it came from
+        rows = [shown[i] for i in sorted(shown)]
+        total = got.get("row_count")
+        label = _cell_text(got.get("name")) or "a document"
+        out[rid] = Source(rid=rid, about=label, columns=cols, rows=rows, as_of=None,
+                          profile=dict(got.get("profile") or {}), read="records",
+                          complete=isinstance(total, int) and len(rows) >= total)
+        return
+    query, measure = _worked(event, got)
+    args = ask_refs._event_args(event)
+    profile = dict(got.get("profile") or {}) if isinstance(got.get("profile"), Mapping) else {}
+    rows = [shown[i] for i in sorted(shown) if i == sorted(shown).index(i)]
+    total = profile.get("rows")
+    if isinstance(got.get("measure"), Mapping):
+        read = "measure"
+    elif ask_refs.one_aggregate_row(got, args) or (query and _one_row(query)):
+        read = "totals"
+    elif query and _union_of_totals(query):
+        read = "groups"   # each row a total of its own (a UNION of one-row totals)
+    elif query and _top_level_group_by(query):
+        read = "groups"
+    else:
+        read = "records"
+    views = [str(v) for v in got.get("views") or ()]
+    about = ", ".join(v.replace("_", " ") for v in views) or "business records"
+
+    def fetch(q: Optional[str] = query) -> tuple[list[str], list[list[Any]]]:
+        if not q:
+            raise LayoutRefused([f"{rid}: its statement is not known, so its rows "
+                                 "cannot be read again"])
+        whole = read_all(q)
+        return ([str(c) for c in whole.get("columns") or ()],
+                [list(r) for r in whole.get("rows") or ()])
+    out[rid] = Source(
+        rid=rid, about=about, columns=cols, rows=rows,
+        as_of=_read_time(got), profile=profile,
+        statement=query or "", read=read,
+        measure=str((measure or {}).get("name") or "") if read == "measure" else "",
+        complete=isinstance(total, int) and len(rows) >= total, fetch=fetch)

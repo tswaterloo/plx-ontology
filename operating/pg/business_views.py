@@ -50,12 +50,17 @@ import sys
 import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field as dc_field
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from operating.pg import party_keys
 from operating.pg.order_state import last_activity, open_state, settle_days_of
-from operating.pg.record_class import CLASS_COLS, CLASS_INHERIT, bc_only, classed_rows, classify
+from operating.pg.record_class import (CLASS_COLS, CLASS_INHERIT, bc_only, classed_rows, classify,
+                                       default_rule)
+from operating.pg.business_views_contract import (  # noqa: F401  (split out: the contract)
+    BLANKS, BUSINESS_TZ, MISSING_TEXT, RECORD_GRAIN, _CUR, _ISO, _XML_ESCAPE, _YMD, _text, cents,
+    clear_money, contract_rows, declared_blank, grain_of, money, paired_currency_rows,
+    stated_rows, to_currency, to_date, to_decimal, union_marks)
 
 SERVED_SCHEMA = "biz"   # migration 0041's schema, the one Ask reads when nothing else is set
 
@@ -96,7 +101,6 @@ def _member_sort_key(rec: "Rec") -> tuple[bool, int, str]:
     non-authoritative Portal staging records never overwrite authoritative BC/Sage/FM
     values when clustered together; within each tier, ``binding_rank`` and ``object_id``."""
     return (bool(rec.lineages & _NEVER_AUTHORITY_SET), binding_rank(rec.binding), rec.object_id)
-BUSINESS_TZ = "America/New_York"
 # the common columns every view carries after its own
 COMMON = (("handle", "text"), ("access_class", "integer"), ("col_class", "integer"),
           ("ai_ok", "boolean"))
@@ -152,8 +156,9 @@ class PartyMerge:
 PARTY_MERGE = {"Customer": PartyMerge(("erp_code", "code")),
                "Supplier": PartyMerge(("code",))}
 MERGE_RULES_DOC = ("which rules joined its copies: identity_link (a settled identity link), "
-                   "stored_key (a stored-key identity link), same_code_and_name (a lead "
-                   "identity link between copies stating the same code and name), same_name "
+                   "stored_key (a stored-key identity link), same_code_and_name (identical "
+                   "code and normalized non-generic name across distinct systems or BC "
+                   "companies, with or without a lead link), same_name "
                    "(a lead identity link between two parties of the same name whose lead "
                    "links reach only each other); empty: one copy. Two Sage accounts never "
                    "merge by these rules")
@@ -224,35 +229,12 @@ def party_merge(spec: PartyMerge, recs: Mapping[str, "Rec"],
                 rule_of[a].add("same_code_and_name")
         else:
             named.append((a, b, marks))
-    # BC multi-company duplicates (e.g. bc_manufacturing vs bc_distribution) sharing
-    # identical non-empty code and identical non-generic normalized name: collapse cleanly
-    # so biz.customers / biz.suppliers match biz.parties without colliding same-company accounts.
-    bc_groups: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
-    for oid in sorted(recs):
-        rec = recs[oid]
-        if system_of(rec.binding) != "bc" or (rec.lineages & _NEVER_AUTHORITY_SET):
-            continue
-        c, nm = code[oid], name[oid]
-        if not c or not _non_generic_name(nm):
-            continue
-        comp = _bc_company(rec)
-        if comp:
-            bc_groups[(c, nm)].append((comp, oid))
-    for (_c, _nm), entries in sorted(bc_groups.items()):
-        if len(entries) < 2:
-            continue
-        by_company: dict[str, list[str]] = defaultdict(list)
-        for comp, oid in entries:
-            by_company[comp].append(oid)
-        # Only collapse when each BC company holds at most one record for this (code, name)
-        # and at least two distinct BC companies hold it.
-        if len(by_company) < 2 or any(len(oids) > 1 for oids in by_company.values()):
-            continue
-        reps = [oids[0] for _comp, oids in sorted(by_company.items())]
-        first = reps[0]
-        for other in reps[1:]:
-            if union(first, other, True):
-                rule_of[first].add("same_code_and_name")
+    # Cross-system and BC multi-company copies sharing identical non-empty code AND identical
+    # non-generic normalized name (guarded per slot and against two Sage clusters).
+    party_keys.merge_same_code_name(
+        recs, code, name, record_system=spec.record_system,
+        never_authority=_NEVER_AUTHORITY_SET, system_of=system_of, bc_company=_bc_company,
+        non_generic=_non_generic_name, union=union, find=find, rule_of=rule_of)
     # Same normalized non-generic name across systems (connected components of lead links):
     # - 2-cluster components (unambiguous 1-to-1 pair): merge (guarded against 2 Sage accounts).
     # - 3+-cluster components (e.g. 3-5 copy supplier cliques across Portal/FM/BC companies):
@@ -713,6 +695,8 @@ class Row:
         self.marks: set[str] = set()
         self.objects: list[str] = []
         self.systems: list[str] = []
+        self.members: list[Rec] = []    # the primary thing's copies (its record class)
+        self.joined: list[Thing] = []   # every other thing read into it (a line's head)
         self.handle: str | None = None
         self.copies = 0
         self.fx: Any = None   # an invoice head's stated exchange rate (Rate), lines use it
@@ -736,7 +720,10 @@ class Row:
             if not primary:
                 self.reads[rec.object_id]   # noqa: B018 (its audience key and id)
         self.marks |= thing.link_marks
+        if not primary:
+            self.joined.append(thing)
         if primary:
+            self.members = list(thing.members)
             self.objects = [r.object_id for r in thing.members]
             self.systems = sorted({system_of(r.binding) for r in thing.members})
             self.copies = len(thing.members)
@@ -763,6 +750,23 @@ class Row:
         target = self.reads if column is None else self.col_reads[column]
         target[oid].add(handle) if handle else target[oid]
 
+    def mark(self, column: str, marks: str | None) -> None:
+        """``column`` was read (in part) from a cell holding ``marks``: they join the
+        column's markings (``union_marks``: every input's, never the first one's only)."""
+        got = union_marks(self.col_marks.get(column), marks)
+        if got is not None:
+            self.col_marks[column] = got
+
+    def read_cell(self, column: str, cell: Cell, oid: str, *,
+                  link_marks: str | None = None) -> None:
+        """``column`` is computed from ``cell`` of record ``oid``, one of its inputs (a line
+        of a sum): the record joins the column's class (``read_record``), the cell's
+        markings the column's (``mark``) and the link it was reached by its needs."""
+        self.read_record(oid, cell.handle, column=column)
+        self.mark(column, cell.marks)
+        if link_marks is not None:
+            self.col_link_marks[column].add(link_marks or "[]")
+
     def inherit(self, head: "Row", columns: Iterable[tuple[str, str]] = ()) -> None:
         """A row read from ``head`` (a line from its order): everything ``head`` was read
         from joins this row; each (column, head column) copied with its cites, marks and
@@ -782,10 +786,9 @@ class Row:
             self.derive(col, head, src)
 
     def derive(self, column: str, src_row: "Row", src: str) -> None:
-        """``column`` is computed from ``src_row``'s column ``src``: its column marks and
-        the records only it was read from carry over."""
-        if src in src_row.col_marks and column not in self.col_marks:
-            self.col_marks[column] = src_row.col_marks[src]
+        """``column`` is computed from ``src_row``'s column ``src``: its column marks (joined
+        to the column's own, ``mark``) and the records only it was read from carry over."""
+        self.mark(column, src_row.col_marks.get(src))
         for oid, handles in src_row.col_reads.get(src, {}).items():
             self.col_reads[column][oid] |= handles
         self.col_link_marks[column] |= src_row.col_link_marks.get(src, set())
@@ -801,12 +804,14 @@ def _rep_handle(rec: Rec) -> str:
 
 
 def pick(thing: Thing, prop: str) -> tuple[Cell | None, Rec | None]:
-    """The first copy stating ``prop``: a blank (BC's encoded blank ``_x0020_`` too) is
-    stated by none, so the next copy's value is read."""
+    """The first copy stating ``prop``: a blank (BC's encoded blank ``_x0020_`` too, and a
+    source's declared blank, ``declared_blank``: BC's 0 item price) is stated by none, so
+    the next copy's value is read."""
     for rec in thing.members:
         got = rec.cell(prop)
         if got is not None and got.value not in (None, "") and (
-                not isinstance(got.value, str) or _text(got.value) is not None):
+                not isinstance(got.value, str) or _text(got.value) is not None) and (
+                declared_blank(rec.binding, got, rec) is None):
             return got, rec
     return None, None
 
@@ -866,27 +871,6 @@ def fill_category(row: Row, thing: Thing, column: str = "category") -> str | Non
     return fill(row, thing, column, "item_category")
 
 
-# Business Central's OData escapes a character an XML name cannot hold as ``_xHHHH_``
-# (a blank option value is ``_x0020_``, "Sales_x0020_Shipment"): decoded, never shown
-_XML_ESCAPE = re.compile(r"_x([0-9A-Fa-f]{4})_")
-
-
-# A float's not-a-number written out as text: what the Portal's ETL stores for a FileMaker
-# number field nobody filled (app_formulation ph_value/viscosity/appearance hold it on 2,454
-# of 6,440 rows and no other value). It is no value, in every view and column.
-MISSING_TEXT = frozenset({"NaN"})
-
-
-def _text(raw: Any) -> str | None:
-    if raw is None:
-        return None
-    text = str(raw)
-    if "_x" in text:
-        text = _XML_ESCAPE.sub(lambda m: chr(int(m[1], 16)), text)
-    text = text.strip()
-    return text if text and text not in MISSING_TEXT else None
-
-
 # FileMaker writes a raw material's hint (its trade or common name) after the item's name:
 # "Cetyl Alcohol Hint: Cetyl Alcohol" (live 12-05: 1 in 4 raw-material names). The name is
 # what is before it; the hint is its own field.
@@ -916,80 +900,6 @@ def fill_item_name(row: "Row", thing: "Thing", column: str = "name",
             row.cites[hint_column] = row.cites[column]
             row.derive(hint_column, row, column)
     return name
-
-
-def to_decimal(raw: Any) -> Decimal | None:
-    if raw is None:
-        return None
-    try:
-        value = Decimal(str(raw).strip().replace(",", ""))
-    except InvalidOperation:
-        return None
-    return value if value.is_finite() else None
-
-
-def cents(amount: Decimal) -> Decimal:
-    """A derived amount (a sum of quantity x price lines) to the cent, half up."""
-    from decimal import ROUND_HALF_UP
-    return amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-
-
-_YMD = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
-_ISO = re.compile(r"^(\d{4})-(\d{2})-(\d{2})")
-
-
-def to_date(raw: Any) -> dt.date | None:
-    """An ISO date or timestamp (its US Eastern day when zoned), or a Sage YYYYMMDD."""
-    text = _text(raw)
-    if not text:
-        return None
-    m = _YMD.match(text) or None
-    try:
-        got: dt.date | None = None
-        if m:
-            got = dt.date(int(m[1]), int(m[2]), int(m[3]))
-        elif _ISO.match(text):
-            if len(text) > 10 and (text.endswith("Z") or re.search(r"[+-]\d{2}:?\d{2}$", text)):
-                from zoneinfo import ZoneInfo
-                stamp = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
-                got = stamp.astimezone(ZoneInfo(BUSINESS_TZ)).date()
-            else:
-                m2 = _ISO.match(text)
-                got = dt.date(int(m2[1]), int(m2[2]), int(m2[3]))
-        if got is not None and 1900 <= got.year <= 2100:
-            return got
-    except ValueError:
-        return None
-    return None
-
-
-_CUR = re.compile(r"^[A-Z]{3}$")
-
-
-def to_currency(raw: Any) -> str | None:
-    text = (_text(raw) or "").upper()
-    return text if _CUR.match(text) else None
-
-
-def money(row: Row, column: str, cell: Cell | None, rec: Rec | None,
-          currency: tuple[Cell | None, Rec | None] | None = None) -> None:
-    """A money column and its ``<column>_currency``: the cell's own currency, else the
-    record's currency cell; no currency known leaves the amount out (never mixed)."""
-    amount = to_decimal(cell.num if cell is not None and cell.num is not None
-                        else (cell.value if cell is not None else None))
-    code = to_currency(cell.currency) if cell is not None else None
-    cur_cell, cur_rec = currency if currency is not None else (None, None)
-    if code is None and cur_cell is not None:
-        code = to_currency(cur_cell.value) or to_currency(cur_cell.currency)
-    if amount is None or code is None:
-        row.read(None, column)
-        row.read(None, column + "_currency")
-        return
-    row.read(cell, column, amount, rec=rec)
-    if cell.currency is None and cur_cell is not None:
-        row.read(cur_cell, column + "_currency", code, rec=cur_rec)
-    else:
-        row.read(cell, column + "_currency", code, rec=rec)
 
 
 # --------------------------------------------------------------------------- views
@@ -1030,12 +940,34 @@ class View:
     # True for a business record view: every row carries the one record class
     # (``CLASS_COLS``, ``classify``), and the named test lists are part of its print
     classed: bool = False
+    # why a view holds no record class (``view``: a view is classed unless it says why)
+    unclassed: str = ""
+    # the columns the test rules read of a row its builder did not classify (its own numbers
+    # and name; its customer's or supplier's name): ``record_class.default_rule``
+    labels: tuple[str, ...] = ()
+    parties: tuple[str, ...] = ()
+    # a line view's head view: a line's copies' system is its head's (``classed_rows``)
+    head: str | None = None
+    # (basis column, the value columns it vouches for): a row never says 'stated' beside a
+    # NULL value (``business_views_contract.stated_rows``, contract C5)
+    stated: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    # the columns one row is complete and unique on (contract C1: ``grain_of``, measured)
+    grain: tuple[str, ...] = ()
+    master: tuple[str, ...] = ()   # key columns of a master record view (``real_use``)
+
+    def __post_init__(self) -> None:
+        if self.fill is not None and not self.classed and not self.unclassed:
+            self.unclassed = FILL_UNCLASSED
 
     def col(self, name: str) -> Col | None:
         return next((c for c in self.cols if c.name == name), None)
 
 
 VIEWS: dict[str, View] = {}
+# a table built set-based by its own module (``View.fill``: the communications tables) holds
+# messages, meetings and files, never a business record: no record class
+FILL_UNCLASSED = ("a communications table (mail, Teams, meetings, files): its rows are "
+                  "messages and documents, never a business record, each under its own door")
 
 
 # every curated view's last column: which systems hold a copy of the row (``Row.systems``,
@@ -1051,10 +983,28 @@ SYSTEMS_DOC = ("the systems holding a copy of this row, sorted and comma separat
 def view(name: str, doc: str, cols: Sequence[tuple[str, str, str]], reads: Sequence[str],
          memos: Sequence[str] = (), covers: bool = True,
          version: int = 1, reads_links: bool = True,
-         classed: bool = False) -> Callable[[Callable], Callable]:
-    """Register a view. ``classed``: a business record view; its rows carry the record
-    class columns (``CLASS_COLS``, set by ``classify`` or copied from a head row), added
-    before ``source_systems``."""
+         classed: bool = True, unclassed: str = "", labels: Sequence[str] | None = None,
+         parties: Sequence[str] | None = None, head: str | None = None,
+         stated: Mapping[str, Sequence[str]] | None = None,
+         grain: Sequence[str] | None = None, master: Sequence[str] = ()
+         ) -> Callable[[Callable], Callable]:
+    """Register a view. Every view is a business record view (contract C3): its rows carry
+    the record class columns (``CLASS_COLS``, added before ``source_systems``), set by its
+    builder (``classify``, or copied from a head row) or else by the default rule
+    (``record_class.classed_rows``: the row's copies' system, its ``labels`` and
+    ``parties`` columns; a line view's ``head`` view's copies), unless the view says why
+    its rows are no business record (``unclassed``); ``classed=False`` without that reason
+    is refused. ``stated``: {basis column: the value columns it vouches for}; a row whose
+    basis says 'stated' beside a NULL value has its basis emptied and said (contract C5).
+    ``grain``: the columns one row is complete and unique on, required (contract C1).
+    ``master``: a master record's keys; BC-only is pilot only unused (``real_use``)."""
+    if not classed and not unclassed:
+        raise ValueError(f"view {name}: a view holds the record class unless it says why "
+                         "(unclassed='<why its rows are no business record>')")
+    classed = not unclassed
+    rule = default_rule([c[0] for c in cols], numbers=NUMBER_COLS,
+                        party_view=bool(reads) and reads[0] in PARTY_MERGE, child=bool(head))
+
     def wrap(fn: Callable) -> Callable:
         made: list[Col] = []
         for cname, kind, cdoc in (*cols, *(CLASS_COLS if classed else ())):
@@ -1063,9 +1013,21 @@ def view(name: str, doc: str, cols: Sequence[tuple[str, str, str]], reads: Seque
                 made.append(Col(cname + "_currency", "currency",
                                 f"ISO currency of {cname}; sums never mix currencies"))
         made.append(Col(SYSTEMS_COL, "text", SYSTEMS_DOC))
+        own = {c.name for c in made}
+        vouched = tuple((b, tuple(cs)) for b, cs in (stated or {}).items())
+        unknown = [c for b, cs in vouched for c in (b, *cs) if c not in own]
+        if unknown:
+            raise ValueError(f"view {name}: stated names no column {unknown}")
         build = classed_rows(name, fn) if classed else fn
+        money_cols = tuple(c.name for c in made if c.kind == "money")
+        build = contract_rows(name, build, vouched, money_cols)
         VIEWS[name] = View(name, doc, made, build, tuple(reads), tuple(memos), covers=covers,
-                           version=version, reads_links=reads_links, classed=classed)
+                           version=version, reads_links=reads_links, classed=classed,
+                           unclassed=unclassed,
+                           labels=tuple(rule[0] if labels is None else labels),
+                           parties=tuple(rule[1] if parties is None else parties), head=head,
+                           stated=vouched, grain=grain_of(name, own, grain),
+                           master=tuple(master))
         return build
     return wrap
 
@@ -1109,7 +1071,8 @@ CUSTOMER_PROPS = ("name", "erp_code", "code", "currency", "email", "bc_email",
        ("salesperson", "text", "salesperson code"),
        ("business_line", "text", "business line"),
        ("credit_limit", "money", "credit limit (BC bc_credit_limit, in that BC copy's "
-        "own currency)"),
+        "own currency); NULL when no copy states one (BC's 0 is no limit set, never a "
+        "limit of 0)"),
        ("blocked", "text", "BC blocked flag, when set"),
        ("chain", "text", "the chain or parent account (Sage national account, else the "
         "bill-to customer): one chain's store accounts share it"),
@@ -1117,7 +1080,8 @@ CUSTOMER_PROPS = ("name", "erp_code", "code", "currency", "email", "bc_email",
        ("chain_basis", "text", "national_account, bill_to or name_prefix (store accounts "
         "named '<chain> - <store>', at least 3 of them)"),
        ("party_handles", "list", party_keys.HANDLES_DOC.format(kind="customer"))],
-      reads=("Customer", NATIONAL_TYPE), memos=("customers", "chains"), version=2)
+      reads=("Customer", NATIONAL_TYPE), memos=("customers", "chains"), version=6,
+      grain=("customer_code",), master=("customer_code", "party_handles"))
 def _customers(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     chains = customer_chains(rd)
     _r, things = customer_things(rd)
@@ -1243,7 +1207,8 @@ def doc_type_doc(kinds: Mapping[str, str], money: str) -> str:
        ("as_of", "date", "the day the aging was computed"), CHAIN_COL,
        handle_col("customer", f"the document's {AR_OPEN}.customer link")],
       reads=(AR_OPEN, "Customer"), memos=("customers", "chains", "ar_open"),
-      covers=False, version=3, classed=True)   # the open documents only: every AR document stays in records
+      covers=False, version=3, classed=True,
+      grain=("customer_code", "document_number", "document_type"))   # the open documents only: every AR document stays in records
 def _customer_balances(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     docs, things, chains, owner = ar_open_docs(rd)
     for oid in sorted(docs):
@@ -1498,7 +1463,7 @@ DOCUMENT_KIND_COL = ("document_kind", "text", "invoice or credit_note (a Sage cr
       "carry pilot = true; every row carries its record_class (a test invoice is left out "
       "of this view at build, so none reads test here). A Sage credit note is a negative "
       "invoice (its amounts negative, its number CN...), so a sum of subtotal is net of credits; "
-      "document_kind says which, and a COUNT of invoices or customers invoiced is over invoice only. "
+      "document_kind says which, and a COUNT of invoices or customers invoiced is over invoice only. An invoice keyed straight into Sage AR (no order-entry record) is a row from its receivable document, with no lines. "
       "Each amount in the invoice's own currency; total includes tax, subtotal is before tax.",
       [("invoice_number", "text", "invoice number"),
        DOCUMENT_KIND_COL,
@@ -1524,17 +1489,18 @@ DOCUMENT_KIND_COL = ("document_kind", "text", "invoice or credit_note (a Sage cr
          "billed order's Shipment.ships link when unambiguous"),
         handle_col("customer", "the invoice's SalesInvoice.billed_to link")],
       reads=("SalesInvoice", "Customer", "SalesOrder", "Shipment", "SalesInvoiceLine", AR_OPEN),
-      memos=("customers", "chains", "invoices", "ar_open", "credit_notes"), version=7, classed=True)
+      memos=("customers", "chains", "invoices", "ar_open", "credit_notes", "ar_invoices"),
+      version=8, classed=True, grain=("invoice_number", "document_kind"))
 def _sales_invoices(rd: Reader, as_of: dt.date) -> Iterator[Row]:
-    from operating.pg.business_views_credits import credit_notes
+    from operating.pg.business_views_credits import ar_invoices, credit_notes
     seen: set[int] = set()
     for row in invoice_heads(rd).values():
         if id(row) not in seen:
             seen.add(id(row))
             row.values["document_kind"] = "invoice"
             yield row
-    for head, _line in credit_notes(rd, _invoice_numbers(rd)):
-        yield head
+    held = _invoice_numbers(rd)
+    yield from [head for head, _line in credit_notes(rd, held) + ar_invoices(rd)]
 
 
 def _invoice_numbers(rd: Reader) -> set[str]:
@@ -1876,9 +1842,9 @@ def _money_cell(row: Row, column: str, amount: Decimal | None, currency: str | N
     row.values[column], row.values[column + "_currency"] = cents(amount), currency
     first = cells[0][0]
     row.cites[column] = row.cites[column + "_currency"] = [first.handle, first.field_path]
-    marks = sorted({m for c, _r in cells for m in json.loads(c.marks or "[]")})
-    if marks:
-        row.col_marks[column] = row.col_marks[column + "_currency"] = json.dumps(marks)
+    for c, _r in cells:
+        row.mark(column, c.marks)
+        row.mark(column + "_currency", c.marks)
     for c, r in cells:
         row.used(r, c)
 
@@ -1971,7 +1937,7 @@ def line_economics(rec: Rec, fx: Rate | None = None,
       "currency has its cost converted at its own invoice's exchange rate for the margin "
       "(margin_basis = cost_converted_at_invoice_rate; cost stays as stated, in CAD). A Sage "
       "credit note is one negative line (line_type = credit_note, margin_basis = credit_note: "
-      "no cost is stated, so no margin); document_kind says invoice or credit_note.",
+      "no cost is stated, so no margin); an invoice keyed straight into AR is one line too (ar_invoice, no_items: its subtotal, no item or cost); document_kind says invoice or credit_note.",
       [("invoice_number", "text", "the invoice's number"),
        DOCUMENT_KIND_COL,
        ("invoice_date", "date", "the invoice's date"),
@@ -1981,12 +1947,13 @@ def line_economics(rec: Rec, fx: Rate | None = None,
        ("category", "text", "the product's category: " + CATEGORY_DOC),
        ("description", "text", "line description"),
        ("line_type", "text", "item or misc (a miscellaneous charge); credit_note (a Sage "
-        "credit note's negative amount before tax); BC states its own"),
+        "credit note's negative amount before tax); ar_invoice (an invoice keyed into AR, its subtotal); BC states its own"),
        ("quantity", "numeric", "quantity invoiced"),
        ("quantity_unit", "text", "unit of quantity (sums only within one unit)"),
        ("unit_price", "money", "price per unit"),
        ("revenue", "money", "line revenue before tax, after its share of the invoice discount"),
-       ("unit_cost", "money", "cost per costing unit as the source states it"),
+       ("unit_cost", "money", "cost per costing unit as the source states it; NULL when "
+        "the source holds no cost for the line (Sage's 0: margin_basis cost_unknown)"),
        ("cost", "money", "line cost: quantity x unit cost (Sage: converted from the selling "
         "unit to the costing unit)"),
        ("margin", "money", "revenue - cost in the revenue's currency (a CAD cost converted "
@@ -1994,8 +1961,8 @@ def line_economics(rec: Rec, fx: Rate | None = None,
        ("margin_pct", "numeric", "margin / revenue x 100 (2 decimals)"),
        ("margin_basis", "text", "same_currency or cost_converted_at_invoice_rate (margin "
         "stated); cost_in_other_currency (no usable invoice rate), cost_unknown (no cost "
-        "stated: a unit cost of 0 or none), credit_note (a credit note states no cost) or "
-        "revenue_unknown (margin unstated)"),
+        "stated: a unit cost of 0 or none), credit_note (a credit note states no cost), no_items (Sage holds "
+        "no item or cost for an invoice keyed into AR) or revenue_unknown (margin unstated)"),
        ("invoice_handle", "text", "the sales_invoices row it is a line of (join "
         "sales_invoices on handle), through its SalesInvoiceLine.line_of link"),
        ("customer_code", "text", "the invoice's customer_code (sales_invoices)"),
@@ -2004,8 +1971,8 @@ def line_economics(rec: Rec, fx: Rate | None = None,
        handle_col("product", "its line's item link: the key to join products on (item_code "
                   "is the code the line states, which the product row may carry differently)")],
       reads=("SalesInvoiceLine", "SalesInvoice", "Customer", "Product", AR_OPEN),
-      memos=("customers", "chains", "invoices", "products", "ar_open", "credit_notes"),
-      version=6, classed=True)
+      memos=("customers", "chains", "invoices", "products", "ar_open", "credit_notes", "ar_invoices"),
+      version=9, classed=True, grain=RECORD_GRAIN)
 def _sales_invoice_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     heads = invoice_heads(rd)
     recs = rd.records("SalesInvoiceLine", INVOICE_LINE_PROPS)
@@ -2085,8 +2052,8 @@ def _sales_invoice_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         reconcile_to_subtotal(head, lines)
         for line in lines:
             yield _line_money(line["row"], line["got"])
-    from operating.pg.business_views_credits import credit_notes
-    for _head, line in credit_notes(rd, _invoice_numbers(rd)):
+    from operating.pg.business_views_credits import ar_invoices, credit_notes
+    for _head, line in credit_notes(rd, _invoice_numbers(rd)) + ar_invoices(rd):
         yield line
 
 
@@ -2566,7 +2533,8 @@ def _order_covers(orders: Mapping[str, Order], things: Mapping[str, Thing],
        CHAIN_COL,
        handle_col("customer", f"the order's {ORDER_LINK} link")],
       reads=("SalesOrder", "SalesOrderLine", "SalesInvoice", "Shipment", "Customer"),
-      memos=("customers", "sales_orders", "chains"), version=5, classed=True)
+      memos=("customers", "sales_orders", "chains"), version=5, classed=True,
+      grain=("order_number",))
 def _sales_orders(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     rows = list(_sales_order_rows(rd, as_of))
     mark_copies(rows)
@@ -2807,7 +2775,8 @@ def _money_of_record(row: Row, column: str, cell: Cell | None, rec: Rec | None,
                   "on (item_code is also canonicalized from this linked product; raw ERP code "
                   "stays in source_item_code)")],
       reads=("SalesOrderLine", "SalesOrder", "Product", "Customer"),
-      memos=("customers", "sales_orders", "products", "chains"), version=6, classed=True)
+      memos=("customers", "sales_orders", "products", "chains"), version=7, classed=True,
+      grain=RECORD_GRAIN)
 def _sales_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from operating import order_value as ov
     model = sales_orders_model(rd)
@@ -2925,7 +2894,7 @@ def _register_submodules() -> None:
     """Import every business-view submodule once its prerequisites have finished loading so
     importing any submodule or running ``python3 -m operating.pg.business_views`` in any
     order never fails with a circular-import error."""
-    global _registering, _supply, _ar, _shipments, _chain, _chain_extra, _production, _operations, _inventory, _work, _staff, _comms, _parties
+    global _registering, _supply, _ar, _shipments, _chain, _chain_extra, _production, _operations, _inventory, _sage, _work, _staff, _comms, _parties
     if _registering:
         return
     _registering = True
@@ -2963,6 +2932,10 @@ def _register_submodules() -> None:
         # stock over time: FileMaker's ledgers and monthly counts, Portal lots, Sage IC (step C)
         from operating.pg import business_views_inventory as _inventory  # noqa: E402,F401
         if "item_stock_by_location" not in VIEWS:
+            return
+        # Sage sales history, purchase invoices and bills of materials (step D)
+        from operating.pg import business_views_sage as _sage  # noqa: E402,F401
+        if "bom_components" not in VIEWS:
             return
         # first-class SharePoint list items & Mission Control / Planner work items (Wave 26B)
         from operating.pg import business_views_work as _work  # noqa: E402,F401
@@ -3239,19 +3212,9 @@ def _refresh_locked(dsn: str, meta: Any, schema: Any, when: dt.date, force: bool
     measure_views = sorted(set(remade) | _stale_measure_views(meta))
     if measure_views:
         _measure_values(dsn, meta, measure_views, out)
-    # daily AR snapshot (PLAN-P2-A5, migration 0087): lightweight upsert after customer_balances
-    # refreshes or when today's snapshot has not been recorded yet
-    if meta.execute(f"SELECT to_regclass('{SCHEMA}.ar_daily_snapshots')").fetchone()[0] is not None:
-        if "customer_balances" in remade or not meta.execute(
-                f"SELECT EXISTS (SELECT 1 FROM {SCHEMA}.ar_daily_snapshots "
-                "WHERE snapshot_date = %s)", (when,)).fetchone()[0]:
-            try:
-                from operating.pg import ar_daily_snapshots
-                out["ar_daily_snapshots"] = ar_daily_snapshots.run(meta, schema=SCHEMA)
-            except Exception as exc:  # noqa: BLE001 - reported; never fails the refresh
-                out["ar_daily_snapshots_failed"] = f"{type(exc).__name__}: {exc}"
-                print(json.dumps({"ar_daily_snapshots_failed": out["ar_daily_snapshots_failed"]}),
-                      file=sys.stderr, flush=True)
+    # daily snapshots (AR balances + PO values): lightweight upserts when tables exist
+    from operating.pg import po_value_snapshots
+    po_value_snapshots.refresh_snapshots(meta, SCHEMA, remade, when, out)
     # the number columns' indexes, on every refresh (also when nothing was stale:
     # a table in place before them gets them so; never in ``build``/``build_view``,
     # whose code the views' fingerprints hash: a change there rebuilds every table)
@@ -3297,7 +3260,8 @@ def _refresh_locked(dsn: str, meta: Any, schema: Any, when: dt.date, force: bool
         step("column health", [])
         try:   # a health reading never stops the refresh: said in its output and the journal
             out["column_health"] = column_health.measure(
-                meta, SCHEMA, todo, [n for n in todo if VIEWS[n].fill is not None])
+                meta, SCHEMA, todo, [n for n in todo if VIEWS[n].fill is not None],
+                grains={n: VIEWS[n].grain for n in todo})
         except Exception as exc:  # noqa: BLE001 - reported, the views are built
             out["column_health_failed"] = f"{type(exc).__name__}: {exc}"
             print(json.dumps({"column_health_failed": out["column_health_failed"]}),
@@ -3396,10 +3360,10 @@ LINEAGE_DOC = ("every row's source records (object ids, systems, citations) are 
 
 
 def dictionary() -> dict[str, Any]:
-    """The data dictionary, generated from the view specs: every view, the source types it
-    is built from, its columns and what they mean (a derived column says how it is
-    computed and from which raw fields)."""
+    """The data dictionary, generated from the view specs (with C2 cross-view twins)."""
+    from operating.pg import business_views_twins as twins
     return {name: {"about": v.doc, "sources": list(v.reads), "lineage": LINEAGE_DOC,
+                   "grain": list(v.grain), **twins.describe_view(name),
                    "columns": {c.name: f"{c.kind}: {c.doc}" for c in v.cols}}
             for name, v in listed().items()}
 

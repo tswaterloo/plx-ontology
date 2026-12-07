@@ -78,6 +78,7 @@ class SqlDoor(unittest.TestCase):
                 time.sleep(0.5 * (attempt + 1))
         with psycopg.connect(cls.dsn, autocommit=True) as c:
             c.execute(f"GRANT {sql_views.ROLE} TO CURRENT_USER")
+            c.execute(f"GRANT {sql_views.INTERNAL_ROLE} TO CURRENT_USER")
 
     @classmethod
     def tearDownClass(cls):
@@ -156,6 +157,19 @@ class SqlDoor(unittest.TestCase):
         with mock.patch.object(sqlt.SqlTool, "MEANING_WINDOW", -1):
             self.assertIn("meanings", self.sql("SELECT name FROM customers"))
 
+    def test_a_filter_on_another_class_has_not_decided_the_pilot_rows(self):
+        # WHERE record_class <> 'test' decides the test rows only; a
+        # hand revenue sum over it still holds the pilot invoices and is told so
+        from operating import measures
+        cond = measures.readable_condition(measures.bc_pilot_sql("sales_invoice_lines"),
+                                           "sales_invoice_lines")
+        cols = ["record_class", "pilot"]
+        self.assertFalse(measures.decides(cond, cols, "record_class <> 'test'"))
+        self.assertTrue(measures.decides(cond, cols, "record_class <> 'pilot'"))
+        self.assertTrue(measures.decides(cond, cols, "l.record_class = 'real'"))
+        self.assertTrue(measures.decides(cond, cols, "NOT pilot"))
+        self.assertFalse(measures.decides(cond, cols, "customer = 'pilot'"))
+
     def test_a_read_by_hand_is_told_the_measures_exclusions_it_did_not_decide(self):
         """HARD20 h18 (12-03): a revenue sum written by hand over sales_invoice_lines held
         970,679.49 CAD of BC pilot invoices the revenue measure leaves out (CAD 7,726,412.12
@@ -172,25 +186,35 @@ class SqlDoor(unittest.TestCase):
         got = self.sql(sql)
         self.assertNotIn("error", got, got)
         said = {(g["view"], g["leaves_out"]): g for g in got.get("governed") or ()}
-        pilot = said[("sales_invoice_lines", "pilot")]
+        # the condition is told as the one definition writes it (``measures.bc_pilot_sql``),
+        # plain: its column, never a whole-row read
+        cond = measures.readable_condition(
+            measures.bc_pilot_sql("sales_invoice_lines"), "sales_invoice_lines")
+        self.assertEqual(cond, "coalesce(record_class, '') = 'pilot'")
+        pilot = said[("sales_invoice_lines", cond)]
         rule = [p for m in ("revenue", "gross_margin")
                 for p in measures.parameters_of(measures.measures()[m])
-                if p["excludes_where"] == "pilot"]
+                if f"({p['excludes_where']})" == measures.bc_pilot_sql("sales_invoice_lines")]
         self.assertTrue(rule)
         self.assertEqual(pilot["says"], rule[0]["says"])
         self.assertTrue({"revenue", "gross_margin"} <= set(pilot["measures"]), pilot)
-        self.assertIn("NOT (pilot)", pilot["note"])
+        self.assertIn(f"NOT ({cond})", pilot["note"])
+        self.assertNotIn("to_jsonb", pilot["note"])
         self.assertIn("beside", pilot["note"])
         # told once in the window; a statement that decides it is told nothing either way
         self.assertNotIn("governed", self.sql(sql))
         sqlt.SqlTool._told.clear()
-        for decided in (sql.replace(" GROUP BY", " WHERE NOT pilot GROUP BY"),
+        for decided in (sql.replace(" GROUP BY", " WHERE record_class <> 'pilot' GROUP BY"),
+                        sql.replace(" GROUP BY", " WHERE l.record_class = 'real' GROUP BY")
+                           .replace("sales_invoice_lines", "sales_invoice_lines l"),
+                        sql.replace(" GROUP BY", " WHERE NOT pilot GROUP BY"),
                         sql.replace(" GROUP BY", " WHERE l.pilot IS TRUE GROUP BY")
                            .replace("sales_invoice_lines", "sales_invoice_lines l")):
+            sqlt.SqlTool._told.clear()
             out = self.sql(decided)
             self.assertNotIn("error", out, out)
             self.assertFalse([g for g in out.get("governed") or ()
-                              if g.get("leaves_out") == "pilot"], decided)
+                              if g.get("leaves_out") == cond], decided)
         # a view no measure governs: nothing said
         self.assertNotIn("governed", self.sql("SELECT name FROM customers"))
         # the registry unreadable: said on the result, the rows still served
@@ -205,12 +229,12 @@ class SqlDoor(unittest.TestCase):
         from operating import sql_work
         with mock.patch.object(sql_work, "work", return_value=None):
             out = self.sql(sql.replace(" GROUP BY", " WHERE NOT pilot GROUP BY"))
-        self.assertIn("pilot", {g.get("leaves_out") for g in out.get("governed") or ()})
+        self.assertIn(cond, {g.get("leaves_out") for g in out.get("governed") or ()})
         # a restricted reader: the same rule, and no value of any row in it
         sqlt.SqlTool._told.clear()
         ops = sqlt.SqlTool(self.base()).call("plx.sql", {"sql": sql}, OPS)
         theirs = {g["leaves_out"] for g in ops.get("governed") or ()}
-        self.assertIn("pilot", theirs)
+        self.assertIn(cond, theirs)
         cells = {str(c) for r in got["rows"] for c in r["cells"] if c is not None}
         self.assertFalse(cells & {str(v) for g in ops["governed"] for v in g.values()})
 
@@ -253,9 +277,10 @@ class SqlDoor(unittest.TestCase):
             "plx.business", {"view": view, "select": [field], "limit": 200}, actor)
         return sorted(_cell(r["values"][field]["value"]) for r in out["rows"])
 
-    def raw(self, statement, settings, prepare=()):
-        """``statement`` as the role with ``settings`` (None: left unset) in one rolled-back
-        transaction; ``prepare`` runs first as the owner (changes to the business tables)."""
+    def raw(self, statement, settings, prepare=(), role=None):
+        """``statement`` as ``role`` (the AI's reader role by default) with ``settings``
+        (None: left unset) in one rolled-back transaction; ``prepare`` runs first as the
+        owner (changes to the business tables)."""
         import psycopg
         with psycopg.connect(self.dsn) as c:
             try:
@@ -265,7 +290,7 @@ class SqlDoor(unittest.TestCase):
                     if value is not None:
                         c.execute("SELECT set_config(%s, %s, true)", (name, value))
                 c.execute(f"SET LOCAL search_path = {sql_views.guarded_schema()}, pg_catalog")
-                c.execute(f"SET LOCAL ROLE {sql_views.ROLE}")
+                c.execute(f"SET LOCAL ROLE {role or sql_views.ROLE}")
                 return c.execute(statement).fetchall()
             finally:
                 c.rollback()
@@ -1637,11 +1662,17 @@ class SqlDoor(unittest.TestCase):
                 c.rollback()
 
     def test_view_state_says_when_never_how_many(self):
-        self.assertEqual(self.raw("SELECT * FROM view_state LIMIT 1", self.scope())[0][1:],
-                         self.raw("SELECT built_at FROM view_state LIMIT 1", self.scope())[0])
+        # the build stamps are a raw relation (C9): the internal role's, never the reader's
+        internal = sql_views.INTERNAL_ROLE
+        self.assertEqual(self.raw("SELECT * FROM view_state LIMIT 1", self.scope(),
+                                  role=internal)[0][1:],
+                         self.raw("SELECT built_at FROM view_state LIMIT 1", self.scope(),
+                                  role=internal)[0])
         import psycopg
         with self.assertRaises(psycopg.errors.UndefinedColumn):
-            self.raw("SELECT rows FROM view_state", self.scope())
+            self.raw("SELECT rows FROM view_state", self.scope(), role=internal)
+        with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+            self.raw("SELECT built_at FROM view_state LIMIT 1", self.scope())
 
 
 class SqlDoorV2(SqlDoor):

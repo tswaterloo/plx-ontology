@@ -212,7 +212,9 @@ class RefreshIsolation(unittest.TestCase):
             got = ch.measure(c, "biz", names, [])
             self.assertTrue(all(got[n] > 0 for n in names), got)
             rows = ch.read(c, "biz")
-            by = {(r["view"], r["column"]): r for r in rows}
+            # the unit, link and zero readings (C4, C6, C5) are rows beside the columns
+            by = {(r["view"], r["column"]): r for r in rows
+                  if r["kind"] not in ("unit", "link", "zero")}
             # every column of every view, NULLs counted (fill a share)
             for n in names:
                 cols = {r[0] for r in c.execute(

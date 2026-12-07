@@ -16,6 +16,7 @@ from operating import autopilot_reading
 from operating import autopilot_receivables as ar
 from operating import proactive_sheets as ps
 from operating.tests.test_autopilot_replay import World
+from operating.tests import cash_world
 from operating.tests.test_proactive_threads import people
 
 FIN = '["finance"]'
@@ -108,6 +109,36 @@ class Receivables(World):
         for split in (part, rest):
             self.assertEqual(ap._prepare(st, spec, got[split], DAY, (), 30),
                              {"skip": "shipped_in_parts"})
+
+    def test_a_discounted_shipped_line_is_drafted_at_the_discounted_amount(self):
+        """Quantity x unit price net of the order line's discount percent
+        (``order_value._shipped_line_amount``, the definition ``shipped_amount``); a line with no
+        discount stated is quantity x price as before."""
+        w = self.w
+        order = w.obj("SalesOrder", {"order_number": "OR-7", "currency": "CAD",
+                                     "customer_po": "PO-9", "order_date": "2026-10-01"},
+                      binding="portal.sage_oe_order_header", markings=FIN)
+        shipped, products = [], []
+        for code, discount in (("SYN-A", "25"), ("SYN-B", None)):
+            item = w.obj("Product", {"code": code})
+            values = {"sage_item_code": code, "ordered_quantity": "10", "unit_price": "20",
+                      "line_type": "1", **({"line_discount_percent": discount} if discount else {})}
+            ol = w.obj("SalesOrderLine", values, binding="portal.sage_oe_order_detail",
+                       markings=FIN)
+            w.link("SalesOrderLine.line_of", ol, order)
+            w.link("SalesOrderLine.for_item", ol, item)
+            products.append(item)
+            shipped.append((item, "10"))
+        due = self.shipment(order, shipped, "2026-10-21")
+        st = self.store()
+        reg = ap.load_registry()
+        got = {e["object_id"]: e for e in ar.invoice_entry_events(st, reg, DAY)}
+        spec = next(s for s in reg["autopilots"] if s["id"] == "invoice_entry")
+        entry = ap._prepare(st, spec, got[due], DAY, (), 30)["work"]["entry"]
+        self.assertEqual([(ln["item"], ln["quantity"], ln["unit_price"], ln["amount"])
+                          for ln in entry["lines"]],
+                         [("SYN-A", "10", "20", "150.00"), ("SYN-B", "10", "20", "200.00")])
+        self.assertEqual(entry["subtotal"], "350.00")
 
     def test_score_day_counts_an_entry_out_of_time_and_goes_on(self):
         from unittest import mock
@@ -346,6 +377,10 @@ class Receivables(World):
 
 
 class Cash(World):
+    def setUp(self) -> None:
+        super().setUp()
+        cash_world.patch(self)
+
     def doc(self, number: str, party: str = "SYNTHCUST", *, paid_on: str = "") -> str:
         return self.w.obj("RelSageArOpenDocument", {
             "idcust": party, "idinvc": number, "dateinvc": "20261001", "datedue": "20261031",

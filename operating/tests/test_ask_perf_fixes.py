@@ -44,7 +44,8 @@ class ChainStartsIndexTest(unittest.TestCase):
             def _statement(self, conn, sql):
                 return sql
 
-            def _read(self, conn, scope, sql, actor):
+            def _read(self, conn, scope, sql, actor, raw=False):
+                assert raw, "the walk reads the raw records as the internal role"
                 seen_sql.append(sql)
                 return {"cols": ["record_id", "type", "handle", "label", "record_date",
                                  "system", "fields"],
@@ -145,52 +146,16 @@ class DescribeAndCountTimeoutTest(unittest.TestCase):
         self.assertFalse(ots._describe_skip_col("source_systems", distinct=12))
         self.assertFalse(ots._describe_skip_col("open_state", distinct=5))
 
-    def test_describe_type_caps_statement_timeout_and_recovers(self):
-        executed: list[str] = []
-
-        class FakeCursor:
-            def __init__(self, rows, cols=("type", "name")):
-                self._rows = rows
-                self.description = [type("D", (), {"name": c})() for c in cols]
-
-            def fetchall(self):
-                return self._rows
-
-            def fetchone(self):
-                return self._rows[0] if self._rows else None
-
-        class FakePg:
-            @contextmanager
-            def transaction(self):
-                yield
-
-            def execute(self, sql, params=None):
-                executed.append(sql)
-                if "to_regclass" in sql:
-                    return FakeCursor([("biz_sql.records",)], ("to_regclass",))
-                if "FROM record_types" in sql:
-                    return FakeCursor([("MCTask", "Task")])
-                if "ORDER BY record_date" in sql:
-                    return FakeCursor([("h1", "Task 1", "2026-11-30", {"stage": "backlog"})],
-                                      ("handle", "label", "record_date", "fields"))
-                if "jsonb_each_text" in sql or "SELECT count(*)" in sql:
-                    raise RuntimeError("canceling statement due to statement timeout")
-                return FakeCursor([])
-
+    def test_a_record_type_or_raw_relation_is_refused_unread(self):
+        # contract census C9: no describe of a record type or raw relation, nothing read
+        from operating.pg import sql_views
         tool = ots.SqlTool.__new__(ots.SqlTool)
-        tool._reader = lambda actor: (None, mock.Mock())
-        tool._full = lambda actor: True
-        tool._scoped = lambda conn, door, work, extra=None: work(FakePg())
-
-        with mock.patch.object(ots, "reader_grant", return_value=mock.Mock()), \
-                mock.patch("operating.ontology_tools_dict.for_type", return_value={"type": "MCTask"}):
-            out = tool._describe_type("MCTask", mock.Mock(), {"views": {}})
-
-        self.assertEqual(len(out["sample"]["rows"]), 1)
-        self.assertNotIn("records_you_can_read", out["sample"])
-        timeouts = [s for s in executed if "statement_timeout" in s]
-        self.assertTrue(any("2500" in s for s in timeouts))
-        self.assertTrue(any("'0'" in s for s in timeouts))
+        tool._reader = mock.Mock(side_effect=AssertionError("the store was read"))
+        for what in ("MCTask", *sql_views.RAW):
+            with self.assertRaises(ots.ToolError) as caught:
+                tool._describe(what, mock.Mock())
+            self.assertEqual(caught.exception.code, "unknown_view", what)
+        tool._reader.assert_not_called()
 
 
 class InvoiceLineHeaderCurrencyFallbackTest(unittest.TestCase):

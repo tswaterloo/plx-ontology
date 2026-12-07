@@ -97,7 +97,8 @@ describe("AskShareDialog & AskChatList Shared with me", () => {
     expect(screen.getByText("Q4 Freight Audit")).toBeInTheDocument();
     expect(screen.getByText("From Ana Ops")).toBeInTheDocument();
 
-    await userEvent.click(screen.getByLabelText("More for Late POs"));
+    // own chats load on their own timer (setTimeout 0), independent of the shared fetch
+    await userEvent.click(await screen.findByLabelText("More for Late POs"));
     await userEvent.click(await screen.findByRole("menuitem", { name: "Share with colleague" }));
     expect(await screen.findByTestId("ask-share-dialog")).toBeInTheDocument();
   });

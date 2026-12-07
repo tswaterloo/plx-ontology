@@ -32,7 +32,12 @@ phone number, an item, quote or PO number, a date) is no quantity and stays when
 this answer holds it as words (``typed_check``: by the result's column types), bound
 (``{{sql://<id>#row=0.<column>}}``, a text column printed as stored) or typed whole. A
 reference that does not resolve, a ``from`` that is no result of the answer, a column a
-result lacks, or currencies mixed in one series refuse it too. ``{{today}}`` is the date
+result lacks, or currencies mixed in one series refuse it too. Where money is in play (a
+customer document, a row that states a currency, a part marked ``data-plx-currency`` with
+one a result holds) a number no view types money says what it is (``{{<ref>|money}}``,
+``| N``, ``| id``; a table column its ``type``), else the page is refused: an amount
+the model computed in its SQL never prints without its cents (``ask_refs.money_unsaid``).
+A whole number that is a read's own LIMIT, reached ("Top 10"), is that read's wording. ``{{today}}`` is the date
 the document is issued (the host's, Eastern time; a quote or letter must print it), and an
 element marked ``data-plx-required`` that is printed empty refuses the page. The
 words a reader reads in a ``title``/``aria-label`` or ``<title>`` are checked the same way,
@@ -408,6 +413,12 @@ def fill(markup: str, sources: Mapping[str, rl.Source], *, found: Optional[Mappi
         r.found = dict(found)
 
     parts = _part_keys(root)
+    said_ccy = _currencies(root, r, out)
+
+    def money_at(node: Node) -> None:
+        """Where ``node`` is, money is in play by the writer's say: a customer document, or
+        a part marked with its currency (``data-plx-currency``)."""
+        r.money_context = not internal or said_ccy.get(id(node)) is not None
 
     def used_in(node: Node, rids: Sequence[str]) -> None:
         sec = parts.get(id(node), ("h", 0))
@@ -440,6 +451,8 @@ def fill(markup: str, sources: Mapping[str, rl.Source], *, found: Optional[Mappi
                                 "{{...}} reference to the result it comes from")
         if "{{" in text:
             r.used = []
+            money_at(node)
+            text = _money_in(text, said_ccy.get(id(node)))
             lead = text[:len(text) - len(text.lstrip())]
             tail = text[len(text.rstrip()):]
             printed = r.words(text, "page text", bare.get(id(node), ()))
@@ -472,14 +485,19 @@ def fill(markup: str, sources: Mapping[str, rl.Source], *, found: Optional[Mappi
                                         "give it as a {{...}} reference")
             if v and "{{" in v:
                 r.used = []
-                node.attrs = [(a, r.words(b, k) if a == k else b) for a, b in node.attrs]
+                money_at(node)
+                ccy = said_ccy.get(id(node))
+                node.attrs = [(a, r.words(_money_in(b, ccy), k) if a == k else b)
+                              for a, b in node.attrs]
                 used_in(node, r.used)
     # bound elements
     for node in list(root.walk()):
         ref = node.get("data-plx-ref")
         if ref is not None:
             r.used = []
-            got = r.ref(ref, "data-plx-ref")
+            money_at(node)
+            got = r.ref(_money_in(ref, said_ccy.get(id(node)), whole=True), "data-plx-ref",
+                        printed=True)
             if got is not None:
                 fig = rl.figure_value(got[0], got[1])
                 # every digit of a figure; a date or text as a reader reads it
@@ -492,6 +510,7 @@ def fill(markup: str, sources: Mapping[str, rl.Source], *, found: Optional[Mappi
         spec = node.get("data-plx-table")
         if spec is not None:
             r.used = []
+            money_at(node)
             _table(node, spec, r, out, internal=internal)
             used_in(node, r.used)
         spec = node.get("data-plx-chart")
@@ -585,6 +604,53 @@ def fill(markup: str, sources: Mapping[str, rl.Source], *, found: Optional[Mappi
     return root, out
 
 
+def _currencies(root: Node, r: Any, out: Filled) -> dict[int, Optional[str]]:
+    """Each element's said currency: the nearest ``data-plx-currency`` round it (the
+    attribute taken off). A code is one the host knows that a result of this answer holds
+    (the page's currency is the records', never typed); any other refuses the page."""
+    from operator_api import ask_refs
+    held = {str(ask_refs._plain(c) or "").strip().upper() for res in r.found.values()
+            for cells in res.rows.values() for c in cells
+            if isinstance(ask_refs._plain(c), str)}
+    said: dict[int, Optional[str]] = {}
+
+    def visit(n: Node, ccy: Optional[str]) -> None:
+        raw = n.get("data-plx-currency")
+        if raw is not None:
+            code = raw.strip().upper()
+            n.drop("data-plx-currency")
+            if code not in ask_refs._ISO_CURRENCY_CODES or code not in held:
+                out.problems.append(
+                    f"data-plx-currency={raw.strip()[:12]!r}: a part's currency is one a "
+                    "result of this answer holds (" + (", ".join(sorted(
+                        held & ask_refs._ISO_CURRENCY_CODES)) or "none of them holds one")
+                    + "): select the currency column with the amounts")
+            else:
+                ccy = code
+        said[id(n)] = ccy
+        for c in n.children:
+            if isinstance(c, Node):
+                visit(c, ccy)
+    visit(root, None)
+    return said
+
+
+def _money_in(text: str, ccy: Optional[str], whole: bool = False) -> str:
+    """``text`` with each ``| money`` reference that names no currency given the part's
+    (``ccy``); ``whole``: ``text`` is one reference's body (``data-plx-ref``)."""
+    if not ccy:
+        return text
+
+    def one(body: str) -> str:
+        m = re.search(r"\|\s*money\s*$", body, re.I)
+        return body[:m.start()] + f"| money {ccy}" if m else body
+    if whole:
+        body = text.strip()
+        braced = body.startswith("{{") and body.endswith("}}")
+        return "{{" + one(body[2:-2]) + "}}" if braced else one(body)
+    return re.sub(r"\{\{(.*?)\}\}", lambda m: "{{" + one(m.group(1)) + "}}", text, flags=re.S)
+
+
 def _typed_problem(fig: Any, where: str) -> str:
     if isinstance(fig, tuple):
         return fig[1] if where == "page" else f"{fig[1]} (in the {where})"
@@ -596,8 +662,9 @@ def held_as_text(events: Sequence[Mapping[str, Any]], today: dt.date) -> Any:
     """What the session's reads hold as words and identifiers (``ask_refs.Backing``): every
     cell of a result column that is not a number column (its profile does not sum it:
     a code, an address line, a postal code, a phone number, a date), and every text of
-    another read (a message, a document, a record opened) that is not itself a number; never
-    a number column's cell, a sum, or a number field. A figure only those hold is a
+    another read (a message, a document, a record opened) that is not itself a number, and
+    the row count of a read that stopped at its own LIMIT (its "Top 10"); never a number
+    column's cell, a sum, or a number field. A figure only those hold is a
     quantity (money, a count, a measure, a share) and is written as a reference."""
     from operator_api import ask_refs
     from operator_api import ask_refs_figures as fig
@@ -612,6 +679,13 @@ def held_as_text(events: Sequence[Mapping[str, Any]], today: dt.date) -> Any:
                 back.dates.add((day.month, day.day, day.year))
     found = ask_refs.results(events)
     for res in found.values():
+        # a read that stopped at its own LIMIT n with n rows (``result_profile
+        # .statement_facts``: limit_hit): n is the page's wording of that read ("Top 10
+        # customers"), bound to the statement, never a figure of its rows
+        rows = res.profile.get("rows")
+        if res.profile.get("limit_hit") is True and isinstance(rows, int) \
+                and not isinstance(rows, bool) and rows > 0:
+            back.numbers.add(Decimal(rows))
         words = [i for i, c in enumerate(res.columns) if not res.numeric(c)]
         for cells in res.rows.values():
             for i in words:

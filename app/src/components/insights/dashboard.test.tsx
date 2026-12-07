@@ -605,6 +605,10 @@ describe("the checked line", () => {
     const { unmount } = render(<InsightsDashboard list={one} onChanged={vi.fn()} feed={{ team_output: { result: withChecked({ status: "not_checked", says: "no second figure to set it against" }) } }} streaming={false} />);
     await waitFor(() => expect(screen.getByRole("img", { name: "Work sent per person" })).toBeTruthy());
     expect(screen.queryByTestId("checked-team_output")).toBeNull();
+    // the statement of why it is unchecked is a muted line in the builder's inspector, not on the face
+    fireEvent.click(screen.getByTestId("tile-how-calc-team_output"));
+    await waitFor(() => expect(screen.getByTestId("checked-team_output")).toHaveTextContent("no second figure to set it against"));
+    expect(screen.getByTestId("checked-team_output")).not.toHaveTextContent("Checked:");
     unmount();
     render(<InsightsDashboard list={one} onChanged={vi.fn()} feed={{ team_output: { result: withChecked({ status: "reconciles", says: "The months add up." }) } }} streaming={false} />);
     await waitFor(() => expect(screen.getByRole("img", { name: "Work sent per person" })).toBeTruthy());

@@ -17,7 +17,8 @@ from operating import proactive_engine as pe
 from operating import proactive_stock as ops
 from operating.tests.test_proactive_business import (NO_FINANCE, item, money, purchase,
                                                      sales_order)
-from operating.tests.test_proactive_engine import AS_OF, Engine, World
+from operating.pg import stock_reads
+from operating.tests.test_proactive_engine import AS_OF, Engine, World, world_stock
 
 LOTS = (("InventoryLot", "quantity_on_hand", "InventoryLot.of_item"),)
 
@@ -211,6 +212,44 @@ class OpsAlerts(Engine):
                          "1 open customer order could use it")
         self.assertEqual(gap["follow_up"]["priority"], "high")
         self.assertEqual(self.kinds(ops.LOT_EXPIRING, may_read=lambda k: k != "api:stock"), [])
+
+    def test_a_lot_the_definition_does_not_state_has_no_stock_to_expire(self):
+        """The lot figure is the stock definition's: a lot it leaves out (expired on the day it is
+        read, not stated, withheld) is never claimed on the strength of the lot's raw field."""
+        w = World()
+        p = item(w, ())
+        kept = lot(w, p, "5", ahead(17), "SYN-LOT-1")
+        left_out = lot(w, p, "7", ahead(18), "SYN-LOT-2")
+        held = world_stock
+
+        def definition(conn, kind, ids=None, **kw):
+            got = held(conn, kind, ids, **kw)
+            return {o: r for o, r in got.items() if o != left_out}
+        with mock.patch.object(stock_reads, "stated", definition):
+            self.run_rules(w)
+        (gap,) = self.kinds(ops.LOT_EXPIRING)
+        self.assertEqual(gap["object_id"], kept)
+
+    def test_a_lots_date_is_the_definitions_and_a_lot_it_states_none_for_is_not_expiring(self):
+        """The raw record's date is not read: the definition's (the receipt line's when the lot
+        states none) decides, and no stated date is no expiry."""
+        w = World()
+        p = item(w, ())
+        by_fallback = lot(w, p, "5", ahead(300), "SYN-LOT-1")   # raw date far, definition's near
+        raw_only = lot(w, p, "6", ahead(10), "SYN-LOT-2")       # raw date near, definition: none
+        held = world_stock
+
+        def definition(conn, kind, ids=None, **kw):
+            got = held(conn, kind, ids, **kw)
+            if kind == stock_reads.LOT:
+                got[by_fallback] = dict(got[by_fallback], expiry=ahead(12))
+                got[raw_only] = dict(got[raw_only], expiry=None)
+            return got
+        with mock.patch.object(stock_reads, "stated", definition):
+            self.run_rules(w)
+        (gap,) = self.kinds(ops.LOT_EXPIRING)
+        self.assertEqual(gap["object_id"], by_fallback)
+        self.assertIn(f"expires {ahead(12)} (in 12 days)", gap["summary"])
 
     def test_an_assembly_order_short_of_components_by_its_start_is_raised(self):
         w = World()
@@ -485,6 +524,34 @@ class OpsAlerts(Engine):
         self.assertIn("42.5 kg on hand", gaps[0]["summary"])
         self.assertEqual(gaps[0]["event"]["on_hand"], "42.5")
         self.assertEqual(gaps[0]["event"]["item_code"], "R-100")
+
+    def test_lot_near_expiry_takes_date_and_state_from_the_definition(self):
+        w = World()
+        pos = w.obj("Product", {"code": "R-300", "quantity_on_hand": ("50", "KG")},
+                    binding="bc.items")
+        fall = w.obj("Lot", {"lot_number": "L-FALL", "qc_status": "Released",
+                             "expiry_date": ahead(200)})
+        none = w.obj("Lot", {"lot_number": "L-NONE", "qc_status": "Released",
+                             "expiry_date": ahead(4)})
+        gone = w.obj("Lot", {"lot_number": "L-GONE", "qc_status": "Released",
+                             "expiry_date": ahead(5)})
+        for l in (fall, none, gone):
+            w.link("Lot.of_item", l, pos, "verified")
+        w.build(self.store)
+        held = world_stock
+
+        def definition(conn, kind, ids=None, **kw):
+            got = held(conn, kind, ids, **kw)
+            if kind == stock_reads.LOT:
+                got[fall] = dict(got[fall], expiry=ahead(9), state="released")
+                got[none] = dict(got[none], expiry=None)
+                got[gone] = dict(got[gone], state="consumed")
+            return got
+        with mock.patch.object(stock_reads, "stated", definition):
+            pe.run(self.store, self.inbox, AS_OF, only=("lot_attention",))
+        (gap,) = self.kinds("lot_near_expiry")
+        self.assertEqual(gap["object_id"], fall)
+        self.assertIn(f"Expires on {ahead(9)}, in 9 days", gap["summary"])
 
     def test_lot_near_expiry_filters_to_positive_on_hand_stock_and_deduplicates_receipts(self):
         """When Lot.of_item links exist, lot_near_expiry keeps only lots with positive

@@ -222,8 +222,18 @@ def generate(facts: Mapping[str, Any], link_contracts: Mapping[str, Any],
         tid, bid = type_id(name, prefix), binding_id(name, prefix)
         taken: set[str] = set()
         properties = []
+        served_as = ((overrides.business.get(facts["source"], {}).get(name) or {})
+                     .get("property_names") or {})
+        unknown_cols = sorted(set(served_as) - set(columns_of[name]))
+        if unknown_cols:
+            raise OverrideError(f"business.json {name}.property_names: no column "
+                                + ", ".join(unknown_cols))
+        taken.update(served_as.values())
         for column in rel["columns"]:
-            pname = property_name(column["name"], taken)
+            if column["name"] in served_as:
+                pname = served_as[column["name"]]
+            else:
+                pname = property_name(column["name"], taken)
             prop_of[(name, column["name"])] = pname
             prop: dict[str, Any] = {"name": pname, "value_type": column["value_type"]}
             if column.get("description"):

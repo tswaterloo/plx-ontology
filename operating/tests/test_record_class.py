@@ -21,12 +21,19 @@ from operating.pg import business_views_code as code
 from operating.pg import record_class as rc
 
 # every view of a business record: orders, invoices, purchase orders, receipts, shipments,
-# receivables and payables, heads and lines
+# receivables and payables, heads and lines; parties, items, production, stock and prices
+# (contract C3: a view is classed unless it says why its rows are no business record)
 RECORD_VIEWS = {
     "sales_orders", "sales_order_lines", "sales_invoices", "sales_invoice_lines",
     "purchase_orders", "purchase_order_lines", "receipts", "receipt_lines",
     "supplier_invoices", "shipments", "customer_balances", "supplier_balances",
-    "receivable_documents",
+    "receivable_documents", "stock", "lots", "purchase_invoices", "sales_history",
+    "customers", "suppliers", "products", "batches", "assembly_orders", "quotes",
+    "freight_bills", "certificates_of_analysis", "batch_materials", "formulations",
+    "formulation_ingredients", "raw_material_specs", "rd_samples", "projects",
+    "selling_prices", "stock_movements", "bin_stock", "stock_history", "stock_monthly",
+    "lot_stock", "item_stock_by_location", "bom_components", "sharepoint_list_items",
+    "gl_postings", "unit_conversions", "finished_products",
 }
 
 
@@ -99,6 +106,23 @@ class OneClassPerRecord(unittest.TestCase):
                 self.assertEqual(rc.classify(named, None, pilot=False,
                                              labels=("order_number",)), "test")
 
+    def test_a_batch_is_judged_on_its_products_name_as_the_product_itself_is(self):
+        labels = _all_views()["batches"].labels
+        self.assertIn("product", labels)
+
+        def batch(product):
+            r = bv.Row()
+            r.values.update(batch_code="B-1", lot_number="L-1", item_code="BULK-1", product=product)
+            return r
+
+        retired = batch("Calm Serum Base (DO NOT USE)")
+        self.assertEqual(rc.classify(retired, None, pilot=False, labels=labels), "test")
+        self.assertTrue(retired.values["is_test"])
+        self.assertEqual(rc.classify(batch("Calm Serum Base"), None, pilot=False, labels=labels),
+                         "real")
+        self.assertEqual(rc.classify(batch("Test Kitchen Base"), None, pilot=False, labels=labels),
+                         "real")   # a real name with the word in it is no test (test_records)
+
     def test_a_row_its_builder_left_unclassified_is_unknown_never_real(self):
         def build(rd, as_of):
             r = bv.Row()
@@ -142,10 +166,9 @@ class MeasuresCountByClass(unittest.TestCase):
                 # one default for every measure: a pilot record is left out and said
                 self.assertIs(params["bc_pilot"].get("default"), False, m["id"])
                 self.assertTrue(params["bc_pilot"].get("says"), m["id"])
-            # is_test is read only as the old layout's fallback inside the one class text
-            self.assertNotIn("is_test", ms.effective_where(m).replace(
-                ms.record_class_sql(m["view"]), "record_class").replace(
-                ms.record_class_sql(m["view"], "test"), "record_class"), m["id"])
+            # the class is read plain, as its column: no flag fallback, no whole-row read
+            self.assertNotIn("is_test", ms.effective_where(m), m["id"])
+            self.assertNotIn("to_jsonb", test["excludes_where"], m["id"])
 
     def test_counts_leave_test_and_pilot_out_and_count_unknown_flagged(self):
         try:
@@ -187,10 +210,10 @@ class MeasuresCountByClass(unittest.TestCase):
             + ms.where_sql("open_orders", alias="o")).fetchall()), ["real", "unknown"])
 
 
-    def test_a_table_built_before_the_class_leaves_out_the_same_test_rows(self):
-        """Code lands before the views rebuild: a sales_orders table without record_class
-        (is_test as it was) still leaves its test orders out of every order measure and says
-        how many, as the old ``is_test`` clause did (12-05 review: open_orders 397 -> 400)."""
+    def test_the_class_column_leaves_the_same_test_rows_out_of_every_order_measure(self):
+        """A sales_orders table keeps its test orders out of every order measure and says
+        how many, by the plain ``record_class`` column (12-05 review: open_orders 397 -> 400);
+        an unclassed row is counted, never guessed a test."""
         try:
             import psycopg
             from operating.tests import pg_testdb
@@ -202,10 +225,10 @@ class MeasuresCountByClass(unittest.TestCase):
         self.addCleanup(c.close)
         c.execute("CREATE TABLE sales_orders (handle text, status text, order_type text, "
                   "of_record boolean, days_late int, source_systems text, open_state text, "
-                  "order_date date, value numeric, is_test boolean)")
-        for h, test in (("real", False), ("test", True), ("unflagged", None)):
+                  "order_date date, value numeric, record_class text)")
+        for h, cls in (("real", "real"), ("test", "test"), ("unflagged", None)):
             c.execute("INSERT INTO sales_orders VALUES (%s, 'open', 'standard', true, 3, "
-                      "'sage', 'live', '2026-11-01', 10, %s)", (h, test))
+                      "'sage', 'live', '2026-11-01', 10, %s)", (h, cls))
 
         def handles(where):
             return sorted(r[0] for r in c.execute(
@@ -215,12 +238,13 @@ class MeasuresCountByClass(unittest.TestCase):
             self.assertEqual(handles(ms.where_sql(measure)), ["real", "unflagged"], measure)
             left = {p["id"]: handles(w) for p, w in ms.left_out_sql(measure)}
             self.assertEqual(left["test_records"], ["test"], measure)
-        # the same text on both layouts, from the one place it is made
+        # the one text, from the one place it is made
         for m in ms.measures().values():
             for p in ms.parameters_of(m):
                 if p["id"] == "test_records":
                     self.assertEqual(p["excludes_where"],
-                                     f"{ms.record_class_sql(m['view'], 'test')} = 'test'", m["id"])
+                                     f"{ms.record_class_sql(m['view'])} = 'test'", m["id"])
+
 
 if __name__ == "__main__":
     unittest.main()

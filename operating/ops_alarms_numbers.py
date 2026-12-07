@@ -7,7 +7,9 @@ independent database query (the line names which, the first few), when the run l
 could not read (said, never counted as matching), when the check could not run, when its last
 run is over ``AGE_HOURS`` old, or when the share of orders that state a total and lines that
 disagree is higher than at the record-quality check's last run of an earlier day (a count that
-rises with the table, a standing share, a fall and a first run are information in the line). A timer that is
+rises with the table, a standing share, a fall and a first run are information in the line); the same
+for each cause of a Sage item whose stock history does not add up to its on hand (``disagreements``,
+which the numbers check counts and tracks). A timer that is
 enabled and never ran is a breach; no timer and no status is no check. A partial run (``--only``) never writes the status, so it cannot
 clear an alarm.
 
@@ -53,6 +55,17 @@ def disagreement_worse(quality: Any) -> int:
                and not isinstance(d["share_change"], bool) and d["share_change"] > 0)
 
 
+def standing_line(status: Mapping[str, Any]) -> str:
+    """The checks' standing disagreements in words, with each one's change since the last
+    earlier day: information, said every night, a breach only when its share rose."""
+    found = status.get("disagreements")
+    return "; ".join(
+        f"{d['count']} of {d['of']} {d.get('noun', 'record')}s: {d.get('says', kind)}" + (
+            "" if d.get("share_change") is None else f" ({d['share_change']:+.1f} points)")
+        for kind, d in sorted((found if isinstance(found, dict) else {}).items())
+        if isinstance(d, dict) and d.get("count"))
+
+
 def numbers_check(state: Path, now: datetime, installed: bool) -> Optional[Check]:
     status = _status(state)
     if status is None:
@@ -84,7 +97,12 @@ def numbers_check(state: Path, now: datetime, installed: bool) -> Optional[Check
         quality = status.get("record_quality")
         if isinstance(quality, dict) and quality.get("line"):
             line += f"; {quality['line']}"
-        worse = disagreement_worse(quality)
+        # the record pages' disagreeing orders and the checks' own standing disagreements (stock
+        # history that does not add up, by cause): a rising share of either is a breach
+        worse = disagreement_worse(quality) + disagreement_worse(status)
+        said = standing_line(status)
+        if said:
+            line += f"; {said}"
         check = _check(NAME, bad + unread + worse, 0, bad + unread + worse > 0, "numbers", line)
     check["level"] = "high"
     return check

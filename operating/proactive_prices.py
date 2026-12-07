@@ -41,7 +41,7 @@ by ``operating.proactive_engine`` beside its other rules in its own time window
 * ``price_below_cost``: the floor of a line is the cost its own system booked for it (Sage:
   ``unit_cost`` x ``unit_conversion`` / ``cost_unit_conversion`` per invoiced unit, in the
   cost's own currency), else the item's latest purchase order unit cost on or before the
-  invoice (``proactive_business.cost_properties``) in the same currency and unit. A
+  invoice (``proactive_business.definition_costs``) in the same currency and unit. A
   customer whose price over the lines with a floor is under ``COST_TOLERANCE`` (95%) of
   their floor is raised (it wins over ``price_below_typical`` for the same series).
 
@@ -60,7 +60,7 @@ from typing import Any, Callable, Mapping, Sequence
 from ontology.units import unit_token
 
 from .proactive_business import (FINANCE, _currencies, _currency, _day, _dec, _governing,
-                                 _item_clusters, _one, _text, _tick, cost_properties)
+                                 _item_clusters, _one, _text, _tick, definition_costs)
 
 RULE = "price_consistency"
 BELOW_TYPICAL_KIND = "price_below_typical"
@@ -424,17 +424,12 @@ def _purchase_costs(st: Any, settled: Sequence[str], item_root: Mapping[str, str
                     ) -> dict[tuple, list[tuple[date, Decimal, list]]]:
     """(item, unit, currency) -> [(order day, unit cost, cited rows)] from the purchase
     order lines' declared unit costs, oldest first."""
-    props = cost_properties()
-    if not props:
-        return {}
     line_of = {l["from_object"]: l for l in st.links([PO_LINE_OF], settled)}
     for_item = {l["from_object"]: l for l in st.links([PO_LINE_ITEM], settled)}
     lines = sorted(set(line_of) & set(for_item))
-    costs = st.values([PO_LINE], props, objects=lines)
+    costs, codes = definition_costs(st, lines)
     heads = st.values([PO], ("order_date",),
                       objects=sorted({line_of[l]["to_object"] for l in costs}))
-    codes = _currencies(st, [r for e in costs.values() for rs in e["props"].values()
-                             for r in rs])
     out: dict[tuple, list] = defaultdict(list)
     for line, entry in costs.items():
         _tick(st)

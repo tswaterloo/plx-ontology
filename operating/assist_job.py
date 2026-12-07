@@ -44,8 +44,11 @@ PARALLEL = 4            # sessions at once (each a model process and a reader ho
 STOP_POLL = 2.0         # seconds between looks for the person's Stop
 SERVE_POLL = 3.0
 WHATS = ("requested", "started", "step", "planned", "piece", "prepared", "decided", "stop", "stopped",
-         "finished", "failed")
+         "finished", "failed", "origin")
 PERSON_WHATS = ("requested", "stop", "decided", "prepared")   # what the API role may append
+# Where a job came from, said by the code that creates it (a column, never read back from the job's words):
+# a person in the app, a workflow (schedule, event or run-on-demand), a test. Unknown is NULL.
+ORIGINS = ("person", "workflow", "test")
 TEXT_CHARS = 20000      # the job as typed (stored whole up to this; a longer text is refused, said)
 
 PLAN_TASK = """You are {person}'s assistant at PLX. It is {when} now.
@@ -128,16 +131,34 @@ def new_job_id() -> str:
 
 # ----------------------------------------------------------------------------- the log
 
-def append(pg: Any, job_id: str, person: str, what: str, detail: Optional[Mapping[str, Any]] = None) -> None:
+def insert_row(pg: Any, job_id: str, person: str, what: str, detail: Optional[Mapping[str, Any]] = None,
+               origin: Optional[str] = None) -> None:
+    """The one INSERT into the log (no commit). A ``requested`` row must say where the job came from
+    (``ORIGINS``); an ``origin`` row (appended later for a job logged before origins were kept) must carry
+    one too; no other row has an origin."""
     if what not in WHATS:
         raise ValueError(f"unknown job log row {what!r}")
+    body = json.dumps(dict(detail or {}), default=str)
+    if what in ("requested", "origin"):
+        if origin not in ORIGINS:
+            raise ValueError(f"a job request must say where it came from, one of {ORIGINS} (got {origin!r})")
+        pg.execute(f"INSERT INTO {TABLE} (job_id, person, what, detail, origin) VALUES (%s, %s, %s, %s, %s)",
+                   (job_id, person, what, body, origin))
+        return
+    if origin is not None:
+        raise ValueError("only a job's request row and its origin rows have an origin")
     pg.execute(f"INSERT INTO {TABLE} (job_id, person, what, detail) VALUES (%s, %s, %s, %s)",
-               (job_id, person, what, json.dumps(dict(detail or {}), default=str)))
+               (job_id, person, what, body))
+
+
+def append(pg: Any, job_id: str, person: str, what: str, detail: Optional[Mapping[str, Any]] = None,
+           origin: Optional[str] = None) -> None:
+    insert_row(pg, job_id, person, what, detail, origin)
     if not getattr(pg, "autocommit", True):
         pg.commit()
 
 
-def request(pg: Any, person: str, text: str) -> str:
+def request(pg: Any, person: str, text: str, *, origin: str) -> str:
     """Log a person's job; returns its id. The text is masked (card numbers) and kept whole."""
     from operating.card_text import mask_served
     text = " ".join(str(text or "").split())
@@ -146,14 +167,17 @@ def request(pg: Any, person: str, text: str) -> str:
     if len(text) > TEXT_CHARS:
         raise ValueError(f"a job is at most {TEXT_CHARS} characters")
     job_id = new_job_id()
-    append(pg, job_id, person, "requested", {"text": mask_served(text)})
+    append(pg, job_id, person, "requested", {"text": mask_served(text)}, origin)
     return job_id
 
 
+_COLS = ("seq", "job_id", "person", "at", "what", "detail", "origin")
+
+
 def rows_of(pg: Any, job_id: str) -> list[dict[str, Any]]:
-    cur = pg.execute(f"SELECT seq, job_id, person, at, what, detail FROM {TABLE} WHERE job_id = %s ORDER BY seq",
+    cur = pg.execute(f"SELECT seq, job_id, person, at, what, detail, origin FROM {TABLE} WHERE job_id = %s ORDER BY seq",
                      (job_id,))
-    return [dict(zip(("seq", "job_id", "person", "at", "what", "detail"), r)) for r in cur.fetchall()]
+    return [dict(zip(_COLS, r)) for r in cur.fetchall()]
 
 
 def jobs_of(pg: Any, person_ids: Sequence[str], recent: int = 20) -> list[dict[str, Any]]:
@@ -164,11 +188,11 @@ def jobs_of(pg: Any, person_ids: Sequence[str], recent: int = 20) -> list[dict[s
         + ("" if recent is None else f" LIMIT {int(recent)}"), (list(person_ids),)).fetchall()]
     if not ids:
         return []
-    cur = pg.execute(f"SELECT seq, job_id, person, at, what, detail FROM {TABLE} WHERE job_id = ANY(%s) "
+    cur = pg.execute(f"SELECT seq, job_id, person, at, what, detail, origin FROM {TABLE} WHERE job_id = ANY(%s) "
                      "ORDER BY seq", (ids,))
     by: dict[str, list[dict[str, Any]]] = {i: [] for i in ids}
     for r in cur.fetchall():
-        by[r[1]].append(dict(zip(("seq", "job_id", "person", "at", "what", "detail"), r)))
+        by[r[1]].append(dict(zip(_COLS, r)))
     return [fold(by[i]) for i in ids]
 
 
@@ -177,11 +201,11 @@ def states_of(pg: Any, job_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
     ids = sorted({str(j) for j in job_ids if j})
     if not ids:
         return {}
-    cur = pg.execute(f"SELECT seq, job_id, person, at, what, detail FROM {TABLE} WHERE job_id = ANY(%s) "
+    cur = pg.execute(f"SELECT seq, job_id, person, at, what, detail, origin FROM {TABLE} WHERE job_id = ANY(%s) "
                      "ORDER BY seq", (ids,))
     by: dict[str, list[dict[str, Any]]] = {}
     for r in cur.fetchall():
-        by.setdefault(r[1], []).append(dict(zip(("seq", "job_id", "person", "at", "what", "detail"), r)))
+        by.setdefault(r[1], []).append(dict(zip(_COLS, r)))
     return {i: fold(rows) for i, rows in by.items() if any(r["what"] == "requested" for r in rows)}
 
 
@@ -195,7 +219,9 @@ def fold(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "requested_at": first["at"], "status": "queued", "reason": "", "message": "", "progress": "",
         "summary": "", "checklist": [], "found": "", "not_found": "", "nothing": "", "plan_reads": [],
         "unread": [], "fallbacks": [], "unread_reads": [], "pieces": [], "planned": 0, "usd": None, "stop_asked": False,
-        "from_item": str(first["detail"].get("from_item") or "") or None}
+        "from_item": str(first["detail"].get("from_item") or "") or None,
+        # the request row's own origin, else the newest origin row appended for a job logged without one
+        "origin": first.get("origin") or next((r.get("origin") for r in reversed(rows) if r["what"] == "origin"), None)}
     pieces: dict[int, dict[str, Any]] = {}
     decided: dict[int, dict[str, Any]] = {}
     prepared: dict[tuple[int, int], str] = {}
@@ -225,6 +251,8 @@ def fold(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             decided[int(d["piece"])] = {**d, "at": r["at"]}
         elif w == "prepared":
             prepared[(int(d["piece"]), int(d["index"]))] = str(d["prepared_id"])
+        elif w == "origin":
+            pass            # read above, with the request row
         elif w == "stop":
             out["stop_asked"] = True
             if out["status"] in ("queued", "running"):

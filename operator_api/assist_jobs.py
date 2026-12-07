@@ -243,24 +243,11 @@ def _iso(v: Any) -> str:
     return v.isoformat() if isinstance(v, datetime) else str(v or "")
 
 
-_TEST_ARTIFACT_JOB_RE = re.compile(
-    r"(?:\bnew\s+assist\s+screen\s+test\b|\bworkbench\s+execution\s+test\b|\bgate\s+2\s+assist\s+prototype\b)",
-    re.IGNORECASE,
-)
-
-
-def is_test_artifact_job(job: Mapping[str, Any]) -> bool:
-    """True for internal smoke/prototype test jobs (e.g. 'New Assist screen test',
-    'Workbench execution test') that should not pollute the user's Assist inbox or badge."""
-    text = str(job.get("text") or "")
-    if _TEST_ARTIFACT_JOB_RE.search(text):
-        return True
-    for piece in job.get("pieces") or ():
-        if isinstance(piece, Mapping):
-            hay = f"{piece.get('title') or ''} {piece.get('summary') or ''} {piece.get('reply') or ''}"
-            if _TEST_ARTIFACT_JOB_RE.search(hay):
-                return True
-    return False
+def is_test_job(job: Any) -> bool:
+    """True when the job's recorded origin is ``test`` (a fact stored when it was created; an unknown
+    origin is not a test and is shown). ``job`` is a folded job or a shown one."""
+    origin = job.get("origin") if isinstance(job, Mapping) else getattr(job, "origin", None)
+    return origin == "test"
 
 
 def _is_missing_table(exc: BaseException) -> bool:
@@ -691,14 +678,14 @@ def _job(backend: Any, reader: Reader, job_id: str) -> dict[str, Any]:
     raise UserFacing("not_found", "That job is not on your list.", 404)   # none, or another person's
 
 
-def _append(backend: Any, job_id: str, person: str, what: str, detail: Mapping[str, Any]) -> None:
+def _append(backend: Any, job_id: str, person: str, what: str, detail: Mapping[str, Any],
+            origin: Optional[str] = None) -> None:
     from operating import assist_job as aj
     if what not in aj.PERSON_WHATS:
         raise ValueError(what)
     try:
         with _pool(backend).connection() as pg:
-            pg.execute(f"INSERT INTO {aj.TABLE} (job_id, person, what, detail) VALUES (%s, %s, %s, %s)",
-                       (job_id, person, what, json.dumps(dict(detail), default=str)))
+            aj.insert_row(pg, job_id, person, what, detail, origin)
             pg.commit()        # the pool's hand-back rolls an open transaction back
     except Exception as exc:  # noqa: BLE001 - missing 0082 migration surfaced cleanly
         if _is_missing_table(exc):
@@ -736,7 +723,7 @@ def request_job(backend: Any, reader: Reader, text: str, options: Optional[Mappi
         detail["options"] = _mask_options(dict(options), mask_served)
     if from_item:
         detail["from_item"] = _listed_card(backend, reader, from_item)
-    _append(backend, job_id, person, "requested", detail)
+    _append(backend, job_id, person, "requested", detail, "person")
     return job_id
 
 
@@ -762,7 +749,7 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader]) -> None:
                 return m.AssistJobs(status="not_run",
                                     reason="Jobs are not ready on this server yet (migration 0082 pending).")
             raise
-        return m.AssistJobs(jobs=[shown(j, include_instruction=False) for j in folded if not is_test_artifact_job(j)])
+        return m.AssistJobs(jobs=[shown(j, include_instruction=False) for j in folded if not is_test_job(j)])
 
     @app.post("/api/assist/jobs", response_model=m.AssistJob, tags=["actions"], responses=_ERR)
     def job_request(body: AssistJobRequestBody, who: Reader = Depends(reader)) -> m.AssistJob:

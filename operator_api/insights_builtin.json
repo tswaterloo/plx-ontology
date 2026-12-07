@@ -17,7 +17,8 @@
    },
    "person": "person_id",
    "scope": "self",
-   "fast": true
+   "fast": true,
+   "measure": null
   },
   {
    "id": "team_reply_time",
@@ -37,7 +38,8 @@
    },
    "person": "person_id",
    "scope": "self",
-   "fast": true
+   "fast": true,
+   "measure": null
   },
   {
    "id": "team_waiting",
@@ -58,7 +60,8 @@
    },
    "person": "person_id",
    "scope": "self",
-   "fast": true
+   "fast": true,
+   "measure": null
   },
   {
    "id": "colleagues_waiting",
@@ -80,7 +83,8 @@
    },
    "person": "person_id",
    "scope": "self",
-   "fast": true
+   "fast": true,
+   "measure": null
   },
   {
    "id": "org_span",
@@ -107,7 +111,8 @@
     "counted": "report_id",
     "order": "count_desc"
    },
-   "fast": true
+   "fast": true,
+   "measure": null
   },
   {
    "id": "org_depth",
@@ -131,7 +136,8 @@
     "counted": "person_id",
     "order": "as_read"
    },
-   "fast": true
+   "fast": true,
+   "measure": null
   },
   {
    "id": "org_teams",
@@ -148,7 +154,8 @@
     ]
    },
    "fast": true,
-   "scope": "full"
+   "scope": "full",
+   "measure": null
   },
   {
    "id": "leader_scorecard",
@@ -169,7 +176,8 @@
    },
    "person": "person_id",
    "scope": "full",
-   "fast": true
+   "fast": true,
+   "measure": null
   },
   {
    "id": "team_responsiveness",
@@ -188,7 +196,8 @@
     ]
    },
    "fast": true,
-   "scope": "full"
+   "scope": "full",
+   "measure": null
   },
   {
    "id": "workload_balance",
@@ -207,7 +216,8 @@
     ]
    },
    "scope": "full",
-   "fast": true
+   "fast": true,
+   "measure": null
   },
   {
    "id": "team_mail_weekly",
@@ -223,7 +233,8 @@
     ]
    },
    "scope": "full",
-   "fast": true
+   "fast": true,
+   "measure": null
   },
   {
    "id": "customer_mail",
@@ -239,7 +250,8 @@
     ]
    },
    "scope": "everyone",
-   "fast": true
+   "fast": true,
+   "measure": null
   },
   {
    "id": "customers_waiting",
@@ -259,7 +271,8 @@
     ],
     "horizontal": true
    },
-   "sql": "WITH RECURSIVE {customer_conversations} SELECT customer, count(*) AS threads_waiting, round((max(extract(epoch FROM now() - received_at)) / 86400)::numeric, 1) AS oldest_days, (array_agg(summary ORDER BY received_at DESC))[1] AS latest_ask, (SELECT count(DISTINCT m.mb) FROM named n2 CROSS JOIN LATERAL unnest(n2.mailboxes) AS m(mb) WHERE n2.customer = named.customer AND NOT n2.reply_unknown) AS people_waited_on, (array_agg(customer_code ORDER BY received_at DESC) FILTER (WHERE customer_code IS NOT NULL))[1] AS customer_code, (array_agg(customer_handle ORDER BY received_at DESC) FILTER (WHERE customer_handle IS NOT NULL))[1] AS customer_handle, (array_agg(customer_chain ORDER BY received_at DESC) FILTER (WHERE customer_chain IS NOT NULL))[1] AS customer_chain FROM named WHERE customer IS NOT NULL AND NOT reply_unknown GROUP BY customer ORDER BY threads_waiting DESC, oldest_days DESC"
+   "sql": "WITH RECURSIVE {customer_conversations} SELECT customer, count(*) AS threads_waiting, round((max(extract(epoch FROM now() - received_at)) / 86400)::numeric, 1) AS oldest_days, (array_agg(summary ORDER BY received_at DESC))[1] AS latest_ask, (SELECT count(DISTINCT m.mb) FROM named n2 CROSS JOIN LATERAL unnest(n2.mailboxes) AS m(mb) WHERE n2.customer = named.customer AND NOT n2.reply_unknown) AS people_waited_on, (array_agg(customer_code ORDER BY received_at DESC) FILTER (WHERE customer_code IS NOT NULL))[1] AS customer_code, (array_agg(customer_handle ORDER BY received_at DESC) FILTER (WHERE customer_handle IS NOT NULL))[1] AS customer_handle, (array_agg(customer_chain ORDER BY received_at DESC) FILTER (WHERE customer_chain IS NOT NULL))[1] AS customer_chain FROM named WHERE customer IS NOT NULL AND NOT reply_unknown GROUP BY customer ORDER BY threads_waiting DESC, oldest_days DESC",
+   "measure": null
   },
   {
    "id": "customers_reply_unknown",
@@ -279,7 +292,8 @@
     ],
     "horizontal": true
    },
-   "sql": "WITH RECURSIVE {customer_conversations} SELECT customer, count(*) AS threads_reply_unknown, round((max(extract(epoch FROM now() - received_at)) / 86400)::numeric, 1) AS oldest_days, (array_agg(summary ORDER BY received_at DESC))[1] AS latest_ask, 'no mail we sent is captured in the mailbox it came to' AS reason, (array_agg(customer_code ORDER BY received_at DESC) FILTER (WHERE customer_code IS NOT NULL))[1] AS customer_code, (array_agg(customer_handle ORDER BY received_at DESC) FILTER (WHERE customer_handle IS NOT NULL))[1] AS customer_handle, (array_agg(customer_chain ORDER BY received_at DESC) FILTER (WHERE customer_chain IS NOT NULL))[1] AS customer_chain FROM named WHERE customer IS NOT NULL AND reply_unknown GROUP BY customer ORDER BY threads_reply_unknown DESC, oldest_days DESC"
+   "sql": "WITH RECURSIVE {customer_conversations} SELECT customer, count(*) AS threads_reply_unknown, round((max(extract(epoch FROM now() - received_at)) / 86400)::numeric, 1) AS oldest_days, (array_agg(summary ORDER BY received_at DESC))[1] AS latest_ask, 'no mail we sent is captured in the mailbox it came to' AS reason, (array_agg(customer_code ORDER BY received_at DESC) FILTER (WHERE customer_code IS NOT NULL))[1] AS customer_code, (array_agg(customer_handle ORDER BY received_at DESC) FILTER (WHERE customer_handle IS NOT NULL))[1] AS customer_handle, (array_agg(customer_chain ORDER BY received_at DESC) FILTER (WHERE customer_chain IS NOT NULL))[1] AS customer_chain FROM named WHERE customer IS NOT NULL AND reply_unknown GROUP BY customer ORDER BY threads_reply_unknown DESC, oldest_days DESC",
+   "measure": null
   },
   {
    "id": "waiting_on_others",
@@ -296,7 +310,8 @@
      "threads_waiting"
     ]
    },
-   "sql": "WITH last AS (SELECT DISTINCT ON (e.mailbox, e.thread) e.mailbox, e.thread, e.sender, e.received_at, e.to_addresses FROM email_copies e WHERE e.thread IS NOT NULL AND e.received_at >= now() - interval '30 days' AND e.mailbox IN (SELECT person_id FROM staff) ORDER BY e.mailbox, e.thread, e.received_at DESC, e.message_id DESC) SELECT s.name AS person, s.department, count(*) AS threads_waiting, round((max(extract(epoch FROM now() - l.received_at)) / 86400)::numeric, 1) AS oldest_days, s.person_id FROM last l JOIN staff s ON s.person_id = l.mailbox AND l.sender = s.email WHERE l.received_at < now() - interval '3 days' AND EXISTS (SELECT 1 FROM unnest(l.to_addresses) a WHERE split_part(a, '@', 2) <> split_part(s.email, '@', 2)) GROUP BY s.name, s.department, s.person_id ORDER BY threads_waiting DESC"
+   "sql": "WITH last AS (SELECT DISTINCT ON (e.mailbox, e.thread) e.mailbox, e.thread, e.sender, e.received_at, e.to_addresses FROM email_copies e WHERE e.thread IS NOT NULL AND e.received_at >= now() - interval '30 days' AND e.mailbox IN (SELECT person_id FROM staff) ORDER BY e.mailbox, e.thread, e.received_at DESC, e.message_id DESC) SELECT s.name AS person, s.department, count(*) AS threads_waiting, round((max(extract(epoch FROM now() - l.received_at)) / 86400)::numeric, 1) AS oldest_days, s.person_id FROM last l JOIN staff s ON s.person_id = l.mailbox AND l.sender = s.email WHERE l.received_at < now() - interval '3 days' AND EXISTS (SELECT 1 FROM unnest(l.to_addresses) a WHERE split_part(a, '@', 2) <> split_part(s.email, '@', 2)) GROUP BY s.name, s.department, s.person_id ORDER BY threads_waiting DESC",
+   "measure": null
   },
   {
    "id": "planner_open",
@@ -313,7 +328,8 @@
      "overdue"
     ]
    },
-   "sql": "SELECT s.name AS person, s.department, count(*) FILTER (WHERE coalesce(r.fields->>'due_at', '') = '' OR (r.fields->>'due_at')::timestamptz >= now() - interval '90 days') AS open_tasks, count(*) FILTER (WHERE coalesce(r.fields->>'due_at', '') <> '' AND (r.fields->>'due_at')::timestamptz < now() AND (r.fields->>'due_at')::timestamptz >= now() - interval '90 days') AS overdue, count(*) FILTER (WHERE coalesce(r.fields->>'due_at', '') <> '' AND (r.fields->>'due_at')::timestamptz < now() - interval '90 days') AS overdue_90_days, count(*) AS total_open, s.person_id FROM records r CROSS JOIN LATERAL jsonb_array_elements_text(CASE WHEN jsonb_typeof(r.fields->'assignees') = 'array' THEN r.fields->'assignees' WHEN jsonb_typeof(r.fields->'assignees') = 'string' AND left(btrim(r.fields->>'assignees'), 1) = '[' THEN (r.fields->>'assignees')::jsonb ELSE '[]'::jsonb END) a(pid) JOIN staff s ON s.person_id = a.pid WHERE r.type = 'PlannerTask' AND coalesce(r.fields->>'completed_at', '') = '' GROUP BY s.name, s.department, s.person_id ORDER BY open_tasks DESC, overdue_90_days DESC, s.name"
+   "sql": "SELECT s.name AS person, s.department, count(*) FILTER (WHERE m.due_date IS NULL OR m.due_date >= now() - interval '90 days') AS open_tasks, count(*) FILTER (WHERE m.due_date < now() AND m.due_date >= now() - interval '90 days') AS overdue, count(*) FILTER (WHERE m.due_date < now() - interval '90 days') AS overdue_90_days, count(*) AS total_open, s.person_id FROM mission_control_items m CROSS JOIN LATERAL jsonb_array_elements_text(CASE WHEN jsonb_typeof(m.fields->'assignees') = 'array' THEN m.fields->'assignees' WHEN jsonb_typeof(m.fields->'assignees') = 'string' AND left(btrim(m.fields->>'assignees'), 1) = '[' THEN (m.fields->>'assignees')::jsonb ELSE '[]'::jsonb END) a(pid) JOIN staff s ON s.person_id = a.pid WHERE m.item_kind = 'planner_task' AND m.completed_at IS NULL GROUP BY s.name, s.department, s.person_id ORDER BY open_tasks DESC, overdue_90_days DESC, s.name",
+   "measure": null
   },
   {
    "id": "approvals_decided",
@@ -330,7 +346,8 @@
     ],
     "stacked": true
    },
-   "sql": "SELECT coalesce(s.name, r.fields->>'decided_by') AS decided_by, count(*) FILTER (WHERE r.fields->>'status' = 'approved') AS approved, count(*) FILTER (WHERE r.fields->>'status' = 'rejected') AS rejected FROM records r LEFT JOIN staff s ON s.email = lower(r.fields->>'decided_by') WHERE r.type = 'MCApproval' AND coalesce(r.fields->>'decided_at', '') <> '' AND (r.fields->>'decided_at')::timestamptz >= now() - interval '30 days' GROUP BY 1 ORDER BY 2 DESC"
+   "sql": "SELECT coalesce(s.name, m.assigned_to) AS decided_by, count(*) FILTER (WHERE m.status = 'approved') AS approved, count(*) FILTER (WHERE m.status = 'rejected') AS rejected FROM mission_control_items m LEFT JOIN staff s ON s.email = lower(m.assigned_to) WHERE m.item_kind = 'approval' AND m.completed_at >= now() - interval '30 days' GROUP BY 1 ORDER BY 2 DESC",
+   "measure": null
   },
   {
    "id": "approvals_waiting",
@@ -345,14 +362,15 @@
      "waiting"
     ]
    },
-   "sql": "SELECT coalesce(s.name, r.fields->>'requested_by') AS requested_by, count(*) AS waiting, round((max(extract(epoch FROM now() - (r.fields->>'requested_at')::timestamptz)) / 86400)::numeric, 1) AS oldest_days FROM records r LEFT JOIN staff s ON s.email = lower(r.fields->>'requested_by') WHERE r.type = 'MCApproval' AND r.fields->>'status' = 'pending' AND coalesce(r.fields->>'requested_at', '') <> '' GROUP BY 1 ORDER BY 2 DESC"
+   "sql": "SELECT coalesce(s.name, m.owner) AS requested_by, count(*) AS waiting, round((max(extract(epoch FROM now() - (m.fields->>'requested_at')::timestamptz)) / 86400)::numeric, 1) AS oldest_days FROM mission_control_items m LEFT JOIN staff s ON s.email = lower(m.owner) WHERE m.item_kind = 'approval' AND m.status = 'pending' AND coalesce(m.fields->>'requested_at', '') <> '' GROUP BY 1 ORDER BY 2 DESC",
+   "measure": null
   },
   {
    "id": "approval_speed",
    "group": "Decisions",
    "title": "How fast approvals are decided, last 30 days",
    "about": "Mission Control approval requests decided in the last 30 days, per person who decided: how many, the median minutes from the request to the decision, the hours within which nine in ten were decided, the share decided within an hour, and how many were rejected.",
-   "sql": "WITH a AS (SELECT lower(r.fields->>'decided_by') AS who, r.fields->>'status' AS status,\n                  extract(epoch FROM (r.fields->>'decided_at')::timestamptz - (r.fields->>'requested_at')::timestamptz) / 60 AS minutes\n           FROM records r WHERE r.type = 'MCApproval' AND coalesce(r.fields->>'decided_at', '') <> ''\n             AND coalesce(r.fields->>'requested_at', '') <> '' AND (r.fields->>'decided_at')::timestamptz >= now() - interval '30 days')\nSELECT coalesce(s.name, a.who) AS decided_by, count(*) AS decided,\n       round((percentile_cont(0.5) WITHIN GROUP (ORDER BY a.minutes))::numeric, 1) AS median_minutes,\n       round((percentile_cont(0.9) WITHIN GROUP (ORDER BY a.minutes) / 60)::numeric, 1) AS slowest_tenth_hours,\n       round(100.0 * count(*) FILTER (WHERE a.minutes <= 60) / count(*)) AS within_an_hour_pct,\n       count(*) FILTER (WHERE a.status = 'rejected') AS rejected\nFROM a LEFT JOIN staff s ON s.email = a.who GROUP BY 1 ORDER BY decided DESC",
+   "sql": "WITH a AS (SELECT lower(m.assigned_to) AS who, m.status,\n                  extract(epoch FROM m.completed_at - (m.fields->>'requested_at')::timestamptz) / 60 AS minutes\n           FROM mission_control_items m WHERE m.item_kind = 'approval' AND m.completed_at IS NOT NULL\n             AND coalesce(m.fields->>'requested_at', '') <> '' AND m.completed_at >= now() - interval '30 days')\nSELECT coalesce(s.name, a.who) AS decided_by, count(*) AS decided,\n       round((percentile_cont(0.5) WITHIN GROUP (ORDER BY a.minutes))::numeric, 1) AS median_minutes,\n       round((percentile_cont(0.9) WITHIN GROUP (ORDER BY a.minutes) / 60)::numeric, 1) AS slowest_tenth_hours,\n       round(100.0 * count(*) FILTER (WHERE a.minutes <= 60) / count(*)) AS within_an_hour_pct,\n       count(*) FILTER (WHERE a.status = 'rejected') AS rejected\nFROM a LEFT JOIN staff s ON s.email = a.who GROUP BY 1 ORDER BY decided DESC",
    "chart": {
     "kind": "bar",
     "x": "decided_by",
@@ -361,7 +379,8 @@
     ],
     "horizontal": true
    },
-   "scope": "everyone"
+   "scope": "everyone",
+   "measure": null
   },
   {
    "id": "decisions_said",
@@ -377,7 +396,8 @@
     ]
    },
    "sql": "WITH named AS (SELECT f.*, coalesce(CASE WHEN length(btrim(f.who)) < 2 OR left(btrim(f.who), 1) = '{' OR lower(btrim(f.who)) ~ '^(us|we|i|me|they|you|our team|petra staff|customer|supplier|vendor|sender|speaker|colleague|someone|unknown|outside( sender| party| supplier| customer)?)( \\(.*\\))?$' THEN NULL ELSE btrim(f.who) END, s.name, CASE WHEN f.sender LIKE '{%' THEN coalesce(nullif(btrim(substring(f.sender FROM '\"display_name\"\\s*:\\s*\"([^\"]*)\"')), ''), 'Teams ' || coalesce(substring(f.sender FROM '\"kind\"\\s*:\\s*\"([a-z]+)\"'), 'user') || ' ' || substring(f.sender FROM '\"id\"\\s*:\\s*\"([^\"]+)\"'), 'Unknown sender') END, nullif(btrim(f.sender), ''), 'Unknown sender') AS by_whom, coalesce(nullif(f.thread, ''), f.handle) AS thread_key FROM comms_findings f LEFT JOIN staff s ON (f.source = 'email' AND s.email = lower(f.sender)) OR (f.source = 'teams' AND s.person_id = substring(f.sender FROM '\"id\"\\s*:\\s*\"([^\"]+)\"')) WHERE f.kind = 'decision' AND f.said_at >= now() - interval '14 days'), issues AS (SELECT DISTINCT ON (thread_key, by_whom, topic) *, count(*) OVER (PARTITION BY thread_key, by_whom, topic) AS messages FROM named ORDER BY thread_key, by_whom, topic, said_at DESC) SELECT by_whom || ': ' || summary AS decision, floor(extract(epoch FROM now() - said_at) / 86400)::int AS days_ago, messages, topic, source, handle FROM issues ORDER BY said_at DESC LIMIT 100",
-   "fast": true
+   "fast": true,
+   "measure": null
   },
   {
    "id": "who_decides",
@@ -395,7 +415,8 @@
     ]
    },
    "fast": true,
-   "scope": "full"
+   "scope": "full",
+   "measure": null
   },
   {
    "id": "how_decisions_are_made",
@@ -412,7 +433,8 @@
     ]
    },
    "fast": true,
-   "scope": "full"
+   "scope": "full",
+   "measure": null
   },
   {
    "id": "feedback_topics",
@@ -431,7 +453,8 @@
     "horizontal": true
    },
    "sql": "SELECT f.topic, count(*) FILTER (WHERE f.kind = 'complaint') AS complaints, count(*) FILTER (WHERE f.kind = 'praise') AS praise FROM comms_findings f WHERE f.kind IN ('complaint', 'praise') AND f.from_side IN ('customer', 'outside') AND f.said_at >= now() - interval '90 days' GROUP BY f.topic ORDER BY complaints DESC, praise DESC",
-   "fast": true
+   "fast": true,
+   "measure": null
   },
   {
    "id": "complaints_latest",
@@ -447,7 +470,8 @@
     ]
    },
    "sql": "WITH named AS (SELECT f.*, coalesce(CASE WHEN length(btrim(f.who)) < 2 OR left(btrim(f.who), 1) = '{' OR lower(btrim(f.who)) ~ '^(us|we|i|me|they|you|our team|petra staff|customer|supplier|vendor|sender|speaker|colleague|someone|unknown|outside( sender| party| supplier| customer)?)( \\(.*\\))?$' THEN NULL ELSE btrim(f.who) END, s.name, CASE WHEN f.sender LIKE '{%' THEN coalesce(nullif(btrim(substring(f.sender FROM '\"display_name\"\\s*:\\s*\"([^\"]*)\"')), ''), 'Teams ' || coalesce(substring(f.sender FROM '\"kind\"\\s*:\\s*\"([a-z]+)\"'), 'user') || ' ' || substring(f.sender FROM '\"id\"\\s*:\\s*\"([^\"]+)\"'), 'Unknown sender') END, nullif(btrim(f.sender), ''), 'Unknown sender') AS by_whom, coalesce(nullif(f.thread, ''), f.handle) AS thread_key FROM comms_findings f LEFT JOIN staff s ON (f.source = 'email' AND s.email = lower(f.sender)) OR (f.source = 'teams' AND s.person_id = substring(f.sender FROM '\"id\"\\s*:\\s*\"([^\"]+)\"')) WHERE f.kind = 'complaint' AND f.from_side IN ('customer', 'outside') AND f.said_at >= now() - interval '30 days'), issues AS (SELECT DISTINCT ON (thread_key, by_whom, topic) *, count(*) OVER (PARTITION BY thread_key, by_whom, topic) AS messages FROM named ORDER BY thread_key, by_whom, topic, said_at DESC) SELECT coalesce((SELECT c.name FROM customers c WHERE c.handle = ANY(i.customers) ORDER BY c.name LIMIT 1), by_whom) || ': ' || summary AS complaint, floor(extract(epoch FROM now() - said_at) / 86400)::int AS days_ago, messages, topic, handle FROM issues i ORDER BY said_at DESC LIMIT 100",
-   "fast": true
+   "fast": true,
+   "measure": null
   },
   {
    "id": "requests_topics",
@@ -464,7 +488,8 @@
     "horizontal": true
    },
    "sql": "SELECT f.topic, count(*) AS requests, count(*) FILTER (WHERE f.said_at >= now() - interval '7 days') AS last_7_days FROM comms_findings f WHERE f.kind = 'request' AND f.from_side IN ('customer', 'outside') AND f.said_at >= now() - interval '30 days' GROUP BY f.topic ORDER BY requests DESC",
-   "fast": true
+   "fast": true,
+   "measure": null
   },
   {
    "id": "supplier_lead_time",
@@ -480,7 +505,8 @@
     ],
     "horizontal": true
    },
-   "scope": "everyone"
+   "scope": "everyone",
+   "measure": null
   },
   {
    "id": "revenue_this_month_outlook",
@@ -498,14 +524,20 @@
      "trend_projection"
     ]
    },
-   "scope": "everyone"
+   "scope": "everyone",
+   "measure": {
+    "id": "revenue",
+    "column": "month_so_far",
+    "per": "currency",
+    "period": "this_month"
+   }
   },
   {
    "id": "stock_vs_open_orders",
    "group": "Operations",
    "title": "Open orders against finished stock",
    "about": "Finished goods: open customer orders against stock on hand, in pieces. Open Sage order lines of record with quantity outstanding, mapped to the FileMaker finished product that carries their item code as its ERP code, in pieces: the order unit's Sage conversion over Sage's each (a whole number when within 1%); an item whose Sage case size and FileMaker units per box differ by more than 1% is not mapped. Per finished product: stock on hand in pieces (FileMaker/Portal stock, as of its date; negative as recorded), open order pieces, short by (open less on hand; above 0: to make or find), the open orders and lines, the oldest order date, the first required date (most Sage orders state none), FileMaker's lead time in days, the Sage item codes, and whether the unit was checked against a case size. Lines that cannot be mapped are one '(not mapped) <reason>' row per reason with their counts: never guessed. BC pilot stock (held only in Business Central) is not used; two stock rows of one finished product are one figure only when they agree (else '(not mapped) stock records ... disagree'), never added.",
-   "sql": "WITH fp AS (SELECT upper(btrim(fields->>'erp_code')) AS erp, min(fields->>'code') AS code,\n    count(DISTINCT fields->>'code') AS codes,\n    max(CASE WHEN fields->>'units_per_box' ~ '^[0-9]+(\\.[0-9]+)?$' THEN (fields->>'units_per_box')::numeric END) AS per_box,\n    max(CASE WHEN fields->>'lead_time' ~ '^[0-9]+(\\.[0-9]+)?$' THEN (fields->>'lead_time')::numeric END) AS lead_days\n  FROM records WHERE type = 'RelSilverFinishedProducts' AND coalesce(btrim(fields->>'erp_code'), '') <> '' GROUP BY 1),\num AS (SELECT upper(btrim(fields->>'item_number')) AS item, upper(btrim(fields->>'unit')) AS unit,\n    max(CASE WHEN fields->>'conversion' ~ '^[0-9]+(\\.[0-9]+)?$' THEN (fields->>'conversion')::numeric END) AS conv\n  FROM records WHERE type = 'ItemUnitOfMeasure' GROUP BY 1, 2),\nst AS (SELECT item_code, max(name) AS name, CASE WHEN min(on_hand) = max(on_hand) THEN max(on_hand) END AS on_hand, max(as_of) AS as_of\n  FROM stock WHERE on_hand_unit = 'PCS' AND source_systems IS DISTINCT FROM 'bc' GROUP BY 1),\nol AS (SELECT l.order_number, l.item_code, l.outstanding_quantity AS qty, upper(btrim(r.unit)) AS unit, o.required_date, o.order_date\n  FROM sales_order_lines l\n  LEFT JOIN LATERAL (SELECT fields->>'ordered_quantity_unit' AS unit FROM records WHERE records.handle = l.handle AND records.type = 'SalesOrderLine' LIMIT 1) r ON true\n  LEFT JOIN sales_orders o ON o.handle = l.order_handle\n  WHERE l.order_status = 'open' AND l.of_record AND l.outstanding_quantity > 0 AND l.item_code IS NOT NULL AND (o.handle IS NULL OR (coalesce(to_jsonb(o) ->> 'order_type', '') IS DISTINCT FROM 'quote' AND coalesce(to_jsonb(o) ->> 'open_state', 'live') = 'live'))),\nm AS (SELECT ol.*, CASE WHEN u.conv / nullif(ea.conv, 0) >= 0.5 AND abs(u.conv / ea.conv - round(u.conv / ea.conv)) <= 0.01 * round(u.conv / ea.conv) THEN round(u.conv / ea.conv) ELSE u.conv / nullif(ea.conv, 0) END AS pieces_per_unit, fp.code, fp.lead_days, u.conv AS unit_conv, ea.conv AS each_conv, cs.conv AS case_conv, st.name, st.on_hand, st.as_of,\n    CASE WHEN fp.erp IS NULL THEN 'no FileMaker finished product carries the item code'\n         WHEN fp.codes > 1 THEN 'several FileMaker finished products carry the item code'\n         WHEN u.conv IS NULL OR ea.conv IS NULL OR ea.conv <= 0 THEN 'Sage states no conversion of the order unit to each'\n         WHEN cs.conv IS NOT NULL AND (fp.per_box IS NULL OR abs(cs.conv / ea.conv - fp.per_box) > 0.01 * fp.per_box) THEN 'case size differs between Sage and FileMaker'\n         WHEN st.item_code IS NULL THEN 'no stock record in pieces for the finished product'\n         WHEN st.on_hand IS NULL THEN 'stock records for the finished product disagree' END AS not_mapped\n  FROM ol LEFT JOIN fp ON fp.erp = upper(btrim(ol.item_code))\n  LEFT JOIN um u ON u.item = upper(btrim(ol.item_code)) AND u.unit = ol.unit\n  LEFT JOIN um ea ON ea.item = upper(btrim(ol.item_code)) AND ea.unit = 'EA'\n  LEFT JOIN um cs ON cs.item = upper(btrim(ol.item_code)) AND cs.unit = 'CSE'\n  LEFT JOIN st ON st.item_code = fp.code),\nd AS (SELECT code, max(name) AS name, max(on_hand) AS on_hand, sum(qty * pieces_per_unit) AS open_pieces,\n    count(DISTINCT order_number) AS open_orders, count(*) AS open_lines, min(order_date) AS oldest_order, min(required_date) AS first_required,\n    max(lead_days) AS lead_days, string_agg(DISTINCT item_code, ', ') AS order_items, bool_and(case_conv IS NOT NULL) AS case_checked, max(as_of) AS stock_as_of\n  FROM m WHERE not_mapped IS NULL GROUP BY 1)\nSELECT code AS item, name, on_hand, round(open_pieces, 2) AS open_order_pieces, round(open_pieces - on_hand, 2) AS short_by,\n  open_orders, open_lines, oldest_order, first_required, lead_days AS lead_time_days, order_items,\n  CASE WHEN case_checked THEN 'case size checked (Sage = FileMaker)' ELSE 'each only (no case to check)' END AS unit_basis, stock_as_of\nFROM d\nUNION ALL\nSELECT '(not mapped) ' || not_mapped, NULL, NULL, NULL, NULL, count(DISTINCT order_number), count(*), min(order_date), min(required_date), NULL, NULL, NULL, NULL\nFROM m WHERE not_mapped IS NOT NULL GROUP BY not_mapped\nORDER BY short_by DESC NULLS LAST, item",
+   "sql": "WITH fp AS (SELECT upper(btrim(erp_code)) AS erp, min(code) AS code,\n    count(DISTINCT code) AS codes,\n    max(units_per_box) FILTER (WHERE units_per_box >= 0) AS per_box,\n    max(lead_time_days) FILTER (WHERE lead_time_days >= 0) AS lead_days\n  FROM finished_products WHERE coalesce(btrim(erp_code), '') <> '' AND record_class IS DISTINCT FROM 'test' GROUP BY 1),\num AS (SELECT upper(btrim(item_number)) AS item, upper(btrim(unit)) AS unit,\n    max(conversion) FILTER (WHERE conversion >= 0) AS conv\n  FROM unit_conversions WHERE record_class IS DISTINCT FROM 'test' GROUP BY 1, 2),\nst AS (SELECT item_code, max(name) AS name, CASE WHEN min(on_hand) = max(on_hand) THEN max(on_hand) END AS on_hand, max(as_of) AS as_of\n  FROM stock WHERE on_hand_unit = 'PCS' AND source_systems IS DISTINCT FROM 'bc' GROUP BY 1),\nol AS (SELECT l.order_number, l.item_code, l.outstanding_quantity AS qty, upper(btrim(l.uom)) AS unit, o.required_date, o.order_date\n  FROM sales_order_lines l\n  LEFT JOIN sales_orders o ON o.handle = l.order_handle\n  WHERE l.order_status = 'open' AND l.of_record AND l.outstanding_quantity > 0 AND l.item_code IS NOT NULL AND (o.handle IS NULL OR (coalesce(to_jsonb(o) ->> 'order_type', '') IS DISTINCT FROM 'quote' AND coalesce(to_jsonb(o) ->> 'open_state', 'live') = 'live'))),\nm AS (SELECT ol.*, CASE WHEN u.conv / nullif(ea.conv, 0) >= 0.5 AND abs(u.conv / ea.conv - round(u.conv / ea.conv)) <= 0.01 * round(u.conv / ea.conv) THEN round(u.conv / ea.conv) ELSE u.conv / nullif(ea.conv, 0) END AS pieces_per_unit, fp.code, fp.lead_days, u.conv AS unit_conv, ea.conv AS each_conv, cs.conv AS case_conv, st.name, st.on_hand, st.as_of,\n    CASE WHEN fp.erp IS NULL THEN 'no FileMaker finished product carries the item code'\n         WHEN fp.codes > 1 THEN 'several FileMaker finished products carry the item code'\n         WHEN u.conv IS NULL OR ea.conv IS NULL OR ea.conv <= 0 THEN 'Sage states no conversion of the order unit to each'\n         WHEN cs.conv IS NOT NULL AND (fp.per_box IS NULL OR abs(cs.conv / ea.conv - fp.per_box) > 0.01 * fp.per_box) THEN 'case size differs between Sage and FileMaker'\n         WHEN st.item_code IS NULL THEN 'no stock record in pieces for the finished product'\n         WHEN st.on_hand IS NULL THEN 'stock records for the finished product disagree' END AS not_mapped\n  FROM ol LEFT JOIN fp ON fp.erp = upper(btrim(ol.item_code))\n  LEFT JOIN um u ON u.item = upper(btrim(ol.item_code)) AND u.unit = ol.unit\n  LEFT JOIN um ea ON ea.item = upper(btrim(ol.item_code)) AND ea.unit = 'EA'\n  LEFT JOIN um cs ON cs.item = upper(btrim(ol.item_code)) AND cs.unit = 'CSE'\n  LEFT JOIN st ON st.item_code = fp.code),\nd AS (SELECT code, max(name) AS name, max(on_hand) AS on_hand, sum(qty * pieces_per_unit) AS open_pieces,\n    count(DISTINCT order_number) AS open_orders, count(*) AS open_lines, min(order_date) AS oldest_order, min(required_date) AS first_required,\n    max(lead_days) AS lead_days, string_agg(DISTINCT item_code, ', ') AS order_items, bool_and(case_conv IS NOT NULL) AS case_checked, max(as_of) AS stock_as_of\n  FROM m WHERE not_mapped IS NULL GROUP BY 1)\nSELECT code AS item, name, on_hand, round(open_pieces, 2) AS open_order_pieces, round(open_pieces - on_hand, 2) AS short_by,\n  open_orders, open_lines, oldest_order, first_required, lead_days AS lead_time_days, order_items,\n  CASE WHEN case_checked THEN 'case size checked (Sage = FileMaker)' ELSE 'each only (no case to check)' END AS unit_basis, stock_as_of\nFROM d\nUNION ALL\nSELECT '(not mapped) ' || not_mapped, NULL, NULL, NULL, NULL, count(DISTINCT order_number), count(*), min(order_date), min(required_date), NULL, NULL, NULL, NULL\nFROM m WHERE not_mapped IS NOT NULL GROUP BY not_mapped\nORDER BY short_by DESC NULLS LAST, item",
    "chart": {
     "kind": "bar",
     "x": "item",
@@ -514,7 +546,8 @@
     ],
     "horizontal": true
    },
-   "scope": "everyone"
+   "scope": "everyone",
+   "measure": null
   },
   {
    "id": "receivables_to_chase",
@@ -532,7 +565,13 @@
     "facet": "currency"
    },
    "scope": "everyone",
-   "fast": true
+   "fast": true,
+   "measure": {
+    "id": "receivables_overdue_net",
+    "column": "overdue",
+    "per": "currency",
+    "period": "now"
+   }
   },
   {
    "id": "customers_lost",
@@ -549,7 +588,8 @@
     "horizontal": true,
     "facet": "currency"
    },
-   "scope": "everyone"
+   "scope": "everyone",
+   "measure": null
   },
   {
    "id": "customers_below_cost",
@@ -565,7 +605,8 @@
      "paid_percent_of_cost"
     ]
    },
-   "scope": "everyone"
+   "scope": "everyone",
+   "measure": null
   },
   {
    "id": "customers_price_dropped",
@@ -581,7 +622,8 @@
      "revenue_given_up"
     ]
    },
-   "scope": "everyone"
+   "scope": "everyone",
+   "measure": null
   }
  ]
 }

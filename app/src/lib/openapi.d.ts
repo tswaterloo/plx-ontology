@@ -17541,6 +17541,11 @@ export type components = {
              * @default
              */
             bc_customer: string;
+            /**
+             * File Id
+             * @default
+             */
+            file_id: string;
             /** To */
             to?: string[];
         };

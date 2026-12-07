@@ -433,17 +433,19 @@ def operations_fixture(s):
 
 
 def inventory_fixture(s):
-    """One of each step C record (business_views_inventory): a FileMaker raw material move
-    and month count, a Portal lot and its move, a Sage history line and item location, so
-    every view has a row the door checks run over (operating.tests.test_inventory_views
-    proves the views)."""
+    """One of each step C record (business_views_inventory): a FileMaker raw material move,
+    its month count as a whole and per supplier item, a Portal lot and its move, a Sage
+    history line and item location, so every view has a row the door checks run over
+    (operating.tests.test_inventory_views proves the views)."""
     raw = "Product:portal.app_product:base-raw"
     mv = obj(s, "RelPublicInventoryItem", "gen.public.inventory_item", "base-inv", {
         "datecreated": "2025-02-07", "type_u": "Received", "amtonhand_c": "5", "idlab": "BASE-LAB"})
     s.link("base-inv-m", "RelPublicInventoryItem.raw_material", mv, raw, "verified")
-    month = obj(s, "RelPublicInventoryRaw", "gen.public.inventory_raw", "base-month", {
-        "dateinventory": "2025-06-01", "amtonhand_c": "5"})
-    s.link("base-month-m", "RelPublicInventoryRaw.raw_material", month, raw, "verified")
+    si = "SupplierItem:portal.fm_raw_material_supplier:base-si"
+    for kind, link, of in (("Raw", "raw_material", raw), ("Trade", "supplier_item", si)):
+        month = obj(s, f"RelPublicInventory{kind}", f"gen.public.inventory_{kind.lower()}",
+                    f"base-month-{kind}", {"dateinventory": "2025-06-01", "amtonhand_c": "5"})
+        s.link(f"base-month-{kind}-l", f"RelPublicInventory{kind}.{link}", month, of, "verified")
     lot = obj(s, "RelPublicAppInventoryLot", "gen.public.app_inventory_lot", "base-lot", {
         "lot_number": "BASE-LOT", "quantity_on_hand": "5", "uom": "ea"})
     s.link("base-lot-p", "RelPublicAppInventoryLot.product", lot, raw, "verified")
@@ -456,6 +458,28 @@ def inventory_fixture(s):
     loc = obj(s, "RelSageIcItemLocation", "gen.sage.ic_item_location", "base-icl", {
         "location": "11", "qtyonhand": "5"})
     s.link("base-icl-i", "RelSageIcItemLocation.item", loc, raw, "verified")
+
+
+def sage_fixture(s):
+    """One record of each Sage view and of a FileMaker finished product, so every view has
+    a row the door checks run over (operating.tests.test_sage_views proves the views)."""
+    raw = "Product:portal.app_product:base-raw"
+    line = obj(s, "RelSageOeShdt", "gen.sage.oe_shdt", "base-shdt", {
+        "trandate": "20250210", "customer": "ACME", "qtysold": "5", "scurn": "CAD"})
+    s.val(line, "samtsales", "text", "50.00", markings='["finance"]')
+    s.link("base-shdt-i", "RelSageOeShdt.item", line, raw, "verified")
+    s.link("base-shdt-c", "RelSageOeShdt.customer", line,
+           "Customer:portal.sage_ar_customer:acme", "verified")
+    obj(s, "RelSagePoInvh1", "gen.sage.po_invh1", "base-poinv", {"invnumber": "INV-BASE",
+        "date": "20250211", "currency": "CAD"}, markings='["finance"]')
+    obj(s, "RelSageGlPjd", "gen.sage.gl_pjd", "base-gl", {"acctid": "1", "entrynbr": "00001"})
+    obj(s, "ItemUnitOfMeasure", "gen.sage.ic_unit", "base-unit", {"item_number": "B", "unit": "EA"})
+    obj(s, "RelSilverFinishedProducts", "gen.silver.finished_products", "base-fp", {"code": "FG"})
+    bom = obj(s, "RelSageIcBomh", "gen.sage.ic_bomh", "base-bom", {"bomno": "BASE", "buildqty": "1"})
+    s.link("base-bom-i", "RelSageIcBomh.item", bom, raw, "verified")
+    comp = obj(s, "RelSageIcBomd", "gen.sage.ic_bomd", "base-bomd", {"bomno": "BASE", "qty": "2"})
+    s.link("base-bomd-b", "RelSageIcBomd.bom", comp, bom, "verified")
+    s.link("base-bomd-i", "RelSageIcBomd.item", comp, raw, "verified")
 
 
 def build():
@@ -501,8 +525,7 @@ def build():
     line(s, "o2-a", o2, "1", "1.00")
     o3 = so(s, "portal.sage_oe_order_header", "o3", "SO-GONE", beta, sage="1")
     line(s, "o3-a", o3, "9", "9.00")
-    o4 = so(s, "portal.app_sales_order", "o4", "SO-4", beta, status="OPEN",
-            currency="USD")
+    o4 = so(s, "portal.app_sales_order", "o4", "SO-4", beta, status="OPEN", currency="USD")
     line(s, "o4-a", o4, "3", "7.00", currency="USD")
     # Sage's own complete code decides a Sage order (2: still to ship) though its Portal
     # twin says SHIPPED; a Sage quote (type 4) is never an open order
@@ -747,12 +770,13 @@ def build():
     p_gone_item = obj(s, "Product", "portal.app_product", "gone", {"name": "Gone Item",
                                                                    "code": "G-1"})
     fin = obj(s, "Product", "portal.app_product", "fin", {"name": "Costly", "code": "F-1"})
-    for oid, qty, unit, marks in ((base, "100", "KG", None), (label, "50", "EA", None),
-                                  (p_gone_item, "999", "KG", None),
-                                  (fin, "7", "KG", '["finance"]')):
-        s.val(oid, "quantity_on_hand", "text", qty, markings=marks)
-        s.conn.execute("UPDATE object_values SET unit = ? WHERE object_id = ? AND "
-                       "property = 'quantity_on_hand'", (unit, oid))
+    for key, oid, qty, unit, marks in (("b", base, "100", "KG", None), ("l", label, "50", "EA", None),
+                                       ("g", p_gone_item, "999", "KG", None),
+                                       ("f", fin, "7", "KG", '["finance"]')):
+        sl = obj(s, "RelPublicAppInventoryLot", "gen.public.app_inventory_lot", f"stk-{key}",
+                 {"lot_number": f"STK-{key}", "uom": unit.lower()})
+        s.val(sl, "quantity_on_hand", "text", qty, markings=marks)
+        s.link(f"stk-{key}-p", "RelPublicAppInventoryLot.product", sl, oid, "verified")
     # invoice lines: a CAD line costed in its own unit and one converted (sold by the
     # case of 12, costed per each), a misc charge with no cost, a USD line costed in CAD
     # (no margin), a line whose unit cost is finance-marked, a line of the source-deleted
@@ -863,6 +887,7 @@ def build():
     production_fixture(s)
     operations_fixture(s)
     inventory_fixture(s)
+    sage_fixture(s)
     s.conn.commit()
     return s
 
@@ -1371,7 +1396,7 @@ class BusinessViews(unittest.TestCase):
                              "where": [{"field": "pilot", "op": "=", "value": pilot}],
                              "limit": 200}, OPS)
             ours |= {self.text(r["values"]["invoice_number"]["value"]) for r in biz["rows"]}
-        self.assertLessEqual(ours - {"CN-1", "CN-2"}, shown)   # credit notes: AR documents
+        self.assertLessEqual(ours, shown | {self.text(r["values"]["idinvc"]["value"]) for r in tt.TableTool(self.base()).call("plx.table", {"from": "RelSageArOpenDocument", "select": ["idinvc"], "limit": 200}, OPS)["rows"]})   # credit notes and AR-keyed invoices: AR documents
         self.assertLessEqual(shown - ours, {"IN-GONE"})
         out = self.call({"view": "sales_invoices", "where": self.nov(),
                          "measures": [{"fn": "sum", "field": "total"}]}, OPS)
@@ -1573,7 +1598,7 @@ class BusinessViews(unittest.TestCase):
                          "measures": [{"fn": "sum", "field": "total"}]})
         # PO-LN worth its lines 112.50, PO-HL its own header 130, PO-BT its own 120 (never
         # its BC posting's 46.2M); the pilot PO100-PL's 664,210 counts nowhere
-        self.assertEqual(self.sums(out), {"CAD": "862.5", "USD": "70"})
+        self.assertEqual(self.sums(out), {"CAD": "862.5", "USD": "70", None: None})  # unpriced POs carry NULL total + NULL currency
         lines = self.call({"view": "purchase_order_lines", "group_by": ["po_number"],
                            "measures": [{"fn": "count"}], "limit": 200})
         counts = {self.text(g["key"]["po_number"]): g["measures"][0]["value"]
@@ -2002,16 +2027,15 @@ class BusinessViews(unittest.TestCase):
         self.assertEqual(len(out["rows"]), 11)   # the two Sage "Tape" items stay two
         self.assertEqual(rows["Shampoo Base"]["copies"], 2)
         self.assertEqual(rows["Wax Stick"]["copies"], 2)   # a lead link + same code and name
-        stock = self.call({"view": "stock", "measures": [{"fn": "sum", "field": "on_hand"}]})
-        # never added across units; the source-deleted item's stock left out
-        self.assertEqual({g["key"]["on_hand_unit"]: g["measures"][0]["value"]
-                          for g in stock["groups"]}, {"KG": "107", "EA": "50"})
-        ops = self.call({"view": "stock", "measures": [{"fn": "sum", "field": "on_hand"}]},
-                        OPS)
-        self.assertEqual({g["key"]["on_hand_unit"]: g["measures"][0]["value"]
-                          for g in ops["groups"]}, {"KG": "100", "EA": "50"})
+        # per unit, never added across; the source-deleted item's stock left out
+        sums = {"view": "stock", "measures": [{"fn": "sum", "field": "on_hand"}]}
+        full, ops = self.call(sums), self.call(sums, OPS)
+        by_unit = lambda o: {g["key"]["on_hand_unit"]: g["measures"][0]["value"]  # noqa: E731
+                             for g in o["groups"] if g["key"]["on_hand_unit"]}
+        self.assertEqual((by_unit(full), by_unit(ops)),
+                         ({"KG": "107", "EA": "50"}, {"KG": "100", "EA": "50"}))
         self.assertEqual(ops["withheld"]["objects"], 1)
-        listed = self.call({"view": "stock", "select": ["name", "on_hand"]}, OPS)
+        listed = self.call({"view": "stock", "select": ["name", "on_hand"], "limit": 50}, OPS)
         self.assertNotIn("Gone Item", json.dumps(listed))
 
     def test_chains_roll_up_store_accounts(self):
@@ -2030,7 +2054,7 @@ class BusinessViews(unittest.TestCase):
         chained = self.call({"view": "sales_invoices", "where": [
             {"field": "customer_chain", "op": "=", "value": "take 5"}],
             "measures": [{"fn": "sum", "field": "subtotal"}, {"fn": "count"}]})
-        self.assertEqual(self.sums(chained), {"CAD": "160"})
+        self.assertEqual(self.sums(chained), {"CAD": "160", None: None})   # + T5-AR, keyed into AR: no tax stated, no subtotal
 
     def test_account_overview_one_call(self):
         out = self.call({"overview": {"customer": "take 5"}})

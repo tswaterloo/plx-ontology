@@ -24,7 +24,7 @@ Set-based detectors (one pass over the store):
   event tells a reader who may not read every source a promise sits in that a later
   one it cannot see may exist (``caveat``);
 * ``lot_attention``: a lot whose expiry date falls within ``EXPIRY_DAYS`` of the run's day
-  and whose QC status does not mark it used up (``lot_near_expiry``, said with "stock on
+  and whose lot state does not mark it used up (``lot_near_expiry``, said with "stock on
   hand unknown" and ranked low: no lot quantity is served, R6; a used-up, rejected
   or expired lot is skipped, a lot with no, a disputed or an unmapped status is
   ``not_evaluated``, never claimed), and a batch on quality hold (``lot_on_hold``): a
@@ -82,6 +82,7 @@ from ontology import store as ostore
 from ontology.units import unit_token
 
 from . import stock_state
+from .pg import po_line_reads, stock_reads
 from . import time_window
 
 REVISION_DAYS = 14
@@ -409,9 +410,9 @@ def lot_attention(st: Any, as_of: date, *, gap: Callable, cites: Callable,
 
 def _lots_near_expiry(st: Any, as_of: date, gaps: list, skipped: Counter, *,
                       gap: Callable, cites: Callable) -> None:
-    """A lot expiring within ``EXPIRY_DAYS`` is claimed only while its QC status says it
+    """A lot expiring within ``EXPIRY_DAYS`` is claimed only while its lot state says it
     holds stock AND (when lot->item on-hand stock is served in the store) its linked item
-    has positive ``quantity_on_hand > 0``: a lot used up, rejected, expired or with zero
+    has positive on-hand stock in the one stock definition (``stock_reads``): a lot used up, rejected, expired or with zero
     on-hand stock has nothing left to expire, and a lot whose status is missing, disputed
     or unmapped is not judged (``lot_status_*``)."""
     from . import proactive_business as pb
@@ -419,27 +420,25 @@ def _lots_near_expiry(st: Any, as_of: date, gaps: list, skipped: Counter, *,
 
     horizon = as_of + timedelta(days=EXPIRY_DAYS)
     candidates: list[tuple[str, date, int, dict[str, Any], dict[str, Any], dict[str, Any] | None]] = []
-    for oid, entry in sorted(st.values(["Lot"], ("expiry_date", "lot_number",
-                                                 "qc_status")).items()):
-        props = entry["props"]
-        expiry = _one(props.get("expiry_date"))
-        if expiry is None:
-            if props.get("expiry_date") and any(r.get("value") not in (None, "")
-                                                for r in props["expiry_date"]):
-                skipped["expiry_disputed"] += 1
-            continue
-        day = _day(expiry["value"])
-        if day is None:
+    # a lot's date and state are the stock definition's (``stock_reads``: the receipt line's
+    # date when the lot states none, the state judged on the day, pilot and test lots left
+    # out); a lot it states no expiry for is not expiring, whatever the raw record says
+    stated_lots = stock_reads.stated(st.conn, stock_reads.LOT, object_type="Lot",
+                                     require_quantity=False)
+    numbers = st.values(["Lot"], ("lot_number",), objects=sorted(stated_lots))
+    for oid, lot in sorted(stated_lots.items()):
+        props = (numbers.get(oid) or {}).get("props") or {}
+        day = _day(lot["expiry"]) if lot.get("expiry") else None
+        if day is None and lot.get("expiry"):
             skipped["expiry_unreadable"] += 1
+        if day is None or not as_of <= day <= horizon:
             continue
-        if not as_of <= day <= horizon:
+        expiry = {**lot, "l1_handle": lot.get("expiry_handle") or lot["l1_handle"]}
+        status = {"value": lot["state"]}
+        if not lot.get("state"):
+            skipped["lot_status_unknown"] += 1
             continue
-        status = _one(props.get("qc_status"))
-        if status is None:
-            stated = [r for r in props.get("qc_status") or () if r.get("value") not in (None, "")]
-            skipped["lot_status_disputed" if stated else "lot_status_unknown"] += 1
-            continue
-        stock = stock_state.lot_holds_stock(status["value"])
+        stock = stock_state.lot_holds_stock(lot["state"])
         if stock is False:
             continue
         if stock is None:
@@ -479,10 +478,10 @@ def _lots_near_expiry(st: Any, as_of: date, gaps: list, skipped: Counter, *,
                 missing="Confirm whether this lot is used in production, retested for "
                         "extension, or quarantined/written off before it expires",
                 why=f"The lot's recorded expiry date is {day}, within {EXPIRY_DAYS} days, "
-                    f"its QC status is {status['value']}, and its item has {qty_text} on hand.",
+                    f"its lot state is {status['value']}, and its item has {qty_text} on hand.",
                 priority="high" if days <= 7 else "medium",
                 about=("Lot", "expiry_date"),
-                groups=[cites([expiry]), cites([status]), held["group"]],
+                groups=[cites([expiry]), held["group"]],
                 extra=cites([number]) if number else (),
                 event={"days": days, "on_hand": pb._text(held["qty"]),
                        **({"unit": held["unit"]} if held["unit"] else {}),
@@ -494,11 +493,11 @@ def _lots_near_expiry(st: Any, as_of: date, gaps: list, skipped: Counter, *,
                 missing="Whether any of this lot is left, and if so whether it is used, reworked "
                         "or written off before it expires",
                 why=f"The lot's recorded expiry date is {day}, within {EXPIRY_DAYS} days, and "
-                    f"its QC status ({status['value']}) does not mark it used up, rejected or "
+                    f"its lot state ({status['value']}) does not mark it used up, rejected or "
                     f"expired. Its quantity on hand is not recorded, so whether stock is left is "
                     f"unknown.",
                 priority="low", about=("Lot", "expiry_date"),
-                groups=[cites([expiry]), cites([status])],
+                groups=[cites([expiry])],
                 extra=cites([number]) if number else (),
                 event={"days": days, "on_hand": "unknown"}))
 
@@ -629,7 +628,8 @@ def invoice_quantity_mismatch(st: Any, as_of: date, *, gap: Callable, cites: Cal
     invoice's own order record and every other system's record of the same order, each
     copy's received quantity on its own (copies of one receipt are never added); billed
     above what every readable copy received, in one unit, is a mismatch, cited by the copy
-    that received the most."""
+    that received the most. A line's received quantity is the line definition's
+    (``po_line_reads``); one it does not state is unknown and nothing is judged."""
     gaps = []
     skipped: Counter = Counter()
     links = st.links(list(INVOICE_LINKS), settled)
@@ -657,12 +657,22 @@ def invoice_quantity_mismatch(st: Any, as_of: date, *, gap: Callable, cites: Cal
     for link in by_type["PurchaseOrderLine.line_of"]:
         if link["to_object"] in pos:
             po_lines[link["to_object"]].append(link)
-    values = st.values(["PurchaseInvoice", "PurchaseInvoiceLine", "PurchaseOrderLine"],
-                       ("status", "invoiced_quantity", "received_quantity"),
+    values = st.values(["PurchaseInvoice", "PurchaseInvoiceLine"],
+                       ("status", "invoiced_quantity"),
                        objects=sorted(set(invoice_po) | {l["from_object"] for ls in
-                                                         inv_lines.values() for l in ls}
-                                      | {l["from_object"] for ls in po_lines.values()
-                                         for l in ls}))
+                                                         inv_lines.values() for l in ls}))
+    # the order side is the line definition's received figure (``po_line_reads``): a mirrored
+    # line's raw received is seeded 0, so a figure the definition does not state is unknown
+    defined = po_line_reads.stated(st.conn, [l["from_object"] for ls in po_lines.values()
+                                             for l in ls])
+
+    def received_of(line: str) -> dict[str, Any] | None:
+        row = defined.get(line)
+        if row is None or row["received_quantity"] is None:
+            return None
+        return {"object_id": line, "property": "received_quantity",
+                "value": row["received_quantity"], "unit": row["uom"],
+                "l1_handle": row["handles"].get("received_quantity"), "markings": "[]"}
 
     def props(oid: str) -> Mapping[str, Any]:
         return (values.get(oid) or {}).get("props") or {}
@@ -692,7 +702,7 @@ def invoice_quantity_mismatch(st: Any, as_of: date, *, gap: Callable, cites: Cal
                 line_item = item_of.get(line["from_object"])
                 if line_item is None or line_item["to_object"] != item:
                     continue
-                qty = _one(props(line["from_object"]).get("received_quantity"))
+                qty = received_of(line["from_object"])
                 if qty is None:
                     got = None
                     break

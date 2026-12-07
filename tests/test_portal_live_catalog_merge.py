@@ -156,17 +156,20 @@ class CommittedFilesTests(unittest.TestCase):
         # warehouse_location_product, app_production_groups, app_group_tasks; step C 83 more:
         # the inventory ledgers and monthly counts, Portal lots and bins, Sage IC history and
         # item locations, small production and product relations and the empty QMS, planning
-        # and warehouse tables): the
+        # and warehouse tables; step D 230 more: the Sage OE, PO, IC, tax, bin-tracking,
+        # inter-entity, AR/AP and common-services tables and FileMaker's legacy purchase
+        # orders, shipments and retained samples; step D2 five more: the Sage tables with a column
+        # named email, po_porl, po_rcpl, ic_warehouse, oe_via and po_via, served as contact_email): the
         # catalog's names, columns and keys reproduce the recorded digest of that read, so
         # a relation dropped, added or changed by hand fails here.
         block = self.catalog["live_added"]
         skipped = set(block["skipped"])
         read = [r for r in self.catalog["relations"] if r["name"] not in skipped]
         self.assertEqual(block["as_of"], "2026-12-04")
-        self.assertEqual(block["live_served"], 352)
+        self.assertEqual(block["live_served"], 587)
         self.assertEqual(len(read), block["live_served"])
         self.assertEqual(gen.served_structure_digest(read), block["live_digest"])
-        self.assertEqual(len(self.added), 249)
+        self.assertEqual(len(self.added), 484)
         reserved = json.loads((sr.ROOT / "ontology/schema/overrides/names.json")
                               .read_text("utf-8"))["sources"]["portal_api"]
         self.assertEqual(set(reserved) & {r["name"] for r in self.catalog["relations"]}, set())

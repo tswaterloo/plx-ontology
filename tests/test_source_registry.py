@@ -404,12 +404,13 @@ class CheckTests(UpstreamFixture):
         # ones bound from the 2026-12-04 read and step B1's eight FileMaker formula, batch-line,
         # requisition, INCI and supplier-document relations, and step B2a's eight project,
         # pricing, warehouse and crew-layout relations, and step C's 83 inventory, warehouse,
-        # QMS and planning relations) but the pinned manifest does not
+        # QMS and planning relations, and step D's 230 Sage and legacy FileMaker relations) but
+        # the pinned manifest does not
         # list: added by
         # `gen_ontology_skeleton merge-live`, never by hand. Each cites the live read, not an
         # allowlist line (the two BC invoice snapshots among them).
         LIVE_ADDED = set(catalog["live_added"]["relations"])
-        self.assertEqual(len(LIVE_ADDED), 249)
+        self.assertEqual(len(LIVE_ADDED), 484)
         self.assertEqual(len(served), 104 + len(LIVE_ADDED))
         self.assertLessEqual({"public.bc_invoice_snapshot",
                               "public.bc_purchase_invoice_snapshot"}, LIVE_ADDED)

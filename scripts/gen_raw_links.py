@@ -47,7 +47,21 @@ FAMILIES: dict[str, tuple[tuple[str, ...], str]] = {
                 "details, posting journals, batches, account statistics) linked to their "
                 "batch, entry and GL account."),
     "sage_ic": (("sage.ic_*",), "Sage 300 Inventory Control rows (inventory history, item "
-                "stock by location) linked to the Sage item they name."),
+                "stock by location, adjustments, assemblies, transfers, receipts, internal "
+                "usage, bills of materials, kits, prices, lots and serials, counts) linked to "
+                "the Sage item they name and to their entry header."),
+    "sage_oe": (("sage.oe_*",), "Sage 300 Order Entry rows (order, invoice, shipment and credit "
+                "note details, comments, costing, payment schedules, prepayments, sales "
+                "history, commissions, day-end audit) linked to the order, invoice, shipment, "
+                "credit note, customer and item they name."),
+    "sage_po": (("sage.po_*",), "Sage 300 Purchase Order rows (PO, receipt, invoice, return "
+                "and credit note parts and lines, day-end postings, additional cost "
+                "prorations, purchase history) linked to the purchase order, receipt, PO "
+                "invoice, return, credit note, vendor and item they name."),
+    "sage_other": (("sage.tv_*", "sage.tx_*", "sage.oy_*", "sage.iy_*", "sage.cs_*"),
+                   "Sage 300 tax (AvaTax history, tax tracking and setup), bin tracking, "
+                   "inter-entity and common-services rows linked to the document, customer "
+                   "and item they name."),
     "portal_raw": (("silver.*", "public.*"), "Portal silver tables (FileMaker copies keyed by "
                    "the FileMaker id) linked to the FileMaker record they copy, and Portal "
                    "gold rows linked by their natural keys."),

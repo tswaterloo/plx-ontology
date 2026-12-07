@@ -57,6 +57,7 @@ from typing import Any, Mapping, Sequence
 
 from . import autopilot as ap
 from . import autopilot_records
+from .pg import po_price_reads
 
 CENT = Decimal("0.01")
 HANDLER = "ap_invoice_entry"
@@ -71,7 +72,7 @@ LINE = ("cntbtch", "cntitem", "cntline", "idglacct", "amtdist", "iditem", "qtyin
         "swtaxincl5")
 DOC = ("idvend", "idinvc", "cntbtch", "cntitem", "txttrxtype", "dateinvc")
 PO_HEAD = ("sage_po_number", "po_number", "currency", "order_date")
-PO_LINE = ("ordered_quantity", "received_quantity", "unit_price", "item_code", "description")
+PO_LINE = ("ordered_quantity", "received_quantity", "item_code", "description")
 RECEIPT_HEAD = ("received_date", "sage_receipt_number", "receipt_number")
 INVOICE_KIND = "1"                 # Sage AP texttrx: 1 invoice (2 debit note, 3 credit note)
 DOC_INVOICE_KINDS = frozenset({"", "1"})   # an open document of these kinds is an invoice
@@ -368,6 +369,7 @@ def match(ctx: Any, index: Mapping[str, Any], inv: Received,
     po_lines = {o: r for o, r in ctx.read([o for o in ctx.linked_many(
         found, ("PurchaseOrderLine.line_of",)) if o.startswith("PurchaseOrderLine:")],
         PO_LINE).items()}
+    prices = po_price_reads.stated(ctx.st.conn, po_lines)   # the definition's price, not the raw line's
     receipts = [o for o in ctx.linked_many(found, ("Receipt.receives",))
                 if o.startswith("Receipt:")]
     rheads = ctx.read(receipts, RECEIPT_HEAD)
@@ -445,16 +447,17 @@ def match(ctx: Any, index: Mapping[str, Any], inv: Received,
                 flags.append("received quantity not told")
             elif before + q > received:
                 flags.append(f"{_qty(before + q - received)} not yet received")
-        price = autopilot_records._decimal(autopilot_records._v(row, "unit_price"))
-        if price is not None and q and it["amount"] is not None:
-            ctx.cite(row, "unit_price")
-            expected = (q * price).quantize(CENT, rounding=ROUND_HALF_UP)
-            out["po_unit_price"] = format(price.normalize(), "f")
-            if expected != it["amount"].quantize(CENT, rounding=ROUND_HALF_UP):
-                flags.append(f"price: {_money(it['amount'])} billed, {_money(expected)} at "
-                             "the PO price")
-        elif price is None:
-            out["po_unit_price"] = None
+        out["po_unit_price"] = None
+        if q and it["amount"] is not None:
+            stated = prices.get(pl)
+            if stated is not None:
+                ctx.cite({"unit_price": stated}, "unit_price")
+                price = Decimal(stated["value"])
+                expected = (q * price).quantize(CENT, rounding=ROUND_HALF_UP)
+                out["po_unit_price"] = format(price.normalize(), "f")
+                if expected != it["amount"].quantize(CENT, rounding=ROUND_HALF_UP):
+                    flags.append(f"price: {_money(it['amount'])} billed, {_money(expected)} at "
+                                 "the PO price")
         out["variance"] = flags
         variances.extend(f"{it['item']}: {f}" for f in flags)
         lines.append(out)

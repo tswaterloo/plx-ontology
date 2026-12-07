@@ -49,18 +49,24 @@ class PilotPurchaseOrder(unittest.TestCase):
                 if p["id"] == "bc_pilot":
                     self.assertEqual(f"({p['excludes_where']})", bc_pilot_sql(m["view"]), mid)
 
-    def test_the_class_reads_the_flags_of_a_table_built_before_it(self):
-        """A test record that BC alone holds is flagged pilot and classed test: the pilot read
-        leaves it to the test rule, the left-out read leaves it out either way."""
-        sql = bc_pilot_sql("t")
-        self.assertIn("(to_jsonb(t) ->> 'is_test') = 'true' THEN 'test'", sql)
-        self.assertLess(sql.index("'is_test'"), sql.index("'pilot') = 'true'"))
-        self.assertIn("IN ('pilot', 'test')", pilot_or_test_sql("t"))
+    def test_the_class_is_the_views_plain_column_never_a_row_read(self):
+        """Every record-bearing view carries ``record_class``, so the class is read as that
+        column (over the view's name or its alias): no whole-row JSON read, which over a
+        guarded view serialises every row before a condition can filter. A BC record a test
+        rule marks is classed test: the pilot read leaves it to the test rule, the left-out
+        read leaves it out either way."""
+        self.assertEqual(record_class_sql("t"), "coalesce(t.record_class, '')")
+        self.assertEqual(bc_pilot_sql("t"), "(coalesce(t.record_class, '') = 'pilot')")
+        self.assertEqual(pilot_or_test_sql("t"),
+                         "(coalesce(t.record_class, '') IN ('pilot', 'test'))")
+        for sql in (bc_pilot_sql("t"), pilot_or_test_sql("t")):
+            self.assertNotIn("to_jsonb", sql)
+            self.assertNotIn("is_test", sql)
 
     def test_the_one_definition_sorts_rows_the_same_in_postgres(self):
-        """On real rows, a table with the class and one built before it: pilot is the class
-        pilot; the left-out read adds test, so a BC record a test rule marks (flagged pilot,
-        classed test) stays out of both counts of a pilot-or-test read."""
+        """On real rows of a table with the class: pilot is the class pilot; the left-out
+        read adds test, so a BC record a test rule marks (flagged pilot, classed test) stays
+        out of both counts of a pilot-or-test read."""
         try:
             import psycopg
             from operating.tests import pg_testdb
@@ -75,19 +81,11 @@ class PilotPurchaseOrder(unittest.TestCase):
                 (5, None, "unknown"), (6, None, None)]
         for r in rows:
             c.execute("INSERT INTO inv VALUES (%s, %s, %s)", r)
-        c.execute("CREATE TABLE old_inv (id int, pilot boolean, is_test boolean)")
-        for r in [(1, False, False), (2, True, False), (3, True, True), (4, False, True),
-                  (5, None, None)]:
-            c.execute("INSERT INTO old_inv VALUES (%s, %s, %s)", r)
-
         def ids(table, cond):
             return [r[0] for r in c.execute(f"SELECT id FROM {table} WHERE {cond} ORDER BY id")]
         self.assertEqual(ids("inv", bc_pilot_sql("inv")), [2])
         self.assertEqual(ids("inv", pilot_or_test_sql("inv")), [2, 3, 4])
         self.assertEqual(ids("inv", "NOT " + pilot_or_test_sql("inv")), [1, 5, 6])
-        # a table built before the class: the flags it held read the same way
-        self.assertEqual(ids("old_inv", bc_pilot_sql("old_inv")), [2])
-        self.assertEqual(ids("old_inv", "NOT " + pilot_or_test_sql("old_inv")), [1, 5])
         # through an alias, as the readers write it
         got = [r[0] for r in c.execute(
             f"SELECT i.id FROM inv i WHERE {bc_pilot_sql('i')} ORDER BY i.id")]

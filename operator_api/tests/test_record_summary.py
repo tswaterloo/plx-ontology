@@ -29,6 +29,8 @@ SO, SO2, SO3 = ("api://sage.oe_order_header/%7B%22o%22%3A1%7D@v1",
                 "api://sage.oe_order_header/%7B%22o%22%3A2%7D@v1",
                 "api://sage.oe_order_header/%7B%22o%22%3A3%7D@v1")
 LOT = "api://public.receipt_raw_material/%7B%22id%22%3A12491%7D@v1"
+LOT_OLD, LOT_NEW, LOT_FIN = (f"api://public.receipt_raw_material/%7B%22id%22%3A{n}%7D@v1"
+                             for n in (12492, 12493, 12494))
 
 
 class RecordSummary(unittest.TestCase):
@@ -36,12 +38,13 @@ class RecordSummary(unittest.TestCase):
     def setUpClass(cls) -> None:
         import psycopg
         cls.name, cls.dsn = scratch_db.create_db()
-        views = set(rs.SPECS) | {s.lines.view for s in rs.SPECS.values() if s.lines}
+        views = set(rs.SPECS) | {s.lines.view for s in rs.SPECS.values() if s.lines} | {"stock"}
         with psycopg.connect(cls.dsn, autocommit=True) as pg:
             pg.execute("CREATE SCHEMA biz")
             for v in sorted(views):
                 cols = [c.name for c in bv.VIEWS[v].cols]
-                kinds = {c: ("text[]" if c == "party_handles" else "text") for c in cols}
+                kinds = {c.name: ("text[]" if c.name == "party_handles" else
+                                  "date" if c.kind == "date" else "text") for c in bv.VIEWS[v].cols}
                 pg.execute(f"CREATE TABLE biz.{v} ({', '.join(f'{c} {kinds[c]}' for c in cols)}"
                            + (", handle text" if "handle" not in cols else "") + ")")
             pg.execute("INSERT INTO biz.purchase_orders (po_number, supplier, supplier_handle, status, "
@@ -83,6 +86,21 @@ class RecordSummary(unittest.TestCase):
             pg.execute("INSERT INTO biz.lots (lot_number, lab_id, product, product_handle, handle) VALUES "
                        "('14780-14781', '26334-2', 'Sodium Laureth Sulfate Hint: ES-2 / SLES', %s, %s)",
                        (PROD, LOT))
+            # lots: the state is judged at read time; stock: one statement of on hand per item
+            pg.execute("INSERT INTO biz.lots (lot_number, status, expiry_date, handle) VALUES "
+                       "('L-OLD', 'released', '2020-01-01', %s), ('L-NEW', 'released', '2099-01-01', %s), "
+                       "('L-FIN', 'consumed', NULL, %s)", (LOT_OLD, LOT_NEW, LOT_FIN))
+            pg.execute("UPDATE biz.lots SET status_reason = 'finished_quantity_remains' WHERE handle = %s",
+                       (LOT_FIN,))
+            pg.execute("ALTER TABLE biz.lots ADD COLUMN IF NOT EXISTS record_class text")
+            pg.execute("INSERT INTO biz.lots (lot_number, status, expiry_date, remaining_quantity, "
+                       "remaining_unit, product_handle, handle) VALUES ('L-EXP', 'released', "
+                       "'2020-01-01', 7, 'KG', %s, 'api://fixture/expired-lot@g1')", (PROD,))
+            pg.execute("ALTER TABLE biz.stock ADD COLUMN withheld text[]")
+            pg.execute("INSERT INTO biz.stock (product_handle, on_hand, on_hand_unit, as_of, stock_source, "
+                       "withheld) VALUES (%s, '1200', 'KG', '2026-12-05', 'sage', '{}')", (PROD,))
+            pg.execute("INSERT INTO biz.stock (product_handle, status_reason, withheld) VALUES "
+                       "(%s, 'no_source_states_stock', '{}'), (%s, NULL, '{on_hand}')", (PROD2, PROD3))
             # a schema whose code tables cannot be read: the summary still reads, codes stay
             pg.execute("CREATE SCHEMA bare")
             pg.execute("CREATE TABLE bare.sales_orders AS SELECT * FROM biz.sales_orders WHERE handle = %s", (SO,))
@@ -135,7 +153,8 @@ class RecordSummary(unittest.TestCase):
         self.assertEqual((facts["Type"], facts["Category"]), ("Raw material", "Raw Material"))
         # two meanings for one code, or a code no table holds: the code stays, never a guess
         self.assertEqual(self.facts(PROD2)[0]["Category"], "DUP")
-        self.assertEqual(self.facts(PROD3)[0], {"Type": "BULK", "Category": "PLABEL"})
+        self.assertEqual(self.facts(PROD3)[0], {"Type": "BULK", "Category": "PLABEL",
+                                               "On hand": "Withheld"})
         facts, _ = self.facts(SO)
         self.assertEqual((facts["Status"], facts["Salesperson"]), ("Closed", "Shannel Brooks (SB)"))
         facts, _ = self.facts(SO2)   # the login names two people: the code stays
@@ -146,6 +165,20 @@ class RecordSummary(unittest.TestCase):
         facts, related = self.facts(LOT)
         self.assertEqual(related["Product"], "Sodium Laureth Sulfate")
         self.assertEqual(facts["Lab ID"], "26334-2")
+
+    def test_a_lot_reads_its_state_at_read_time_never_the_raw_on_hold_flag(self) -> None:
+        old, _ = self.facts(LOT_OLD)       # released when last built, its expiry is past now
+        self.assertEqual(old["State"], "Expired")
+        self.assertNotIn("On hold", old)
+        self.assertEqual(self.facts(LOT_NEW)[0]["State"], "Released")
+        fin, _ = self.facts(LOT_FIN)
+        self.assertTrue(fin["State"].startswith("Consumed (QC says the lot is finished"))
+        self.assertNotIn("State", self.facts(LOT)[0])      # QC states nothing: no state is made up
+
+    def test_on_hand_is_the_item_pages_statement_with_its_source_and_day_or_not_stated_or_withheld(self) -> None:
+        self.assertEqual(self.facts(PROD)[0]["On hand"], "1200 KG (Sage, as of Dec 5, 2026; 7 KG in expired lots)")
+        self.assertTrue(self.facts(PROD2)[0]["On hand"].startswith("Not stated ("))
+        self.assertEqual(self.facts(PROD3)[0]["On hand"], "Withheld")
 
     def test_a_code_table_that_cannot_be_read_leaves_the_code_and_the_summary(self) -> None:
         with self.assertLogs("operator_api.record_summary", "WARNING"):

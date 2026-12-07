@@ -1613,18 +1613,13 @@ class InstructMixin(ia.InstructAssistMixin):
 
         # 2. Append-only assist.job_log (permitted for plx_api under migration 0082)
         job_id = f"sp_{upload_id[-12:]}"
+        from operating import assist_job
         try:
             with pool.connection() as pg:
-                pg.execute(
-                    "INSERT INTO assist.job_log (job_id, person, what, detail) "
-                    "VALUES (%s, %s, 'requested', %s::jsonb)",
-                    (job_id, owner, json.dumps({"text": detail_text, **plan_payload})),
-                )
-                pg.execute(
-                    "INSERT INTO assist.job_log (job_id, person, what, detail) "
-                    "VALUES (%s, %s, 'prepared', %s::jsonb)",
-                    (job_id, owner, json.dumps({"piece": 1, "index": 0, "prepared_id": upload_id, **plan_payload})),
-                )
+                assist_job.insert_row(pg, job_id, owner, "requested",
+                                      {"text": detail_text, **plan_payload}, origin="person")
+                assist_job.insert_row(pg, job_id, owner, "prepared",
+                                      {"piece": 1, "index": 0, "prepared_id": upload_id, **plan_payload})
                 pg.commit()
             return job_id
         except Exception:  # noqa: BLE001 - fall back to durable UploadDesk upload_id

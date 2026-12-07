@@ -2536,12 +2536,13 @@ export const InsightTile = memo(function InsightTile({
                 const checkedObj = data.checked ?? null;
                 return (
                   <>
-                    {checkedObj && ["reconciles", "differs"].includes(checkedObj.status) && (
+                    {checkedObj && ["reconciles", "differs", "not_checked"].includes(checkedObj.status) && (
                       <p
                         className={cn("text-[12px]", checkedObj.status === "differs" ? "text-late" : "text-muted")}
                         data-testid={`checked-${item.id}`}
                       >
-                        Checked: {tidyNumbers(checkedObj.says ?? "")}
+                        {checkedObj.status === "not_checked" ? "" : "Checked: "}
+                        {tidyNumbers(checkedObj.says ?? "")}
                       </p>
                     )}
                     {work && (

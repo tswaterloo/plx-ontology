@@ -1,7 +1,7 @@
 """A whole-row read resolved to the column it names, before a read runs.
 
 A shared condition reads a column a view built before it may lack as ``to_jsonb(<alias>) ->>
-'<column>'`` (``measures.record_class_sql``, the open-state and undated conditions): on
+'<column>'`` (the open-state and undated conditions): on
 either layout of the table the text runs, and a missing column reads NULL. Over a guarded
 view that whole-row read serialises every column of every row, masks included, before the
 condition can filter, so the planner can use nothing: the late-PO list took 32 s through the

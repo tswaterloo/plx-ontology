@@ -18,6 +18,7 @@ from operating import proactive_business as pb
 from operating import proactive_sheets as ps
 from operating import proactive_stock as ops
 from operating.tests.test_demand_forecast import seasonal
+from operating.tests import cash_world
 from operating.tests.test_proactive_business import item, sales_order
 from operating.tests.test_proactive_engine import (AS_OF, EXCLUDED_OID, OURS_OID, Engine,
                                                    World, people)
@@ -113,6 +114,10 @@ def bank_remittance(lines: list[tuple[str, str]]) -> str:
 
 
 class SheetAlerts(Engine):
+    def setUp(self) -> None:
+        super().setUp()
+        cash_world.patch(self)
+
 
     def run_rules(self, w: World, *rules: str, **options) -> dict:
         return self.run_engine(w, only=list(rules or ps.RULES), **options)

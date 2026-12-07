@@ -46,3 +46,15 @@ def drop_db(name: str) -> None:
 schema_migrations = scratch_db.schema_migrations
 ontology_migrations = scratch_db.ontology_migrations
 apply_migrations = scratch_db.apply_migrations
+
+
+def class_rows_from_pilot(conn, table: str, columns: set) -> None:
+    """A fixture table of a business view whose rows state the ``pilot`` flag: the record class
+    its builder gives them (pilot, else real) when a row names none, as an insert trigger."""
+    if not {"pilot", "record_class"} <= columns:
+        return
+    conn.execute(f"CREATE OR REPLACE FUNCTION biz.plx_fixture_class_{table}() RETURNS trigger "
+                 "LANGUAGE plpgsql AS $$ BEGIN NEW.record_class := coalesce(NEW.record_class, "
+                 "CASE WHEN NEW.pilot THEN 'pilot' ELSE 'real' END); RETURN NEW; END $$")
+    conn.execute(f"CREATE TRIGGER plx_fixture_class BEFORE INSERT ON biz.{table} "
+                 f"FOR EACH ROW EXECUTE FUNCTION biz.plx_fixture_class_{table}()")

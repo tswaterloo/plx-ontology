@@ -34,10 +34,10 @@ def named(schema: str = "biz") -> dict[str, dict[str, list[str]]]:
     guarded = sql_views.guarded_schema(schema)
     out: dict[str, dict[str, list[str]]] = {schema: {}, guarded: {}}
     for mid, m in sorted(measures.measures().items()):
-        # a measure over records (``source``) names the door's records and links, and the
-        # business views its link columns read; the view the entry's "view" label shows is no relation
-        named = ["records", "record_links"] + [h["to"] for h in m["source"]["columns"].values()
-                                                if "link" in h] if m.get("source") else [m["view"]]
+        # a measure over a source table (``source``) names its view and the views its joined
+        # columns read; the view the entry's "view" label shows is no relation
+        from operating import measure_sources
+        named = measure_sources.views_of(m) if m.get("source") else [m["view"]]
         for view in named:
             for s in (schema, guarded):
                 if s == schema and view in catalog.COMMS_DERIVED:

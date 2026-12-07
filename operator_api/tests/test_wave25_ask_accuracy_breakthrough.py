@@ -36,22 +36,27 @@ class SentencePatchFalsePositiveEliminationTests(unittest.TestCase):
 
 
 class PilotPolicyAndPromptDisciplineTests(unittest.TestCase):
-    def test_p0_2_governed_note_default_include_applies_only_to_pilot_not_of_record_or_is_bulk(self) -> None:
+    def test_p0_2_governed_note_says_each_exclusion_in_the_measures_own_plain_condition(self) -> None:
+        from operating import measures
         tool = sqlt.SqlTool(None)
         tool._told.clear()
         actor = type("Actor", (), {"key": "wave25_test_actor_p02"})()
+        pilot_cond = measures.readable_condition(
+            measures.bc_pilot_sql("sales_invoice_lines"), "sales_invoice_lines")
 
-        # 1. pilot exclusion gets default-include guidance
+        # 1. the pilot exclusion is said as the measures leave it out (one default for every
+        # measure), in the plain condition, never a whole-row read
         pilot_notes = sql_gov.governed(
             tool,
             "SELECT currency, SUM(revenue) FROM sales_invoice_lines GROUP BY 1",
             ["sales_invoice_lines"],
             actor,
         )
-        pilot = next(n for n in pilot_notes if n.get("leaves_out") == "pilot")
-        self.assertIn("include them in totals, rankings, and lists by default", pilot["note"])
-        self.assertIn("never filter NOT (pilot) unless", pilot["note"])
-        self.assertNotIn("leave them out the same way", pilot["note"])
+        pilot = next(n for n in pilot_notes if n.get("leaves_out") == pilot_cond)
+        self.assertIn("leave them out the same way", pilot["note"])
+        self.assertIn(f"NOT ({pilot_cond})", pilot["note"])
+        self.assertNotIn("to_jsonb", pilot["note"])
+        self.assertNotIn("include them in totals, rankings, and lists by default", pilot["note"])
 
         # 2. Non-pilot exclusions (sales_orders of_record / copy_of_record, emails is_bulk) MUST keep exclusion guidance!
         so_notes = sql_gov.governed(
@@ -60,7 +65,7 @@ class PilotPolicyAndPromptDisciplineTests(unittest.TestCase):
             ["sales_orders"],
             actor,
         )
-        non_pilot_so = [n for n in so_notes if n.get("leaves_out") != "pilot"]
+        non_pilot_so = [n for n in so_notes if n.get("leaves_out")]
         self.assertTrue(non_pilot_so, "expected non-pilot governed exclusions on sales_orders")
         for n in non_pilot_so:
             self.assertIn("leave them out the same way", n["note"], n)

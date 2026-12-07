@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime
 import unittest
+from decimal import Decimal
 
 from operating import page_reads
 from operator_api import models as m
@@ -127,3 +128,29 @@ class LotEnrichTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LotStateAndRemainingAreSaidOrWithheld(unittest.TestCase):
+    HANDLE = "api://public.receipt_raw_material/%7B%22id%22%3A9002%7D@v1"
+
+    def facts(self, **over):
+        row = {"lot_number": "L-1", "product": None, "item_code": None, "qc_status": "Released",
+               "status": "released", "status_reason": None, "remaining_quantity": None,
+               "remaining_unit": None, "expiry_date": None, "received_date": None,
+               "handle": self.HANDLE, "withheld": [], **over}
+        bk, view = _FakeBackend(), _FakeView([row])
+        values = [{"property": "lot_number", "value": "L-1", "citation": {"l1_handle": self.HANDLE}}]
+        return [f.text for f in lot_enrich(bk, view, "Lot L-1", values, [])]
+
+    def test_a_remaining_quantity_no_ledger_states_is_not_stated(self):
+        self.assertIn("Remaining: Not stated", self.facts())
+        self.assertIn("Remaining: 410 KG", self.facts(remaining_quantity=Decimal("410.0"), remaining_unit="KG"))
+
+    def test_a_masked_remaining_quantity_or_state_reads_withheld_never_not_stated(self):
+        got = self.facts(status=None, remaining_quantity=None, withheld=["status", "remaining_quantity"])
+        self.assertIn("Remaining: Withheld (not shared with your account)", got)
+        self.assertIn("Lot state: Withheld (not shared with your account)", got)
+        self.assertNotIn("Remaining: Not stated", got)
+        # a state QC does not state (empty, not masked) says nothing, as before
+        self.assertFalse([t for t in self.facts(status=None) if t.startswith("Lot state")])
+

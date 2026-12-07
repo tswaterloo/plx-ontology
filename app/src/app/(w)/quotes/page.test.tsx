@@ -503,6 +503,8 @@ describe("Quotes Workspace (/quotes)", () => {
         kind: "pdf",
         size: 24576,
         download_url: "/api/instruct/files/file_abc",
+        page_url: "/api/instruct/files/file_abc/report.html",
+        pdf_url: "/api/instruct/files/file_abc/report.pdf",
       },
       email: {
         prepared: true,
@@ -555,6 +557,9 @@ describe("Quotes Workspace (/quotes)", () => {
     const out = await screen.findByTestId("quote-finish-output");
     const pdfLink = within(out).getByTestId("quote-pdf-download");
     expect(pdfLink).toHaveAttribute("href", "/api/instruct/files/file_abc");
+    // 12-06: the finish designs the quotation page; the person can open the page itself
+    expect(within(out).getByTestId("quote-page-open")).toHaveAttribute(
+      "href", "/api/instruct/files/file_abc/report.html");
     expect(within(out).getByTestId("prepared-card-pw_email_1")).toBeInTheDocument();
     expect(within(out).getByTestId("prepared-card-pw_bc_1")).toBeInTheDocument();
     expect(within(out).getByTestId("quote-finish-sage")).toHaveTextContent("Q_03122026.CDEF");

@@ -30,6 +30,9 @@ share, date, code or record fact is ever typed by the model. The grammar:
 - filtered: ``{{count(sql://<id>[status=open])}}``, ``{{sum(sql://<id>[customer=X].total)}}``,
   ``min``/``max``/``avg``: over the matching rows, only when every row of the result was
   shown (else an error: count with a query);
+- a format after a pipe at the end (``read_ref``): ``| money`` an amount, printed to the
+  cent of its currency and grouped (its currency its own or its row's; ``| money CAD``
+  names it and must agree), ``| id`` a code or year printed as its digits;
 - arithmetic over those (``+ - * /``, parentheses, plain numbers) with ``| N`` for N
   decimal places: ``{{sum(sql://a.v, CAD) / sum(sql://b.v, CAD) * 100 | 1}}`` is a share
   of unrounded totals; ``{{days(sql://<id>#row=0.requested_date, today)}}`` the days
@@ -67,9 +70,9 @@ from .ask_refs_figures import (  # noqa: F401 - re-exported: the reference API i
     _parsed, _plain, backing, signs, typed)
 from .ask_refs_cells import (  # noqa: F401 - re-exported: the reference API is one module
     MAYBE_WITHHELD, NO_UNIT_COLUMN, NOT_RECORDED, UNIT_NOT_KNOWN, UNIT_NOT_RECORDED, WITHHELD,
-    RefError, UnitsMixed, Value, _cell_currency, _cell_value, _infer_col_currency,
+    RefError, UnitsMixed, Value, _ISO_CURRENCY_CODES, _cell_currency, _cell_value, _infer_col_currency,
     _infer_col_unit, _money_col, _profile_single_currency, _profile_unit, _unquote_col,
-    cell_value, empty_words, is_quantity, unit_column, view_empty)
+    cell_value, empty_words, is_quantity, row_currency, unit_column, view_empty)
 
 _SENT_END = re.compile(
     r"(?:(?<=[.!?])|(?<=[.!?]\*\*)|(?<=[.!?][\"')\]])|(?<=[.!?]\*\*[\"')\]]))\s+(?=[A-Z0-9*{\"'(\[])"
@@ -495,56 +498,81 @@ def _view_columns(views: Iterable[str]) -> Optional[dict[str, frozenset[str]]]:
     return {k: frozenset(v) for k, v in out.items()}
 
 
+QUOTE_TOOL = "plx.quote"   # a priced draft's document is results too (``quote_api.quote_results``)
+
+
+def is_quote(event: Mapping[str, Any]) -> bool:
+    return str(event.get("name") or "").split("__")[-1].replace(".", "_") \
+        == QUOTE_TOOL.replace(".", "_")
+
+
+def results_of(event: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The results a tool call gave, as ``plx.sql`` shapes one (``result``, ``columns``,
+    ``rows``, ``profile``): a ``plx.sql`` or table read's own answer, or the parts of a
+    ``plx.quote`` answer about one priced draft (``results``: its header, lines, taxes and
+    totals; an older answer's ``lines``); none for any other call or a failed one."""
+    if event.get("type") != "tool_call" or event.get("is_error"):
+        return []
+    name = str(event.get("name") or "")
+    got = _parsed(event.get("result"))
+    if is_quote(event):
+        if not isinstance(got, Mapping):
+            return []
+        parts = got.get("results") if isinstance(got.get("results"), list) \
+            else [got.get("lines")]
+    elif name in (SQL_TOOL, DOC_TOOL):
+        parts = [got]
+    else:
+        return []
+    return [p for p in parts if isinstance(p, Mapping) and isinstance(p.get("result"), str)
+            and not p.get("error")]
+
+
 def results(events: Sequence[Mapping[str, Any]]) -> dict[str, Result]:
     """Every ``plx.sql`` result the session got, by id: its columns, the rows it showed
-    (by their row number in the whole result; a page adds its rows) and its profile."""
+    (by their row number in the whole result; a page adds its rows) and its profile; a
+    priced quote draft's document too (``results_of``)."""
     out: dict[str, Result] = {}
     for event in events:
-        if event.get("type") != "tool_call" or event.get("is_error") \
-                or str(event.get("name") or "") not in (SQL_TOOL, DOC_TOOL):
-            continue
-        got = _parsed(event.get("result"))
-        if not isinstance(got, Mapping) or not isinstance(got.get("result"), str) \
-                or got.get("error"):
-            continue
-        if str(event.get("name")) == DOC_TOOL and not got["result"].startswith("doc://"):
-            continue
-        rid = got["result"]
-        # a column is its name as text: a document's header cell comes wrapped (its
-        # ``untrusted_text``), a blank or numbered one as None or a number; every reader of
-        # ``columns`` (a name match, a quoted-alias scan) reads text, never a TypeError
-        kept = out.setdefault(rid, Result([
-            "" if c is None else str(_plain(c)) if isinstance(_plain(c), (str, int, float))
-            else json.dumps(_plain(c), default=str)
-            for c in got.get("columns") or []]))
-        if isinstance(got.get("profile"), Mapping):
-            kept.profile = dict(got["profile"])
-        if isinstance(got.get("excluded"), list):
-            kept.excluded = [x for x in got["excluded"] if isinstance(x, Mapping)]
-        args = _event_args(event)
-        kept.aggregate = kept.aggregate or one_aggregate_row(got, args)
-        kept.rid = rid
-        if kept.sql is None and str(event.get("name")) == SQL_TOOL:
-            measure = got.get("measure") if isinstance(got.get("measure"), Mapping) else {}
-            said = _plain(measure.get("sql")) if measure else args.get("sql")
-            if isinstance(said, str) and said.strip():
-                kept.sql = said
-        withheld = got.get("withheld")
-        if isinstance(withheld, Mapping):
-            kept.withheld = kept.withheld | frozenset(
-                str(c).casefold() for cols in withheld.values() if isinstance(cols, Mapping)
-                for c in cols)
-        kept.partial = kept.partial or bool(got.get("partial")) or bool(kept.withheld) \
-            or bool(kept.profile.get("nulls_include_withheld"))
-        views = [str(v) for v in got.get("views") or () if isinstance(v, str)]
-        if views and kept.view_columns is None:
-            kept.view_columns = _view_columns(views)
-        for row in got.get("rows") or ():
-            if not isinstance(row, Mapping):
+        for got in results_of(event):
+            if str(event.get("name")) == DOC_TOOL and not got["result"].startswith("doc://"):
                 continue
-            m = re.search(r"#row=([0-9]+)$", str(row.get("cite") or ""))
-            if m and isinstance(row.get("cells"), list):
-                kept.rows[int(m.group(1))] = row["cells"]
+            rid = got["result"]
+            # a column is its name as text: a document's header cell comes wrapped (its
+            # ``untrusted_text``), a blank or numbered one as None or a number; every reader of
+            # ``columns`` (a name match, a quoted-alias scan) reads text, never a TypeError
+            kept = out.setdefault(rid, Result([
+                "" if c is None else str(_plain(c)) if isinstance(_plain(c), (str, int, float))
+                else json.dumps(_plain(c), default=str)
+                for c in got.get("columns") or []]))
+            if isinstance(got.get("profile"), Mapping):
+                kept.profile = dict(got["profile"])
+            if isinstance(got.get("excluded"), list):
+                kept.excluded = [x for x in got["excluded"] if isinstance(x, Mapping)]
+            args = _event_args(event)
+            kept.aggregate = kept.aggregate or one_aggregate_row(got, args)
+            kept.rid = rid
+            if kept.sql is None and str(event.get("name")) == SQL_TOOL:
+                measure = got.get("measure") if isinstance(got.get("measure"), Mapping) else {}
+                said = _plain(measure.get("sql")) if measure else args.get("sql")
+                if isinstance(said, str) and said.strip():
+                    kept.sql = said
+            withheld = got.get("withheld")
+            if isinstance(withheld, Mapping):
+                kept.withheld = kept.withheld | frozenset(
+                    str(c).casefold() for cols in withheld.values() if isinstance(cols, Mapping)
+                    for c in cols)
+            kept.partial = kept.partial or bool(got.get("partial")) or bool(kept.withheld) \
+                or bool(kept.profile.get("nulls_include_withheld"))
+            views = [str(v) for v in got.get("views") or () if isinstance(v, str)]
+            if views and kept.view_columns is None:
+                kept.view_columns = _view_columns(views)
+            for row in got.get("rows") or ():
+                if not isinstance(row, Mapping):
+                    continue
+                m = re.search(r"#row=([0-9]+)$", str(row.get("cite") or ""))
+                if m and isinstance(row.get("cells"), list):
+                    kept.rows[int(m.group(1))] = row["cells"]
     return out
 
 
@@ -636,6 +664,8 @@ class _Parser:
             kind = next(k for k in ("ref", "num", "name", "op") if m.group(k))
             self.toks.append((kind, m))
         self.i, self.found, self.today = 0, found, today
+        # the currency each cell read states on its row (``row_currency``)
+        self.row_currencies: list[Optional[str]] = []
 
     def peek(self) -> tuple[Optional[str], Any]:
         return self.toks[self.i] if self.i < len(self.toks) else (None, None)
@@ -707,6 +737,7 @@ class _Parser:
                 row = res.one(sel, rid)
             elif row not in res.rows:
                 raise RefError(f"row {row} of {rid} was not shown to you (page it first)")
+            self.row_currencies.append(row_currency(res, res.rows[row], col))
             return cell_value(res, res.rows[row], col)
         if kind == "name" and m.group("name") == "today":
             return Value(date=self.today)
@@ -1168,23 +1199,104 @@ def _unit_follows(after: str, unit: str, found: Mapping[str, Result], today: dt.
     return re.match(r"[ \t]+" + re.escape(unit) + r"(?![\w])", after, re.I) is not None
 
 
-def value_of(body: str, found: Mapping[str, Result], today: dt.date
-             ) -> tuple[Value, Optional[int]]:
-    """One reference's value as the host computes it (a number with its currency and
-    whether it is money, a date or text) and the decimal places it asks for (``| N``),
-    unprinted: ``evaluate`` prints it into words, a made report places it (``report_layout``)."""
-    expr, places = body, None
+# A reference's format, after a pipe at its end: ``| N`` decimal places, ``| money`` an amount
+# (``| money CAD``: with the currency the writer says, which must agree with its row's),
+# ``| id`` a number that is a code or a year (its digits as stored, never grouped).
+_FORMAT = re.compile(r"\\?\|\s*(?:(?P<places>[0-9])|(?P<money>money)(?:\s+(?P<ccy>[A-Za-z]{3}))?"
+                     r"|(?P<id>id))\s*$", re.I)
+MONEY_FIX = ("an amount is written {{<ref>|money}} (printed to the cent of its currency, "
+             "grouped: 1,185.00), a count or measure {{<ref>|0}} (or | N decimals), a code or "
+             "year {{<ref>|id}}")
+
+
+@dataclass
+class Read:
+    """One reference as the host reads it: its value, the decimal places it asks for, its
+    format (``money``, ``id``, ``places`` or None: none said) and the currencies the rows of
+    the cells it reads state (``row_currency``)."""
+    value: Value
+    places: Optional[int]
+    format: Optional[str]
+    row_currencies: tuple[Optional[str], ...] = ()
+
+
+def read_ref(body: str, found: Mapping[str, Result], today: dt.date) -> Read:
+    """``value_of`` with what a page checks: the format the reference says and the
+    currencies its cells' rows state. ``| money``: the value is an amount, printed with its
+    currency's decimals (every currency the host knows has 2: ``_ISO_CURRENCY_CODES``) and
+    grouped; its currency is its own (a money column's, a sum's) or its row's, else the one
+    the writer names (``| money CAD``), which must agree; none known refuses it (never a
+    guess). ``| id``: a whole number printed as its digits (a code, a year)."""
+    expr, places, fmt, said = body, None, None, None
     # Markdown tables often escape the pipe inside ``{{expr \| 1}}``; accept both ``| N`` and ``\| N``.
-    m = re.search(r"\\?\|\s*([0-9])\s*$", body)
+    m = _FORMAT.search(body)
     if m:
-        expr, places = body[:m.start()], int(m.group(1))
+        expr = body[:m.start()]
+        if m.group("places") is not None:
+            places, fmt = int(m.group("places")), "places"
+        elif m.group("money"):
+            fmt, said = "money", (m.group("ccy") or "").upper() or None
+        else:
+            fmt = "id"
     p = _Parser(expr, found, today)
     value = p.expr()
     if p.i != len(p.toks):
         raise RefError(f"cannot read {p.toks[p.i][1].group(0).strip()!r}")
     if value.text is not None and places is not None:
         raise RefError("decimal places go with a number")
-    return value, places
+    rows = tuple(p.row_currencies)
+    if fmt == "money":
+        if value.number is None:
+            raise RefError("| money goes with an amount (a number)")
+        if value.unit in ("count", "days", "pct") or value.qty_unit or value.unit_note:
+            raise RefError("| money goes with an amount, and that figure is a count, "
+                           "quantity or share")
+        if said is not None and said not in _ISO_CURRENCY_CODES:
+            raise RefError(f"{said} is no currency the host knows ("
+                           + ", ".join(sorted(_ISO_CURRENCY_CODES)) + ")")
+        stated = {c for c in rows if c}
+        if len(stated) > 1:
+            raise RefError("its cells' rows are in different currencies ("
+                           + ", ".join(sorted(stated)) + ")")
+        own = value.currency or next(iter(stated), None)
+        if own and said and own != said:
+            raise RefError(f"that amount is in {own}, not {said}")
+        ccy = own or said
+        if ccy is None:
+            raise RefError("| money needs the amount's currency and its row states none: "
+                           "select its currency column beside it, or write | money <CODE> "
+                           "with the currency the records you read hold")
+        value = replace(value, money=True, currency=ccy)
+    elif fmt == "id":
+        if value.number is None or value.number != value.number.to_integral_value():
+            raise RefError("| id goes with a whole number (a code or a year)")
+        value = Value(text=format(value.number.to_integral_value(), "f"))
+    return Read(value, places, fmt, rows)
+
+
+def value_of(body: str, found: Mapping[str, Result], today: dt.date
+             ) -> tuple[Value, Optional[int]]:
+    """One reference's value as the host computes it (a number with its currency and
+    whether it is money, a date or text) and the decimal places it asks for (``| N``),
+    unprinted: ``evaluate`` prints it into words, a made report places it (``report_layout``).
+    Its format (``| money``, ``| id``): ``read_ref``."""
+    got = read_ref(body, found, today)
+    return got.value, got.places
+
+
+def money_unsaid(got: Read, *, context: bool) -> bool:
+    """Whether ``got`` is a number printed in a money context without saying what it is: a
+    number the result does not type (no money column of a view), no count, quantity or
+    share, with no format (``| money``, ``| N``, ``| id``), where money is in play: its value
+    carries a currency, a row it reads states one (``row_currency``), or ``context`` (the
+    writer's own: a customer document, or a part that says its currency). Such a figure
+    printed bare loses its cents ("185" for 185.00): the page asks for its format."""
+    v = got.value
+    if got.format is not None or v.number is None or v.money or v.literal:
+        return False
+    if v.unit in ("count", "days", "pct") or v.qty_unit or v.unit_note:
+        return False
+    return bool(context or v.currency or any(got.row_currencies))
 
 
 def results_named(body: str) -> list[str]:

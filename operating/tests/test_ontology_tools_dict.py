@@ -15,29 +15,6 @@ from operating.tests import test_generic_views as tgv
 from tests import test_ontology_tools_evidence as ev
 
 
-class _FakeCur:
-    def __init__(self, rows):
-        self._rows = rows
-
-    def fetchone(self):
-        return self._rows[0] if self._rows else None
-
-    def fetchall(self):
-        return list(self._rows)
-
-
-class _FakePg:
-    def __init__(self, link_rows):
-        self.calls: list[tuple[str, tuple]] = []
-        self._link_rows = link_rows
-
-    def execute(self, sql, params=()):
-        self.calls.append((sql, tuple(params)))
-        if "to_regclass('record_links')" in sql:
-            return _FakeCur([("record_links",)])
-        return _FakeCur(self._link_rows)
-
-
 class TypeKeysUnitTest(unittest.TestCase):
     def test_extracts_date_amount_and_party_keys_from_schema_only(self):
         entry = {
@@ -107,44 +84,6 @@ class TypeKeysUnitTest(unittest.TestCase):
                 otd.type_keys(entry)
         self.assertTrue(any("Broken.fields" in m for m in logs.output), logs.output)
 
-    def test_link_counts_for_type_filters_by_declared_link_types_in_one_pass(self):
-        pg = _FakePg([
-            ("Customer", "Customer.same_record_as", "Customer", "verified", 2),
-            ("MCTask", "MCTask.about", "Customer", "corroborated", 5),
-        ])
-        entry = {
-            "type": "Customer",
-            "label_fields": ["name"],
-            "links_out": [{"link_type": "Customer.same_record_as", "to": "Customer"}],
-            "links_in": [{"link_type": "MCTask.about", "from": "MCTask"}],
-        }
-        got = otd.for_type(pg, entry, 10)
-        self.assertEqual(len(pg.calls), 2)
-        sql, params = pg.calls[1]
-        self.assertIn("link_type = ANY(%s)", sql)
-        self.assertNotIn("UNION ALL", sql)
-        self.assertEqual(params, (["Customer.same_record_as", "MCTask.about"],
-                                  "Customer", "Customer"))
-        self.assertEqual(got["links_with_counts"], [
-            {"direction": "in", "link_type": "MCTask.about", "other_type": "MCTask",
-             "tier": "corroborated", "count": 5},
-            {"direction": "in", "link_type": "Customer.same_record_as", "other_type": "Customer",
-             "tier": "verified", "count": 2},
-            {"direction": "out", "link_type": "Customer.same_record_as", "other_type": "Customer",
-             "tier": "verified", "count": 2},
-        ])
-
-    def test_link_counts_for_type_fallback_without_declared_links_is_single_pass(self):
-        pg = _FakePg([("Undeclared", "Undeclared.ref", "Customer", "lead", 3)])
-        got = otd.link_counts_for_type(pg, "Undeclared")
-        sql, params = pg.calls[1]
-        self.assertNotIn("link_type = ANY(%s)", sql)
-        self.assertNotIn("UNION ALL", sql)
-        self.assertEqual(params, ("Undeclared", "Undeclared"))
-        self.assertEqual(got, [{"direction": "out", "link_type": "Undeclared.ref",
-                                "other_type": "Customer", "tier": "lead", "count": 3}])
-
-
 class DictionaryThroughTheDoorTest(tcr.ChainRead):
     def _dictionary(self, actor=tcr.FULL):
         out = self.call({"describe": "dictionary"}, actor)
@@ -153,27 +92,28 @@ class DictionaryThroughTheDoorTest(tcr.ChainRead):
                          json.dumps(out)[:1500])
         return out
 
-    def test_describe_type_includes_dictionary_with_links_and_counts(self):
+    def test_a_record_type_is_described_only_by_the_dictionary(self):
+        # a record type is no view the model describes (C9): no sample of raw records
         got = self.call({"describe": "MCTask"}, tcr.FULL)
-        self.assertNotIn("error", got, got)
-        d = got["dictionary"]
-        self.assertEqual(d["type"], "MCTask")
-        self.assertGreaterEqual(d["records"], 1)
+        self.assertEqual(got["error"]["code"], "unknown_view", got)
+        by_type = {r["type"]: r for r in self.cells(self._dictionary(tcr.FULL))}
+        d = by_type["MCTask"]
+        self.assertGreaterEqual(int(d["records"]), 1)
+        links = json.loads(d["links_with_counts"])
         self.assertTrue(any(lk["link_type"] == "MCTask.about" and lk["tier"] == "corroborated"
-                            and lk["count"] >= 1 for lk in d["links_with_counts"]),
-                        d["links_with_counts"])
+                            and lk["count"] >= 1 for lk in links), links)
         self.assertTrue(any(lk["link_type"] == "MCTask.about" and lk["tier"] == "lead"
-                            and lk["count"] >= 1 for lk in d["links_with_counts"]),
-                        d["links_with_counts"])
+                            and lk["count"] >= 1 for lk in links), links)
         self.assertEqual(d["party_key"], "MCTask.about -> Customer")
+        # a type's tables name only views the model reads (never the raw records)
+        from operating.pg import sql_views
+        for row in by_type.values():
+            self.assertEqual(set(row["tables"] or ()) & set(sql_views.RAW), set(), row)
 
         # party type leads with its own label field and shows both sides of self-links
-        cust = self.call({"describe": "Customer"}, tcr.FULL)
-        self.assertNotIn("error", cust, cust)
-        cd = cust["dictionary"]
+        cd = by_type["Customer"]
         self.assertEqual(cd["party_key"], "name")
-        self.assertEqual(cd["party_keys"][0]["via"], "self_label")
-        same_dirs = {(lk["direction"], lk["tier"]) for lk in cd["links_with_counts"]
+        same_dirs = {(lk["direction"], lk["tier"]) for lk in json.loads(cd["links_with_counts"])
                      if lk["link_type"] == "Customer.same_record_as"}
         self.assertEqual(same_dirs, {("out", "verified"), ("in", "verified"),
                                      ("out", "lead"), ("in", "lead")})
@@ -197,8 +137,6 @@ class DictionaryThroughTheDoorTest(tcr.ChainRead):
         self.assertTrue(all("tier" in lk for lk in mc_links), mc_links)
         mc_tiers = {lk["tier"] for lk in mc_links if lk["link_type"] == "MCTask.about"}
         self.assertEqual(mc_tiers, {"corroborated", "lead"})
-        mc_single = self.call({"describe": "MCTask"}, tcr.FULL)["dictionary"]["links_with_counts"]
-        self.assertEqual(mc_links, mc_single)
 
         # respects per-reader door: NOBODY sees 0 records and 0 link counts
         nobody = self._dictionary(tcr.NOBODY)
@@ -224,11 +162,9 @@ class DictionaryThroughTheDoorTest(tcr.ChainRead):
         self.assertEqual(ops_inv[key], full_inv[key] - 1)
         self.assertGreaterEqual(ops_inv[key], 2)
 
-        # Single-type describe matches all_types for OPS too
-        ops_single = self.call({"describe": "SalesInvoice"}, tcr.OPS)
-        self.assertNotIn("error", ops_single, ops_single)
-        self.assertEqual(ops_single["dictionary"]["links_with_counts"],
-                         json.loads(ops_by["SalesInvoice"]["links_with_counts"]))
+        # no single-type describe for OPS either (C9): the dictionary is the one
+        self.assertEqual(self.call({"describe": "SalesInvoice"}, tcr.OPS)["error"]["code"],
+                         "unknown_view")
 
         # Once people_excluded covers current versions, FULL_KEY non-business records
         # (SharePointListItem) and mail-evidenced links (MCTask.about) appear for FULL only.

@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from urllib.parse import quote
 import unittest.mock
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -211,6 +211,8 @@ def world(**broken):
         # what the late count can judge (12-02 audit: Home said "1 late" while nothing dated
         # 112 of 131 open orders); ``undated`` breaks it to the count the page left unsaid
         "late?offset=0&limit=1": {"total": len(late), "items": late[:1], "more": len(late) > 1,
+                                  "buckets": [{"id": "header_requested_date", "kind": "listed",
+                                               "count": len(late)}],
                                   **({} if broken.get("undated") else {"dating": {
                                       "open": 131, "undated": 112, "delivered": 3,
                                       "status_unknown": 78}})},
@@ -286,7 +288,20 @@ def world(**broken):
                280225.51, 78205.21 if not broken.get("margin") else 175702.18, 377982.02)]}
     routes["object/SalesInvoice/IN9?quick=1"] = {"reading": False, "related": [
         {"type": "Customer", "object_id": "C:1"}]}
+    routes["records/list?view=batches&f=on_hold:yes&limit=1&facets=false"] = {"total": 3}
+    routes["records/list?view=purchase_orders&f=verdict:late&limit=1&facets=false"] = {
+        "total": len(late)}
     answers = {
+        # the invariants (operating/numbers_invariants.py): the measure's stored value of the
+        # late orders is the late count, of any other measure 3; every view rule holds
+        "measure_values": lambda p: [("now", "", len(late) if p[0] == "late_purchase_orders" else 3,
+                                      0)],
+        "po_value_lines": [(578, 0)], "po_value": [(5000, 0, 6000, 0, 5000, 0, 0)],
+        "po_stated_unpriced": [(36000, 0)], "po_outstanding": [(5329, 0)],
+        "owed": [(100, 90, 0, 0)], "owed_empty": [(10, 0)], "currency_rows": [(100, 0)],
+        # open receivables against Sage's open ledger: (currency, customers, customers apart, ours less Sage's)
+        "ar_invoices_vs_ledger": [("CAD", 110, 0, Decimal("0")), ("USD", 22, 0, Decimal("0"))],
+        "ar_balances_vs_ledger": [("CAD", 130, 0, Decimal("0")), ("USD", 28, 0, Decimal("0"))],
         "late_pos": [("106001", "DSM")], "test_pos": [("PO100109",)],
         "po_dating": [(131, 112, 3, 78)],
         # the listed number another order also carries (BC PO100439 / the Portal's PO100439)
@@ -315,6 +330,7 @@ def world(**broken):
         "open_orders_of": [(8,)], "sales_ytd": [("CAD", Decimal("231194.29"))],
         "top_mailboxes": [("Vince Alton", "vince@x.com")], "person_mail": [(2039,)],
         "invoice_subjects": [("hi", "IN1", Decimal("100.00"), "USD", Decimal("100.00"))],
+        "stock_reconcile": [("reconciles", 100)],
         "revenue_combined": [
             (date(2026, 10, 1), "CAD", Decimal("637051.47"), Decimal("637051.47")),
             (date(2026, 10, 1), "USD", Decimal("688513.34"), Decimal("860641.675")),
@@ -372,6 +388,28 @@ class Fixture(unittest.TestCase):
         self.assertEqual(unsaid["late_pos.list_total"].status, "match")
         shared, _ = run_world(shared=True)
         self.assertEqual(shared["late_pos.number_one_order"].status, "mismatch")
+
+    def test_open_receivables_short_of_sage_are_counted_per_customer_and_stated_per_currency(self):
+        """12-07: 14 invoices keyed straight into AR were no sales_invoices row, so our open
+        invoices fell CA$294,038.36 and US$262,934.04 short of Sage's open ledger (5 and 6
+        customers): the rule counts the customers apart and says the delta per currency."""
+        routes, answers = world()
+        answers["ar_invoices_vs_ledger"] = [("CAD", 110, 5, Decimal("-294038.36")),
+                                            ("USD", 22, 6, Decimal("-262934.04"))]
+        ctx = nc.Ctx(api_for(FakeApp(routes)), FakeDb(answers), NOW)
+        got = {r.id: r for r in nc.run_checks(ctx, "invariant.ar_open")}
+        short, whole = got["invariant.ar_open.invoices_vs_ledger"], got["invariant.ar_open.balances_vs_ledger"]
+        self.assertEqual((ctx.disagreements["ar_open.invoices_vs_ledger"]["count"],
+                          ctx.disagreements["ar_open.invoices_vs_ledger"]["of"]), (11, 132))
+        self.assertIn("CAD -294038.36", short.detail)
+        self.assertIn("USD -262934.04", short.detail)
+        self.assertEqual(ctx.disagreements["ar_open.balances_vs_ledger"]["count"], 0)   # no rule turns red for another
+        self.assertIn("CAD +0.00", whole.detail)
+        sqls = FakeDb(answers)
+        nc.run_checks(nc.Ctx(api_for(FakeApp(routes)), sqls, NOW), "invariant.ar_open")
+        self.assertIn("biz.receivable_documents", sqls.sqls["ar_invoices_vs_ledger"])
+        self.assertIn("biz.sales_invoices", sqls.sqls["ar_invoices_vs_ledger"])
+        self.assertIn("biz.customer_balances", sqls.sqls["ar_balances_vs_ledger"])
 
     def test_an_unapplied_receipt_never_reads_as_a_debt_over_60_days(self):
         healthy, _ = run_world()
@@ -647,6 +685,44 @@ class StatusAndAlarm(unittest.TestCase):
             self.assertEqual(alarm.numbers_check(state, NOW, False)["state"], "breach")
             put({"checked_at": "garbage"})
             self.assertEqual(alarm.numbers_check(state, NOW, False)["state"], "breach")
+
+    def test_stock_history_that_does_not_add_up_is_information_a_rising_cause_is_the_breach(self):
+        """Some Sage items' history can never add up to on hand (stock that predates it), so the
+        check cannot be a difference against 0 that never closes: the items that do not, by
+        cause, are standing disagreements; the alarm stays open only on a cause whose share of
+        items rose against the last earlier day, and a count that rises with the items does not."""
+        routes, answers = world()
+
+        def night(day, opening, items=1000):
+            answers["stock_reconcile"] = [
+                ("reconciles", items - opening - 16), ("opening_balance_before_history", opening),
+                ("unit_not_convertible", 16)]
+            status = nc.run(state, api=api_for(FakeApp(routes)), db=FakeDb(answers),
+                            now=NOW + timedelta(days=day))
+            path = state / "numbers-check" / "status.json"
+            kept = json.loads(path.read_text())
+            kept.update(mismatch=0, unreadable=0, results=[])   # this fixture's other checks: none
+            path.write_text(json.dumps(kept))
+            return status, alarm.numbers_check(state, NOW + timedelta(days=day, hours=1), True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            first, found = night(0, 229)
+            self.assertEqual([r["status"] for r in first["results"]
+                              if r["id"] == "stock_reconcile"], ["match"])   # information
+            self.assertIn("229 of 1000 items", found["detail"])
+            self.assertEqual(found["state"], "ok")                           # a first run: no change
+            for day, opening, items in ((1, 229, 1000), (2, 458, 2000)):     # standing; a count that
+                status, found = night(day, opening, items)                   # rises with the table
+                d = status["disagreements"]["stock_opening_balance_before_history"]
+                self.assertEqual(d["share_change"], 0.0)
+                self.assertEqual(found["state"], "ok", day)
+            status, found = night(3, 600, 2000)                              # a share that rose
+            self.assertGreater(status["disagreements"]["stock_opening_balance_before_history"]
+                               ["share_change"], 0)
+            self.assertEqual((found["state"], found["value"]), ("breach", 1))
+            status, found = night(4, 500, 2000)                              # a fall closes it
+            self.assertEqual(found["state"], "ok")
 
     def test_the_alarm_is_wired_into_the_pass_and_the_daily_mail(self):
         from operating import ops_alarms

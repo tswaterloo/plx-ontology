@@ -16,6 +16,7 @@ from operating import autopilot_reading
 from operating import autopilot_collections as ac
 from operating import proactive_sheets as ps
 from operating.tests.test_autopilot_replay import World
+from operating.tests import cash_world
 from operating.tests.test_proactive_engine import EXCLUDED_OID, OURS_OID
 from operating.tests.test_proactive_threads import BOSS, OURS, mail, people
 
@@ -38,6 +39,10 @@ def spec_of(reg: dict) -> dict:
 
 
 class Collections(World):
+    def setUp(self) -> None:
+        super().setUp()
+        cash_world.patch(self)
+
     def holder(self, code: str = "SYNTHCUST") -> str:
         return self.w.obj("Customer", {"erp_code": code, "name": f"Synth {code}"},
                           binding="portal.sage_ar_customers", audience="api:sage.ar_customers")

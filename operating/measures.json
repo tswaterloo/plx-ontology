@@ -36,13 +36,13 @@
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_invoice_lines) ->> 'record_class', CASE WHEN (to_jsonb(sales_invoice_lines) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(sales_invoice_lines) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(sales_invoice_lines.record_class, '') = 'pilot'",
      "says": "invoices held only in Business Central"
     },
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_invoice_lines) ->> 'record_class', CASE WHEN (to_jsonb(sales_invoice_lines) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(sales_invoice_lines.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     }
    ],
@@ -104,13 +104,13 @@
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_invoice_lines) ->> 'record_class', CASE WHEN (to_jsonb(sales_invoice_lines) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(sales_invoice_lines) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(sales_invoice_lines.record_class, '') = 'pilot'",
      "says": "invoices held only in Business Central"
     },
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_invoice_lines) ->> 'record_class', CASE WHEN (to_jsonb(sales_invoice_lines) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(sales_invoice_lines.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     }
    ],
@@ -163,13 +163,13 @@
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_invoice_lines) ->> 'record_class', CASE WHEN (to_jsonb(sales_invoice_lines) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(sales_invoice_lines) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(sales_invoice_lines.record_class, '') = 'pilot'",
      "says": "invoices held only in Business Central"
     },
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_invoice_lines) ->> 'record_class', CASE WHEN (to_jsonb(sales_invoice_lines) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(sales_invoice_lines.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     }
    ],
@@ -222,13 +222,13 @@
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_invoice_lines) ->> 'record_class', CASE WHEN (to_jsonb(sales_invoice_lines) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(sales_invoice_lines) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(sales_invoice_lines.record_class, '') = 'pilot'",
      "says": "invoices held only in Business Central"
     },
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_invoice_lines) ->> 'record_class', CASE WHEN (to_jsonb(sales_invoice_lines) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(sales_invoice_lines.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     }
    ],
@@ -277,13 +277,13 @@
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_invoices) ->> 'record_class', CASE WHEN (to_jsonb(sales_invoices) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(sales_invoices) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(sales_invoices.record_class, '') = 'pilot'",
      "says": "invoices held only in Business Central"
     },
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_invoices) ->> 'record_class', CASE WHEN (to_jsonb(sales_invoices) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(sales_invoices.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     }
    ],
@@ -354,13 +354,13 @@
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'record_class', CASE WHEN (to_jsonb(sales_orders) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(sales_orders.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     },
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'record_class', CASE WHEN (to_jsonb(sales_orders) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(sales_orders) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(sales_orders.record_class, '') = 'pilot'",
      "says": "Business Central pilot orders (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
     }
    ],
@@ -414,13 +414,13 @@
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'record_class', CASE WHEN (to_jsonb(sales_orders) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(sales_orders.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     },
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'record_class', CASE WHEN (to_jsonb(sales_orders) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(sales_orders) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(sales_orders.record_class, '') = 'pilot'",
      "says": "Business Central pilot orders (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
     }
    ],
@@ -496,7 +496,7 @@
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'record_class', CASE WHEN (to_jsonb(sales_orders) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(sales_orders.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     },
     {
@@ -508,7 +508,7 @@
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'record_class', CASE WHEN (to_jsonb(sales_orders) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(sales_orders) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(sales_orders.record_class, '') = 'pilot'",
      "says": "Business Central pilot orders (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
     }
    ]
@@ -569,13 +569,13 @@
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'record_class', CASE WHEN (to_jsonb(sales_orders) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(sales_orders.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     },
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'record_class', CASE WHEN (to_jsonb(sales_orders) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(sales_orders) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(sales_orders.record_class, '') = 'pilot'",
      "says": "Business Central pilot orders (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
     }
    ]
@@ -633,13 +633,13 @@
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(customer_balances) ->> 'record_class', CASE WHEN (to_jsonb(customer_balances) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(customer_balances.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     },
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(customer_balances) ->> 'record_class', CASE WHEN (to_jsonb(customer_balances) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(customer_balances) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(customer_balances.record_class, '') = 'pilot'",
      "says": "Business Central pilot receivable documents (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
     }
    ]
@@ -681,13 +681,13 @@
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(customer_balances) ->> 'record_class', CASE WHEN (to_jsonb(customer_balances) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(customer_balances.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     },
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(customer_balances) ->> 'record_class', CASE WHEN (to_jsonb(customer_balances) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(customer_balances) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(customer_balances.record_class, '') = 'pilot'",
      "says": "Business Central pilot receivable documents (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
     }
    ]
@@ -736,13 +736,13 @@
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(customer_balances) ->> 'record_class', CASE WHEN (to_jsonb(customer_balances) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(customer_balances.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     },
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(customer_balances) ->> 'record_class', CASE WHEN (to_jsonb(customer_balances) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(customer_balances) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(customer_balances.record_class, '') = 'pilot'",
      "says": "Business Central pilot receivable documents (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
     }
    ]
@@ -797,13 +797,13 @@
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(customer_balances) ->> 'record_class', CASE WHEN (to_jsonb(customer_balances) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(customer_balances.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     },
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(customer_balances) ->> 'record_class', CASE WHEN (to_jsonb(customer_balances) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(customer_balances) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(customer_balances.record_class, '') = 'pilot'",
      "says": "Business Central pilot receivable documents (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
     }
    ],
@@ -863,13 +863,13 @@
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(supplier_balances) ->> 'record_class', CASE WHEN (to_jsonb(supplier_balances) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(supplier_balances.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     },
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(supplier_balances) ->> 'record_class', CASE WHEN (to_jsonb(supplier_balances) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(supplier_balances) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(supplier_balances.record_class, '') = 'pilot'",
      "says": "Business Central pilot payable documents (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
     }
    ]
@@ -920,7 +920,7 @@
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(purchase_orders) ->> 'record_class', CASE WHEN (to_jsonb(purchase_orders) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(purchase_orders) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(purchase_orders.record_class, '') = 'pilot'",
      "says": "Business Central pilot purchase orders (BC issued them and no other system did; where each is held is its source_systems, a Portal copy possible), left out unless asked for"
     },
     {
@@ -932,7 +932,7 @@
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(purchase_orders) ->> 'record_class', CASE WHEN (to_jsonb(purchase_orders) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(purchase_orders.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     }
    ]
@@ -979,13 +979,13 @@
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(purchase_orders) ->> 'record_class', CASE WHEN (to_jsonb(purchase_orders) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(purchase_orders) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(purchase_orders.record_class, '') = 'pilot'",
      "says": "Business Central pilot purchase orders (BC issued them and no other system did; where each is held is its source_systems, a Portal copy possible), left out unless asked for"
     },
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(purchase_orders) ->> 'record_class', CASE WHEN (to_jsonb(purchase_orders) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(purchase_orders.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     }
    ]
@@ -1018,13 +1018,13 @@
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(purchase_orders) ->> 'record_class', CASE WHEN (to_jsonb(purchase_orders) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(purchase_orders) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(purchase_orders.record_class, '') = 'pilot'",
      "says": "Business Central pilot purchase orders (BC issued them and no other system did; where each is held is its source_systems, a Portal copy possible), left out unless asked for"
     },
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(purchase_orders) ->> 'record_class', CASE WHEN (to_jsonb(purchase_orders) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(purchase_orders.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     }
    ],
@@ -1064,13 +1064,13 @@
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(purchase_orders) ->> 'record_class', CASE WHEN (to_jsonb(purchase_orders) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(purchase_orders) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(purchase_orders.record_class, '') = 'pilot'",
      "says": "Business Central pilot purchase orders (BC issued them and no other system did; where each is held is its source_systems, a Portal copy possible), left out unless asked for"
     },
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(purchase_orders) ->> 'record_class', CASE WHEN (to_jsonb(purchase_orders) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(purchase_orders.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     }
    ],
@@ -1118,6 +1118,20 @@
      "column": "realized_date",
      "min_fill": 0.5
     }
+   ],
+   "parameters": [
+    {
+     "id": "bc_pilot",
+     "default": false,
+     "excludes_where": "coalesce(batches.record_class, '') = 'pilot'",
+     "says": "Business Central pilot batches (BC issued them and no other system did; where each is held is its source_systems), left out unless asked for"
+    },
+    {
+     "id": "test_records",
+     "default": false,
+     "excludes_where": "coalesce(batches.record_class, '') = 'test'",
+     "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
+    }
    ]
   },
   {
@@ -1155,10 +1169,22 @@
    ],
    "parameters": [
     {
+     "id": "bc_pilot",
+     "default": false,
+     "excludes_where": "coalesce(batches.record_class, '') = 'pilot'",
+     "says": "Business Central pilot batches (BC issued them and no other system did; where each is held is its source_systems), left out unless asked for"
+    },
+    {
      "id": "held_over_a_year",
      "default": false,
      "excludes_where": "realized_date < (now() AT TIME ZONE 'America/New_York')::date - 365",
      "says": "batches made over a year ago and still marked On-Hold (holds the old systems never cleared)"
+    },
+    {
+     "id": "test_records",
+     "default": false,
+     "excludes_where": "coalesce(batches.record_class, '') = 'test'",
+     "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     }
    ]
   },
@@ -1171,10 +1197,10 @@
     "on hand"
    ],
    "owner": "Warehouse",
-   "version": "vaed7a278",
-   "defined_on": "2026-11-19",
+   "version": "v979b12f3",
+   "defined_on": "2026-12-06",
    "unit": "quantity",
-   "definition": "Quantity on hand now per item, per unit of measure.",
+   "definition": "Quantity on hand now per item, per unit of measure, as each item's system of record states it: Sage's item stock by location, else FileMaker's latest month-start count, else the Portal's warehouse lots. An item no source states is not counted as 0 (its on-hand is not stated, and said beside the figure); a negative quantity is added as stated; lots in different units are not added. Business Central's pilot figure is not read. The items no source states are left out of the figure and counted beside it, never as 0.",
    "view": "stock",
    "value": "sum(on_hand)",
    "per": "on_hand_unit",
@@ -1191,11 +1217,31 @@
    "requires": [
     {
      "column": "on_hand",
-     "min_fill": 0.5
+     "reports_unfilled": true
     },
     {
      "column": "on_hand_unit",
-     "min_fill": 0.5
+     "reports_unfilled": true
+    }
+   ],
+   "parameters": [
+    {
+     "id": "not_stated",
+     "default": false,
+     "excludes_where": "status = 'not_stated'",
+     "says": "items with no quantity on hand stated by any system of record (never counted as 0)"
+    },
+    {
+     "id": "bc_pilot",
+     "default": false,
+     "excludes_where": "coalesce(stock.record_class, '') = 'pilot'",
+     "says": "items held only in Business Central"
+    },
+    {
+     "id": "test_records",
+     "default": false,
+     "excludes_where": "coalesce(stock.record_class, '') = 'test'",
+     "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     }
    ]
   },
@@ -1356,13 +1402,13 @@
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_invoice_lines) ->> 'record_class', CASE WHEN (to_jsonb(sales_invoice_lines) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(sales_invoice_lines) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(sales_invoice_lines.record_class, '') = 'pilot'",
      "says": "invoices held only in Business Central"
     },
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_invoice_lines) ->> 'record_class', CASE WHEN (to_jsonb(sales_invoice_lines) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(sales_invoice_lines.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     }
    ],
@@ -1409,13 +1455,13 @@
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_invoice_lines) ->> 'record_class', CASE WHEN (to_jsonb(sales_invoice_lines) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(sales_invoice_lines) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(sales_invoice_lines.record_class, '') = 'pilot'",
      "says": "invoices held only in Business Central"
     },
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_invoice_lines) ->> 'record_class', CASE WHEN (to_jsonb(sales_invoice_lines) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(sales_invoice_lines.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     }
    ],
@@ -1454,13 +1500,13 @@
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_invoices) ->> 'record_class', CASE WHEN (to_jsonb(sales_invoices) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(sales_invoices) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(sales_invoices.record_class, '') = 'pilot'",
      "says": "invoices held only in Business Central"
     },
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_invoices) ->> 'record_class', CASE WHEN (to_jsonb(sales_invoices) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(sales_invoices.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     }
    ],
@@ -1511,6 +1557,20 @@
     {
      "column": "realized_date",
      "min_fill": 0.5
+    }
+   ],
+   "parameters": [
+    {
+     "id": "bc_pilot",
+     "default": false,
+     "excludes_where": "coalesce(batches.record_class, '') = 'pilot'",
+     "says": "Business Central pilot batches (BC issued them and no other system did; where each is held is its source_systems), left out unless asked for"
+    },
+    {
+     "id": "test_records",
+     "default": false,
+     "excludes_where": "coalesce(batches.record_class, '') = 'test'",
+     "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     }
    ]
   },
@@ -1589,7 +1649,21 @@
      "min_fill": 0.5
     }
    ],
-   "denominator": "Realized (made) batches (status = 'Realized') by realized_date, counted as distinct handles"
+   "denominator": "Realized (made) batches (status = 'Realized') by realized_date, counted as distinct handles",
+   "parameters": [
+    {
+     "id": "bc_pilot",
+     "default": false,
+     "excludes_where": "coalesce(batches.record_class, '') = 'pilot'",
+     "says": "Business Central pilot batches (BC issued them and no other system did; where each is held is its source_systems), left out unless asked for"
+    },
+    {
+     "id": "test_records",
+     "default": false,
+     "excludes_where": "coalesce(batches.record_class, '') = 'test'",
+     "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
+    }
+   ]
   },
   {
    "id": "batch_hold_rate",
@@ -1627,7 +1701,21 @@
      "min_fill": 0.5
     }
    ],
-   "denominator": "Realized (made) batches (status = 'Realized') by realized_date, counted as distinct handles"
+   "denominator": "Realized (made) batches (status = 'Realized') by realized_date, counted as distinct handles",
+   "parameters": [
+    {
+     "id": "bc_pilot",
+     "default": false,
+     "excludes_where": "coalesce(batches.record_class, '') = 'pilot'",
+     "says": "Business Central pilot batches (BC issued them and no other system did; where each is held is its source_systems), left out unless asked for"
+    },
+    {
+     "id": "test_records",
+     "default": false,
+     "excludes_where": "coalesce(batches.record_class, '') = 'test'",
+     "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
+    }
+   ]
   },
   {
    "id": "batch_yield",
@@ -1669,7 +1757,21 @@
      "min_fill": 0.5
     }
    ],
-   "denominator": "Sum of planned_quantity on realized batches where planned_quantity > 0 and produced_quantity IS NOT NULL"
+   "denominator": "Sum of planned_quantity on realized batches where planned_quantity > 0 and produced_quantity IS NOT NULL",
+   "parameters": [
+    {
+     "id": "bc_pilot",
+     "default": false,
+     "excludes_where": "coalesce(batches.record_class, '') = 'pilot'",
+     "says": "Business Central pilot batches (BC issued them and no other system did; where each is held is its source_systems), left out unless asked for"
+    },
+    {
+     "id": "test_records",
+     "default": false,
+     "excludes_where": "coalesce(batches.record_class, '') = 'test'",
+     "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
+    }
+   ]
   },
   {
    "id": "open_orders_not_live",
@@ -1709,13 +1811,13 @@
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'record_class', CASE WHEN (to_jsonb(sales_orders) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(sales_orders.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     },
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'record_class', CASE WHEN (to_jsonb(sales_orders) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(sales_orders) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(sales_orders.record_class, '') = 'pilot'",
      "says": "Business Central pilot orders (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
     }
    ]
@@ -1761,13 +1863,13 @@
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'record_class', CASE WHEN (to_jsonb(sales_orders) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(sales_orders.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     },
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'record_class', CASE WHEN (to_jsonb(sales_orders) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(sales_orders) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(sales_orders.record_class, '') = 'pilot'",
      "says": "Business Central pilot orders (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
     }
    ]
@@ -1810,13 +1912,13 @@
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(customer_balances) ->> 'record_class', CASE WHEN (to_jsonb(customer_balances) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(customer_balances.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     },
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(customer_balances) ->> 'record_class', CASE WHEN (to_jsonb(customer_balances) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(customer_balances) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(customer_balances.record_class, '') = 'pilot'",
      "says": "Business Central pilot receivable documents (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
     }
    ]
@@ -1850,13 +1952,13 @@
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(supplier_balances) ->> 'record_class', CASE WHEN (to_jsonb(supplier_balances) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(supplier_balances.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     },
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(supplier_balances) ->> 'record_class', CASE WHEN (to_jsonb(supplier_balances) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(supplier_balances) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(supplier_balances.record_class, '') = 'pilot'",
      "says": "Business Central pilot payable documents (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
     }
    ],
@@ -1884,37 +1986,31 @@
    "name": "Ledger postings",
    "owner": "Finance",
    "unit": "money",
-   "definition": "Net amount of posted Sage general-ledger lines in the company currency (debits positive, credits negative), by the journal date. Year-end closing entries (Sage source type CL) are left out unless counted in. Across all accounts the net is zero: read it for one account or by account; an expense account's spend is its sum.",
+   "definition": "Net amount of posted Sage general-ledger lines (gl_postings: one row per posted line) in the company currency (debits positive, credits negative), by the journal date. Year-end closing entries (Sage source type CL) are left out unless counted in. Across all accounts the net is zero: read it for one account or by account; an expense account's spend is its sum.",
    "plain": "The net of posted Sage general ledger lines in the company currency (debits up, credits down), by journal date. Year-end closing entries are left out unless asked for. Across all accounts it nets to zero, so it is read for one account or by account.",
    "source": {
-    "type": "RelSageGlPjd",
+    "view": "gl_postings",
     "columns": {
      "account": {
-      "field": "acctid",
-      "kind": "text"
+      "column": "account"
      },
      "amount": {
-      "field": "transamt",
-      "kind": "number"
+      "column": "amount"
      },
      "currency": {
-      "field": "hcurncode",
-      "kind": "text"
+      "column": "amount_currency"
      },
      "posted": {
-      "kind": "declared_date"
+      "column": "posted_date"
      },
      "ledger": {
-      "field": "srceledger",
-      "kind": "text"
+      "column": "ledger"
      },
      "entry_type": {
-      "field": "srcetype",
-      "kind": "text"
+      "column": "entry_type"
      },
      "fiscal_period": {
-      "field": "fiscalperd",
-      "kind": "text"
+      "column": "fiscal_period"
      }
     }
    },
@@ -1957,8 +2053,8 @@
      "min_fill": 0.5
     }
    ],
-   "version": "v2062a148",
-   "defined_on": "2026-12-02",
+   "version": "va5be9d4e",
+   "defined_on": "2026-12-06",
    "tile_by": "account"
   },
   {
@@ -1966,25 +2062,22 @@
    "name": "Receipt lead time",
    "owner": "Purchasing",
    "unit": "quantity",
-   "definition": "Days from a purchase order's order date to the date a receipt of it was received, averaged over the receipts linked to a purchase order (Receipt.receives), by the receipt's declared date. Receipts with no linked purchase order, or dated before their order, are left out and counted beside the figure.",
+   "definition": "Days from a purchase order's order date to the date a receipt of it was received, averaged over the receipts (receipts: one row per receipt) that name their purchase order (po_handle, its order_date from purchase_orders), by the receipt's received date. Receipts with no purchase order, or dated before their order, are left out and counted beside the figure.",
    "plain": "Days from a purchase order's order date to the day a receipt of it was received, averaged over the receipts linked to an order, by receipt date. Receipts with no linked order, or dated before their order, are left out and counted beside.",
    "source": {
-    "type": "Receipt",
+    "view": "receipts",
     "columns": {
      "received": {
-      "kind": "declared_date"
+      "column": "received_date"
      },
      "order_date": {
-      "link": "Receipt.receives",
+      "via": "po_handle",
       "to": "purchase_orders",
       "column": "order_date",
       "as": "min"
      },
      "supplier": {
-      "link": "Receipt.receives",
-      "to": "purchase_orders",
-      "column": "supplier",
-      "as": "min"
+      "column": "supplier"
      }
     },
     "derived": {
@@ -2025,30 +2118,27 @@
      "min_fill": 0.5
     }
    ],
-   "version": "v7cfd7ff3",
-   "defined_on": "2026-12-02"
+   "version": "v4cd30311",
+   "defined_on": "2026-12-06"
   },
   {
    "id": "assembly_orders_realized",
    "name": "Assembly orders realized",
    "owner": "Operations",
    "unit": "count",
-   "definition": "Assembly orders (FileMaker and Portal) that carry a realized date, by that date. Production batches (batches_produced) hold the ones that have a batch record; this counts the orders.",
+   "definition": "Assembly orders (assembly_orders: FileMaker and Portal, one row per order) that carry a realized date, by that date. Production batches (batches_produced) hold the ones that have a batch record; this counts the orders.",
    "plain": "Assembly orders (FileMaker and Portal) with a realized date, by that date.",
    "source": {
-    "type": "AssemblyOrder",
+    "view": "assembly_orders",
     "columns": {
      "realized": {
-      "field": "realized_date",
-      "kind": "date"
+      "column": "realized_date"
      },
      "status": {
-      "field": "status",
-      "kind": "text"
+      "column": "status"
      },
      "order_code": {
-      "field": "code",
-      "kind": "text"
+      "column": "order_number"
      }
     }
    },
@@ -2072,33 +2162,27 @@
      "min_fill": 0.5
     }
    ],
-   "version": "v7acb5a49",
-   "defined_on": "2026-12-02"
+   "version": "vc6e7a2a5",
+   "defined_on": "2026-12-06"
   },
   {
    "id": "shipments_on_time_share",
    "name": "Shipments on time",
    "owner": "Operations",
    "unit": "percent",
-   "definition": "Of the shipments whose sales order states a required date, the share shipped on or before it, by ship date (numerator: shipped <= required_date; denominator: shipments with a required_date).",
+   "definition": "Of the shipments (shipments: one row per shipment) whose sales order states a required date, the share shipped on or before it, by ship date (numerator: shipped <= required_date; denominator: shipments with a required_date).",
    "plain": "Of the shipments whose sales order has a required date, the share shipped on or before that date, by ship date.",
    "source": {
-    "type": "Shipment",
+    "view": "shipments",
     "columns": {
      "shipped": {
-      "kind": "declared_date"
+      "column": "ship_date"
      },
      "required": {
-      "link": "Shipment.ships",
-      "to": "sales_orders",
-      "column": "required_date",
-      "as": "min"
+      "column": "required_date"
      },
      "customer": {
-      "link": "Shipment.ships",
-      "to": "sales_orders",
-      "column": "customer",
-      "as": "min"
+      "column": "customer"
      }
     }
    },
@@ -2123,8 +2207,8 @@
      "min_fill": 0.5
     }
    ],
-   "version": "vec8194e5",
-   "defined_on": "2026-12-02",
+   "version": "vdc1a0327",
+   "defined_on": "2026-12-06",
    "denominator": "Shipments linked to a sales order that states a required_date (required IS NOT NULL), by declared ship date"
   },
   {
@@ -2171,13 +2255,13 @@
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'record_class', CASE WHEN (to_jsonb(sales_orders) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(sales_orders.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     },
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'record_class', CASE WHEN (to_jsonb(sales_orders) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(sales_orders) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(sales_orders.record_class, '') = 'pilot'",
      "says": "Business Central pilot orders (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
     }
    ]
@@ -2187,39 +2271,35 @@
    "name": "Purchases by category",
    "owner": "Purchasing",
    "unit": "money",
-   "definition": "Purchase order line amounts, by the category of the item the line is for, by the line's declared date, drafts left out. Lines of Business Central pilot purchase orders are left out unless asked for.",
+   "definition": "Purchase order line amounts (purchase_order_lines: one row per line), by the category of the item the line is for (products, by product_handle), by the line's expected receipt date as Business Central states it (a date estimated from the supplier's lead time is no line date: such a line has none, and the date's fill says how many lines have one), drafts left out. Lines of Business Central pilot purchase orders are left out unless asked for.",
    "plain": "Purchase order line amounts by the category of the item, by the line's date. Drafts are left out. Lines of Business Central pilot orders are left out unless asked for.",
    "source": {
-    "type": "PurchaseOrderLine",
+    "view": "purchase_order_lines",
     "columns": {
      "line_date": {
-      "kind": "declared_date"
+      "column": "expected_date",
+      "only": {
+       "column": "expected_basis",
+       "is": "bc_expected_receipt_date"
+      }
      },
      "amount": {
-      "field": "line_total",
-      "kind": "number"
+      "column": "line_total"
      },
      "currency": {
-      "field": "line_total_currency",
-      "kind": "text"
+      "column": "line_total_currency"
      },
      "category": {
-      "link": "PurchaseOrderLine.for_item",
+      "via": "product_handle",
       "to": "products",
       "column": "category",
       "as": "min"
      },
      "po_status": {
-      "link": "PurchaseOrderLine.line_of",
-      "to": "purchase_orders",
-      "column": "status",
-      "as": "min"
+      "column": "po_status"
      },
      "record_class": {
-      "link": "PurchaseOrderLine.line_of",
-      "to": "purchase_orders",
-      "column": "record_class",
-      "as": "min"
+      "column": "record_class"
      }
     }
    },
@@ -2255,7 +2335,7 @@
      "min_fill": 0.5
     }
    ],
-   "version": "vbb97bd5c",
+   "version": "ve468b1cb",
    "defined_on": "2026-12-06"
   },
   {
@@ -2307,8 +2387,8 @@
    "sql": "WITH st AS MATERIALIZED (SELECT person_id, name, department, email FROM staff), last AS MATERIALIZED (SELECT DISTINCT ON (mailbox, thread) mailbox, thread, sender, received_at, owner_role, is_bulk, owner_replied_at FROM email_copies WHERE thread IS NOT NULL AND received_at >= now() - interval '30 days' AND mailbox IN (SELECT person_id FROM st) ORDER BY mailbox, thread, received_at DESC, message_id DESC), cand AS MATERIALIZED (SELECT l.mailbox, l.thread, l.sender, l.received_at FROM last l WHERE l.owner_role = 'to' AND NOT l.is_bulk AND l.owner_replied_at IS NULL AND l.received_at < now() - interval '1 day'), wrote AS MATERIALIZED (SELECT DISTINCT mailbox, thread, sender FROM email_copies WHERE thread = ANY (ARRAY(SELECT thread FROM cand)) AND received_at >= now() - interval '91 days'), reply AS (SELECT s.name AS person, count(*) AS n FROM cand l JOIN st s ON s.person_id = l.mailbox WHERE l.sender <> s.email AND (l.mailbox, l.thread, s.email) IN (SELECT mailbox, thread, sender FROM wrote) GROUP BY s.name), late_so AS (SELECT coalesce(nullif(salesperson, ''), '(unassigned)') AS person, count(DISTINCT handle) AS n FROM sales_orders WHERE {where:late_orders} GROUP BY 1), late_po AS (SELECT coalesce(nullif(purchaser, ''), '(unassigned)') AS person, count(DISTINCT handle) AS n FROM purchase_orders WHERE {where:late_purchase_orders} GROUP BY 1), people AS (SELECT person FROM reply UNION SELECT person FROM late_so UNION SELECT person FROM late_po) SELECT p.person, coalesce(r.n, 0) + coalesce(so.n, 0) + coalesce(po.n, 0) AS open_alerts, coalesce(r.n, 0) AS reply_owed, coalesce(so.n, 0) AS late_sales_orders, coalesce(po.n, 0) AS late_purchase_orders FROM people p LEFT JOIN reply r ON r.person = p.person LEFT JOIN late_so so ON so.person = p.person LEFT JOIN late_po po ON po.person = p.person ORDER BY open_alerts DESC, p.person",
    "ask": "How many open operational alerts does each person have right now?",
    "grain": "person",
-   "version": "vc213a53f",
-   "defined_on": "2026-12-05",
+   "version": "v8ebc8c0b",
+   "defined_on": "2026-12-06",
    "requires": [
     {
      "column": "thread",
@@ -2337,10 +2417,10 @@
    "date": "",
    "where": "",
    "dimensions": [],
-   "sql": "SELECT supplier, total_currency AS currency, count(DISTINCT handle) FILTER (WHERE coalesce(to_jsonb(purchase_orders) ->> 'record_class', CASE WHEN (to_jsonb(purchase_orders) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(purchase_orders) ->> 'pilot') = 'true' THEN 'pilot' END, '') <> 'pilot') AS po_count, count(DISTINCT handle) FILTER (WHERE coalesce(to_jsonb(purchase_orders) ->> 'record_class', CASE WHEN (to_jsonb(purchase_orders) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(purchase_orders) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot') AS pilot_po_count, sum(total) FILTER (WHERE coalesce(to_jsonb(purchase_orders) ->> 'record_class', CASE WHEN (to_jsonb(purchase_orders) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(purchase_orders) ->> 'pilot') = 'true' THEN 'pilot' END, '') <> 'pilot') AS po_value, count(DISTINCT handle) FILTER (WHERE coalesce(to_jsonb(purchase_orders) ->> 'record_class', CASE WHEN (to_jsonb(purchase_orders) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(purchase_orders) ->> 'pilot') = 'true' THEN 'pilot' END, '') <> 'pilot' AND total IS NULL) AS po_unpriced FROM purchase_orders WHERE status IS DISTINCT FROM 'draft' AND coalesce(to_jsonb(purchase_orders) ->> 'record_class', CASE WHEN (to_jsonb(purchase_orders) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(purchase_orders) ->> 'pilot') = 'true' THEN 'pilot' END, '') <> 'test' GROUP BY supplier, total_currency ORDER BY po_value DESC NULLS LAST, po_count DESC",
+   "sql": "SELECT supplier, total_currency AS currency, count(DISTINCT handle) FILTER (WHERE coalesce(purchase_orders.record_class, '') <> 'pilot') AS po_count, count(DISTINCT handle) FILTER (WHERE coalesce(purchase_orders.record_class, '') = 'pilot') AS pilot_po_count, sum(total) FILTER (WHERE coalesce(purchase_orders.record_class, '') <> 'pilot') AS po_value, count(DISTINCT handle) FILTER (WHERE coalesce(purchase_orders.record_class, '') <> 'pilot' AND total IS NULL) AS po_unpriced FROM purchase_orders WHERE status IS DISTINCT FROM 'draft' AND coalesce(purchase_orders.record_class, '') <> 'test' GROUP BY supplier, total_currency ORDER BY po_value DESC NULLS LAST, po_count DESC",
    "ask": "What is our purchase order count and total value by supplier?",
    "grain": "supplier",
-   "version": "v0ede4a21",
+   "version": "v5a406cee",
    "defined_on": "2026-12-06",
    "requires": [
     {
@@ -2446,13 +2526,13 @@
     {
      "id": "test_records",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'record_class', CASE WHEN (to_jsonb(sales_orders) ->> 'is_test') = 'true' THEN 'test' END, '') = 'test'",
+     "excludes_where": "coalesce(sales_orders.record_class, '') = 'test'",
      "says": "placeholder and trial records (record_class marks them: a name or number marked as a trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named list, the rules in operating/test_records.py)"
     },
     {
      "id": "bc_pilot",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'record_class', CASE WHEN (to_jsonb(sales_orders) ->> 'is_test') = 'true' THEN 'test' WHEN (to_jsonb(sales_orders) ->> 'pilot') = 'true' THEN 'pilot' END, '') = 'pilot'",
+     "excludes_where": "coalesce(sales_orders.record_class, '') = 'pilot'",
      "says": "Business Central pilot orders (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
     }
    ]

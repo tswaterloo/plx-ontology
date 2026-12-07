@@ -35,6 +35,12 @@ def sources(n_rows=3):
     return {A: lines, B: one}
 
 
+# a table of the fixture's invoices whose amounts (computed: no view types them) say they
+# are money, as a page must where its rows state a currency (``ask_refs.money_unsaid``)
+AMOUNTS = [{"column": "document_number", "name": "Document"},
+           {"column": "amount", "name": "Amount", "type": "money"}]
+
+
 def fill(page, srcs=None, **kw):
     from operator_api import report_page as rpage
     kw.setdefault("found", None)
@@ -98,7 +104,7 @@ class Binding(unittest.TestCase):
         from operator_api import report_files, report_page as rpage
         srcs = sources()
         srcs[A].statement = "SELECT secret_column FROM supplier_invoices"
-        root, out = fill("<h1>What is open</h1>" + table(A) + chart(
+        root, out = fill("<h1>What is open</h1>" + table(A, columns=AMOUNTS) + chart(
             {"type": "bar", "from": A, "x": "document_number", "y": ["amount"]}), srcs)
         self.assertEqual(out.problems, [])
         doc = rpage.document(root)
@@ -163,7 +169,8 @@ class Production(unittest.TestCase):
         self.assertFalse(srcs[A].complete)   # the answer saw 2 of 3 rows
         from operator_api import ask_refs
         from operator_api import report_page as rpage
-        root, out = fill("<p>Open orders: {{%s#row=0.n}}.</p>" % B + table(A), srcs,
+        root, out = fill("<p>Open orders: {{%s#row=0.n}}.</p>" % B + table(A, columns=AMOUNTS),
+                         srcs,
                          found=ask_refs.results(events))
         self.assertEqual(out.problems, [])
         self.assertEqual(len(out.tables[0]["rows"]), 3)   # read whole
@@ -208,7 +215,7 @@ class DesignedPage(unittest.TestCase):
     """A page the model designs itself: its own markup, every figure bound and filled."""
 
     PAGE = ("<html><head><style>:root{--plx-s0:#7a3e61} h1{font-size:40px}</style></head><body>"
-            "<section><h1>Open: USD {{%s#row=0.open_usd}}</h1>"
+            "<section><h1>Open: USD {{%s#row=0.open_usd|money}}</h1>"
             "<p class=k data-plx-ref='count(%s)' data-plx-format='exact'></p>"
             "<table data-plx-table='{\"from\": \"%s\", \"columns\": [{\"column\": "
             "\"document_number\", \"name\": \"Document\"}]}' data-plx-rows='3'></table>"
@@ -331,8 +338,10 @@ class PageParts(unittest.TestCase):
 
     def test_table_keeps_rows_spaces_kept_and_each_part_says_its_own_sources(self):
         from operator_api import report_page as rp
-        page = ("<h2>One</h2><p>in <b>bold</b> words {{%s#row=0.open_usd}}</p>"
-                "<table data-plx-sources='what this read' data-plx-table='{\"from\": \"%s\"}'>"
+        page = ("<h2>One</h2><p>in <b>bold</b> words {{%s#row=0.open_usd|money}}</p>"
+                "<table data-plx-sources='what this read' data-plx-table='{\"from\": \"%s\", "
+                "\"columns\": [{\"column\": \"document_number\"}, {\"column\": \"amount\", "
+                "\"type\": \"money\"}]}'>"
                 "</table><p data-plx-sources></p><h2>Two</h2><p>{{count(%s)}}</p>"
                 "<p data-plx-sources></p>") % (B, A, A)
         root, out = rp.fill(page, sources(3), found=None, clean=lambda s: s.strip(), today=TODAY)
@@ -525,8 +534,8 @@ class ParsedNotPassedThrough(unittest.TestCase):
             self.assertIn(needle, self.problems(bad, typed=typed), bad)
         # a title written by reference is filled and passes
         from operator_api import report_page as rpage
-        root, out = fill("<head><title>Open {{%s#row=0.open_usd}}</title></head>"
-                         "<p title='Open {{%s#row=0.open_usd}}'>x</p>" % (B, B), typed=typed)
+        root, out = fill("<head><title>Open {{%s#row=0.open_usd|money}}</title></head>"
+                         "<p title='Open {{%s#row=0.open_usd|money}}'>x</p>" % (B, B), typed=typed)
         self.assertEqual(out.problems, [])
         self.assertIn("<title>Open 2,011.875</title>", rpage.document(root))
 
@@ -792,6 +801,177 @@ class UnitOnce(unittest.TestCase):
         doc = rp.document(root)
         self.assertIn("<td>2</td><td>CSE</td>", doc)        # the unit in its own cell only
         self.assertIn("<p>2 CSE</p>", doc)                  # alone, it keeps its unit
+
+
+F = "sql://" + "f" * 20
+
+
+def fairmont_events(limit_rows=None):
+    """The live 12-06 Fairmont quote's read as the session got it: every column computed in
+    the model's own SQL (no view types it money) with the row's currency beside them, so
+    the profile sums them "as plain numbers" (live: "185", "399.6", "0" on the PDF)."""
+    import json as _json
+    cols = ["item_code", "qty_ordered", "unit_price", "uom", "extended_price", "surcharge",
+            "surcharge_pct", "subtotal", "order_discount", "gst", "total_order", "big",
+            "invoice_year", "currency"]
+    cells = ["MC3055", "2", "185", "CSE", "370.00", "29.60", "8.00", "399.6", "0.0", "19.98",
+             "419.58", "1185", "2026", "CAD"]
+    note = rp.PLAIN_NOTE
+    prof = [{"column": c, "nulls": 0, "distinct": 1} for c in ("item_code", "uom")]
+    prof += [{"column": c, "nulls": 0, "distinct": 1, "sum": v, "note": note}
+             for c, v in zip(cols, cells) if c not in ("item_code", "uom", "currency")]
+    prof.append({"column": "currency", "nulls": 0, "distinct": 1})
+    got = {"result": F, "columns": cols, "views": ["sales_invoice_lines", "sales_invoices"],
+           "rows": [{"cite": f"{F}#row=0", "cells": cells}],
+           "profile": {"rows": 1, "exact": True, "columns": prof}}
+    events = [{"type": "tool_call", "name": "plx.sql", "arguments": {"sql": "SELECT 1"},
+               "result": _json.dumps(got)}]
+    if limit_rows is not None:   # a top-N read: LIMIT 10 over the customers
+        n, rows = limit_rows
+        top = {"result": T, "columns": ["customer", "orders"],
+               "rows": [{"cite": f"{T}#row={i}", "cells": [f"C{i}", str(40 - i)]}
+                        for i in range(rows)],
+               "profile": {"rows": rows, "exact": True, "columns": [
+                   {"column": "customer", "nulls": 0, "distinct": rows},
+                   {"column": "orders", "nulls": 0, "distinct": rows, "sum": "1"}],
+                   **({"limit_hit": True, "limit_note": f"stopped at its own LIMIT {n}"}
+                      if rows == n else {})}}
+        events.append({"type": "tool_call", "name": "plx.sql",
+                       "arguments": {"sql": f"SELECT customer, orders FROM x LIMIT {n}"},
+                       "result": _json.dumps(top)})
+    return events
+
+
+T = "sql://" + "7" * 20
+
+
+def fairmont_fill(page, events=None, **kw):
+    from operator_api import ask_refs, report_page as rpage
+    events = events or fairmont_events()
+    kw.setdefault("internal", False)
+    return rpage.fill(page, rl.sources_from_events(events, lambda q: {}),
+                      found=ask_refs.results(events), clean=lambda s: s, today=TODAY,
+                      typed=rpage.typed_check(events, TODAY), **kw)
+
+
+class MoneyHasItsCents(unittest.TestCase):
+    """Live 12-06 (defect 153): prices the model computed in its own SQL printed "185",
+    "370", "399.6", "0" on the Fairmont quote: the result column carries no money type.
+    An amount says it is one ({{ref|money}}) and prints to the cent of its currency,
+    grouped; a number printed bare where money is in play is refused with how to fix it;
+    quantities stay plain and years ungrouped."""
+
+    def test_an_amount_prints_to_the_cent_and_a_bare_one_is_refused(self):
+        from operator_api import report_page as rpage
+        cell = "{{%s#row=0.%%s}}" % F
+        page = ("<table><tr><td>" + cell % "qty_ordered" + "</td><td>" + cell % "uom"
+                + "</td><td>" + cell % "unit_price|money" + "</td><td>"
+                + cell % "extended_price | money" + "</td></tr></table>"
+                "<p>Subtotal " + cell % "subtotal|money" + "</p><p>Discount "
+                + cell % "order_discount|money" + "</p><p>Total " + cell % "total_order|money"
+                + " " + cell % "currency" + "</p><p>Big " + cell % "big|money" + "</p>"
+                "<p>Surcharge rate " + cell % "surcharge_pct" + "%</p><p>Year "
+                + cell % "invoice_year|id" + "</p><p>{{today}}</p>")
+        root, out = fairmont_fill(page, dated=True)
+        self.assertEqual(out.problems, [])
+        doc = rpage.document(root)
+        for shown in ("<td>2</td><td>CSE</td><td>185.00</td><td>370.00</td>",
+                      "Subtotal 399.60", "Discount 0.00", "Total 419.58 CAD", "Big 1,185.00",
+                      "Surcharge rate 8%", "Year 2026"):
+            self.assertIn(shown, doc)
+        # the same page with the amounts bare: each refused, the fix said
+        _, out = fairmont_fill(page.replace("|money", "").replace(" | money", ""), dated=True)
+        text = " | ".join(out.problems)
+        for col in ("unit_price", "extended_price", "subtotal", "order_discount", "total_order",
+                    "big"):
+            self.assertIn(f"#row=0.{col}}}}} prints a number where money is in play", text)
+        self.assertIn("{{<ref>|money}}", text)
+        for col in ("qty_ordered", "surcharge_pct", "uom", "currency"):
+            self.assertNotIn(f".{col}}}}}", text)          # quantities, shares and words stay
+        # an internal page: the row's own currency puts its numbers in a money context
+        _, out = fairmont_fill("<p>" + cell % "gst" + "</p>", internal=True)
+        self.assertIn("prints a number where money is in play", " ".join(out.problems))
+        # a data-plx-ref figure too
+        _, out = fairmont_fill("<p data-plx-ref='%s#row=0.subtotal'></p>" % F, internal=True)
+        self.assertIn("prints a number where money is in play", " ".join(out.problems))
+
+    def test_currency_comes_from_the_row_or_the_parts_own_never_a_guess(self):
+        from operator_api import ask_refs, report_page as rpage
+        cell = "{{%s#row=0.%%s}}" % F
+        # the row says CAD: a different code is refused
+        _, out = fairmont_fill("<p>" + cell % "subtotal|money USD" + "</p>")
+        self.assertIn("in CAD, not USD", " ".join(out.problems))
+        # a result with no currency column: |money needs one; a part may say the
+        # currency the records hold; one no read holds is refused
+        events = fairmont_events()
+        import json as _json
+        got = _json.loads(events[0]["result"])
+        at = got["columns"].index("currency")
+        got["columns"][at] = "ccy_note"         # no currency column any more
+        events[0]["result"] = _json.dumps(got)
+        _, out = fairmont_fill("<p>" + cell % "subtotal|money" + "</p>", events)
+        self.assertIn("needs the amount's currency", " ".join(out.problems))
+        root, out = fairmont_fill("<div data-plx-currency='CAD'><p>" + cell % "subtotal|money"
+                                  + "</p><p data-plx-ref='%s#row=0.gst|money'></p></div>" % F,
+                                  events)
+        self.assertEqual(out.problems, [])
+        doc = rpage.document(root)
+        self.assertIn("399.60", doc)
+        self.assertIn(">19.98<", doc)
+        self.assertNotIn("data-plx-currency", doc)
+        _, out = fairmont_fill("<div data-plx-currency='EUR'><p>" + cell % "subtotal|money"
+                               + "</p></div>", events)
+        self.assertIn("data-plx-currency='EUR'", " ".join(out.problems))
+        # a customer document says what every untyped figure is, even with no currency
+        _, out = fairmont_fill("<p>" + cell % "subtotal" + "</p>", events)
+        self.assertIn("prints a number where money is in play", " ".join(out.problems))
+        # unknown formats and a money format on a quantity fail closed
+        with self.assertRaises(ask_refs.RefError):
+            ask_refs.read_ref("%s#row=0.qty_ordered|money" % F,
+                              ask_refs.results(fairmont_events()), TODAY)
+        with self.assertRaises(ask_refs.RefError):
+            ask_refs.read_ref("%s#row=0.subtotal|cash" % F,
+                              ask_refs.results(fairmont_events()), TODAY)
+
+    def test_a_table_of_amounts_says_its_types(self):
+        from operator_api import report_page as rpage
+        bare = table(F, columns=[{"column": "item_code", "name": "Item"},
+                                 {"column": "qty_ordered", "name": "Qty"},
+                                 {"column": "unit_price", "name": "Unit Price"}])
+        _, out = fairmont_fill(bare, internal=True)
+        text = " | ".join(out.problems)
+        self.assertIn("'Unit Price' is a number where money is in play", text)
+        self.assertNotIn("'Qty'", text)
+        typed = table(F, columns=[{"column": "item_code", "name": "Item"},
+                                  {"column": "qty_ordered", "name": "Qty"},
+                                  {"column": "unit_price", "name": "Unit Price",
+                                   "type": "money"}])
+        root, out = fairmont_fill(typed, internal=True)
+        self.assertEqual(out.problems, [])
+        self.assertIn("185.00", rpage.document(root))
+
+    def test_the_tool_tells_the_model_how_to_print_money(self):
+        from operator_api.assistant_tools import DOCUMENT_SPEC
+        said = DOCUMENT_SPEC["description"]
+        self.assertIn("|money}}", said)
+        self.assertIn("data-plx-currency", said)
+        self.assertIn("|id}}", said)
+
+
+class TopN(unittest.TestCase):
+    """Review 0dbb1f5403: "Top 10" in an internal page's heading was refused, the 10 held
+    only by a number column. A whole number that is a read's own LIMIT, the read having
+    returned that many rows, is the page's wording of that read; a LIMIT the rows did not
+    reach is no claim the page may make."""
+
+    def test_a_heading_says_the_reads_own_limit(self):
+        from operator_api import report_page as rpage
+        check = rpage.typed_check(fairmont_events(limit_rows=(10, 10)), TODAY)
+        self.assertEqual(check("Top 10 customers by orders"), [])
+        check = rpage.typed_check(fairmont_events(limit_rows=(10, 7)), TODAY)
+        self.assertIn("10", dict(check("Top 10 customers by orders")))
+        check = rpage.typed_check(fairmont_events(limit_rows=(10, 10)), TODAY)
+        self.assertIn("12", dict(check("Top 12 customers by orders")))
 
 
 if __name__ == "__main__":

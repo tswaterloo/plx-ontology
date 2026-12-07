@@ -1,0 +1,591 @@
+"""PO value history snapshots going forward: ``biz.po_value_snapshots`` (migration 0117) and
+its guarded views ``biz_sql.po_value_snapshots`` and ``biz_page.po_value_snapshots``.
+
+Sage keeps only a PO's *outstanding* amount and clears it when the PO closes, so closed Sage
+POs whose history predates this table hold ``NULL`` total (never ``0``). Each run of
+``snapshot`` captures, for every row in ``biz.purchase_orders`` with a stated non-zero
+``total`` and ``total_currency``, a snapshot row on ``snapshot_date`` when either:
+
+* the PO has no earlier snapshot (``snapshot_date < day``), or
+* its ``(total, total_currency, total_basis, status, record_class)`` changed since its latest
+  earlier snapshot.
+
+Re-running on the same ``snapshot_date`` replaces only that day's rows idempotently, keeping
+all earlier history untouched. History before ``min(snapshot_date)`` is not stated.
+
+Permissions mirror DOOR v2 strictly (fail-closed):
+
+* Each row's ``access_class`` strictly folds the source ``purchase_orders`` row's
+  ``access_class`` (``audience_keys``, ``rec_marks``, ``doc_marks``, ``blocked``) AND every
+  ``col_class`` marking/need on ``SNAP_COLS``, plus ``ai_ok``. Any missing/malformed class or
+  ``door.UNREADABLE`` document-gate token fails closed (``blocked = True``).
+* Tightened or changed permissions on ``purchase_orders`` (including on closed POs whose
+  ``total`` is now ``NULL``) are propagated onto all historical rows of that ``po_handle``.
+* Corresponding ``biz.lineage`` rows are written (folding ``SNAP_COLS`` ``col_objects`` into
+  ``read_ids``) so ``door.exclude()`` and ``operating/exclusion_leak.py`` cover every
+  historical snapshot row natively.
+* Direct grants to reader roles are revoked; ``biz_sql`` and ``biz_page`` views are built via
+  ``door.view_ddl``.
+
+CLI: ``python3 -m operating.pg.po_value_snapshots run [--dsn ...] [--date YYYY-MM-DD]``.
+Also invoked from ``business_views.refresh`` via ``refresh_snapshots``.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import re
+import sys
+from types import SimpleNamespace
+from typing import Any, Iterable, Mapping, Sequence
+
+TABLE = "po_value_snapshots"
+SOURCE = "purchase_orders"
+ZONE = "America/New_York"
+_IDENT = re.compile(r"^[a-z_][a-z0-9_]*$")
+SNAP_COLS = ("po_number", "supplier", "vendor_number", "status", "total", "total_currency",
+             "total_basis", "source_systems", "record_class")
+
+DOC = (
+    "Change-tracked purchase order value snapshots going forward (from purchase_orders): one "
+    "row per PO when first observed with a stated non-zero total and whenever its total, "
+    "currency, basis or status changes on a later day. Sage clears a PO's amount when closed, "
+    "so PO value history before the earliest snapshot_date in this view is NOT stated (never "
+    "inferred as 0). One po_handle may have multiple rows across snapshot_date: always "
+    "deduplicate to one row per po_handle (e.g. SELECT DISTINCT ON (po_handle) ... ORDER BY "
+    "po_handle, snapshot_date DESC for latest, or WHERE snapshot_date <= <date> for point-in-"
+    "time) before joining purchase_orders on po_handle = purchase_orders.handle or summing; "
+    "filter record_class = 'real' for business totals."
+)
+
+COLS = (
+    ("snapshot_date", "date", "the business day (America/New_York) this PO value was recorded; "
+     "history before the earliest snapshot_date is not stated"),
+    ("po_handle", "text", "the purchase_orders row this snapshot belongs to (join "
+     "purchase_orders on handle after deduplicating to one row per po_handle)"),
+    ("po_number", "text", "canonical PO number at snapshot_date"),
+    ("supplier", "text", "supplier name at snapshot_date"),
+    ("vendor_number", "text", "vendor number on the PO at snapshot_date"),
+    ("status", "text", "PO status at snapshot_date (open, closed, draft, unknown)"),
+    ("total", "numeric", "stated PO total recorded on snapshot_date (never NULL, never 0)"),
+    ("total_currency", "text", "ISO currency of total (sums never mix currencies)"),
+    ("total_basis", "text", "how total was stated on snapshot_date (header, lines)"),
+    ("source_systems", "text", "comma-separated source systems of the PO at snapshot_date"),
+    ("record_class", "text", "record class at snapshot_date (real, pilot, test)"),
+)
+
+_BLOCKED_PATTERN = ((), ("[]",), (), True)
+
+
+def _schema(name: str) -> str:
+    if not isinstance(name, str) or not _IDENT.fullmatch(name):
+        raise ValueError(f"invalid schema: {name!r}")
+    return name
+
+
+def _view() -> Any:
+    from operating.pg.business_views import Col
+    return SimpleNamespace(name=TABLE, doc=DOC, cols=[Col(*c) for c in COLS], fallback=None)
+
+
+def _fold_pattern(
+    ac_row: tuple[Sequence[str], Sequence[str], Sequence[str], bool],
+    cc_row: tuple[Mapping[str, Any] | None, Mapping[str, Any] | None] | None,
+    *,
+    col_class_missing: bool = False,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], bool]:
+    """Fold a source ``purchase_orders`` row's ``access_classes`` pattern and its
+    ``col_classes`` marks/needs on ``SNAP_COLS`` into one fail-closed ``access_classes``
+    pattern. Any missing/malformed class or ``door.UNREADABLE`` token fails closed
+    (``blocked=True``)."""
+    from operating.pg import door
+    from operating.pg.ar_daily_snapshots import _parse_marks
+
+    raw_aud = ac_row[0] or ()
+    aud: set[str] = set()
+    blocked = bool(ac_row[3]) or bool(col_class_missing)
+    for k in raw_aud:
+        if isinstance(k, str) and k:
+            aud.add(k)
+        else:
+            blocked = True
+
+    rec_marks = set(ac_row[1] or ())
+    doc_marks = set(ac_row[2] or ())
+    if door.UNREADABLE in doc_marks:
+        blocked = True
+        doc_marks.discard(door.UNREADABLE)
+
+    col_mark_tokens: set[str] = set()
+    if cc_row is not None:
+        marks_map, needs_map = cc_row[0] or {}, cc_row[1] or {}
+        for col in SNAP_COLS:
+            if col in marks_map:
+                col_mark_tokens |= _parse_marks(marks_map[col])
+            if col in needs_map:
+                need = needs_map[col]
+                if not isinstance(need, Mapping):
+                    blocked = True
+                    continue
+                # Match door._holds fail-closed semantics: missing or non-False blocked blocks
+                if need.get("blocked", True) is not False:
+                    blocked = True
+                need_aud = need.get("audience_keys")
+                if not isinstance(need_aud, (list, tuple)) or any(
+                        not isinstance(k, str) or not k for k in need_aud):
+                    blocked = True
+                else:
+                    aud.update(need_aud)
+                for rm in need.get("rec_marks") or ():
+                    rec_marks.add(rm)
+                for dm in need.get("doc_marks") or ():
+                    if dm == door.UNREADABLE:
+                        blocked = True
+                    elif isinstance(dm, str) and dm:
+                        doc_marks.add(dm)
+
+    if col_mark_tokens:
+        rec_marks.add(json.dumps(sorted(col_mark_tokens), separators=(",", ":")))
+    if not rec_marks:
+        rec_marks.add("[]")
+    if not aud:
+        blocked = True
+    return (tuple(sorted(aud)),
+            tuple(sorted(rec_marks)),
+            tuple(sorted(doc_marks)),
+            blocked)
+
+
+def _access_ids(
+    write: Any,
+    schema: str,
+    patterns: Iterable[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], bool]],
+) -> dict[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], bool], int]:
+    """Resolve/allocate append-only class IDs in ``<schema>.access_classes`` (schema-local,
+    never mutating another schema's table)."""
+    from operating.pg import door
+
+    want = sorted(set(patterns))
+    if not want:
+        return {}
+    tbl = f"{schema}.{door.CLASSES}"
+    with write.transaction():
+        write.execute(f"LOCK TABLE {tbl} IN SHARE ROW EXCLUSIVE MODE")
+        have = {
+            (tuple(a), tuple(r), tuple(d), bool(b)): int(i)
+            for i, a, r, d, b in write.execute(
+                f"SELECT id, audience_keys, rec_marks, doc_marks, blocked FROM {tbl}"
+            ).fetchall()
+        }
+        nxt = max(have.values(), default=0) + 1
+        add = [p for p in want if p not in have]
+        if add:
+            with write.cursor() as cur:
+                cur.executemany(
+                    f"INSERT INTO {tbl} (id, audience_keys, rec_marks, doc_marks, blocked) "
+                    "VALUES (%s, %s, %s, %s, %s)",
+                    [(nxt + k, list(p[0]), list(p[1]), list(p[2]), p[3]) for k, p in enumerate(add)],
+                )
+            for k, p in enumerate(add):
+                have[p] = nxt + k
+    return {p: have[p] for p in want}
+
+
+def _resolve_day(write: Any, schema: str, snapshot_date: dt.date | None) -> dt.date:
+    if snapshot_date is not None:
+        return snapshot_date
+    row = write.execute(f"SELECT max(as_of) FROM {schema}.{SOURCE}").fetchone()
+    if row and row[0] is not None:
+        return row[0]
+    return write.execute(f"SELECT (now() AT TIME ZONE '{ZONE}')::date").fetchone()[0]
+
+
+def _sync_lineage(write: Any, schema: str) -> None:
+    """Keep ``<schema>.lineage`` rows for ``po_value_snapshots`` in lockstep with the table,
+    folding ``SNAP_COLS`` ``col_objects`` into ``read_ids`` so ``door.exclude()`` and
+    ``exclusion_leak.py`` cover every historical snapshot row natively."""
+    if write.execute("SELECT to_regclass(%s)", (f"{schema}.lineage",)).fetchone()[0] is None:
+        return
+    write.execute(
+        f"DELETE FROM {schema}.lineage l WHERE l.view = %s "
+        f"AND NOT EXISTS (SELECT 1 FROM {schema}.{TABLE} s WHERE s.handle = l.handle)",
+        (TABLE,),
+    )
+    write.execute(
+        f"""
+        INSERT INTO {schema}.lineage
+            (view, handle, object_ids, read_ids, col_objects, cites, systems, copies)
+        SELECT %(view)s,
+               s.handle,
+               COALESCE(pl.object_ids, '{{}}'::text[]),
+               ARRAY(
+                   SELECT DISTINCT id FROM (
+                       SELECT unnest(COALESCE(pl.read_ids, '{{}}'::text[])) AS id
+                       UNION ALL
+                       SELECT jsonb_array_elements_text(e.val) AS id
+                       FROM jsonb_each(COALESCE(pl.col_objects, '{{}}'::jsonb)) e(k, val)
+                       WHERE e.k = ANY(%(snap_cols)s::text[])
+                         AND jsonb_typeof(e.val) = 'array'
+                   ) u
+                   WHERE id IS NOT NULL AND id <> ''
+                   ORDER BY 1
+               ),
+               '{{}}'::jsonb,
+               '{{}}'::jsonb,
+               COALESCE(pl.systems, '{{}}'::text[]),
+               COALESCE(pl.copies, 0)
+        FROM {schema}.{TABLE} s
+        LEFT JOIN {schema}.lineage pl
+               ON pl.view = %(src)s AND pl.handle = s.po_handle
+        WHERE NOT EXISTS (
+            SELECT 1 FROM {schema}.lineage l
+            WHERE l.view = %(view)s AND l.handle = s.handle
+        )
+        """,
+        {"view": TABLE, "src": SOURCE, "snap_cols": list(SNAP_COLS)},
+    )
+
+
+def _stamp_state(write: Any, schema: str, day: dt.date, total_rows: int) -> None:
+    """Record the ``purchase_orders`` build stamp that ``po_value_snapshots`` has caught up to
+    in ``<schema>.state`` so ``refresh_snapshots`` self-heals after errors or out-of-band
+    builds, and cache watermarks move on manual ``--date`` runs too."""
+    if write.execute("SELECT to_regclass(%s)", (f"{schema}.state",)).fetchone()[0] is None:
+        return
+    src_row = write.execute(
+        f"SELECT built_at FROM {schema}.state WHERE view = %s", (SOURCE,)
+    ).fetchone()
+    stamp = (src_row[0] if src_row and src_row[0]
+             else dt.datetime.now(dt.timezone.utc).isoformat())
+    digest = f"{day.isoformat()}:{total_rows}"
+    write.execute(
+        f"""
+        INSERT INTO {schema}.state (view, built_at, digest, rows, seconds, notes)
+        VALUES (%s, %s, %s, %s, 0, '{{}}'::jsonb)
+        ON CONFLICT (view) DO UPDATE
+            SET built_at = EXCLUDED.built_at,
+                digest = EXCLUDED.digest,
+                rows = EXCLUDED.rows
+        """,
+        (TABLE, stamp, digest, total_rows),
+    )
+
+
+def snapshot(write: Any, schema: str = "biz",
+             snapshot_date: dt.date | None = None) -> dict[str, Any]:
+    """Snapshot stated non-zero PO values from ``<schema>.purchase_orders`` into
+    ``<schema>.po_value_snapshots`` for ``snapshot_date`` (default: ``max(as_of)``).
+    Propagates permission changes onto all historical rows (including closed POs), writes
+    ``lineage`` rows for DOOR v2 exclusion coverage, writes a new row for every newly valued
+    or changed PO, updates ``class_counts`` and ``door`` stamps. Idempotent per day."""
+    from operating.pg import door
+
+    schema = _schema(schema)
+    if write.execute("SELECT to_regclass(%s)", (f"{schema}.{TABLE}",)).fetchone()[0] is None:
+        return {"skipped": f"{schema}.{TABLE} missing (apply migration 0117)"}
+    if write.execute("SELECT to_regclass(%s)", (f"{schema}.{SOURCE}",)).fetchone()[0] is None:
+        return {"skipped": f"{schema}.{SOURCE} missing"}
+
+    with write.transaction():
+        day = _resolve_day(write, schema, snapshot_date)
+        old_by_handle = {
+            h: (int(ac), bool(ai))
+            for h, ac, ai in write.execute(
+                f"SELECT handle, access_class, ai_ok FROM {schema}.{TABLE}"
+            ).fetchall()
+        }
+
+        # Read every distinct (access_class, col_class) across both valued POs AND already-
+        # snapshotted POs (including closed POs whose total is now NULL) so permission
+        # tightening always propagates retroactively.
+        pairs = write.execute(
+            f"""
+            SELECT DISTINCT po.access_class, po.col_class
+            FROM {schema}.{SOURCE} po
+            WHERE (po.total IS NOT NULL AND po.total <> 0 AND po.total_currency IS NOT NULL)
+               OR EXISTS (SELECT 1 FROM {schema}.{TABLE} s WHERE s.po_handle = po.handle)
+            """
+        ).fetchall()
+        ac_ids = sorted({int(a) for a, _ in pairs})
+        cc_ids = sorted({int(c) for _, c in pairs if c})
+
+        ac_rows: dict[int, tuple[Any, Any, Any, bool]] = {}
+        if ac_ids:
+            for r in write.execute(
+                f"SELECT id, audience_keys, rec_marks, doc_marks, blocked "
+                f"FROM {schema}.{door.CLASSES} WHERE id = ANY(%s)", (ac_ids,)
+            ).fetchall():
+                ac_rows[int(r[0])] = (r[1], r[2], r[3], bool(r[4]))
+
+        cc_rows: dict[int, tuple[Any, Any]] = {}
+        if cc_ids:
+            for r in write.execute(
+                f"SELECT id, marks, needs FROM {schema}.{door.COL_CLASSES} "
+                f"WHERE id = ANY(%s)", (cc_ids,)
+            ).fetchall():
+                cc_rows[int(r[0])] = (r[1], r[2])
+
+        folded: dict[tuple[int, int], tuple[tuple[str, ...], tuple[str, ...],
+                                            tuple[str, ...], bool]] = {}
+        for a, c in pairs:
+            ai, ci = int(a), int(c)
+            ac = ac_rows.get(ai)
+            if ac is None:
+                folded[(ai, ci)] = _BLOCKED_PATTERN
+            else:
+                folded[(ai, ci)] = _fold_pattern(
+                    ac, cc_rows.get(ci), col_class_missing=(ci != 0 and ci not in cc_rows)
+                )
+
+        resolved_ids = _access_ids(write, schema, folded.values()) if folded else {}
+        write.execute(
+            "CREATE TEMP TABLE po_snap_map (src_ac integer, src_cc integer, "
+            "dst_ac integer) ON COMMIT DROP"
+        )
+        if folded:
+            with write.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO po_snap_map VALUES (%s, %s, %s)",
+                    [(a, c, resolved_ids[p]) for (a, c), p in folded.items()],
+                )
+
+        # Propagate current (access_class, ai_ok) from purchase_orders onto ALL existing
+        # historical snapshot rows (including closed POs with NULL total).
+        propagated = write.execute(
+            f"""
+            UPDATE {schema}.{TABLE} s
+            SET access_class = m.dst_ac,
+                ai_ok = po.ai_ok
+            FROM {schema}.{SOURCE} po
+            JOIN po_snap_map m ON m.src_ac = po.access_class AND m.src_cc = po.col_class
+            WHERE s.po_handle = po.handle
+              AND (s.access_class IS DISTINCT FROM m.dst_ac OR s.ai_ok IS DISTINCT FROM po.ai_ok)
+            """
+        ).rowcount
+
+        # Latest snapshot strictly before ``day`` per po_handle, so unchanged POs do not
+        # duplicate across days while every new PO or value/status change is recorded.
+        write.execute(
+            f"""
+            CREATE TEMP TABLE po_snap_day ON COMMIT DROP AS
+            WITH prev AS (
+                SELECT DISTINCT ON (po_handle)
+                       po_handle, total, total_currency, total_basis, status, record_class
+                FROM {schema}.{TABLE}
+                WHERE snapshot_date < %(day)s::date
+                ORDER BY po_handle, snapshot_date DESC
+            ),
+            cur AS (
+                SELECT %(day)s::date AS snapshot_date,
+                       po.handle AS po_handle,
+                       po.po_number,
+                       po.supplier,
+                       po.vendor_number,
+                       po.status,
+                       po.total,
+                       po.total_currency,
+                       po.total_basis,
+                       po.source_systems,
+                       po.record_class,
+                       m.dst_ac AS access_class,
+                       0::integer AS col_class,
+                       po.ai_ok AS ai_ok
+                FROM {schema}.{SOURCE} po
+                JOIN po_snap_map m ON m.src_ac = po.access_class AND m.src_cc = po.col_class
+                WHERE po.total IS NOT NULL AND po.total <> 0 AND po.total_currency IS NOT NULL
+            )
+            SELECT c.*,
+                   'po_value_snapshots:' || c.snapshot_date || ':' || c.po_handle AS handle
+            FROM cur c
+            LEFT JOIN prev p ON p.po_handle = c.po_handle
+            WHERE p.po_handle IS NULL
+               OR p.total IS DISTINCT FROM c.total
+               OR p.total_currency IS DISTINCT FROM c.total_currency
+               OR p.total_basis IS DISTINCT FROM c.total_basis
+               OR p.status IS DISTINCT FROM c.status
+               OR p.record_class IS DISTINCT FROM c.record_class
+            """,
+            {"day": day},
+        )
+
+        removed = write.execute(
+            f"DELETE FROM {schema}.{TABLE} WHERE snapshot_date = %s", (day,)
+        ).rowcount
+        added = write.execute(
+            f"INSERT INTO {schema}.{TABLE} "
+            "(snapshot_date, po_handle, po_number, supplier, vendor_number, status, total, "
+            "total_currency, total_basis, source_systems, record_class, access_class, "
+            "col_class, ai_ok, handle) "
+            "SELECT snapshot_date, po_handle, po_number, supplier, vendor_number, status, "
+            "total, total_currency, total_basis, source_systems, record_class, access_class, "
+            "col_class, ai_ok, handle FROM po_snap_day"
+        ).rowcount
+        _sync_lineage(write, schema)
+
+        total_rows = write.execute(f"SELECT count(*) FROM {schema}.{TABLE}").fetchone()[0]
+        tracked_pos = write.execute(
+            f"SELECT count(DISTINCT po_handle) FROM {schema}.{TABLE}"
+        ).fetchone()[0]
+        earliest = write.execute(
+            f"SELECT min(snapshot_date) FROM {schema}.{TABLE}"
+        ).fetchone()[0]
+
+        write.execute(f"DELETE FROM {schema}.{door.COUNTS} WHERE view = %s", (TABLE,))
+        write.execute(
+            f"INSERT INTO {schema}.{door.COUNTS} (view, access_class, col_class, rows) "
+            f"SELECT %s, access_class, col_class, count(*) FROM {schema}.{TABLE} GROUP BY 2, 3",
+            (TABLE,),
+        )
+        _stamp_state(write, schema, day, total_rows)
+
+        new_by_handle = {
+            h: (int(ac), bool(ai))
+            for h, ac, ai in write.execute(
+                f"SELECT handle, access_class, ai_ok FROM {schema}.{TABLE}"
+            ).fetchall()
+        }
+        revoked = any(new_by_handle.get(h) != prev for h, prev in old_by_handle.items())
+        if door.present(write, schema):
+            if revoked:
+                door.ensure(write, schema)
+                door.bump_revoked(write, schema)
+            elif added > 0 or removed > 0 or propagated > 0:
+                door._bump(write, schema)
+
+        return {
+            "snapshot_date": day.isoformat(),
+            "removed_rows": removed,
+            "added_rows": added,
+            "propagated_rows": propagated,
+            "total_rows": total_rows,
+            "tracked_pos": tracked_pos,
+            "earliest_snapshot_date": earliest.isoformat() if earliest else None,
+        }
+
+
+def ensure_views(write: Any, schema: str = "biz") -> dict[str, bool]:
+    """Create/update guarded views ``<schema>_sql.po_value_snapshots`` (``plx_sql_reader``,
+    ``ai_only=True``) and ``<schema>_page.po_value_snapshots`` (``plx_page_reader``,
+    ``ai_only=False``) via ``door.view_ddl``."""
+    from operating.pg import door, sql_views
+
+    schema = _schema(schema)
+    if write.execute("SELECT to_regclass(%s)", (f"{schema}.{TABLE}",)).fetchone()[0] is None:
+        return {"sql": False, "page": False}
+
+    v = _view()
+    dst = sql_views.guarded_schema(schema)
+    page = sql_views.page_schema(schema)
+    out = {"sql": False, "page": False}
+    made_any = False
+
+    with write.transaction():
+        if write.execute("SELECT to_regnamespace(%s)", (dst,)).fetchone()[0] is not None:
+            made = sql_views.put(write, f"{dst}.{TABLE}",
+                                 door.view_ddl(write, v, schema, dst, ai_only=True))
+            sql_views.grant_select(write, sql_views.ROLE, f"{dst}.{TABLE}")
+            out["sql"] = True
+            made_any |= made
+        if write.execute("SELECT to_regnamespace(%s)", (page,)).fetchone()[0] is not None:
+            made = sql_views.put(write, f"{page}.{TABLE}",
+                                 door.view_ddl(write, v, schema, page, ai_only=False))
+            sql_views.grant_select(write, sql_views.PAGE_ROLE, f"{page}.{TABLE}")
+            out["page"] = True
+            made_any |= made
+        if made_any:
+            door._bump(write, schema)
+    return out
+
+
+def run(write: Any, schema: str = "biz",
+        snapshot_date: dt.date | None = None) -> dict[str, Any]:
+    """Write today's PO value snapshot and ensure both guarded views."""
+    out = snapshot(write, schema=schema, snapshot_date=snapshot_date)
+    if "skipped" not in out:
+        out["views"] = ensure_views(write, schema=schema)
+    return out
+
+
+def _po_needs_snapshot(meta: Any, schema: str, rebuilt: set[str]) -> bool:
+    """Whether ``po_value_snapshots`` should run: source rebuilt, table empty, guarded view
+    missing, or ``purchase_orders`` built more recently than our last recorded state stamp."""
+    from operating.pg import sql_views
+
+    if SOURCE in rebuilt:
+        return True
+    if not meta.execute(f"SELECT EXISTS (SELECT 1 FROM {schema}.{TABLE})").fetchone()[0]:
+        return True
+    dst = sql_views.guarded_schema(schema)
+    if (meta.execute("SELECT to_regnamespace(%s)", (dst,)).fetchone()[0] is not None
+            and meta.execute("SELECT to_regclass(%s)", (f"{dst}.{TABLE}",)).fetchone()[0] is None):
+        return True
+    page = sql_views.page_schema(schema)
+    if (meta.execute("SELECT to_regnamespace(%s)", (page,)).fetchone()[0] is not None
+            and meta.execute("SELECT to_regclass(%s)", (f"{page}.{TABLE}",)).fetchone()[0] is None):
+        return True
+    if meta.execute("SELECT to_regclass(%s)", (f"{schema}.state",)).fetchone()[0] is not None:
+        stamps = dict(meta.execute(
+            f"SELECT view, built_at FROM {schema}.state WHERE view IN (%s, %s)",
+            (SOURCE, TABLE),
+        ).fetchall())
+        if stamps.get(SOURCE) and stamps.get(TABLE) != stamps.get(SOURCE):
+            return True
+    return False
+
+
+def refresh_snapshots(meta: Any, schema: str, remade: Iterable[str], when: dt.date,
+                      out: dict[str, Any]) -> None:
+    """Hook called by ``business_views.refresh``: run AR balance and PO value snapshots
+    when their tables exist and their source view rebuilt, baseline/views are absent, or a
+    previous run failed. Errors are reported in ``out`` and never fail the refresh."""
+    schema = _schema(schema)
+    rebuilt = set(remade)
+    from operating.pg import ar_daily_snapshots
+
+    if meta.execute(f"SELECT to_regclass('{schema}.ar_daily_snapshots')").fetchone()[0] is not None:
+        if "customer_balances" in rebuilt or not meta.execute(
+                f"SELECT EXISTS (SELECT 1 FROM {schema}.ar_daily_snapshots "
+                "WHERE snapshot_date = %s)", (when,)).fetchone()[0]:
+            try:
+                out["ar_daily_snapshots"] = ar_daily_snapshots.run(meta, schema=schema)
+            except Exception as exc:  # noqa: BLE001 - reported; never fails the refresh
+                out["ar_daily_snapshots_failed"] = f"{type(exc).__name__}: {exc}"
+                print(json.dumps({"ar_daily_snapshots_failed": out["ar_daily_snapshots_failed"]}),
+                      file=sys.stderr, flush=True)
+
+    if meta.execute(f"SELECT to_regclass('{schema}.{TABLE}')").fetchone()[0] is not None:
+        if _po_needs_snapshot(meta, schema, rebuilt):
+            try:
+                out[TABLE] = run(meta, schema=schema)
+            except Exception as exc:  # noqa: BLE001 - reported; never fails the refresh
+                out[f"{TABLE}_failed"] = f"{type(exc).__name__}: {exc}"
+                print(json.dumps({f"{TABLE}_failed": out[f"{TABLE}_failed"]}),
+                      file=sys.stderr, flush=True)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="po_value_snapshots")
+    ap.add_argument("command", choices=("run",))
+    ap.add_argument("--dsn")
+    ap.add_argument("--schema", default="biz")
+    ap.add_argument("--date", dest="snapshot_date",
+                    help="Override snapshot_date (YYYY-MM-DD); default max(as_of)")
+    args = ap.parse_args(argv)
+    day = dt.date.fromisoformat(args.snapshot_date) if args.snapshot_date else None
+    import psycopg
+    from operating.pg import config
+    with psycopg.connect(args.dsn or config.dsn(), autocommit=True) as write:
+        write.execute("SET statement_timeout = 300000")
+        try:
+            got = run(write, schema=args.schema, snapshot_date=day)
+        except psycopg.Error as exc:
+            print(json.dumps({"po_value_snapshots_failed": f"{type(exc).__name__}: {exc}"}),
+                  file=sys.stderr)
+            return 1
+    print(json.dumps(got))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

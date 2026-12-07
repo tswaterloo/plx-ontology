@@ -839,7 +839,8 @@ def _record_number(backend: Any, reader: Any, record: str) -> Optional[dict[str,
         with pool_for(conn_dsn).connection() as pg:
             return scoped_read(pg, Door(door.grant),
                                lambda c: od.record_number(c, schema, record, views),
-                               0.0, person=True, as_role=True, lock_ms=200)
+                               0.0, person=True, as_role=True, lock_ms=200,
+                               raw=True)   # the build stamp: ``view_state``
 
     try:
         if target != dsn:

@@ -12,6 +12,7 @@ import re
 import time
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
+from operating.pg import po_line_reads, receivable_reads, stock_reads
 from .autopilot_records import object_href, _addresses, _decimal, _instant, _internal, _linked, _read, _v
 from .autopilot_queue import (
     CLOSED,
@@ -102,6 +103,34 @@ class Ctx:
         found = _read(self.st, ids, props)
         self.objects.update(found)
         return found
+
+    def read_stock(self, ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+        """Object -> {``quantity_on_hand``: the row} for each item whose stock the one stock
+        definition states (``operating.pg.stock_reads``); an item it does not state is absent
+        (never 0). The records read are noted like ``read``'s."""
+        self.check()
+        found = {o: {stock_reads.PROP: row} for o, row in stock_reads.stated(
+            self.st.conn, stock_reads.ITEM, [i for i in ids if i], object_type="Product").items()}
+        self.objects.update(found)
+        return found
+
+    def read_receivables(self, ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+        """Object -> its property cells (``remaining_amount``, ``total_amount``, ``due_date``,
+        ``status``, ``currency``) as the receivable definition states them
+        (``operating.pg.receivable_reads``); a figure it does not state has no cell (never 0),
+        and a pilot or withheld invoice is absent. The records read are noted like ``read``'s."""
+        self.check()
+        found = receivable_reads.as_props(receivable_reads.stated(
+            self.st.conn, [i for i in ids if i]))
+        self.objects.update(found)
+        return found
+
+    def read_po_lines(self, ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+        """Line object -> the row the purchase order line definition states
+        (``operating.pg.po_line_reads``); a line it does not state, or a pilot or withheld
+        one, is absent."""
+        self.check()
+        return po_line_reads.stated(self.st.conn, [i for i in ids if i])
 
     def linked(self, oid: str, types: Sequence[str] | None = None) -> list[str]:
         self.check()
@@ -457,39 +486,42 @@ def _qty_unit(row: Mapping[str, Any] | None, *props: str) -> str | None:
 
 def supply_flows(ctx: Ctx, po_lines: Sequence[str], unit: str | None
                  ) -> tuple[list[tuple[date, Decimal, str]], str | None]:
-    """The open purchase order supply of these PO lines: (day, quantity due, line), every
-    line read with its order's header (a closed or cancelled order supplies nothing,
-    whatever date the line holds), in ``unit`` only. A line in another unit or none
-    makes the whole supply unknown (reason ``unit_mismatch``/``unit_unknown``): units are
-    never converted."""
-    prow = ctx.read(po_lines, ("ordered_quantity", "received_quantity",
-                               "bc_expected_receipt_date", "uom"))
-    # every line's order header, read once for all lines
-    order_of: dict[str, str] = {}
-    for _t, a, b in ctx.touching(sorted(prow), (PO_LINE_OF,)) if prow else ():
-        order_of.setdefault(a, b)
-    heads = ctx.read(sorted(set(order_of.values())), ("expected_date", "status"))
+    """The open purchase order supply of these PO lines: (day, quantity due, line), each
+    line as the line definition states it (``operating.pg.po_line_reads``: ordered and
+    received quantity, expected date, its order's status; a mirrored line's raw received of 0
+    is never read). Only a line of an order the definition says is open supplies anything
+    (closed, draft and unknown supply nothing, whatever date the line holds), in ``unit``
+    only. A line the definition does not state, or states no quantity for, makes the supply
+    unknown (``supply_not_stated``); a line in another unit or none the same
+    (``unit_mismatch``/``unit_unknown``): units are never converted."""
+    from ontology.units import unit_token
+    from . import po_status
+    stated = ctx.read_po_lines(po_lines)
     flows = []
-    for pl in sorted(prow):
-        p = prow[pl]
-        due = (_decimal(_v(p, "ordered_quantity")) or Decimal(0)) - \
-            (_decimal(_v(p, "received_quantity")) or Decimal(0))
-        head = heads.get(order_of.get(pl, ""))
-        if head and CLOSED.search(_v(head, "status")):
-            continue                       # a closed or cancelled order supplies nothing
+    for pl in sorted(set(po_lines)):
+        p = stated.get(pl)
+        if p is None:
+            return [], "supply_not_stated"
+        if p["po_status"] != po_status.OPEN:
+            continue                       # a closed, draft or unknown order supplies nothing
+        ordered, received = _decimal(p["ordered_quantity"]), _decimal(p["received_quantity"])
+        if ordered is None or received is None:
+            return [], "supply_not_stated"
+        due = ordered - received
         if due <= 0:
             continue
-        at = _instant(_v(p, "bc_expected_receipt_date")) or \
-            _instant(_v(head, "expected_date"))
+        at = _instant(p["expected_date"] or "")
         if at is None or at.date() < ctx.as_of - timedelta(days=30):
             continue
-        line_unit = _qty_unit(p, "ordered_quantity", "received_quantity")
+        line_unit = unit_token(p["uom"]) if p["uom"] else None
         if line_unit is None or unit is None:
             return [], "unit_unknown"
         if line_unit != unit:
             return [], "unit_mismatch"
         flows.append((max(at.date(), ctx.as_of), due, pl))
-        ctx.cite(p, "bc_expected_receipt_date", "ordered_quantity")
+        ctx.handles.extend(h for h in (p["handles"].get(k) for k in
+                                       ("expected_date", "ordered_quantity", "received_quantity"))
+                           if h and h not in ctx.handles)
     return sorted(flows), None
 
 
@@ -531,21 +563,24 @@ def availability(ctx: Ctx, order: str) -> dict[str, Any]:
             (line, need, _qty_unit(r, "outstanding_quantity", "ordered_quantity",
                                    "shipped_quantity"), r))
     for item in sorted(demand):
-        irow = ctx.read([item], ("quantity_on_hand", "code", "name")).get(item) or {}
-        on_hand = _decimal(_v(irow, "quantity_on_hand")) or Decimal(0)
-        stock_unit = _qty_unit(irow, "quantity_on_hand") if _v(irow, "quantity_on_hand") \
-            else None
+        irow = {**(ctx.read([item], ("code", "name")).get(item) or {}),
+                **(ctx.read_stock([item]).get(item) or {})}
+        on_hand = _decimal(_v(irow, "quantity_on_hand"))   # None: the definition states none
+        stock_unit = _qty_unit(irow, "quantity_on_hand") if on_hand is not None else None
         ctx.cite(irow, "quantity_on_hand")
         units = {u for _l, _n, u, _r in demand[item]}
         unit = next(iter(units)) if len(units) == 1 else None
         why = None
         if unit is None:
             why = "unit_unknown" if None in units or not units else "unit_mismatch"
+        elif on_hand is None:
+            why = "on_hand_not_stated"
         elif on_hand and stock_unit != unit:
             why = "unit_unknown" if stock_unit is None else "unit_mismatch"
         # the item's supply, one running ledger: on hand today, then each open PO line by
         # its date; each line of the order draws on what the lines before it left
-        ledger: list[tuple[date, Decimal]] = [(ctx.as_of, on_hand)] if on_hand > 0 else []
+        ledger: list[tuple[date, Decimal]] = (
+            [(ctx.as_of, on_hand)] if on_hand is not None and on_hand > 0 else [])
         drawn = Decimal(0)
         flows_read = False
         for line, need, _u, r in demand[item]:
@@ -566,7 +601,7 @@ def availability(ctx: Ctx, order: str) -> dict[str, Any]:
                             when = at
                             break
             out_lines.append({"line": line, "item": _v(irow, "code") or _v(irow, "name"),
-                              "need": str(need), "uom": _v(r, "uom"), "on_hand": str(on_hand),
+                              "need": str(need), "uom": _v(r, "uom"), "on_hand": str(on_hand) if on_hand is not None else None,
                               "available": when.isoformat() if when else None,
                               **({"unknown": why} if why else {})})
             if when is None:
@@ -862,7 +897,8 @@ def h_delay_impact(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
                                        "supplier": _v(head, "vendor_name")})
         for pl in ctx.linked(po, (PO_LINE_OF,)):
             for item in ctx.linked(pl, (PO_LINE_ITEM,))[:1]:  # guard-ok: a line links one item by definition; first of the singleton link
-                irow = ctx.read([item], ("code", "name", "quantity_on_hand")).get(item)
+                irow = {**(ctx.read([item], ("code", "name")).get(item) or {}),
+                        **(ctx.read_stock([item]).get(item) or {})}
                 others = [x for x in ctx.linked(item, (PO_LINE_ITEM,)) if x != pl]
                 if others:
                     out["options"].append({"item": _v(irow, "code") or _v(irow, "name"),
@@ -1063,10 +1099,13 @@ def h_ledger(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
     if not own:
         return {"skip": "no_own_invoice_named"}
     invs = own
-    rows = ctx.read(invs, ("invoice_number", "bc_number", "invoice_date", "due_date",
-                           "total_amount", "remaining_amount", "currency", "status"))
+    rows = ctx.read(invs, ("invoice_number", "bc_number", "invoice_date"))
+    owed = ctx.read_receivables(invs)
     ledger, lines = [], []
-    for inv, r in sorted(rows.items()):
+    for inv, ident in sorted(rows.items()):
+        if inv not in owed:
+            continue                  # a pilot or withheld invoice is never quoted as real
+        r = {**ident, **owed[inv]}
         ctx.cite(r, "total_amount", "remaining_amount", "due_date")
         total, left = _decimal(_v(r, "total_amount")), _decimal(_v(r, "remaining_amount"))
         cur = _v(r, "currency")
@@ -1076,7 +1115,7 @@ def h_ledger(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
                        else None, "remaining": str(left) if left is not None else None,
                        "currency": cur or None})
         if left is not None and left == 0:
-            lines.append(f"Invoice {number} is paid in full.")
+            lines.append(f"Invoice {number} is paid in full.")   # the definition states 0 left
         elif left is not None:
             lines.append(f"Invoice {number}: {left} {cur} remains open"
                          + (f", due {_v(r, 'due_date')[:10]}." if _v(r, "due_date") else "."))  # guard-ok: ISO date shape, not content

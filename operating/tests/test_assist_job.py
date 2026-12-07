@@ -65,9 +65,11 @@ class JobCase(unittest.TestCase):
         self.addCleanup(self.pg.close)
         self.pg.execute("DROP SCHEMA IF EXISTS assist CASCADE; CREATE SCHEMA assist")
         self.pg.execute((MIGRATIONS_DIR / "0082_assist_job_log.sql").read_text(encoding="utf-8"))
+        self.pg.execute((MIGRATIONS_DIR / "0114_assist_job_origin.sql").read_text(encoding="utf-8"))
+        self.pg.execute((MIGRATIONS_DIR / "0115_assist_job_origin_guard.sql").read_text(encoding="utf-8"))
 
     def run_job(self, fake, **kw):
-        jid = aj.request(self.pg, ANN, "chase every late PO from DSM")
+        jid = aj.request(self.pg, ANN, "chase every late PO from DSM", origin="test")
         job = aj.Job(self.pg, jid, ANN, fake, **kw)
         return jid, job, job.run()
 
@@ -109,10 +111,94 @@ class Folding(JobCase):
         self.assertEqual(aj.jobs_of(self.pg, ["bob"], recent=None), [])
 
     def test_a_card_number_in_the_request_is_masked_and_an_empty_one_refused(self):
-        jid = aj.request(self.pg, ANN, "pay with card 4111 1111 1111 1111 now")
+        jid = aj.request(self.pg, ANN, "pay with card 4111 1111 1111 1111 now", origin="test")
         self.assertNotIn("4111 1111 1111 1111", aj.fold(aj.rows_of(self.pg, jid))["text"])
         with self.assertRaises(ValueError):
-            aj.request(self.pg, ANN, "   ")
+            aj.request(self.pg, ANN, "   ", origin="test")
+
+
+class Origin(JobCase):
+    MIG = MIGRATIONS_DIR / "0114_assist_job_origin.sql"
+    KNOWN_TEST = ("1975a47fde43440fadc3b39d", "cc3c777dda13442f90c1dadd")
+
+    def origin_of(self, jid):
+        return aj.fold(aj.rows_of(self.pg, jid))["origin"]
+
+    def test_a_request_must_say_where_it_came_from_and_the_origin_is_stored_and_folded(self):
+        with self.assertRaises(ValueError):
+            aj.append(self.pg, "j1", ANN, "requested", {"text": "x"})
+        with self.assertRaises(ValueError):
+            aj.append(self.pg, "j1", ANN, "requested", {"text": "x"}, origin="guess")
+        with self.assertRaises(ValueError):
+            aj.append(self.pg, "j1", ANN, "started", {}, origin="test")
+        self.assertEqual(self.origin_of(aj.request(self.pg, ANN, "a job", origin="person")), "person")
+        self.assertEqual(self.origin_of(aj.request(self.pg, ANN, "a job", origin="test")), "test")
+        with self.assertRaises(psycopg.Error):
+            self.pg.execute("UPDATE assist.job_log SET origin = 'person' WHERE what = 'requested' AND origin = 'test'")
+
+    def test_the_migration_backfills_only_what_is_recorded_and_is_idempotent(self):
+        self.pg.execute("ALTER TABLE assist.job_log DROP COLUMN origin")      # the store as 0082 left it
+        self.pg.execute((MIGRATIONS_DIR / "0082_assist_job_log.sql").read_text(encoding="utf-8"))   # and its guard
+        rows = {"t1": ({"text": "any words"}, self.KNOWN_TEST[0]), "t2": ({"text": "any"}, self.KNOWN_TEST[1]),
+                "wf": ({"text": "w", "workflow_id": "w1"}, "w" * 24), "fi": ({"text": "p", "from_item": "c"}, "p" * 24),
+                "unk": ({"text": "New Assist screen test"}, "u" * 24)}
+        for detail, jid in rows.values():
+            self.pg.execute("INSERT INTO assist.job_log (job_id, person, what, detail) VALUES (%s, %s, 'requested', %s)",
+                            (jid, ANN, json.dumps(detail)))
+            self.pg.execute("INSERT INTO assist.job_log (job_id, person, what) VALUES (%s, %s, 'started')", (jid, ANN))
+        sql = self.MIG.read_text(encoding="utf-8")
+        for _ in range(2):
+            self.pg.execute(sql)
+            got = {jid: self.origin_of(jid) for _d, jid in rows.values()}
+            self.assertEqual([got[self.KNOWN_TEST[0]], got[self.KNOWN_TEST[1]], got["w" * 24], got["p" * 24]],
+                             ["test", "test", "workflow", "person"])
+            self.assertIsNone(got["u" * 24])           # words that once looked like a test: unknown, shown
+            self.assertEqual(self.pg.execute("SELECT count(*) FROM assist.job_log WHERE what = 'origin'").fetchone()[0], 4)
+            self.assertEqual(self.pg.execute("SELECT count(*) FROM assist.job_log WHERE what = 'requested' "
+                                             "AND origin IS NOT NULL").fetchone()[0], 0)    # no row was rewritten
+        with self.assertRaises(psycopg.Error):         # the log stays append-only: a set origin is never changed
+            self.pg.execute("UPDATE assist.job_log SET origin = 'person' WHERE what = 'origin'")
+        with self.assertRaises(psycopg.Error):
+            self.pg.execute("DELETE FROM assist.job_log WHERE what = 'origin'")
+
+    def test_the_api_role_may_state_only_a_person_origin_and_still_cannot_do_the_rest(self):
+        self.pg.execute("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'plx_api') "
+                        "THEN CREATE ROLE plx_api NOLOGIN; END IF; END $$")
+        self.pg.execute("GRANT USAGE ON SCHEMA assist TO plx_api; GRANT SELECT, INSERT ON assist.job_log TO plx_api; "
+                        "GRANT USAGE ON SEQUENCE assist.job_log_seq_seq TO plx_api")
+        ins = "INSERT INTO assist.job_log (job_id, person, what, origin) VALUES (%s, %s, %s, %s)"
+
+        def as_api(jid, what, origin):
+            self.pg.execute("SET ROLE plx_api")
+            try:
+                self.pg.execute(ins, (jid, ANN, what, origin))
+            finally:
+                self.pg.execute("RESET ROLE")
+        as_api("a1", "requested", "person")
+        as_api("a2", "requested", None)
+        for origin in ("test", "workflow"):
+            with self.assertRaises(psycopg.Error):
+                as_api("a3", "requested", origin)
+        with self.assertRaises(psycopg.Error):         # still never an appended origin row
+            as_api("a1", "origin", "person")
+        with self.assertRaises(psycopg.Error):         # nor a row the API may not write
+            as_api("a1", "started", None)
+        self.pg.execute(ins, ("w1", ANN, "requested", "test"))   # the worker's own role is unchanged
+        self.assertEqual(self.pg.execute("SELECT count(*) FROM assist.job_log WHERE job_id = 'a3'").fetchone()[0], 0)
+        self.pg.execute("SET ROLE plx_api")
+        try:
+            with self.assertRaises(psycopg.Error):
+                self.pg.execute("UPDATE assist.job_log SET person = 'x' WHERE job_id = 'a1'")
+            with self.assertRaises(psycopg.Error):
+                self.pg.execute("DELETE FROM assist.job_log WHERE job_id = 'a1'")
+        finally:
+            self.pg.execute("RESET ROLE")
+        self.pg.execute((MIGRATIONS_DIR / "0115_assist_job_origin_guard.sql").read_text(encoding="utf-8"))   # reruns
+
+    def test_a_requests_own_origin_wins_over_an_appended_origin_row(self):
+        jid = aj.request(self.pg, ANN, "a job", origin="person")
+        aj.append(self.pg, jid, ANN, "origin", {}, origin="test")
+        self.assertEqual(self.origin_of(jid), "person")
 
 
 class Cardinality(JobCase):
@@ -181,7 +267,7 @@ class RefRepair(JobCase):
         self.pg.execute("INSERT INTO biz.teams_messages SELECT 'teams-chat://19%3Aother' || g || '%40thread.v2/1' "
                         "FROM generate_series(1, 60) g")
         self.pg.execute("INSERT INTO biz.teams_messages VALUES (%s)", (handle,))
-        jid = aj.request(self.pg, ANN, "answer Ricardo")
+        jid = aj.request(self.pg, ANN, "answer Ricardo", origin="test")
         aj.append(self.pg, jid, ANN, "planned", {"pieces": 1, "usd": "0.5", "plan_reads": [ref]})
         aj.append(self.pg, jid, ANN, "piece", {"n": 1, "status": "prepared", "usd": "0.25",
                                                "planned_records": [ref, "teams-chat://r.aaaaaaaaaa"],
@@ -285,7 +371,7 @@ class PremiseRecheck(JobCase):
 
 class Stopping(JobCase):
     def test_stop_before_any_session_logs_stopped_and_starts_none(self):
-        jid = aj.request(self.pg, ANN, "job")
+        jid = aj.request(self.pg, ANN, "job", origin="test")
         aj.append(self.pg, jid, ANN, "stop", {})
         fake = Fake(3)
         job = aj.Job(self.pg, jid, ANN, fake)
@@ -297,7 +383,7 @@ class Stopping(JobCase):
     def test_a_stop_mid_job_ends_sessions_keeps_prepared_pieces_and_starts_no_more(self):
         fake = Fake(12, delay=0.2)
         ended: list[int] = []
-        jid = aj.request(self.pg, ANN, "job")
+        jid = aj.request(self.pg, ANN, "job", origin="test")
         watch = psycopg.connect(self.dsn, autocommit=True)
         self.addCleanup(watch.close)
         job = aj.Job(self.pg, jid, ANN, fake, parallel=2, stop_poll=0.05, end=lambda: ended.append(1) or 0)
@@ -322,7 +408,7 @@ class Stopping(JobCase):
                 self.job.stopped.set()           # the person's Stop arrives while this session runs
                 return {"status": "failed", "why": "check_failed", "message": "The second check could not run"}
         fake = Killed(1)
-        jid = aj.request(self.pg, ANN, "job")
+        jid = aj.request(self.pg, ANN, "job", origin="test")
         fake.job = job = aj.Job(self.pg, jid, ANN, fake)
         self.assertEqual(job.run(), "stopped")
         piece = aj.fold(aj.rows_of(self.pg, jid))["pieces"][0]
@@ -353,7 +439,7 @@ class Stopping(JobCase):
             def fetchone(self):
                 return (1,)
 
-        jid = aj.request(self.pg, ANN, "job")
+        jid = aj.request(self.pg, ANN, "job", origin="test")
         kills: list[int] = []
 
         def end_kill():
@@ -379,10 +465,10 @@ class Dispatcher(JobCase):
         import sys
         import tempfile
         from pathlib import Path
-        fresh = aj.request(self.pg, ANN, "a new job")
-        dead = aj.request(self.pg, ANN, "a job whose worker died")
+        fresh = aj.request(self.pg, ANN, "a new job", origin="test")
+        dead = aj.request(self.pg, ANN, "a job whose worker died", origin="test")
         aj.append(self.pg, dead, ANN, "started", {})
-        done = aj.request(self.pg, ANN, "a finished job")
+        done = aj.request(self.pg, ANN, "a finished job", origin="test")
         aj.append(self.pg, done, ANN, "started", {})
         aj.append(self.pg, done, ANN, "finished", {})
         out = Path(tempfile.mkdtemp()) / "spawned.txt"
@@ -397,7 +483,7 @@ class Dispatcher(JobCase):
         self.assertEqual((gone["status"], gone["reason"]), ("failed", "worker_died"))
 
     def test_a_job_stopped_before_it_started_is_ended_not_run(self):
-        jid = aj.request(self.pg, ANN, "job")
+        jid = aj.request(self.pg, ANN, "job", origin="test")
         aj.append(self.pg, jid, ANN, "stop", {})
         self.assertEqual(aj.run_job(jid, "s", "d", dsn=self.dsn), 0)
         got = aj.fold(aj.rows_of(self.pg, jid))

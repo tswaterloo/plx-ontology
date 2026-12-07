@@ -344,8 +344,9 @@ def alarm_checks(dsn: str | None, schema: str = "biz") -> list[dict[str, Any]]:
                 breach, detail = behind > BEHIND_MINUTES, f"{behind:.0f} min behind its inputs"
             out.append(_check(f"view_behind:{row['view']}", behind, BEHIND_MINUTES, breach,
                               "min", _said(detail or "")))
-        from operating.pg import named_views   # every view the registry / Ask catalog names
-        return out + named_views.alarm_checks(conn, schema)
+        from operating.pg import column_health, named_views   # named views; link shares
+        return (out + named_views.alarm_checks(conn, schema)
+                + column_health.alarm_checks(conn, schema))
 
 
 DETAIL_CHARS = 300   # an ops check's detail line (the banner); the whole reason is in the row

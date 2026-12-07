@@ -1968,6 +1968,56 @@
      }
     ]
    },
+   "public.purchase_order": {
+    "decision": "type",
+    "label": "FileMaker legacy purchase order",
+    "about": "a purchase order of FileMaker's 2016 purchase-order module: status, type, category, supplier, dates, quantity and cost totals, approval and review",
+    "display": [
+     "id",
+     "name",
+     "datestart"
+    ],
+    "joins": [
+     {
+      "name": "supplier",
+      "to_binding": "portal.fm_supplier",
+      "pairs": [
+       {
+        "from": "idsupplier",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the FileMaker supplier the row names by its FileMaker id (measured 2026-12-06: 377 of 378 rows, 99.7%)"
+     }
+    ]
+   },
+   "public.purchase_order_item": {
+    "decision": "type",
+    "label": "FileMaker legacy purchase order item",
+    "about": "an item of FileMaker's 2016 purchase-order module: supplier, product, quantities requested and suggested, units, unit and total cost, approval",
+    "display": [
+     "id",
+     "name",
+     "idprod"
+    ],
+    "joins": [
+     {
+      "name": "supplier",
+      "to_binding": "portal.fm_supplier",
+      "pairs": [
+       {
+        "from": "idsupplier",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the FileMaker supplier the row names by its FileMaker id (measured 2026-12-06: 4,610 of 4,613 rows, 99.9%)"
+     }
+    ]
+   },
    "public.rawsupp": {
     "decision": "extends",
     "label": "Raw material supplier spec",
@@ -2060,6 +2110,30 @@
      }
     ]
    },
+   "public.retain_sample": {
+    "decision": "type",
+    "label": "Retained sample (FileMaker)",
+    "about": "a FileMaker retained sample: serial number, status, type, category, description, date, amount, the batch, assembly order and receipts it was kept from",
+    "display": [
+     "serialnum",
+     "idbatch"
+    ],
+    "joins": [
+     {
+      "name": "assembly_order",
+      "to_binding": "portal.fm_assembly_order",
+      "pairs": [
+       {
+        "from": "idao",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the FileMaker assembly order the row names by its FileMaker id (measured 2026-12-06: 7 of 7 rows, 100.0%)"
+     }
+    ]
+   },
    "public.sample_item": {
     "decision": "type",
     "label": "Formula sample ingredient line",
@@ -2107,6 +2181,69 @@
       ],
       "tier": "verified",
       "why": "the raw material weighed"
+     }
+    ]
+   },
+   "public.shipment_item": {
+    "decision": "type",
+    "label": "FileMaker legacy shipment item",
+    "about": "an item of a FileMaker 2017 shipment: finished product, boxes and total quantity, status",
+    "display": [
+     "id",
+     "idshipment",
+     "idfinproduct"
+    ],
+    "joins": [
+     {
+      "name": "shipment",
+      "to_binding": "gen.public.shipments",
+      "pairs": [
+       {
+        "from": "idshipment",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the FileMaker shipment the row names by its FileMaker id (measured 2026-12-06: 2,620 of 2,623 rows, 99.9%)"
+     },
+     {
+      "name": "product",
+      "to_binding": "portal.fm_finished_product",
+      "pairs": [
+       {
+        "from": "idfinproduct",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the FileMaker product the row names by its FileMaker id (measured 2026-12-06: 2,621 of 2,621 rows, 100.0%)"
+     }
+    ]
+   },
+   "public.shipments": {
+    "decision": "type",
+    "label": "FileMaker legacy shipment",
+    "about": "a shipment of FileMaker's 2017 shipment module: customer, date, code, description, status, address, via, item counts",
+    "display": [
+     "id",
+     "code",
+     "date"
+    ],
+    "joins": [
+     {
+      "name": "customer",
+      "to_binding": "portal.fm_customer",
+      "pairs": [
+       {
+        "from": "idcust",
+        "to": "id",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the FileMaker customer the row names by its FileMaker id (measured 2026-12-06: 376 of 376 rows, 100.0%)"
      }
     ]
    },
@@ -2922,6 +3059,16 @@
      "paymcode"
     ]
    },
+   "sage.ap_pym": {
+    "decision": "type",
+    "label": "AP posted payment",
+    "about": "a posted Sage AP payment: bank, vendor, check or remittance number and date, payment, discount and adjustment amounts, currency, cleared and reversed dates",
+    "display": [
+     "idvend",
+     "idrmit",
+     "datermit"
+    ]
+   },
    "sage.ap_ras": {
     "decision": "skip",
     "label": "AP account set",
@@ -2987,6 +3134,31 @@
     "decision": "skip",
     "label": "AP restart record",
     "reason": "system: interrupted-process restart records"
+   },
+   "sage.ap_rtb": {
+    "decision": "extends",
+    "label": "AP payment terms installment",
+    "about": "one installment of a Sage AP payment terms code: percent due, discount and due-day rules",
+    "extends": "RelSageApTerm",
+    "display": [
+     "termscode",
+     "paymnbr"
+    ],
+    "joins": [
+     {
+      "name": "terms",
+      "to_binding": "gen.sage.ap_term",
+      "pairs": [
+       {
+        "from": "termscode",
+        "to": "termscode",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the terms the row belongs to (its Sage key) (measured 2026-12-06: 13 of 13 rows, 100.0%)"
+     }
+    ]
    },
    "sage.ap_slh": {
     "decision": "skip",
@@ -3143,6 +3315,16 @@
      "termscode"
     ]
    },
+   "sage.ap_trk": {
+    "decision": "type",
+    "label": "AP payment distribution line",
+    "about": "a Sage AP payment line: bank, batch, entry and line, vendor, document and remittance numbers, distribution amounts, distribution code and GL account, tax classes and bases",
+    "display": [
+     "idvend",
+     "idinvc",
+     "idrmit"
+    ]
+   },
    "sage.ap_vcm": {
     "decision": "extends",
     "label": "AP vendor comment",
@@ -3222,6 +3404,15 @@
     "extends": "RelSageApVendor",
     "display": [
      "vendorid"
+    ]
+   },
+   "sage.ar_adv": {
+    "decision": "type",
+    "label": "AR remittance advice",
+    "about": "a Sage AR remittance advice: bank, payee, reference, invoice date, gross, discount and net amount paid, address",
+    "display": [
+     "refnum",
+     "payeecde"
     ]
    },
    "sage.ar_aged": {
@@ -3859,6 +4050,51 @@
      }
     ]
    },
+   "sage.ar_rrd": {
+    "decision": "type",
+    "label": "AR receipt record line",
+    "about": "a line of a Sage AR receipt record: customer, document, remittance, deposit, distribution amounts, GL account, tax classes and bases",
+    "display": [
+     "idcust",
+     "idinvc",
+     "idrmit"
+    ]
+   },
+   "sage.ar_rrh": {
+    "decision": "type",
+    "label": "AR receipt record",
+    "about": "a Sage AR receipt record: bank, customer, remittance and deposit numbers, receipt, discount and adjustment amounts, currency, fiscal period, cleared and reversed dates",
+    "display": [
+     "idcust",
+     "idrmit",
+     "datermit"
+    ]
+   },
+   "sage.ar_rtb": {
+    "decision": "extends",
+    "label": "AR payment terms installment",
+    "about": "one installment of a Sage AR payment terms code: percent due, discount and due-day rules",
+    "extends": "RelSageArTerm",
+    "display": [
+     "codeterm",
+     "cntpaym"
+    ],
+    "joins": [
+     {
+      "name": "terms",
+      "to_binding": "gen.sage.ar_term",
+      "pairs": [
+       {
+        "from": "codeterm",
+        "to": "codeterm",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the terms the row belongs to (its Sage key) (measured 2026-12-06: 30 of 30 rows, 100.0%)"
+     }
+    ]
+   },
    "sage.ar_salesperson": {
     "decision": "type",
     "label": "AR salesperson",
@@ -4126,6 +4362,15 @@
      }
     ]
    },
+   "sage.ar_term": {
+    "decision": "type",
+    "label": "AR payment terms",
+    "about": "a Sage AR payment terms code: description, discount and due-date rules, multiple installments",
+    "display": [
+     "codeterm",
+     "textdesc"
+    ]
+   },
    "sage.ar_unpsth": {
     "decision": "type",
     "label": "AR unposted transaction",
@@ -4134,6 +4379,24 @@
      "idinvc",
      "idrmit",
      "idcust"
+    ]
+   },
+   "sage.cs_crd": {
+    "decision": "type",
+    "label": "Currency exchange rate",
+    "about": "a Sage exchange rate: home and source currency, rate type, date, rate, spread, operator",
+    "display": [
+     "sourcecur",
+     "ratedate",
+     "ratetype"
+    ]
+   },
+   "sage.cs_fsc": {
+    "decision": "type",
+    "label": "Fiscal calendar year",
+    "about": "a Sage fiscal year: number of periods, start and end date of each period, active, adjustment and closing status",
+    "display": [
+     "fscyear"
     ]
    },
    "sage.gl_01": {
@@ -4444,6 +4707,488 @@
      "srcetype"
     ]
    },
+   "sage.ic_aded": {
+    "decision": "extends",
+    "label": "IC adjustment entry line",
+    "about": "a line of a Sage IC adjustment entry: item, location, adjustment type, quantity, unit, extended cost, write-off account, comments",
+    "extends": "RelSageIcAdeh",
+    "display": [
+     "adjenseq",
+     "lineno",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "adjustment",
+      "to_binding": "gen.sage.ic_adeh",
+      "pairs": [
+       {
+        "from": "adjenseq",
+        "to": "adjenseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the adjustment the row belongs to (its Sage key) (measured 2026-12-06: 14,962 of 14,962 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 14,725 of 14,962 rows, 98.4%)"
+     }
+    ]
+   },
+   "sage.ic_adedl": {
+    "decision": "extends",
+    "label": "IC adjustment line lot",
+    "about": "a lot of a Sage IC adjustment entry line: lot number, expiry, quantity, cost",
+    "extends": "RelSageIcAdeh",
+    "display": [
+     "adjenseq",
+     "lineno",
+     "lotnumf"
+    ],
+    "joins": [
+     {
+      "name": "adjustment",
+      "to_binding": "gen.sage.ic_adeh",
+      "pairs": [
+       {
+        "from": "adjenseq",
+        "to": "adjenseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the adjustment the row belongs to (its Sage key) (measured 2026-12-06: 341 of 341 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_adedo": {
+    "decision": "extends",
+    "label": "IC adjustment line optional field",
+    "about": "an optional field value of a Sage IC adjustment entry line",
+    "extends": "RelSageIcAdeh",
+    "display": [
+     "adjenseq",
+     "lineno",
+     "optfield"
+    ],
+    "joins": [
+     {
+      "name": "adjustment",
+      "to_binding": "gen.sage.ic_adeh",
+      "pairs": [
+       {
+        "from": "adjenseq",
+        "to": "adjenseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the adjustment the row belongs to (its Sage key) (measured 2026-12-06: 2,789 of 2,789 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_adeds": {
+    "decision": "extends",
+    "label": "IC adjustment line serial",
+    "about": "a serial number of a Sage IC adjustment entry line",
+    "extends": "RelSageIcAdeh",
+    "display": [
+     "adjenseq",
+     "lineno",
+     "serialnumf"
+    ],
+    "joins": [
+     {
+      "name": "adjustment",
+      "to_binding": "gen.sage.ic_adeh",
+      "pairs": [
+       {
+        "from": "adjenseq",
+        "to": "adjenseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the adjustment the row belongs to (its Sage key) (measured 2026-12-06: 35 of 35 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_adeh": {
+    "decision": "type",
+    "label": "IC adjustment entry",
+    "about": "a Sage IC adjustment entry: document and transaction number, description, date, fiscal period, reference, status",
+    "display": [
+     "docnum",
+     "transdate"
+    ]
+   },
+   "sage.ic_adjd": {
+    "decision": "extends",
+    "label": "IC posted adjustment line",
+    "about": "a line of a posted Sage IC adjustment: item, category, location, quantity, unit, cost, adjustment and inventory accounts, receipt number",
+    "extends": "RelSageIcAdjh",
+    "display": [
+     "dayendseq",
+     "transseq",
+     "lineno"
+    ],
+    "joins": [
+     {
+      "name": "adjustment",
+      "to_binding": "gen.sage.ic_adjh",
+      "pairs": [
+       {
+        "from": "dayendseq",
+        "to": "dayendseq",
+        "compare": "integer_id"
+       },
+       {
+        "from": "transseq",
+        "to": "transseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the adjustment the row belongs to (its Sage key) (measured 2026-12-06: 15,154 of 15,154 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "fmtitemno",
+        "to": "fmtitemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (formatted number) (measured 2026-12-06: 14,891 of 15,154 rows, 98.3%)"
+     }
+    ]
+   },
+   "sage.ic_adjdp": {
+    "decision": "extends",
+    "label": "IC posted adjustment line optional field",
+    "about": "an optional field value of a posted Sage IC adjustment line",
+    "extends": "RelSageIcAdjh",
+    "display": [
+     "dayendseq",
+     "transseq",
+     "lineno"
+    ],
+    "joins": [
+     {
+      "name": "adjustment",
+      "to_binding": "gen.sage.ic_adjh",
+      "pairs": [
+       {
+        "from": "dayendseq",
+        "to": "dayendseq",
+        "compare": "integer_id"
+       },
+       {
+        "from": "transseq",
+        "to": "transseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the adjustment the row belongs to (its Sage key) (measured 2026-12-06: 2,781 of 2,781 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_adjh": {
+    "decision": "type",
+    "label": "IC posted adjustment",
+    "about": "a posted Sage IC adjustment: day-end and transaction number, posting and document dates, document number, reference, fiscal period",
+    "display": [
+     "docnum",
+     "transdate"
+    ]
+   },
+   "sage.ic_ascst": {
+    "decision": "extends",
+    "label": "IC assembly component cost",
+    "about": "the cost of a component used by a Sage IC assembly: item, unit cost, quantity",
+    "extends": "RelSageIcAsen",
+    "display": [
+     "assmenseq",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "assembly",
+      "to_binding": "gen.sage.ic_asen",
+      "pairs": [
+       {
+        "from": "assmenseq",
+        "to": "assmenseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the assembly the row belongs to (its Sage key) (measured 2026-12-06: 25,404 of 25,404 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 25,404 of 25,404 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_asen": {
+    "decision": "type",
+    "label": "IC assembly entry",
+    "about": "a Sage IC assembly or disassembly entry: document, date, fiscal period, the item and BOM built, location, quantity, unit cost, status",
+    "display": [
+     "docnum",
+     "itemno",
+     "transdate"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 5,813 of 5,813 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_asenl": {
+    "decision": "extends",
+    "label": "IC assembly lot",
+    "about": "a lot of a Sage IC assembly component: item, BOM, lot number, expiry, quantity",
+    "extends": "RelSageIcAsen",
+    "display": [
+     "assmenseq",
+     "compid",
+     "lotnumf"
+    ],
+    "joins": [
+     {
+      "name": "assembly",
+      "to_binding": "gen.sage.ic_asen",
+      "pairs": [
+       {
+        "from": "assmenseq",
+        "to": "assmenseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the assembly the row belongs to (its Sage key) (measured 2026-12-06: 426 of 426 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 426 of 426 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_assmd": {
+    "decision": "extends",
+    "label": "IC posted assembly line",
+    "about": "a line of a posted Sage IC assembly: item, build quantity and unit, stock quantity, unit, build, variable and fixed cost, accounts",
+    "extends": "RelSageIcAssmh",
+    "display": [
+     "dayendseq",
+     "transseq",
+     "lineno"
+    ],
+    "joins": [
+     {
+      "name": "assembly",
+      "to_binding": "gen.sage.ic_assmh",
+      "pairs": [
+       {
+        "from": "dayendseq",
+        "to": "dayendseq",
+        "compare": "integer_id"
+       },
+       {
+        "from": "transseq",
+        "to": "transseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the assembly the row belongs to (its Sage key) (measured 2026-12-06: 31,208 of 31,208 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "fmtitemno",
+        "to": "fmtitemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (formatted number) (measured 2026-12-06: 31,208 of 31,208 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_assmh": {
+    "decision": "type",
+    "label": "IC posted assembly",
+    "about": "a posted Sage IC assembly: day-end and transaction number, BOM, document, date, fiscal period, location",
+    "display": [
+     "docnum",
+     "bomno",
+     "transdate"
+    ]
+   },
+   "sage.ic_bomd": {
+    "decision": "extends",
+    "label": "IC bill of materials component",
+    "about": "a component of a Sage IC bill of materials: component item, quantity, unit, unit cost, component BOM",
+    "extends": "RelSageIcBomh",
+    "display": [
+     "itemno",
+     "bomno",
+     "component"
+    ],
+    "joins": [
+     {
+      "name": "bom",
+      "to_binding": "gen.sage.ic_bomh",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       },
+       {
+        "from": "bomno",
+        "to": "bomno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the bom the row belongs to (its Sage key) (measured 2026-12-06: 5,289 of 5,289 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "component",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 5,289 of 5,289 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_bomh": {
+    "decision": "type",
+    "label": "IC bill of materials",
+    "about": "a Sage IC bill of materials of an item: BOM number, build quantity and unit, fixed and variable cost, dates, inactive",
+    "display": [
+     "itemno",
+     "bomno",
+     "desc"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 1,134 of 1,134 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_catg": {
+    "decision": "type",
+    "label": "IC item category",
+    "about": "a Sage IC item category: description, GL accounts for cost of goods, revenue, returns, variance and damage, commission, default price list",
+    "display": [
+     "category",
+     "desc"
+    ]
+   },
+   "sage.ic_cupr": {
+    "decision": "type",
+    "label": "IC customer pricing",
+    "about": "a Sage IC customer price rule: customer or customer type, category or item, price list, discount or markup percent and amount, fixed price, dates",
+    "display": [
+     "custno",
+     "itemno",
+     "pricelist"
+    ],
+    "joins": [
+     {
+      "name": "customer",
+      "to_binding": "portal.sage_ar_customer",
+      "pairs": [
+       {
+        "from": "custno",
+        "to": "idcust",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage customer number (measured 2026-12-06: 8,617 of 8,623 rows, 99.9%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 8,617 of 8,623 rows, 99.9%)"
+     }
+    ]
+   },
    "sage.ic_hist": {
     "decision": "type",
     "label": "Sage inventory history line",
@@ -4469,6 +5214,184 @@
      }
     ]
    },
+   "sage.ic_iced": {
+    "decision": "extends",
+    "label": "IC internal usage line",
+    "about": "a line of a Sage IC internal usage entry: item, category, location, quantity, unit and extended cost, GL account, employee",
+    "extends": "RelSageIcIceh",
+    "display": [
+     "sequenceno",
+     "lineno",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "internal_usage",
+      "to_binding": "gen.sage.ic_iceh",
+      "pairs": [
+       {
+        "from": "sequenceno",
+        "to": "sequenceno",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the internal usage the row belongs to (its Sage key) (measured 2026-12-06: 628 of 628 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 628 of 628 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_icedl": {
+    "decision": "extends",
+    "label": "IC internal usage line lot",
+    "about": "a lot of a Sage IC internal usage line",
+    "extends": "RelSageIcIceh",
+    "display": [
+     "sequenceno",
+     "lineno",
+     "lotnumf"
+    ],
+    "joins": [
+     {
+      "name": "internal_usage",
+      "to_binding": "gen.sage.ic_iceh",
+      "pairs": [
+       {
+        "from": "sequenceno",
+        "to": "sequenceno",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the internal usage the row belongs to (its Sage key) (measured 2026-12-06: 36 of 36 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_iceds": {
+    "decision": "extends",
+    "label": "IC internal usage line serial",
+    "about": "a serial number of a Sage IC internal usage line",
+    "extends": "RelSageIcIceh",
+    "display": [
+     "sequenceno",
+     "lineno",
+     "serialnumf"
+    ],
+    "joins": [
+     {
+      "name": "internal_usage",
+      "to_binding": "gen.sage.ic_iceh",
+      "pairs": [
+       {
+        "from": "sequenceno",
+        "to": "sequenceno",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the internal usage the row belongs to (its Sage key) (measured 2026-12-06: 2 of 2 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_iceh": {
+    "decision": "type",
+    "label": "IC internal usage entry",
+    "about": "a Sage IC internal usage entry: document, type, date, fiscal period, reference, status, employee",
+    "display": [
+     "docnum",
+     "transdate"
+    ]
+   },
+   "sage.ic_incad": {
+    "decision": "extends",
+    "label": "IC posted internal usage line",
+    "about": "a line of a posted Sage IC internal usage: item, location, quantity, unit and extended cost, variance, employee, expense account",
+    "extends": "RelSageIcIncah",
+    "display": [
+     "dayendseq",
+     "transseq",
+     "lineno"
+    ],
+    "joins": [
+     {
+      "name": "internal_usage",
+      "to_binding": "gen.sage.ic_incah",
+      "pairs": [
+       {
+        "from": "dayendseq",
+        "to": "dayendseq",
+        "compare": "integer_id"
+       },
+       {
+        "from": "transseq",
+        "to": "transseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the internal usage the row belongs to (its Sage key) (measured 2026-12-06: 629 of 629 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "fmtitemno",
+        "to": "fmtitemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (formatted number) (measured 2026-12-06: 629 of 629 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_incah": {
+    "decision": "type",
+    "label": "IC posted internal usage",
+    "about": "a posted Sage IC internal usage: day-end and transaction number, document, date, fiscal period, employee",
+    "display": [
+     "docnum",
+     "transdate"
+    ]
+   },
+   "sage.ic_ioth": {
+    "decision": "extends",
+    "label": "IC item manufacturer number",
+    "about": "a manufacturer's item number of a Sage IC item: description, unit, comment",
+    "extends": "Product",
+    "display": [
+     "itemno",
+     "manitemno"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 2,368 of 2,368 rows, 100.0%)"
+     }
+    ]
+   },
    "sage.ic_item_location": {
     "decision": "type",
     "label": "Sage item stock by location",
@@ -4491,6 +5414,5488 @@
       "tier": "verified",
       "why": "the Sage item"
      }
+    ]
+   },
+   "sage.ic_itemo": {
+    "decision": "extends",
+    "label": "IC item optional field",
+    "about": "an optional field value of a Sage IC item",
+    "extends": "Product",
+    "display": [
+     "itemno",
+     "optfield"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 5,117 of 5,118 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_itmc": {
+    "decision": "extends",
+    "label": "IC customer item number",
+    "about": "a customer's own item number for a Sage IC item: customer, customer item number and description, unit, instructions",
+    "extends": "Product",
+    "display": [
+     "itemno",
+     "custno",
+     "citemno"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 11 of 11 rows, 100.0%)"
+     },
+     {
+      "name": "customer",
+      "to_binding": "portal.sage_ar_customer",
+      "pairs": [
+       {
+        "from": "custno",
+        "to": "idcust",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage customer number (measured 2026-12-06: 11 of 11 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_itmtx": {
+    "decision": "extends",
+    "label": "IC item tax class",
+    "about": "the purchase and sales tax class of a Sage IC item for a tax authority",
+    "extends": "Product",
+    "display": [
+     "itemno",
+     "authority"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 68 of 68 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_itmv": {
+    "decision": "extends",
+    "label": "IC item vendor",
+    "about": "a vendor of a Sage IC item: vendor type and number, the vendor's item number, contact, currency, vendor cost, minimum order",
+    "extends": "Product",
+    "display": [
+     "itemno",
+     "vendnum",
+     "venditem"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 2,797 of 2,797 rows, 100.0%)"
+     },
+     {
+      "name": "vendor",
+      "to_binding": "gen.sage.ap_vendor",
+      "pairs": [
+       {
+        "from": "vendnum",
+        "to": "vendorid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage vendor number (measured 2026-12-06: 2,768 of 2,797 rows, 99.0%)"
+     }
+    ]
+   },
+   "sage.ic_kitd": {
+    "decision": "extends",
+    "label": "IC kit component",
+    "about": "a component of a Sage IC kit: component item, quantity, unit, unit cost",
+    "extends": "RelSageIcKith",
+    "display": [
+     "itemno",
+     "kitno",
+     "component"
+    ],
+    "joins": [
+     {
+      "name": "kit",
+      "to_binding": "gen.sage.ic_kith",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       },
+       {
+        "from": "kitno",
+        "to": "kitno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the kit the row belongs to (its Sage key) (measured 2026-12-06: 192 of 192 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "component",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 192 of 192 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_kith": {
+    "decision": "type",
+    "label": "IC kit",
+    "about": "a Sage IC kit of an item: kit number, description, remark",
+    "display": [
+     "itemno",
+     "kitno",
+     "desc"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 80 of 80 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_pcod": {
+    "decision": "type",
+    "label": "IC price list code",
+    "about": "a Sage IC price list: description, price type and format, discount or markup levels, quantity breaks, rounding",
+    "display": [
+     "pricelist",
+     "desc"
+    ]
+   },
+   "sage.ic_price": {
+    "decision": "type",
+    "label": "IC item price",
+    "about": "the Sage IC price of an item on a price list in a currency: base price, markup, discount levels and quantity breaks, sale prices and dates",
+    "display": [
+     "itemno",
+     "pricelist",
+     "currency"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 5,584 of 5,584 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_pricp": {
+    "decision": "extends",
+    "label": "IC item price per unit",
+    "about": "a Sage IC item price per pricing unit: price type, unit, unit price, sale dates, previous price",
+    "extends": "Product",
+    "display": [
+     "itemno",
+     "pricelist",
+     "currency"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 9,578 of 9,578 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_rcph": {
+    "decision": "type",
+    "label": "IC receipt entry (open)",
+    "about": "an unposted Sage IC receipt entry: vendor, PO and receipt numbers, currency, additional cost, totals",
+    "display": [
+     "recpnum",
+     "vendnum"
+    ]
+   },
+   "sage.ic_recpd": {
+    "decision": "extends",
+    "label": "IC posted receipt line",
+    "about": "a line of a posted Sage IC receipt: item, location, category, quantity, unit, unit and receipt cost in home and source currency, accounts",
+    "extends": "RelSageIcRecph",
+    "display": [
+     "dayendseq",
+     "transseq",
+     "lineno"
+    ],
+    "joins": [
+     {
+      "name": "receipt",
+      "to_binding": "gen.sage.ic_recph",
+      "pairs": [
+       {
+        "from": "dayendseq",
+        "to": "dayendseq",
+        "compare": "integer_id"
+       },
+       {
+        "from": "transseq",
+        "to": "transseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the receipt the row belongs to (its Sage key) (measured 2026-12-06: 7,409 of 7,409 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "fmtitemno",
+        "to": "fmtitemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (formatted number) (measured 2026-12-06: 7,401 of 7,409 rows, 99.9%)"
+     }
+    ]
+   },
+   "sage.ic_recph": {
+    "decision": "type",
+    "label": "IC posted receipt",
+    "about": "a posted Sage IC receipt: day-end and transaction number, date, fiscal period, vendor, PO and receipt numbers, currency and rate, additional cost",
+    "display": [
+     "recpnum",
+     "vendnum",
+     "transdate"
+    ],
+    "joins": [
+     {
+      "name": "vendor",
+      "to_binding": "gen.sage.ap_vendor",
+      "pairs": [
+       {
+        "from": "vendnum",
+        "to": "vendorid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage vendor number (measured 2026-12-06: 4,571 of 4,574 rows, 99.9%)"
+     }
+    ]
+   },
+   "sage.ic_reed": {
+    "decision": "extends",
+    "label": "IC receipt entry line",
+    "about": "a line of a Sage IC receipt entry: item, location, quantities received and returned, unit, additional cost, unit, adjusted and receipt cost",
+    "extends": "RelSageIcReeh",
+    "display": [
+     "sequenceno",
+     "lineno",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "receipt_entry",
+      "to_binding": "gen.sage.ic_reeh",
+      "pairs": [
+       {
+        "from": "sequenceno",
+        "to": "sequenceno",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the receipt entry the row belongs to (its Sage key) (measured 2026-12-06: 6,998 of 6,998 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 6,994 of 6,998 rows, 99.9%)"
+     }
+    ]
+   },
+   "sage.ic_reedl": {
+    "decision": "extends",
+    "label": "IC receipt entry line lot",
+    "about": "a lot of a Sage IC receipt entry line",
+    "extends": "RelSageIcReeh",
+    "display": [
+     "sequenceno",
+     "lineno",
+     "lotnumf"
+    ],
+    "joins": [
+     {
+      "name": "receipt_entry",
+      "to_binding": "gen.sage.ic_reeh",
+      "pairs": [
+       {
+        "from": "sequenceno",
+        "to": "sequenceno",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the receipt entry the row belongs to (its Sage key) (measured 2026-12-06: 108 of 108 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_reeds": {
+    "decision": "extends",
+    "label": "IC receipt entry line serial",
+    "about": "a serial number of a Sage IC receipt entry line",
+    "extends": "RelSageIcReeh",
+    "display": [
+     "sequenceno",
+     "lineno",
+     "serialnumf"
+    ],
+    "joins": [
+     {
+      "name": "receipt_entry",
+      "to_binding": "gen.sage.ic_reeh",
+      "pairs": [
+       {
+        "from": "sequenceno",
+        "to": "sequenceno",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the receipt entry the row belongs to (its Sage key) (measured 2026-12-06: 14 of 14 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_reeh": {
+    "decision": "type",
+    "label": "IC receipt entry",
+    "about": "a Sage IC receipt entry: description, date, fiscal period, PO number, reference, type, vendor, currency and rate, additional cost, totals",
+    "display": [
+     "recpnumber",
+     "vendnumber",
+     "recpdate"
+    ],
+    "joins": [
+     {
+      "name": "vendor",
+      "to_binding": "gen.sage.ap_vendor",
+      "pairs": [
+       {
+        "from": "vendnumber",
+        "to": "vendorid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage vendor number (measured 2026-12-06: 4,545 of 4,547 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_reor": {
+    "decision": "extends",
+    "label": "IC reorder quantity",
+    "about": "the reorder setup of a Sage IC item at a location",
+    "extends": "Product",
+    "display": [
+     "itemno",
+     "location"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 7 of 7 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_reord": {
+    "decision": "extends",
+    "label": "IC reorder level",
+    "about": "a Sage IC reorder period of an item at a location: minimum and maximum level, reorder quantity, sales projection",
+    "extends": "Product",
+    "display": [
+     "itemno",
+     "location",
+     "periodstrt"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 7 of 7 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_sheh": {
+    "decision": "type",
+    "label": "IC shipment entry",
+    "about": "a Sage IC shipment entry: document, date, fiscal period, customer, contact, currency, price list",
+    "display": [
+     "docnum",
+     "custno"
+    ]
+   },
+   "sage.ic_stat": {
+    "decision": "type",
+    "label": "IC statistics per period",
+    "about": "Sage IC statistics for a fiscal year and period: receipts, shipments, adjustments, transfers and internal usage counts and totals",
+    "display": [
+     "year",
+     "period"
+    ]
+   },
+   "sage.ic_stati": {
+    "decision": "extends",
+    "label": "IC item sales statistics per period",
+    "about": "Sage IC sales statistics of an item at a location for a fiscal year and period: sales amount, count and quantity, cost of goods, returns",
+    "extends": "Product",
+    "display": [
+     "itemno",
+     "location",
+     "year"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 53,992 of 54,002 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_trand": {
+    "decision": "extends",
+    "label": "IC posted transfer line",
+    "about": "a line of a posted Sage IC transfer: item, category, from and to location, quantity, unit, cost, GL accounts, prorated amount",
+    "extends": "RelSageIcTranh",
+    "display": [
+     "dayendseq",
+     "transseq",
+     "lineno"
+    ],
+    "joins": [
+     {
+      "name": "transfer",
+      "to_binding": "gen.sage.ic_tranh",
+      "pairs": [
+       {
+        "from": "dayendseq",
+        "to": "dayendseq",
+        "compare": "integer_id"
+       },
+       {
+        "from": "transseq",
+        "to": "transseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the transfer the row belongs to (its Sage key) (measured 2026-12-06: 11,322 of 11,322 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "fmtitemno",
+        "to": "fmtitemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (formatted number) (measured 2026-12-06: 11,318 of 11,322 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_tranh": {
+    "decision": "type",
+    "label": "IC posted transfer",
+    "about": "a posted Sage IC transfer: day-end and transaction number, document, date, fiscal period, type, additional cost",
+    "display": [
+     "docnum",
+     "transdate"
+    ]
+   },
+   "sage.ic_tred": {
+    "decision": "extends",
+    "label": "IC transfer entry line",
+    "about": "a line of a Sage IC transfer entry: item, from and to location, quantity, unit, unit and extended cost, weight, goods-in-transit location",
+    "extends": "RelSageIcTreh",
+    "display": [
+     "tranfenseq",
+     "lineno",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "transfer",
+      "to_binding": "gen.sage.ic_treh",
+      "pairs": [
+       {
+        "from": "tranfenseq",
+        "to": "tranfenseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the transfer the row belongs to (its Sage key) (measured 2026-12-06: 11,368 of 11,368 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 11,364 of 11,368 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_tredl": {
+    "decision": "extends",
+    "label": "IC transfer entry line lot",
+    "about": "a lot of a Sage IC transfer entry line",
+    "extends": "RelSageIcTreh",
+    "display": [
+     "tranfenseq",
+     "lineno",
+     "lotnumf"
+    ],
+    "joins": [
+     {
+      "name": "transfer",
+      "to_binding": "gen.sage.ic_treh",
+      "pairs": [
+       {
+        "from": "tranfenseq",
+        "to": "tranfenseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the transfer the row belongs to (its Sage key) (measured 2026-12-06: 316 of 316 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_treds": {
+    "decision": "extends",
+    "label": "IC transfer entry line serial",
+    "about": "a serial number of a Sage IC transfer entry line",
+    "extends": "RelSageIcTreh",
+    "display": [
+     "tranfenseq",
+     "lineno",
+     "serialnumf"
+    ],
+    "joins": [
+     {
+      "name": "transfer",
+      "to_binding": "gen.sage.ic_treh",
+      "pairs": [
+       {
+        "from": "tranfenseq",
+        "to": "tranfenseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the transfer the row belongs to (its Sage key) (measured 2026-12-06: 50 of 50 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_treh": {
+    "decision": "type",
+    "label": "IC transfer entry",
+    "about": "a Sage IC transfer entry: document and transaction number, description, date, fiscal period, reference, additional cost, status, document type",
+    "display": [
+     "docnum",
+     "transdate"
+    ]
+   },
+   "sage.ic_treho": {
+    "decision": "extends",
+    "label": "IC transfer entry optional field",
+    "about": "an optional field value of a Sage IC transfer entry",
+    "extends": "RelSageIcTreh",
+    "display": [
+     "tranfenseq",
+     "optfield"
+    ],
+    "joins": [
+     {
+      "name": "transfer",
+      "to_binding": "gen.sage.ic_treh",
+      "pairs": [
+       {
+        "from": "tranfenseq",
+        "to": "tranfenseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the transfer the row belongs to (its Sage key) (measured 2026-12-06: 2,489 of 2,489 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_trid": {
+    "decision": "extends",
+    "label": "IC transit receipt line",
+    "about": "a line of a Sage IC transfer document in transit: quantities requested, transferred and received, complete",
+    "extends": "RelSageIcTrih",
+    "display": [
+     "docnum",
+     "detailnum"
+    ],
+    "joins": [
+     {
+      "name": "transit_document",
+      "to_binding": "gen.sage.ic_trih",
+      "pairs": [
+       {
+        "from": "docnum",
+        "to": "docnum",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the transit document the row belongs to (its Sage key) (measured 2026-12-06: 7,931 of 7,931 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_tridl": {
+    "decision": "extends",
+    "label": "IC transit receipt line lot",
+    "about": "a lot of a Sage IC transfer line in transit",
+    "extends": "RelSageIcTrih",
+    "display": [
+     "docnum",
+     "detailnum",
+     "lotnumf"
+    ],
+    "joins": [
+     {
+      "name": "transit_document",
+      "to_binding": "gen.sage.ic_trih",
+      "pairs": [
+       {
+        "from": "docnum",
+        "to": "docnum",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the transit document the row belongs to (its Sage key) (measured 2026-12-06: 184 of 184 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_trids": {
+    "decision": "extends",
+    "label": "IC transit receipt line serial",
+    "about": "a serial number of a Sage IC transfer line in transit",
+    "extends": "RelSageIcTrih",
+    "display": [
+     "docnum",
+     "detailnum",
+     "serialnumf"
+    ],
+    "joins": [
+     {
+      "name": "transit_document",
+      "to_binding": "gen.sage.ic_trih",
+      "pairs": [
+       {
+        "from": "docnum",
+        "to": "docnum",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the transit document the row belongs to (its Sage key) (measured 2026-12-06: 50 of 50 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_trih": {
+    "decision": "type",
+    "label": "IC transit document",
+    "about": "a Sage IC transfer document number with goods in transit",
+    "display": [
+     "docnum"
+    ]
+   },
+   "sage.ic_trir": {
+    "decision": "extends",
+    "label": "IC transit document transaction",
+    "about": "a transaction number of a Sage IC transfer document in transit",
+    "extends": "RelSageIcTrih",
+    "display": [
+     "docnum",
+     "transnum"
+    ],
+    "joins": [
+     {
+      "name": "transit_document",
+      "to_binding": "gen.sage.ic_trih",
+      "pairs": [
+       {
+        "from": "docnum",
+        "to": "docnum",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the transit document the row belongs to (its Sage key) (measured 2026-12-06: 2,639 of 2,639 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_trnhp": {
+    "decision": "extends",
+    "label": "IC posted transfer optional field",
+    "about": "an optional field value of a posted Sage IC transfer",
+    "extends": "RelSageIcTranh",
+    "display": [
+     "dayendseq",
+     "transseq",
+     "optfield"
+    ],
+    "joins": [
+     {
+      "name": "transfer",
+      "to_binding": "gen.sage.ic_tranh",
+      "pairs": [
+       {
+        "from": "dayendseq",
+        "to": "dayendseq",
+        "compare": "integer_id"
+       },
+       {
+        "from": "transseq",
+        "to": "transseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the transfer the row belongs to (its Sage key) (measured 2026-12-06: 2,473 of 2,473 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_warehouse": {
+    "decision": "type",
+    "label": "Inventory location (Sage)",
+    "about": "a Sage IC location (warehouse): code, description, address and its contact email (served as contact_email)",
+    "display": [
+     "location"
+    ],
+    "property_names": {
+     "email": "contact_email"
+    }
+   },
+   "sage.ic_wkl": {
+    "decision": "type",
+    "label": "IC physical count worksheet",
+    "about": "a Sage IC physical count worksheet of a location: date, description, sort, segment and account ranges",
+    "display": [
+     "location",
+     "date"
+    ]
+   },
+   "sage.ic_wkud": {
+    "decision": "extends",
+    "label": "IC physical count entry",
+    "about": "a quantity counted of a Sage IC item at a location in a count worksheet",
+    "extends": "Product",
+    "display": [
+     "location",
+     "itemno",
+     "unit"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 14,020 of 14,020 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_wkuh": {
+    "decision": "extends",
+    "label": "IC physical count item",
+    "about": "a Sage IC item on a count worksheet: location, quantity on hand and counted, variance, calculated and adjusted cost, cost variance",
+    "extends": "Product",
+    "display": [
+     "location",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 11,338 of 11,338 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_wkuho": {
+    "decision": "extends",
+    "label": "IC physical count optional field",
+    "about": "an optional field value of a Sage IC count worksheet item",
+    "extends": "Product",
+    "display": [
+     "location",
+     "itemno",
+     "optfield"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 7,988 of 7,988 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_xlhis": {
+    "decision": "type",
+    "label": "IC lot history line",
+    "about": "a movement of a Sage IC lot: item, location, application and transaction type, date, quantity, unit, cost, document, fiscal period, customer or vendor",
+    "display": [
+     "lotnum",
+     "itemnum",
+     "docnum"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemnum",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 5,505 of 5,505 rows, 100.0%)"
+     },
+     {
+      "name": "lot",
+      "to_binding": "gen.sage.ic_xlot",
+      "pairs": [
+       {
+        "from": "lotnum",
+        "to": "lotnum",
+        "compare": "text_id"
+       },
+       {
+        "from": "itemnum",
+        "to": "itemnum",
+        "compare": "text_id"
+       },
+       {
+        "from": "location",
+        "to": "location",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the lot the row belongs to (its Sage key) (measured 2026-12-06: 5,505 of 5,505 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_xlot": {
+    "decision": "type",
+    "label": "IC lot",
+    "about": "a Sage IC lot of an item at a location: quantity available and ordered, stock and expiry dates, quarantine release, cost, recall",
+    "display": [
+     "lotnum",
+     "itemnum",
+     "location"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemnum",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 951 of 951 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_xrcd": {
+    "decision": "extends",
+    "label": "IC lot recall line",
+    "about": "a location and quantity of a Sage IC lot recall",
+    "extends": "RelSageIcXrch",
+    "display": [
+     "sequenceno",
+     "lineno"
+    ],
+    "joins": [
+     {
+      "name": "recall",
+      "to_binding": "gen.sage.ic_xrch",
+      "pairs": [
+       {
+        "from": "sequenceno",
+        "to": "sequenceno",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the recall the row belongs to (its Sage key) (measured 2026-12-06: 6 of 6 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_xrch": {
+    "decision": "type",
+    "label": "IC lot recall",
+    "about": "a Sage IC lot recall: document, lot, transaction type and date, recall number, item",
+    "display": [
+     "docnum",
+     "lotnum",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 6 of 6 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_xrecn": {
+    "decision": "type",
+    "label": "IC lot or serial reconciliation",
+    "about": "a Sage IC lot or serial reconciliation: document, item, location, date, type, quantities, applied document, asset cost",
+    "display": [
+     "docnum",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 41 of 41 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_xrecnl": {
+    "decision": "extends",
+    "label": "IC reconciliation lot",
+    "about": "a lot of a Sage IC reconciliation",
+    "extends": "RelSageIcXrecn",
+    "display": [
+     "sequenceno",
+     "lotnumf"
+    ],
+    "joins": [
+     {
+      "name": "reconciliation",
+      "to_binding": "gen.sage.ic_xrecn",
+      "pairs": [
+       {
+        "from": "sequenceno",
+        "to": "sequenceno",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the reconciliation the row belongs to (its Sage key) (measured 2026-12-06: 41 of 41 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_xrecns": {
+    "decision": "extends",
+    "label": "IC reconciliation serial",
+    "about": "a serial number of a Sage IC reconciliation",
+    "extends": "RelSageIcXrecn",
+    "display": [
+     "sequenceno",
+     "serialnumf"
+    ],
+    "joins": [
+     {
+      "name": "reconciliation",
+      "to_binding": "gen.sage.ic_xrecn",
+      "pairs": [
+       {
+        "from": "sequenceno",
+        "to": "sequenceno",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the reconciliation the row belongs to (its Sage key) (measured 2026-12-06: 6 of 6 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_xscd": {
+    "decision": "extends",
+    "label": "IC lot split or combine line",
+    "about": "a lot line of a Sage IC lot split or combine: lot, location, unit, quantities, expiry and stock dates",
+    "extends": "RelSageIcXsch",
+    "display": [
+     "sequenceno",
+     "lineno",
+     "lotnumf"
+    ],
+    "joins": [
+     {
+      "name": "split",
+      "to_binding": "gen.sage.ic_xsch",
+      "pairs": [
+       {
+        "from": "sequenceno",
+        "to": "sequenceno",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the split the row belongs to (its Sage key) (measured 2026-12-06: 6 of 6 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_xsch": {
+    "decision": "type",
+    "label": "IC lot split or combine",
+    "about": "a Sage IC lot split or combine: document, lot, location, type, date, item, unit, quantities, expiry and stock dates",
+    "display": [
+     "docnum",
+     "lotnumf",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 5 of 5 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_xser": {
+    "decision": "type",
+    "label": "IC serial number",
+    "about": "a Sage IC serial number of an item at a location: status, stock and expiry dates, order reserved for, asset cost",
+    "display": [
+     "serialnum",
+     "itemnum",
+     "location"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemnum",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 601 of 601 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.ic_xshis": {
+    "decision": "type",
+    "label": "IC serial history line",
+    "about": "a movement of a Sage IC serial number: item, location, application and transaction type, date, cost, document, fiscal period, customer or vendor",
+    "display": [
+     "serialnum",
+     "itemnum",
+     "docnum"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemnum",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 1,473 of 1,473 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.iy_oepoad": {
+    "decision": "type",
+    "label": "Inter-entity order/PO document line",
+    "about": "a line of a Sage inter-entity (IY) transaction between OE and PO: organization, transaction type, account, document, trading partner, line, item",
+    "display": [
+     "docnum",
+     "trpartner",
+     "item"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "item",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 17,782 of 17,810 rows, 99.8%)"
+     }
+    ]
+   },
+   "sage.iy_oepoau": {
+    "decision": "type",
+    "label": "Inter-entity order/PO document",
+    "about": "a Sage inter-entity (IY) transaction between OE and PO: organization, type, account, document and trading partner's document, status and message, created and amended",
+    "display": [
+     "docnum",
+     "trdocnum",
+     "trpartner"
+    ]
+   },
+   "sage.iy_oepoh": {
+    "decision": "type",
+    "label": "Inter-entity trading partner",
+    "about": "a Sage inter-entity (IY) trading partner setup: account types and accounts, organization, currencies, category, location, ship-via, price list",
+    "display": [
+     "paccount",
+     "tpaccount",
+     "orgid"
+    ]
+   },
+   "sage.oe_auddd": {
+    "decision": "extends",
+    "label": "OE day-end audit component cost",
+    "about": "a component cost line of a Sage OE day-end audit document: item, location, quantity, unit and extended cost, cost variance and GL accounts",
+    "extends": "RelSageOeAudh",
+    "display": [
+     "dayendnum",
+     "entrynum",
+     "component"
+    ],
+    "joins": [
+     {
+      "name": "audit_document",
+      "to_binding": "gen.sage.oe_audh",
+      "pairs": [
+       {
+        "from": "dayendnum",
+        "to": "dayendnum",
+        "compare": "integer_id"
+       },
+       {
+        "from": "entrynum",
+        "to": "entrynum",
+        "compare": "integer_id"
+       },
+       {
+        "from": "transtype",
+        "to": "transtype",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the audit document the row belongs to (its Sage key) (measured 2026-12-06: 20,968 of 20,968 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "component",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 20,968 of 20,968 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_audh": {
+    "decision": "type",
+    "label": "OE day-end audit document",
+    "about": "a Sage OE document as day-end processing posted it: transaction type, day-end and entry number, fiscal period, document, order, invoice and customer PO numbers, customer, territory, discount, taxes by authority",
+    "display": [
+     "docnum",
+     "customer",
+     "transtype"
+    ],
+    "joins": [
+     {
+      "name": "customer",
+      "to_binding": "portal.sage_ar_customer",
+      "pairs": [
+       {
+        "from": "customer",
+        "to": "idcust",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage customer number (measured 2026-12-06: 169,780 of 169,780 rows, 100.0%)"
+     },
+     {
+      "name": "sales_order",
+      "to_binding": "portal.sage_oe_order_header",
+      "pairs": [
+       {
+        "from": "ordnumber",
+        "to": "ordnumber",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE order number (measured 2026-12-06: 169,568 of 169,568 rows, 100.0%)"
+     },
+     {
+      "name": "sales_invoice",
+      "to_binding": "portal.sage_oe_invoice_header",
+      "pairs": [
+       {
+        "from": "invnumber",
+        "to": "invnumber",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE invoice number (measured 2026-12-06: 83,492 of 83,504 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_audhp": {
+    "decision": "extends",
+    "label": "OE day-end audit optional field",
+    "about": "an optional field value of a Sage OE day-end audit document",
+    "extends": "RelSageOeAudh",
+    "display": [
+     "dayendnum",
+     "entrynum",
+     "optfield"
+    ],
+    "joins": [
+     {
+      "name": "audit_document",
+      "to_binding": "gen.sage.oe_audh",
+      "pairs": [
+       {
+        "from": "dayendnum",
+        "to": "dayendnum",
+        "compare": "integer_id"
+       },
+       {
+        "from": "entrynum",
+        "to": "entrynum",
+        "compare": "integer_id"
+       },
+       {
+        "from": "transtype",
+        "to": "transtype",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the audit document the row belongs to (its Sage key) (measured 2026-12-06: 68,123 of 68,123 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_coinc": {
+    "decision": "extends",
+    "label": "OE credit note comment",
+    "about": "a comment or instruction line of a Sage OE credit or debit note",
+    "extends": "RelSageOeCrdh",
+    "display": [
+     "crduniq",
+     "detailnum"
+    ],
+    "joins": [
+     {
+      "name": "credit_note",
+      "to_binding": "gen.sage.oe_crdh",
+      "pairs": [
+       {
+        "from": "crduniq",
+        "to": "crduniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE credit or debit note (CRDUNIQ) (measured 2026-12-06: 21 of 21 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_coini": {
+    "decision": "extends",
+    "label": "OE invoice comment",
+    "about": "a comment or instruction line of a Sage OE invoice",
+    "extends": "SalesInvoice",
+    "display": [
+     "invuniq",
+     "detailnum"
+    ],
+    "joins": [
+     {
+      "name": "sales_invoice",
+      "to_binding": "portal.sage_oe_invoice_header",
+      "pairs": [
+       {
+        "from": "invuniq",
+        "to": "invuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE invoice (INVUNIQ) (measured 2026-12-06: 3,124 of 3,124 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_coino": {
+    "decision": "extends",
+    "label": "OE order comment",
+    "about": "a comment or instruction line of a Sage OE order",
+    "extends": "SalesOrder",
+    "display": [
+     "orduniq",
+     "detailnum"
+    ],
+    "joins": [
+     {
+      "name": "sales_order",
+      "to_binding": "portal.sage_oe_order_header",
+      "pairs": [
+       {
+        "from": "orduniq",
+        "to": "orduniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE order (ORDUNIQ) (measured 2026-12-06: 2,471 of 2,471 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_coins": {
+    "decision": "extends",
+    "label": "OE shipment comment",
+    "about": "a comment or instruction line of a Sage OE shipment",
+    "extends": "Shipment",
+    "display": [
+     "shiuniq",
+     "detailnum"
+    ],
+    "joins": [
+     {
+      "name": "shipment",
+      "to_binding": "portal.sage_oe_shipment_header",
+      "pairs": [
+       {
+        "from": "shiuniq",
+        "to": "shiuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE shipment (SHIUNIQ) (measured 2026-12-06: 3,124 of 3,124 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_comm": {
+    "decision": "type",
+    "label": "OE salesperson commission record",
+    "about": "a Sage OE commission record of a posted document: salesperson, customer, document, category and non-category sales, cost and commission, fiscal period",
+    "display": [
+     "salesper",
+     "docnum",
+     "customer"
+    ],
+    "joins": [
+     {
+      "name": "customer",
+      "to_binding": "portal.sage_ar_customer",
+      "pairs": [
+       {
+        "from": "customer",
+        "to": "idcust",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage customer number (measured 2026-12-06: 60,900 of 60,900 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_crdd": {
+    "decision": "extends",
+    "label": "OE credit note line",
+    "about": "a line of a Sage OE credit or debit note: item or miscellaneous charge, location, quantity returned, unit, price and cost",
+    "extends": "RelSageOeCrdh",
+    "display": [
+     "crduniq",
+     "linenum",
+     "item"
+    ],
+    "joins": [
+     {
+      "name": "credit_note",
+      "to_binding": "gen.sage.oe_crdh",
+      "pairs": [
+       {
+        "from": "crduniq",
+        "to": "crduniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE credit or debit note (CRDUNIQ) (measured 2026-12-06: 2,853 of 2,853 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "item",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 2,304 of 2,309 rows, 99.8%)"
+     }
+    ]
+   },
+   "sage.oe_crddb": {
+    "decision": "extends",
+    "label": "OE credit note line BOM component",
+    "about": "a bill-of-materials component of a Sage OE credit note line",
+    "extends": "RelSageOeCrdh",
+    "display": [
+     "crduniq",
+     "linenum",
+     "component"
+    ],
+    "joins": [
+     {
+      "name": "credit_note",
+      "to_binding": "gen.sage.oe_crdh",
+      "pairs": [
+       {
+        "from": "crduniq",
+        "to": "crduniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE credit or debit note (CRDUNIQ) (measured 2026-12-06: 4 of 4 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "component",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 4 of 4 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_crddd": {
+    "decision": "extends",
+    "label": "OE credit note line kit component",
+    "about": "a kit component of a Sage OE credit note line: item, location, quantity and cost",
+    "extends": "RelSageOeCrdh",
+    "display": [
+     "crduniq",
+     "linenum",
+     "component"
+    ],
+    "joins": [
+     {
+      "name": "credit_note",
+      "to_binding": "gen.sage.oe_crdh",
+      "pairs": [
+       {
+        "from": "crduniq",
+        "to": "crduniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE credit or debit note (CRDUNIQ) (measured 2026-12-06: 49 of 49 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "component",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 49 of 49 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_crddl": {
+    "decision": "extends",
+    "label": "OE credit note line lot",
+    "about": "a lot of a Sage OE credit note line: lot number, expiry, quantity and cost",
+    "extends": "RelSageOeCrdh",
+    "display": [
+     "crduniq",
+     "linenum",
+     "lotnumf"
+    ],
+    "joins": [
+     {
+      "name": "credit_note",
+      "to_binding": "gen.sage.oe_crdh",
+      "pairs": [
+       {
+        "from": "crduniq",
+        "to": "crduniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE credit or debit note (CRDUNIQ) (measured 2026-12-06: 147 of 147 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_crdds": {
+    "decision": "extends",
+    "label": "OE credit note line serial",
+    "about": "a serial number of a Sage OE credit note line",
+    "extends": "RelSageOeCrdh",
+    "display": [
+     "crduniq",
+     "linenum",
+     "serialnumf"
+    ],
+    "joins": [
+     {
+      "name": "credit_note",
+      "to_binding": "gen.sage.oe_crdh",
+      "pairs": [
+       {
+        "from": "crduniq",
+        "to": "crduniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE credit or debit note (CRDUNIQ) (measured 2026-12-06: 11 of 11 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_crdh": {
+    "decision": "type",
+    "label": "OE credit or debit note",
+    "about": "a Sage OE credit or debit note: number, customer, bill-to, the order and invoice it corrects, dates, location, amounts and taxes",
+    "display": [
+     "crdnumber",
+     "customer",
+     "invnumber"
+    ],
+    "joins": [
+     {
+      "name": "customer",
+      "to_binding": "portal.sage_ar_customer",
+      "pairs": [
+       {
+        "from": "customer",
+        "to": "idcust",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage customer number (measured 2026-12-06: 1,691 of 1,691 rows, 100.0%)"
+     },
+     {
+      "name": "sales_invoice",
+      "to_binding": "portal.sage_oe_invoice_header",
+      "pairs": [
+       {
+        "from": "invnumber",
+        "to": "invnumber",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE invoice number (measured 2026-12-06: 1,580 of 1,592 rows, 99.2%)"
+     },
+     {
+      "name": "sales_order",
+      "to_binding": "portal.sage_oe_order_header",
+      "pairs": [
+       {
+        "from": "ordnumber",
+        "to": "ordnumber",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE order number (measured 2026-12-06: 1,574 of 1,574 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_invdb": {
+    "decision": "extends",
+    "label": "OE invoice line BOM component",
+    "about": "a bill-of-materials component of a Sage OE invoice line",
+    "extends": "SalesInvoice",
+    "display": [
+     "invuniq",
+     "linenum",
+     "component"
+    ],
+    "joins": [
+     {
+      "name": "sales_invoice",
+      "to_binding": "portal.sage_oe_invoice_header",
+      "pairs": [
+       {
+        "from": "invuniq",
+        "to": "invuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE invoice (INVUNIQ) (measured 2026-12-06: 537 of 537 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "component",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 537 of 537 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_invdd": {
+    "decision": "extends",
+    "label": "OE invoice line kit component",
+    "about": "a kit component of a Sage OE invoice line: item, location, quantity shipped and cost",
+    "extends": "SalesInvoice",
+    "display": [
+     "invuniq",
+     "linenum",
+     "component"
+    ],
+    "joins": [
+     {
+      "name": "sales_invoice",
+      "to_binding": "portal.sage_oe_invoice_header",
+      "pairs": [
+       {
+        "from": "invuniq",
+        "to": "invuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE invoice (INVUNIQ) (measured 2026-12-06: 10,441 of 10,441 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "component",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 10,441 of 10,441 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_invdl": {
+    "decision": "extends",
+    "label": "OE invoice line lot",
+    "about": "a lot of a Sage OE invoice line: lot number, expiry, quantity and cost",
+    "extends": "SalesInvoice",
+    "display": [
+     "invuniq",
+     "linenum",
+     "lotnumf"
+    ],
+    "joins": [
+     {
+      "name": "sales_invoice",
+      "to_binding": "portal.sage_oe_invoice_header",
+      "pairs": [
+       {
+        "from": "invuniq",
+        "to": "invuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE invoice (INVUNIQ) (measured 2026-12-06: 3,740 of 3,740 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_invds": {
+    "decision": "extends",
+    "label": "OE invoice line serial",
+    "about": "a serial number of a Sage OE invoice line",
+    "extends": "SalesInvoice",
+    "display": [
+     "invuniq",
+     "linenum",
+     "serialnumf"
+    ],
+    "joins": [
+     {
+      "name": "sales_invoice",
+      "to_binding": "portal.sage_oe_invoice_header",
+      "pairs": [
+       {
+        "from": "invuniq",
+        "to": "invuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE invoice (INVUNIQ) (measured 2026-12-06: 586 of 586 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_invr": {
+    "decision": "extends",
+    "label": "OE invoice shipment reference",
+    "about": "a shipment a Sage OE invoice bills: shipment number and customer PO number",
+    "extends": "SalesInvoice",
+    "display": [
+     "invuniq",
+     "shinumber"
+    ],
+    "joins": [
+     {
+      "name": "sales_invoice",
+      "to_binding": "portal.sage_oe_invoice_header",
+      "pairs": [
+       {
+        "from": "invuniq",
+        "to": "invuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE invoice (INVUNIQ) (measured 2026-12-06: 8,411 of 8,411 rows, 100.0%)"
+     },
+     {
+      "name": "shipment",
+      "to_binding": "portal.sage_oe_shipment_header",
+      "pairs": [
+       {
+        "from": "shiuniq",
+        "to": "shiuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE shipment (SHIUNIQ) (measured 2026-12-06: 8,411 of 8,411 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_misc": {
+    "decision": "type",
+    "label": "OE miscellaneous charge code",
+    "about": "a Sage OE miscellaneous charge: code, description, currency, GL account and amount",
+    "display": [
+     "misccharge",
+     "desc"
+    ]
+   },
+   "sage.oe_orddb": {
+    "decision": "extends",
+    "label": "OE order line BOM component",
+    "about": "a bill-of-materials component of a Sage OE order line",
+    "extends": "SalesOrder",
+    "display": [
+     "orduniq",
+     "linenum",
+     "component"
+    ],
+    "joins": [
+     {
+      "name": "sales_order",
+      "to_binding": "portal.sage_oe_order_header",
+      "pairs": [
+       {
+        "from": "orduniq",
+        "to": "orduniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE order (ORDUNIQ) (measured 2026-12-06: 406 of 406 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "component",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 406 of 406 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_orddd": {
+    "decision": "extends",
+    "label": "OE order line kit component",
+    "about": "a kit component of a Sage OE order line: item, location, quantities ordered and shipped, cost",
+    "extends": "SalesOrder",
+    "display": [
+     "orduniq",
+     "linenum",
+     "component"
+    ],
+    "joins": [
+     {
+      "name": "sales_order",
+      "to_binding": "portal.sage_oe_order_header",
+      "pairs": [
+       {
+        "from": "orduniq",
+        "to": "orduniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE order (ORDUNIQ) (measured 2026-12-06: 9,418 of 9,418 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "component",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 9,418 of 9,418 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_orddo": {
+    "decision": "extends",
+    "label": "OE order line optional field",
+    "about": "an optional field value of a Sage OE order line",
+    "extends": "SalesOrder",
+    "display": [
+     "orduniq",
+     "linenum",
+     "optfield"
+    ],
+    "joins": [
+     {
+      "name": "sales_order",
+      "to_binding": "portal.sage_oe_order_header",
+      "pairs": [
+       {
+        "from": "orduniq",
+        "to": "orduniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE order (ORDUNIQ) (measured 2026-12-06: 5 of 5 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_ordh1": {
+    "decision": "extends",
+    "label": "OE order header (part 2)",
+    "about": "the second part of a Sage OE order header: quote number, bill-to and ship-to contact details, shipment count and last shipment, distributed totals, other-currency amounts, hold reason, payment code",
+    "extends": "SalesOrder",
+    "display": [
+     "orduniq",
+     "quonumber"
+    ],
+    "joins": [
+     {
+      "name": "sales_order",
+      "to_binding": "portal.sage_oe_order_header",
+      "pairs": [
+       {
+        "from": "orduniq",
+        "to": "orduniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE order (ORDUNIQ) (measured 2026-12-06: 75,465 of 75,465 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_ordho": {
+    "decision": "extends",
+    "label": "OE order optional field",
+    "about": "an optional field value of a Sage OE order",
+    "extends": "SalesOrder",
+    "display": [
+     "orduniq",
+     "optfield"
+    ],
+    "joins": [
+     {
+      "name": "sales_order",
+      "to_binding": "portal.sage_oe_order_header",
+      "pairs": [
+       {
+        "from": "orduniq",
+        "to": "orduniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE order (ORDUNIQ) (measured 2026-12-06: 3,325 of 3,336 rows, 99.7%)"
+     }
+    ]
+   },
+   "sage.oe_orpp": {
+    "decision": "extends",
+    "label": "OE order prepayment",
+    "about": "a prepayment taken on a Sage OE order: customer, bank, receipt type, check number, date and amount",
+    "extends": "SalesOrder",
+    "display": [
+     "orduniq",
+     "checknum"
+    ],
+    "joins": [
+     {
+      "name": "sales_order",
+      "to_binding": "portal.sage_oe_order_header",
+      "pairs": [
+       {
+        "from": "orduniq",
+        "to": "orduniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE order (ORDUNIQ) (measured 2026-12-06: 1 of 2 rows, 50.0%)"
+     },
+     {
+      "name": "customer",
+      "to_binding": "portal.sage_ar_customer",
+      "pairs": [
+       {
+        "from": "customer",
+        "to": "idcust",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage customer number (measured 2026-12-06: 2 of 2 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_ppre": {
+    "decision": "type",
+    "label": "OE prepayment",
+    "about": "a Sage OE prepayment: the document it applies to, prepayment number, bank, check number and date, payment amount and currency",
+    "display": [
+     "docnumber",
+     "ppnumber",
+     "checknum"
+    ],
+    "joins": [
+     {
+      "name": "sales_order",
+      "to_binding": "portal.sage_oe_order_header",
+      "pairs": [
+       {
+        "from": "docnumber",
+        "to": "ordnumber",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE order number (measured 2026-12-06: 12,387 of 12,709 rows, 97.5%)"
+     }
+    ]
+   },
+   "sage.oe_shcd": {
+    "decision": "extends",
+    "label": "OE shipment line costing",
+    "about": "the cost of a Sage OE shipment line at costing: quantity shipped, unit, cost and actual cost",
+    "extends": "Shipment",
+    "display": [
+     "shiuniq",
+     "detailnum",
+     "shinumber"
+    ],
+    "joins": [
+     {
+      "name": "shipment",
+      "to_binding": "portal.sage_oe_shipment_header",
+      "pairs": [
+       {
+        "from": "shiuniq",
+        "to": "shiuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE shipment (SHIUNIQ) (measured 2026-12-06: 202,324 of 202,327 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_shcdd": {
+    "decision": "extends",
+    "label": "OE shipment kit component costing",
+    "about": "the cost of a kit component of a Sage OE shipment line",
+    "extends": "Shipment",
+    "display": [
+     "shiuniq",
+     "detailnum",
+     "compnum"
+    ],
+    "joins": [
+     {
+      "name": "shipment",
+      "to_binding": "portal.sage_oe_shipment_header",
+      "pairs": [
+       {
+        "from": "shiuniq",
+        "to": "shiuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE shipment (SHIUNIQ) (measured 2026-12-06: 10,433 of 10,433 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_shcdl": {
+    "decision": "extends",
+    "label": "OE shipment lot costing",
+    "about": "the cost of a lot of a Sage OE shipment line",
+    "extends": "Shipment",
+    "display": [
+     "shiuniq",
+     "detailnum",
+     "lotnumf"
+    ],
+    "joins": [
+     {
+      "name": "shipment",
+      "to_binding": "portal.sage_oe_shipment_header",
+      "pairs": [
+       {
+        "from": "shiuniq",
+        "to": "shiuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE shipment (SHIUNIQ) (measured 2026-12-06: 3,749 of 3,749 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_shcds": {
+    "decision": "extends",
+    "label": "OE shipment serial costing",
+    "about": "the cost of a serial number of a Sage OE shipment line",
+    "extends": "Shipment",
+    "display": [
+     "shiuniq",
+     "detailnum",
+     "serialnumf"
+    ],
+    "joins": [
+     {
+      "name": "shipment",
+      "to_binding": "portal.sage_oe_shipment_header",
+      "pairs": [
+       {
+        "from": "shiuniq",
+        "to": "shiuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE shipment (SHIUNIQ) (measured 2026-12-06: 594 of 594 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_shdt": {
+    "decision": "type",
+    "label": "OE sales history line",
+    "about": "one Sage OE sales history line: customer, item, fiscal year and period, document, order and shipment numbers, salesperson, territory, location, category, quantity sold, sales, cost, returns and discount amounts",
+    "display": [
+     "customer",
+     "item",
+     "trannum"
+    ],
+    "joins": [
+     {
+      "name": "customer",
+      "to_binding": "portal.sage_ar_customer",
+      "pairs": [
+       {
+        "from": "customer",
+        "to": "idcust",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage customer number (measured 2026-12-06: 204,588 of 204,588 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "item",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 204,253 of 204,588 rows, 99.8%)"
+     },
+     {
+      "name": "sales_order",
+      "to_binding": "portal.sage_oe_order_header",
+      "pairs": [
+       {
+        "from": "ordnumber",
+        "to": "ordnumber",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE order number (measured 2026-12-06: 204,331 of 204,331 rows, 100.0%)"
+     },
+     {
+      "name": "shipment",
+      "to_binding": "portal.sage_oe_shipment_header",
+      "pairs": [
+       {
+        "from": "shinumber",
+        "to": "shinumber",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE shipment number (measured 2026-12-06: 202,279 of 202,279 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_shhd": {
+    "decision": "type",
+    "label": "OE sales history summary",
+    "about": "Sage OE sales history per customer, item and fiscal period: quantity sold, total sales, cost of sales, sales and return counts and amounts",
+    "display": [
+     "customer",
+     "item",
+     "yr"
+    ],
+    "joins": [
+     {
+      "name": "customer",
+      "to_binding": "portal.sage_ar_customer",
+      "pairs": [
+       {
+        "from": "customer",
+        "to": "idcust",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage customer number (measured 2026-12-06: 150,258 of 150,258 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "item",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 149,997 of 150,258 rows, 99.8%)"
+     }
+    ]
+   },
+   "sage.oe_shidb": {
+    "decision": "extends",
+    "label": "OE shipment line BOM component",
+    "about": "a bill-of-materials component of a Sage OE shipment line",
+    "extends": "Shipment",
+    "display": [
+     "shiuniq",
+     "linenum",
+     "component"
+    ],
+    "joins": [
+     {
+      "name": "shipment",
+      "to_binding": "portal.sage_oe_shipment_header",
+      "pairs": [
+       {
+        "from": "shiuniq",
+        "to": "shiuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE shipment (SHIUNIQ) (measured 2026-12-06: 537 of 537 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "component",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 537 of 537 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_shidd": {
+    "decision": "extends",
+    "label": "OE shipment line kit component",
+    "about": "a kit component of a Sage OE shipment line: item, location, quantity shipped and cost",
+    "extends": "Shipment",
+    "display": [
+     "shiuniq",
+     "linenum",
+     "component"
+    ],
+    "joins": [
+     {
+      "name": "shipment",
+      "to_binding": "portal.sage_oe_shipment_header",
+      "pairs": [
+       {
+        "from": "shiuniq",
+        "to": "shiuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE shipment (SHIUNIQ) (measured 2026-12-06: 10,441 of 10,441 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "component",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 10,441 of 10,441 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_shidl": {
+    "decision": "extends",
+    "label": "OE shipment line lot",
+    "about": "a lot of a Sage OE shipment line: lot number, expiry, quantity and cost",
+    "extends": "Shipment",
+    "display": [
+     "shiuniq",
+     "linenum",
+     "lotnumf"
+    ],
+    "joins": [
+     {
+      "name": "shipment",
+      "to_binding": "portal.sage_oe_shipment_header",
+      "pairs": [
+       {
+        "from": "shiuniq",
+        "to": "shiuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE shipment (SHIUNIQ) (measured 2026-12-06: 3,741 of 3,741 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_shids": {
+    "decision": "extends",
+    "label": "OE shipment line serial",
+    "about": "a serial number of a Sage OE shipment line",
+    "extends": "Shipment",
+    "display": [
+     "shiuniq",
+     "linenum",
+     "serialnumf"
+    ],
+    "joins": [
+     {
+      "name": "shipment",
+      "to_binding": "portal.sage_oe_shipment_header",
+      "pairs": [
+       {
+        "from": "shiuniq",
+        "to": "shiuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE shipment (SHIUNIQ) (measured 2026-12-06: 586 of 586 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_shiho": {
+    "decision": "extends",
+    "label": "OE shipment optional field",
+    "about": "an optional field value of a Sage OE shipment",
+    "extends": "Shipment",
+    "display": [
+     "shiuniq",
+     "optfield"
+    ],
+    "joins": [
+     {
+      "name": "shipment",
+      "to_binding": "portal.sage_oe_shipment_header",
+      "pairs": [
+       {
+        "from": "shiuniq",
+        "to": "shiuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE shipment (SHIUNIQ) (measured 2026-12-06: 68,528 of 68,528 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_shtd": {
+    "decision": "extends",
+    "label": "OE shipment day-end costing line",
+    "about": "a day-end costing operation on a Sage OE shipment line: quantity, extended cost and cost of goods, before and after",
+    "extends": "Shipment",
+    "display": [
+     "shiuniq",
+     "detailnum",
+     "dayendnum"
+    ],
+    "joins": [
+     {
+      "name": "shipment",
+      "to_binding": "portal.sage_oe_shipment_header",
+      "pairs": [
+       {
+        "from": "shiuniq",
+        "to": "shiuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE shipment (SHIUNIQ) (measured 2026-12-06: 3,790 of 3,790 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_shth": {
+    "decision": "extends",
+    "label": "OE shipment day-end costing",
+    "about": "a day-end costing operation on a Sage OE shipment: day-end number, shipment number, operation, rate",
+    "extends": "Shipment",
+    "display": [
+     "dayendnum",
+     "shinumber"
+    ],
+    "joins": [
+     {
+      "name": "shipment",
+      "to_binding": "portal.sage_oe_shipment_header",
+      "pairs": [
+       {
+        "from": "shiuniq",
+        "to": "shiuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE shipment (SHIUNIQ) (measured 2026-12-06: 1,250 of 1,250 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_stats": {
+    "decision": "type",
+    "label": "OE sales statistics per period",
+    "about": "Sage OE sales statistics for a fiscal year and period: orders, quantity, sales, invoice, cost of goods, credit and debit note counts and amounts, largest and smallest documents",
+    "display": [
+     "yr",
+     "period",
+     "currency"
+    ]
+   },
+   "sage.oe_termi": {
+    "decision": "extends",
+    "label": "OE invoice payment schedule",
+    "about": "a payment installment of a Sage OE invoice: discount and due dates and amounts",
+    "extends": "SalesInvoice",
+    "display": [
+     "invuniq",
+     "payment"
+    ],
+    "joins": [
+     {
+      "name": "sales_invoice",
+      "to_binding": "portal.sage_oe_invoice_header",
+      "pairs": [
+       {
+        "from": "invuniq",
+        "to": "invuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE invoice (INVUNIQ) (measured 2026-12-06: 81,937 of 81,937 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_termo": {
+    "decision": "extends",
+    "label": "OE order payment schedule",
+    "about": "a payment installment of a Sage OE order: discount and due dates and amounts",
+    "extends": "SalesOrder",
+    "display": [
+     "orduniq",
+     "payment"
+    ],
+    "joins": [
+     {
+      "name": "sales_order",
+      "to_binding": "portal.sage_oe_order_header",
+      "pairs": [
+       {
+        "from": "orduniq",
+        "to": "orduniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the OE order (ORDUNIQ) (measured 2026-12-06: 75,621 of 75,621 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oe_via": {
+    "decision": "type",
+    "label": "Order entry ship-via (Sage)",
+    "about": "a Sage OE ship-via code: carrier name, address and its contact email (served as contact_email)",
+    "display": [
+     "code"
+    ],
+    "property_names": {
+     "email": "contact_email"
+    }
+   },
+   "sage.oy_bindd": {
+    "decision": "extends",
+    "label": "Bin of an item",
+    "about": "a bin a Sage item is stocked in at a location: picking sequence, unit, restock point and quantity, maximum",
+    "extends": "Product",
+    "display": [
+     "location",
+     "bin",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 7,595 of 7,595 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oy_binl": {
+    "decision": "extends",
+    "label": "Bin stock of a lot or serial",
+    "about": "the stock of a Sage item's lot or serial number in a bin: quantity in stock and on hand, variance, pick order",
+    "extends": "Product",
+    "display": [
+     "location",
+     "bin",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 176 of 176 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oy_bins": {
+    "decision": "extends",
+    "label": "Bin stock-take line",
+    "about": "a lot or serial number of a Sage item counted in a bin: document, detail, stock-take",
+    "extends": "Product",
+    "display": [
+     "location",
+     "bin",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 35 of 35 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oy_btd": {
+    "decision": "extends",
+    "label": "Bin transfer line",
+    "about": "a line of a bin transfer document: action, item, quantities picked and packed, source and destination location and bin, units",
+    "extends": "RelSageOyBth",
+    "display": [
+     "docuniq",
+     "linenum",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "document",
+      "to_binding": "gen.sage.oy_bth",
+      "pairs": [
+       {
+        "from": "docuniq",
+        "to": "docuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the document the row belongs to (its Sage key) (measured 2026-12-06: 54,763 of 54,763 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 54,763 of 54,763 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oy_btdd": {
+    "decision": "extends",
+    "label": "Bin transfer line detail",
+    "about": "a location and bin detail of a bin transfer line: item, action, quantity, unit",
+    "extends": "RelSageOyBth",
+    "display": [
+     "docuniq",
+     "linenum",
+     "dlinenum"
+    ],
+    "joins": [
+     {
+      "name": "document",
+      "to_binding": "gen.sage.oy_bth",
+      "pairs": [
+       {
+        "from": "docuniq",
+        "to": "docuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the document the row belongs to (its Sage key) (measured 2026-12-06: 2,430 of 2,430 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 2,430 of 2,430 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oy_btdl": {
+    "decision": "extends",
+    "label": "Bin transfer line lot",
+    "about": "a lot of a bin transfer line: source and destination bins and quantities",
+    "extends": "RelSageOyBth",
+    "display": [
+     "docuniq",
+     "linenum",
+     "value"
+    ],
+    "joins": [
+     {
+      "name": "document",
+      "to_binding": "gen.sage.oy_bth",
+      "pairs": [
+       {
+        "from": "docuniq",
+        "to": "docuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the document the row belongs to (its Sage key) (measured 2026-12-06: 590 of 590 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 590 of 590 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oy_btds": {
+    "decision": "extends",
+    "label": "Bin transfer line serial",
+    "about": "a serial number of a bin transfer line: source and destination bins, picked",
+    "extends": "RelSageOyBth",
+    "display": [
+     "docuniq",
+     "linenum",
+     "value"
+    ],
+    "joins": [
+     {
+      "name": "document",
+      "to_binding": "gen.sage.oy_bth",
+      "pairs": [
+       {
+        "from": "docuniq",
+        "to": "docuniq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the document the row belongs to (its Sage key) (measured 2026-12-06: 328 of 328 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 328 of 328 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oy_bth": {
+    "decision": "type",
+    "label": "Bin transfer document",
+    "about": "a bin transfer document: number, source type and document, document type, user, date and time, status, quantities to pick and picked, source and destination location, comment",
+    "display": [
+     "docnum",
+     "srcdoc",
+     "date"
+    ]
+   },
+   "sage.oy_hist": {
+    "decision": "type",
+    "label": "Bin movement history",
+    "about": "a movement between bins: document and line, item, source type and document, user, date and time, source and destination location, bin and quantity, reference, comment",
+    "display": [
+     "docnum",
+     "itemno",
+     "date"
+    ],
+    "joins": [
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 51,673 of 51,673 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oy_workd": {
+    "decision": "extends",
+    "label": "Bin count line",
+    "about": "a count of a Sage item in a bin: unit, quantity counted, on hand, variance, counted by, lots and serials, posted",
+    "extends": "RelSageOyWorkh",
+    "display": [
+     "location",
+     "bin",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "count",
+      "to_binding": "gen.sage.oy_workh",
+      "pairs": [
+       {
+        "from": "location",
+        "to": "location",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the count the row belongs to (its Sage key) (measured 2026-12-06: 14,340 of 14,340 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 14,340 of 14,340 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.oy_workh": {
+    "decision": "type",
+    "label": "Bin count worksheet",
+    "about": "a bin count worksheet of a location: description, lines",
+    "display": [
+     "location",
+     "desc"
+    ]
+   },
+   "sage.po_aapc": {
+    "decision": "type",
+    "label": "PO additional cost posting line",
+    "about": "a Sage PO additional (landed) cost posting: day-end, document, vendor, item, GL accounts, fiscal period and extended amounts in source and home currency",
+    "display": [
+     "docnumber",
+     "vendor",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "vendor",
+      "to_binding": "gen.sage.ap_vendor",
+      "pairs": [
+       {
+        "from": "vendor",
+        "to": "vendorid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage vendor number (measured 2026-12-06: 27,021 of 27,116 rows, 99.6%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 27,063 of 27,116 rows, 99.8%)"
+     }
+    ]
+   },
+   "sage.po_acst": {
+    "decision": "type",
+    "label": "PO additional cost code",
+    "about": "a Sage PO additional cost code: description, GL accounts, default amount, vendor, proration method",
+    "display": [
+     "addcost",
+     "desc"
+    ]
+   },
+   "sage.po_costz": {
+    "decision": "type",
+    "label": "PO additional cost proration",
+    "about": "an additional cost of a Sage PO document being prorated: the PO, receipt, return, invoice and credit note numbers, cost code, vendor, taxes and amounts",
+    "display": [
+     "ponumber",
+     "rcpnumber",
+     "addcost"
+    ],
+    "joins": [
+     {
+      "name": "purchase_order",
+      "to_binding": "portal.sage_po_header",
+      "pairs": [
+       {
+        "from": "ponumber",
+        "to": "ponumber",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO number (measured 2026-12-06: 1,437 of 1,437 rows, 100.0%)"
+     },
+     {
+      "name": "vendor",
+      "to_binding": "gen.sage.ap_vendor",
+      "pairs": [
+       {
+        "from": "vendor",
+        "to": "vendorid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage vendor number (measured 2026-12-06: 1,440 of 1,441 rows, 99.9%)"
+     }
+    ]
+   },
+   "sage.po_crnah": {
+    "decision": "type",
+    "label": "PO credit note posting",
+    "about": "a Sage PO credit or debit note as day-end posted it: credit note, vendor, dates, fiscal period, taxes and amounts",
+    "display": [
+     "crnhseq",
+     "vendor"
+    ],
+    "joins": [
+     {
+      "name": "credit_note",
+      "to_binding": "gen.sage.po_crnh1",
+      "pairs": [
+       {
+        "from": "crnhseq",
+        "to": "crnhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the credit note the row belongs to (its Sage key) (measured 2026-12-06: 13 of 13 rows, 100.0%)"
+     },
+     {
+      "name": "vendor",
+      "to_binding": "gen.sage.ap_vendor",
+      "pairs": [
+       {
+        "from": "vendor",
+        "to": "vendorid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage vendor number (measured 2026-12-06: 13 of 13 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_crnal": {
+    "decision": "extends",
+    "label": "PO credit note posting line",
+    "about": "a line of a posted Sage PO credit or debit note: item, location, quantity returned, unit and extended cost, GL account",
+    "extends": "RelSagePoCrnah",
+    "display": [
+     "crnahseq",
+     "crnalseq",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "posting",
+      "to_binding": "gen.sage.po_crnah",
+      "pairs": [
+       {
+        "from": "dayendseq",
+        "to": "dayendseq",
+        "compare": "integer_id"
+       },
+       {
+        "from": "crnahseq",
+        "to": "crnahseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the posting the row belongs to (its Sage key) (measured 2026-12-06: 33 of 33 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 31 of 33 rows, 93.9%)"
+     }
+    ]
+   },
+   "sage.po_crnh1": {
+    "decision": "type",
+    "label": "PO credit or debit note",
+    "about": "a Sage PO credit or debit note to a vendor: number, the PO it follows, vendor, dates, fiscal period, lines, taxes and totals",
+    "display": [
+     "crnnumber",
+     "ponumber",
+     "vdcode"
+    ],
+    "joins": [
+     {
+      "name": "purchase_order",
+      "to_binding": "portal.sage_po_header",
+      "pairs": [
+       {
+        "from": "porhseq",
+        "to": "porhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage purchase order (PORHSEQ) (measured 2026-12-06: 13 of 13 rows, 100.0%)"
+     },
+     {
+      "name": "vendor",
+      "to_binding": "gen.sage.ap_vendor",
+      "pairs": [
+       {
+        "from": "vdcode",
+        "to": "vendorid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage vendor number (measured 2026-12-06: 13 of 13 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_crnh2": {
+    "decision": "extends",
+    "label": "PO credit note addresses and taxes",
+    "about": "the bill-to, ship-to and tax part of a Sage PO credit or debit note",
+    "extends": "RelSagePoCrnh1",
+    "display": [
+     "crnhseq"
+    ],
+    "joins": [
+     {
+      "name": "credit_note",
+      "to_binding": "gen.sage.po_crnh1",
+      "pairs": [
+       {
+        "from": "crnhseq",
+        "to": "crnhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the credit note the row belongs to (its Sage key) (measured 2026-12-06: 13 of 13 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_crnj": {
+    "decision": "extends",
+    "label": "PO credit note posting totals",
+    "about": "the posting totals of a Sage PO credit or debit note",
+    "extends": "RelSagePoCrnh1",
+    "display": [
+     "crnhseq"
+    ],
+    "joins": [
+     {
+      "name": "credit_note",
+      "to_binding": "gen.sage.po_crnh1",
+      "pairs": [
+       {
+        "from": "crnhseq",
+        "to": "crnhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the credit note the row belongs to (its Sage key) (measured 2026-12-06: 13 of 13 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_crnl": {
+    "decision": "extends",
+    "label": "PO credit note line",
+    "about": "a line of a Sage PO credit or debit note: item, location, the receipt, return or invoice line it corrects, quantity, unit cost and amount",
+    "extends": "RelSagePoCrnh1",
+    "display": [
+     "crnhseq",
+     "crnlseq",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "credit_note",
+      "to_binding": "gen.sage.po_crnh1",
+      "pairs": [
+       {
+        "from": "crnhseq",
+        "to": "crnhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the credit note the row belongs to (its Sage key) (measured 2026-12-06: 15 of 15 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 13 of 15 rows, 86.7%)"
+     }
+    ]
+   },
+   "sage.po_crnls": {
+    "decision": "extends",
+    "label": "PO credit note line serial",
+    "about": "a serial number of a Sage PO credit note line",
+    "extends": "RelSagePoCrnh1",
+    "display": [
+     "crnhseq",
+     "crnlseq",
+     "serialnumf"
+    ],
+    "joins": [
+     {
+      "name": "credit_note",
+      "to_binding": "gen.sage.po_crnh1",
+      "pairs": [
+       {
+        "from": "crnhseq",
+        "to": "crnhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the credit note the row belongs to (its Sage key) (measured 2026-12-06: 8 of 8 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_crnn": {
+    "decision": "extends",
+    "label": "PO credit note line amounts",
+    "about": "the quantities, costs and taxes of a Sage PO credit note line",
+    "extends": "RelSagePoCrnh1",
+    "display": [
+     "crnhseq",
+     "crnlseq"
+    ],
+    "joins": [
+     {
+      "name": "credit_note",
+      "to_binding": "gen.sage.po_crnh1",
+      "pairs": [
+       {
+        "from": "crnhseq",
+        "to": "crnhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the credit note the row belongs to (its Sage key) (measured 2026-12-06: 15 of 15 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_crns": {
+    "decision": "extends",
+    "label": "PO credit note additional cost",
+    "about": "an additional cost on a Sage PO credit or debit note: code, GL accounts, amount, proration, taxes",
+    "extends": "RelSagePoCrnh1",
+    "display": [
+     "crnhseq",
+     "crnsseq",
+     "addcost"
+    ],
+    "joins": [
+     {
+      "name": "credit_note",
+      "to_binding": "gen.sage.po_crnh1",
+      "pairs": [
+       {
+        "from": "crnhseq",
+        "to": "crnhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the credit note the row belongs to (its Sage key) (measured 2026-12-06: 1 of 1 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_crnu": {
+    "decision": "extends",
+    "label": "PO credit note additional cost amounts",
+    "about": "the taxes and allocations of an additional cost on a Sage PO credit or debit note",
+    "extends": "RelSagePoCrnh1",
+    "display": [
+     "crnhseq",
+     "crnsseq"
+    ],
+    "joins": [
+     {
+      "name": "credit_note",
+      "to_binding": "gen.sage.po_crnh1",
+      "pairs": [
+       {
+        "from": "crnhseq",
+        "to": "crnhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the credit note the row belongs to (its Sage key) (measured 2026-12-06: 1 of 1 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_hsth": {
+    "decision": "type",
+    "label": "PO purchase statistics per vendor and item",
+    "about": "Sage PO purchase history of one vendor and item per fiscal period: receipt, invoice, return, credit and debit note counts, quantities and amounts in source and home currency",
+    "display": [
+     "vendor",
+     "itemno",
+     "fiscyear"
+    ],
+    "joins": [
+     {
+      "name": "vendor",
+      "to_binding": "gen.sage.ap_vendor",
+      "pairs": [
+       {
+        "from": "vendor",
+        "to": "vendorid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage vendor number (measured 2026-12-06: 9,457 of 9,556 rows, 99.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 9,508 of 9,556 rows, 99.5%)"
+     }
+    ]
+   },
+   "sage.po_hstl": {
+    "decision": "type",
+    "label": "PO purchase history line",
+    "about": "one Sage PO purchase history line: vendor, item, fiscal period, date, document and type, location, quantity, unit, extended and total amounts, discount, days to receive",
+    "display": [
+     "vendor",
+     "itemno",
+     "docnumber"
+    ],
+    "joins": [
+     {
+      "name": "vendor",
+      "to_binding": "gen.sage.ap_vendor",
+      "pairs": [
+       {
+        "from": "vendor",
+        "to": "vendorid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage vendor number (measured 2026-12-06: 25,420 of 25,563 rows, 99.4%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 25,468 of 25,563 rows, 99.6%)"
+     }
+    ]
+   },
+   "sage.po_invah": {
+    "decision": "type",
+    "label": "PO invoice posting",
+    "about": "a Sage PO invoice as day-end posted it: invoice, vendor, dates, fiscal period, taxes and amounts",
+    "display": [
+     "invhseq",
+     "vendor"
+    ],
+    "joins": [
+     {
+      "name": "purchase_invoice",
+      "to_binding": "gen.sage.po_invh1",
+      "pairs": [
+       {
+        "from": "invhseq",
+        "to": "invhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO invoice (INVHSEQ) (measured 2026-12-06: 5,312 of 5,312 rows, 100.0%)"
+     },
+     {
+      "name": "vendor",
+      "to_binding": "gen.sage.ap_vendor",
+      "pairs": [
+       {
+        "from": "vendor",
+        "to": "vendorid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage vendor number (measured 2026-12-06: 5,301 of 5,312 rows, 99.8%)"
+     }
+    ]
+   },
+   "sage.po_inval": {
+    "decision": "extends",
+    "label": "PO invoice posting line",
+    "about": "a line of a posted Sage PO invoice: item, location, quantity, unit and extended cost, GL account",
+    "extends": "RelSagePoInvah",
+    "display": [
+     "invahseq",
+     "invalseq",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "posting",
+      "to_binding": "gen.sage.po_invah",
+      "pairs": [
+       {
+        "from": "dayendseq",
+        "to": "dayendseq",
+        "compare": "integer_id"
+       },
+       {
+        "from": "invahseq",
+        "to": "invahseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the posting the row belongs to (its Sage key) (measured 2026-12-06: 12,777 of 12,777 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 12,732 of 12,777 rows, 99.6%)"
+     }
+    ]
+   },
+   "sage.po_invaq": {
+    "decision": "extends",
+    "label": "PO invoice posting GL split",
+    "about": "the GL item, expense and clearing amounts of a posted Sage PO invoice line",
+    "extends": "RelSagePoInvah",
+    "display": [
+     "invahseq",
+     "invalseq",
+     "invasseq"
+    ],
+    "joins": [
+     {
+      "name": "posting",
+      "to_binding": "gen.sage.po_invah",
+      "pairs": [
+       {
+        "from": "dayendseq",
+        "to": "dayendseq",
+        "compare": "integer_id"
+       },
+       {
+        "from": "invahseq",
+        "to": "invahseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the posting the row belongs to (its Sage key) (measured 2026-12-06: 357 of 357 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_invas": {
+    "decision": "extends",
+    "label": "PO invoice posting additional cost",
+    "about": "an additional cost of a posted Sage PO invoice: code, PO, receipt and invoice numbers, vendor, taxes and amounts",
+    "extends": "RelSagePoInvah",
+    "display": [
+     "invahseq",
+     "invasseq",
+     "addcost"
+    ],
+    "joins": [
+     {
+      "name": "posting",
+      "to_binding": "gen.sage.po_invah",
+      "pairs": [
+       {
+        "from": "dayendseq",
+        "to": "dayendseq",
+        "compare": "integer_id"
+       },
+       {
+        "from": "invahseq",
+        "to": "invahseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the posting the row belongs to (its Sage key) (measured 2026-12-06: 1,113 of 1,113 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_invc": {
+    "decision": "extends",
+    "label": "PO invoice comment",
+    "about": "a comment line of a Sage PO invoice",
+    "extends": "RelSagePoInvh1",
+    "display": [
+     "invhseq",
+     "invcseq"
+    ],
+    "joins": [
+     {
+      "name": "purchase_invoice",
+      "to_binding": "gen.sage.po_invh1",
+      "pairs": [
+       {
+        "from": "invhseq",
+        "to": "invhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO invoice (INVHSEQ) (measured 2026-12-06: 44 of 44 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_invh1": {
+    "decision": "type",
+    "label": "PO invoice",
+    "about": "a Sage PO (vendor) invoice: number, the PO it bills, vendor, dates, fiscal period, lines, additional costs, taxes, payment terms and totals",
+    "display": [
+     "invnumber",
+     "ponumber",
+     "vdcode"
+    ],
+    "joins": [
+     {
+      "name": "purchase_order",
+      "to_binding": "portal.sage_po_header",
+      "pairs": [
+       {
+        "from": "porhseq",
+        "to": "porhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage purchase order (PORHSEQ) (measured 2026-12-06: 5,307 of 5,313 rows, 99.9%)"
+     },
+     {
+      "name": "vendor",
+      "to_binding": "gen.sage.ap_vendor",
+      "pairs": [
+       {
+        "from": "vdcode",
+        "to": "vendorid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage vendor number (measured 2026-12-06: 5,302 of 5,313 rows, 99.8%)"
+     }
+    ]
+   },
+   "sage.po_invh2": {
+    "decision": "extends",
+    "label": "PO invoice addresses and taxes",
+    "about": "the bill-to, ship-to and tax part of a Sage PO invoice",
+    "extends": "RelSagePoInvh1",
+    "display": [
+     "invhseq"
+    ],
+    "joins": [
+     {
+      "name": "purchase_invoice",
+      "to_binding": "gen.sage.po_invh1",
+      "pairs": [
+       {
+        "from": "invhseq",
+        "to": "invhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO invoice (INVHSEQ) (measured 2026-12-06: 5,313 of 5,313 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_invi": {
+    "decision": "extends",
+    "label": "PO invoice posting operation",
+    "about": "a posting operation on a Sage PO invoice: the receipt, return and PO it touches, taxes and amounts",
+    "extends": "RelSagePoInvh1",
+    "display": [
+     "inviseq",
+     "invhseq"
+    ],
+    "joins": [
+     {
+      "name": "purchase_invoice",
+      "to_binding": "gen.sage.po_invh1",
+      "pairs": [
+       {
+        "from": "invhseq",
+        "to": "invhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO invoice (INVHSEQ) (measured 2026-12-06: 59 of 59 rows, 100.0%)"
+     },
+     {
+      "name": "purchase_order",
+      "to_binding": "portal.sage_po_header",
+      "pairs": [
+       {
+        "from": "porhseq",
+        "to": "porhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage purchase order (PORHSEQ) (measured 2026-12-06: 59 of 59 rows, 100.0%)"
+     },
+     {
+      "name": "receipt",
+      "to_binding": "portal.sage_po_receipt_header",
+      "pairs": [
+       {
+        "from": "rcphseq",
+        "to": "rcphseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO receipt (RCPHSEQ) (measured 2026-12-06: 59 of 59 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_invj": {
+    "decision": "extends",
+    "label": "PO invoice posting totals",
+    "about": "the posting totals of a Sage PO invoice",
+    "extends": "RelSagePoInvh1",
+    "display": [
+     "invhseq"
+    ],
+    "joins": [
+     {
+      "name": "purchase_invoice",
+      "to_binding": "gen.sage.po_invh1",
+      "pairs": [
+       {
+        "from": "invhseq",
+        "to": "invhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO invoice (INVHSEQ) (measured 2026-12-06: 5,312 of 5,312 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_invl": {
+    "decision": "extends",
+    "label": "PO invoice line",
+    "about": "a line of a Sage PO invoice: item, location, the receipt line it bills, quantity, unit cost and amount",
+    "extends": "RelSagePoInvh1",
+    "display": [
+     "invhseq",
+     "invlseq",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "purchase_invoice",
+      "to_binding": "gen.sage.po_invh1",
+      "pairs": [
+       {
+        "from": "invhseq",
+        "to": "invhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO invoice (INVHSEQ) (measured 2026-12-06: 12,324 of 12,324 rows, 100.0%)"
+     },
+     {
+      "name": "receipt",
+      "to_binding": "portal.sage_po_receipt_header",
+      "pairs": [
+       {
+        "from": "rcphseq",
+        "to": "rcphseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO receipt (RCPHSEQ) (measured 2026-12-06: 12,324 of 12,324 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 12,281 of 12,324 rows, 99.7%)"
+     }
+    ]
+   },
+   "sage.po_invll": {
+    "decision": "extends",
+    "label": "PO invoice line lot",
+    "about": "a lot of a Sage PO invoice line: lot number, expiry, quantity",
+    "extends": "RelSagePoInvh1",
+    "display": [
+     "invhseq",
+     "invlseq",
+     "lotnumf"
+    ],
+    "joins": [
+     {
+      "name": "purchase_invoice",
+      "to_binding": "gen.sage.po_invh1",
+      "pairs": [
+       {
+        "from": "invhseq",
+        "to": "invhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO invoice (INVHSEQ) (measured 2026-12-06: 192 of 192 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_invls": {
+    "decision": "extends",
+    "label": "PO invoice line serial",
+    "about": "a serial number of a Sage PO invoice line",
+    "extends": "RelSagePoInvh1",
+    "display": [
+     "invhseq",
+     "invlseq",
+     "serialnumf"
+    ],
+    "joins": [
+     {
+      "name": "purchase_invoice",
+      "to_binding": "gen.sage.po_invh1",
+      "pairs": [
+       {
+        "from": "invhseq",
+        "to": "invhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO invoice (INVHSEQ) (measured 2026-12-06: 558 of 558 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_invn": {
+    "decision": "extends",
+    "label": "PO invoice line amounts",
+    "about": "the quantities, weights, costs and taxes of a Sage PO invoice line",
+    "extends": "RelSagePoInvh1",
+    "display": [
+     "invhseq",
+     "invlseq"
+    ],
+    "joins": [
+     {
+      "name": "purchase_invoice",
+      "to_binding": "gen.sage.po_invh1",
+      "pairs": [
+       {
+        "from": "invhseq",
+        "to": "invhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO invoice (INVHSEQ) (measured 2026-12-06: 12,323 of 12,323 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_invp": {
+    "decision": "extends",
+    "label": "PO invoice payment schedule",
+    "about": "a payment installment of a Sage PO invoice: discount and due dates and amounts",
+    "extends": "RelSagePoInvh1",
+    "display": [
+     "invhseq",
+     "invprev"
+    ],
+    "joins": [
+     {
+      "name": "purchase_invoice",
+      "to_binding": "gen.sage.po_invh1",
+      "pairs": [
+       {
+        "from": "invhseq",
+        "to": "invhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO invoice (INVHSEQ) (measured 2026-12-06: 5,313 of 5,313 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_invr": {
+    "decision": "extends",
+    "label": "PO invoice receipt reference",
+    "about": "a receipt a Sage PO invoice bills",
+    "extends": "RelSagePoInvh1",
+    "display": [
+     "invhseq",
+     "rcpnumber"
+    ],
+    "joins": [
+     {
+      "name": "purchase_invoice",
+      "to_binding": "gen.sage.po_invh1",
+      "pairs": [
+       {
+        "from": "invhseq",
+        "to": "invhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO invoice (INVHSEQ) (measured 2026-12-06: 1,818 of 1,818 rows, 100.0%)"
+     },
+     {
+      "name": "receipt",
+      "to_binding": "portal.sage_po_receipt_header",
+      "pairs": [
+       {
+        "from": "rcphseq",
+        "to": "rcphseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO receipt (RCPHSEQ) (measured 2026-12-06: 1,818 of 1,818 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_invs": {
+    "decision": "extends",
+    "label": "PO invoice additional cost",
+    "about": "an additional cost on a Sage PO invoice: code, GL accounts, amount, proration, taxes",
+    "extends": "RelSagePoInvh1",
+    "display": [
+     "invhseq",
+     "invsseq",
+     "addcost"
+    ],
+    "joins": [
+     {
+      "name": "purchase_invoice",
+      "to_binding": "gen.sage.po_invh1",
+      "pairs": [
+       {
+        "from": "invhseq",
+        "to": "invhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO invoice (INVHSEQ) (measured 2026-12-06: 1,220 of 1,220 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_invu": {
+    "decision": "extends",
+    "label": "PO invoice additional cost amounts",
+    "about": "the taxes and allocations of an additional cost on a Sage PO invoice",
+    "extends": "RelSagePoInvh1",
+    "display": [
+     "invhseq",
+     "invsseq"
+    ],
+    "joins": [
+     {
+      "name": "purchase_invoice",
+      "to_binding": "gen.sage.po_invh1",
+      "pairs": [
+       {
+        "from": "invhseq",
+        "to": "invhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO invoice (INVHSEQ) (measured 2026-12-06: 1,220 of 1,220 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_linez": {
+    "decision": "extends",
+    "label": "PO proration line",
+    "about": "a document line in a Sage PO additional cost proration: item, location, the receipt, invoice, return or credit note line, unit cost, taxes",
+    "extends": "RelSagePoPrxh",
+    "display": [
+     "prorseq",
+     "lineseq",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "proration",
+      "to_binding": "gen.sage.po_prxh",
+      "pairs": [
+       {
+        "from": "prorseq",
+        "to": "prorseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the proration the row belongs to (its Sage key) (measured 2026-12-06: 12,226 of 12,226 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 12,184 of 12,226 rows, 99.7%)"
+     }
+    ]
+   },
+   "sage.po_lotz": {
+    "decision": "extends",
+    "label": "PO proration line lot",
+    "about": "a lot of a line in a Sage PO additional cost proration",
+    "extends": "RelSagePoPrxh",
+    "display": [
+     "prorseq",
+     "lineseq",
+     "lotnumf"
+    ],
+    "joins": [
+     {
+      "name": "proration",
+      "to_binding": "gen.sage.po_prxh",
+      "pairs": [
+       {
+        "from": "prorseq",
+        "to": "prorseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the proration the row belongs to (its Sage key) (measured 2026-12-06: 193 of 193 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_porah": {
+    "decision": "type",
+    "label": "PO posting (day end)",
+    "about": "a Sage purchase order as day-end posted it: PO, vendor, type, hold, dates, taxes and amounts",
+    "display": [
+     "porhseq",
+     "vendor"
+    ],
+    "joins": [
+     {
+      "name": "purchase_order",
+      "to_binding": "portal.sage_po_header",
+      "pairs": [
+       {
+        "from": "porhseq",
+        "to": "porhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage purchase order (PORHSEQ) (measured 2026-12-06: 29,813 of 31,816 rows, 93.7%)"
+     },
+     {
+      "name": "vendor",
+      "to_binding": "gen.sage.ap_vendor",
+      "pairs": [
+       {
+        "from": "vendor",
+        "to": "vendorid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage vendor number (measured 2026-12-06: 31,672 of 31,816 rows, 99.5%)"
+     }
+    ]
+   },
+   "sage.po_poral": {
+    "decision": "extends",
+    "label": "PO posting line",
+    "about": "a line of a posted Sage purchase order: item, location, quantity ordered, unit and extended cost, GL account, job fields",
+    "extends": "RelSagePoPorah",
+    "display": [
+     "porahseq",
+     "poralseq",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "posting",
+      "to_binding": "gen.sage.po_porah",
+      "pairs": [
+       {
+        "from": "dayendseq",
+        "to": "dayendseq",
+        "compare": "integer_id"
+       },
+       {
+        "from": "porahseq",
+        "to": "porahseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the posting the row belongs to (its Sage key) (measured 2026-12-06: 87,768 of 87,768 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 87,538 of 87,768 rows, 99.7%)"
+     }
+    ]
+   },
+   "sage.po_porc": {
+    "decision": "extends",
+    "label": "PO comment",
+    "about": "a comment line of a Sage purchase order",
+    "extends": "PurchaseOrder",
+    "display": [
+     "porhseq",
+     "porcseq"
+    ],
+    "joins": [
+     {
+      "name": "purchase_order",
+      "to_binding": "portal.sage_po_header",
+      "pairs": [
+       {
+        "from": "porhseq",
+        "to": "porhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage purchase order (PORHSEQ) (measured 2026-12-06: 32 of 32 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_porh2": {
+    "decision": "extends",
+    "label": "PO addresses and taxes",
+    "about": "the bill-to, ship-to and tax part of a Sage purchase order",
+    "extends": "PurchaseOrder",
+    "display": [
+     "porhseq"
+    ],
+    "joins": [
+     {
+      "name": "purchase_order",
+      "to_binding": "portal.sage_po_header",
+      "pairs": [
+       {
+        "from": "porhseq",
+        "to": "porhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage purchase order (PORHSEQ) (measured 2026-12-06: 5,329 of 5,329 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_pori": {
+    "decision": "extends",
+    "label": "PO posting operation",
+    "about": "a posting operation on a Sage purchase order: date, PO number, receipt count, requisition, taxes and totals",
+    "extends": "PurchaseOrder",
+    "display": [
+     "poriseq",
+     "ponumber"
+    ],
+    "joins": [
+     {
+      "name": "purchase_order",
+      "to_binding": "portal.sage_po_header",
+      "pairs": [
+       {
+        "from": "porhseq",
+        "to": "porhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage purchase order (PORHSEQ) (measured 2026-12-06: 219 of 222 rows, 98.6%)"
+     }
+    ]
+   },
+   "sage.po_porj": {
+    "decision": "extends",
+    "label": "PO posting totals",
+    "about": "the posting totals of a Sage purchase order: amounts in source and home currency, receipts, rate",
+    "extends": "PurchaseOrder",
+    "display": [
+     "porhseq"
+    ],
+    "joins": [
+     {
+      "name": "purchase_order",
+      "to_binding": "portal.sage_po_header",
+      "pairs": [
+       {
+        "from": "porhseq",
+        "to": "porhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage purchase order (PORHSEQ) (measured 2026-12-06: 5,329 of 5,514 rows, 96.6%)"
+     }
+    ]
+   },
+   "sage.po_porl": {
+    "decision": "type",
+    "label": "PO line (Sage)",
+    "about": "a line of a Sage purchase order as the Sage PO table holds it: item number, vendor item number, location, quantities, dates, drop-ship ship-to and its contact email (served as contact_email)",
+    "display": [
+     "porhseq",
+     "porlseq",
+     "itemno"
+    ],
+    "property_names": {
+     "email": "contact_email"
+    },
+    "joins": [
+     {
+      "name": "order",
+      "to_binding": "portal.sage_po_header",
+      "pairs": [
+       {
+        "from": "porhseq",
+        "to": "porhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the purchase order the line belongs to (its Sage key) (measured 2026-12-06: 11,070 of 11,070 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item number (measured 2026-12-06: 11,028 of 11,070 rows, 99.6%)"
+     }
+    ]
+   },
+   "sage.po_porm": {
+    "decision": "extends",
+    "label": "PO posting line operation",
+    "about": "a posting operation on a Sage purchase order line: item, location, quantities ordered, received, cancelled and outstanding, cost",
+    "extends": "PurchaseOrder",
+    "display": [
+     "poriseq",
+     "porlseq",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "purchase_order",
+      "to_binding": "portal.sage_po_header",
+      "pairs": [
+       {
+        "from": "porhseq",
+        "to": "porhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage purchase order (PORHSEQ) (measured 2026-12-06: 481 of 484 rows, 99.4%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 484 of 484 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_prxc": {
+    "decision": "extends",
+    "label": "PO proration cost",
+    "about": "an additional cost of a Sage PO proration: proration method and amounts, taxes",
+    "extends": "RelSagePoPrxh",
+    "display": [
+     "prorseq",
+     "costseq"
+    ],
+    "joins": [
+     {
+      "name": "proration",
+      "to_binding": "gen.sage.po_prxh",
+      "pairs": [
+       {
+        "from": "prorseq",
+        "to": "prorseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the proration the row belongs to (its Sage key) (measured 2026-12-06: 383 of 383 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_prxh": {
+    "decision": "type",
+    "label": "PO additional cost proration",
+    "about": "a Sage PO additional cost proration: cost, quantity and weight bases, returns, previous bases",
+    "display": [
+     "prorseq"
+    ]
+   },
+   "sage.po_prxl": {
+    "decision": "extends",
+    "label": "PO proration line amounts",
+    "about": "the extended cost, weight and quantity of a line in a Sage PO proration, with returns and prorated amounts",
+    "extends": "RelSagePoPrxh",
+    "display": [
+     "prorseq",
+     "lineseq"
+    ],
+    "joins": [
+     {
+      "name": "proration",
+      "to_binding": "gen.sage.po_prxh",
+      "pairs": [
+       {
+        "from": "prorseq",
+        "to": "prorseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the proration the row belongs to (its Sage key) (measured 2026-12-06: 12,204 of 12,204 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_prxp": {
+    "decision": "extends",
+    "label": "PO prorated amount",
+    "about": "an amount prorated to a line from an additional cost in a Sage PO proration",
+    "extends": "RelSagePoPrxh",
+    "display": [
+     "prorseq",
+     "lineseq",
+     "costseq"
+    ],
+    "joins": [
+     {
+      "name": "proration",
+      "to_binding": "gen.sage.po_prxh",
+      "pairs": [
+       {
+        "from": "prorseq",
+        "to": "prorseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the proration the row belongs to (its Sage key) (measured 2026-12-06: 1,998 of 1,998 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_rcpah": {
+    "decision": "type",
+    "label": "PO receipt posting",
+    "about": "a Sage PO receipt as day-end posted it: receipt, vendor, dates, fiscal period, taxes and amounts",
+    "display": [
+     "rcphseq",
+     "vendor"
+    ],
+    "joins": [
+     {
+      "name": "receipt",
+      "to_binding": "portal.sage_po_receipt_header",
+      "pairs": [
+       {
+        "from": "rcphseq",
+        "to": "rcphseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO receipt (RCPHSEQ) (measured 2026-12-06: 7,815 of 7,815 rows, 100.0%)"
+     },
+     {
+      "name": "vendor",
+      "to_binding": "gen.sage.ap_vendor",
+      "pairs": [
+       {
+        "from": "vendor",
+        "to": "vendorid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage vendor number (measured 2026-12-06: 7,789 of 7,815 rows, 99.7%)"
+     }
+    ]
+   },
+   "sage.po_rcpal": {
+    "decision": "extends",
+    "label": "PO receipt posting line",
+    "about": "a line of a posted Sage PO receipt: item, location, quantity received and cancelled, unit and extended cost, GL account",
+    "extends": "RelSagePoRcpah",
+    "display": [
+     "rcpahseq",
+     "rcpalseq",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "posting",
+      "to_binding": "gen.sage.po_rcpah",
+      "pairs": [
+       {
+        "from": "dayendseq",
+        "to": "dayendseq",
+        "compare": "integer_id"
+       },
+       {
+        "from": "rcpahseq",
+        "to": "rcpahseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the posting the row belongs to (its Sage key) (measured 2026-12-06: 16,768 of 16,768 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 16,714 of 16,768 rows, 99.7%)"
+     }
+    ]
+   },
+   "sage.po_rcpaq": {
+    "decision": "extends",
+    "label": "PO receipt posting GL split",
+    "about": "the GL item, expense and clearing amounts of a posted Sage PO receipt line",
+    "extends": "RelSagePoRcpah",
+    "display": [
+     "rcpahseq",
+     "rcpalseq",
+     "rcpasseq"
+    ],
+    "joins": [
+     {
+      "name": "posting",
+      "to_binding": "gen.sage.po_rcpah",
+      "pairs": [
+       {
+        "from": "dayendseq",
+        "to": "dayendseq",
+        "compare": "integer_id"
+       },
+       {
+        "from": "rcpahseq",
+        "to": "rcpahseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the posting the row belongs to (its Sage key) (measured 2026-12-06: 3,783 of 3,783 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_rcpas": {
+    "decision": "extends",
+    "label": "PO receipt posting additional cost",
+    "about": "an additional cost of a posted Sage PO receipt: code, PO, receipt and invoice numbers, vendor, taxes and amounts",
+    "extends": "RelSagePoRcpah",
+    "display": [
+     "rcpahseq",
+     "rcpasseq",
+     "addcost"
+    ],
+    "joins": [
+     {
+      "name": "posting",
+      "to_binding": "gen.sage.po_rcpah",
+      "pairs": [
+       {
+        "from": "dayendseq",
+        "to": "dayendseq",
+        "compare": "integer_id"
+       },
+       {
+        "from": "rcpahseq",
+        "to": "rcpahseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the posting the row belongs to (its Sage key) (measured 2026-12-06: 789 of 789 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_rcpc": {
+    "decision": "extends",
+    "label": "PO receipt comment",
+    "about": "a comment line of a Sage PO receipt",
+    "extends": "Receipt",
+    "display": [
+     "rcphseq",
+     "rcpcseq"
+    ],
+    "joins": [
+     {
+      "name": "receipt",
+      "to_binding": "portal.sage_po_receipt_header",
+      "pairs": [
+       {
+        "from": "rcphseq",
+        "to": "rcphseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO receipt (RCPHSEQ) (measured 2026-12-06: 107 of 107 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_rcph2": {
+    "decision": "extends",
+    "label": "PO receipt addresses and taxes",
+    "about": "the bill-to, ship-to and tax part of a Sage PO receipt",
+    "extends": "Receipt",
+    "display": [
+     "rcphseq"
+    ],
+    "joins": [
+     {
+      "name": "receipt",
+      "to_binding": "portal.sage_po_receipt_header",
+      "pairs": [
+       {
+        "from": "rcphseq",
+        "to": "rcphseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO receipt (RCPHSEQ) (measured 2026-12-06: 6,526 of 6,526 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_rcpi": {
+    "decision": "extends",
+    "label": "PO receipt posting operation",
+    "about": "a posting operation on a Sage PO receipt: the PO it receives, taxes and amounts",
+    "extends": "Receipt",
+    "display": [
+     "rcpiseq",
+     "rcphseq"
+    ],
+    "joins": [
+     {
+      "name": "receipt",
+      "to_binding": "portal.sage_po_receipt_header",
+      "pairs": [
+       {
+        "from": "rcphseq",
+        "to": "rcphseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO receipt (RCPHSEQ) (measured 2026-12-06: 71 of 71 rows, 100.0%)"
+     },
+     {
+      "name": "purchase_order",
+      "to_binding": "portal.sage_po_header",
+      "pairs": [
+       {
+        "from": "porhseq",
+        "to": "porhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage purchase order (PORHSEQ) (measured 2026-12-06: 71 of 71 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_rcpj": {
+    "decision": "extends",
+    "label": "PO receipt posting totals",
+    "about": "the posting totals of a Sage PO receipt",
+    "extends": "Receipt",
+    "display": [
+     "rcphseq"
+    ],
+    "joins": [
+     {
+      "name": "receipt",
+      "to_binding": "portal.sage_po_receipt_header",
+      "pairs": [
+       {
+        "from": "rcphseq",
+        "to": "rcphseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO receipt (RCPHSEQ) (measured 2026-12-06: 6,526 of 6,526 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_rcpl": {
+    "decision": "type",
+    "label": "PO receipt line (Sage)",
+    "about": "a line of a Sage purchase order receipt as the Sage PO table holds it: receipt and order numbers, item number, location, quantity received, drop-ship ship-to and its contact email (served as contact_email)",
+    "display": [
+     "rcphseq",
+     "rcplseq",
+     "itemno"
+    ],
+    "property_names": {
+     "email": "contact_email"
+    },
+    "joins": [
+     {
+      "name": "receipt",
+      "to_binding": "portal.sage_po_receipt_header",
+      "pairs": [
+       {
+        "from": "rcphseq",
+        "to": "rcphseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the receipt the line belongs to (its Sage key) (measured 2026-12-06: 12,226 of 12,226 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item number (measured 2026-12-06: 12,184 of 12,226 rows, 99.7%)"
+     }
+    ]
+   },
+   "sage.po_rcpll": {
+    "decision": "extends",
+    "label": "PO receipt line lot",
+    "about": "a lot of a Sage PO receipt line: lot number, expiry, quantity",
+    "extends": "Receipt",
+    "display": [
+     "rcphseq",
+     "rcplseq",
+     "lotnumf"
+    ],
+    "joins": [
+     {
+      "name": "receipt",
+      "to_binding": "portal.sage_po_receipt_header",
+      "pairs": [
+       {
+        "from": "rcphseq",
+        "to": "rcphseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO receipt (RCPHSEQ) (measured 2026-12-06: 192 of 192 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_rcpls": {
+    "decision": "extends",
+    "label": "PO receipt line serial",
+    "about": "a serial number of a Sage PO receipt line",
+    "extends": "Receipt",
+    "display": [
+     "rcphseq",
+     "rcplseq",
+     "serialnumf"
+    ],
+    "joins": [
+     {
+      "name": "receipt",
+      "to_binding": "portal.sage_po_receipt_header",
+      "pairs": [
+       {
+        "from": "rcphseq",
+        "to": "rcphseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO receipt (RCPHSEQ) (measured 2026-12-06: 566 of 566 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_rcpm": {
+    "decision": "extends",
+    "label": "PO receipt posting line operation",
+    "about": "a posting operation on a Sage PO receipt line: quantities received, returned and cancelled, unit and extended cost, taxes",
+    "extends": "Receipt",
+    "display": [
+     "rcpiseq",
+     "rcplseq"
+    ],
+    "joins": [
+     {
+      "name": "receipt",
+      "to_binding": "portal.sage_po_receipt_header",
+      "pairs": [
+       {
+        "from": "rcphseq",
+        "to": "rcphseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO receipt (RCPHSEQ) (measured 2026-12-06: 144 of 144 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_rcpr": {
+    "decision": "extends",
+    "label": "PO receipt order reference",
+    "about": "a purchase order a Sage PO receipt receives",
+    "extends": "Receipt",
+    "display": [
+     "rcphseq",
+     "ponumber"
+    ],
+    "joins": [
+     {
+      "name": "receipt",
+      "to_binding": "portal.sage_po_receipt_header",
+      "pairs": [
+       {
+        "from": "rcphseq",
+        "to": "rcphseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO receipt (RCPHSEQ) (measured 2026-12-06: 653 of 653 rows, 100.0%)"
+     },
+     {
+      "name": "purchase_order",
+      "to_binding": "portal.sage_po_header",
+      "pairs": [
+       {
+        "from": "porhseq",
+        "to": "porhseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage purchase order (PORHSEQ) (measured 2026-12-06: 653 of 653 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_rcps": {
+    "decision": "extends",
+    "label": "PO receipt additional cost",
+    "about": "an additional cost on a Sage PO receipt: vendor, code, GL accounts, amount, proration, taxes",
+    "extends": "Receipt",
+    "display": [
+     "rcphseq",
+     "rcpsseq",
+     "addcost"
+    ],
+    "joins": [
+     {
+      "name": "receipt",
+      "to_binding": "portal.sage_po_receipt_header",
+      "pairs": [
+       {
+        "from": "rcphseq",
+        "to": "rcphseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO receipt (RCPHSEQ) (measured 2026-12-06: 388 of 388 rows, 100.0%)"
+     },
+     {
+      "name": "vendor",
+      "to_binding": "gen.sage.ap_vendor",
+      "pairs": [
+       {
+        "from": "vdcode",
+        "to": "vendorid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage vendor number (measured 2026-12-06: 387 of 388 rows, 99.7%)"
+     }
+    ]
+   },
+   "sage.po_rcpu": {
+    "decision": "extends",
+    "label": "PO receipt additional cost amounts",
+    "about": "the currency, taxes and allocations of an additional cost on a Sage PO receipt",
+    "extends": "Receipt",
+    "display": [
+     "rcphseq",
+     "rcpsseq"
+    ],
+    "joins": [
+     {
+      "name": "receipt",
+      "to_binding": "portal.sage_po_receipt_header",
+      "pairs": [
+       {
+        "from": "rcphseq",
+        "to": "rcphseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO receipt (RCPHSEQ) (measured 2026-12-06: 388 of 388 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_rcpv": {
+    "decision": "extends",
+    "label": "PO receipt vendor costs",
+    "about": "the vendor part of a Sage PO receipt's additional costs: vendor, invoice number, terms, currency, taxes and totals",
+    "extends": "Receipt",
+    "display": [
+     "rcphseq",
+     "vdcode",
+     "invnumber"
+    ],
+    "joins": [
+     {
+      "name": "receipt",
+      "to_binding": "portal.sage_po_receipt_header",
+      "pairs": [
+       {
+        "from": "rcphseq",
+        "to": "rcphseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO receipt (RCPHSEQ) (measured 2026-12-06: 386 of 386 rows, 100.0%)"
+     },
+     {
+      "name": "vendor",
+      "to_binding": "gen.sage.ap_vendor",
+      "pairs": [
+       {
+        "from": "vdcode",
+        "to": "vendorid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage vendor number (measured 2026-12-06: 385 of 386 rows, 99.7%)"
+     }
+    ]
+   },
+   "sage.po_retah": {
+    "decision": "type",
+    "label": "PO return posting",
+    "about": "a Sage PO return as day-end posted it: return, vendor, dates, fiscal period, taxes and amounts",
+    "display": [
+     "rethseq",
+     "vendor"
+    ],
+    "joins": [
+     {
+      "name": "purchase_return",
+      "to_binding": "gen.sage.po_reth1",
+      "pairs": [
+       {
+        "from": "rethseq",
+        "to": "rethseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the purchase return the row belongs to (its Sage key) (measured 2026-12-06: 29 of 29 rows, 100.0%)"
+     },
+     {
+      "name": "vendor",
+      "to_binding": "gen.sage.ap_vendor",
+      "pairs": [
+       {
+        "from": "vendor",
+        "to": "vendorid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage vendor number (measured 2026-12-06: 28 of 29 rows, 96.6%)"
+     }
+    ]
+   },
+   "sage.po_retal": {
+    "decision": "extends",
+    "label": "PO return posting line",
+    "about": "a line of a posted Sage PO return: item, location, quantity returned, unit and extended cost, GL account",
+    "extends": "RelSagePoRetah",
+    "display": [
+     "retahseq",
+     "retalseq",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "posting",
+      "to_binding": "gen.sage.po_retah",
+      "pairs": [
+       {
+        "from": "dayendseq",
+        "to": "dayendseq",
+        "compare": "integer_id"
+       },
+       {
+        "from": "retahseq",
+        "to": "retahseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the posting the row belongs to (its Sage key) (measured 2026-12-06: 41 of 41 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 37 of 41 rows, 90.2%)"
+     }
+    ]
+   },
+   "sage.po_reth1": {
+    "decision": "type",
+    "label": "PO return",
+    "about": "a Sage PO return to a vendor: number, vendor, dates, fiscal period, lines, taxes and totals, credit status",
+    "display": [
+     "retnumber",
+     "vdcode"
+    ],
+    "joins": [
+     {
+      "name": "vendor",
+      "to_binding": "gen.sage.ap_vendor",
+      "pairs": [
+       {
+        "from": "vdcode",
+        "to": "vendorid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage vendor number (measured 2026-12-06: 27 of 28 rows, 96.4%)"
+     }
+    ]
+   },
+   "sage.po_reth2": {
+    "decision": "extends",
+    "label": "PO return addresses and taxes",
+    "about": "the bill-to, ship-to and tax part of a Sage PO return",
+    "extends": "RelSagePoReth1",
+    "display": [
+     "rethseq"
+    ],
+    "joins": [
+     {
+      "name": "purchase_return",
+      "to_binding": "gen.sage.po_reth1",
+      "pairs": [
+       {
+        "from": "rethseq",
+        "to": "rethseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the purchase return the row belongs to (its Sage key) (measured 2026-12-06: 28 of 28 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_retj": {
+    "decision": "extends",
+    "label": "PO return posting totals",
+    "about": "the posting totals of a Sage PO return",
+    "extends": "RelSagePoReth1",
+    "display": [
+     "rethseq"
+    ],
+    "joins": [
+     {
+      "name": "purchase_return",
+      "to_binding": "gen.sage.po_reth1",
+      "pairs": [
+       {
+        "from": "rethseq",
+        "to": "rethseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the purchase return the row belongs to (its Sage key) (measured 2026-12-06: 28 of 28 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_retl": {
+    "decision": "extends",
+    "label": "PO return line",
+    "about": "a line of a Sage PO return: item, location, the receipt line it returns, quantity, unit cost and amount",
+    "extends": "RelSagePoReth1",
+    "display": [
+     "rethseq",
+     "retlseq",
+     "itemno"
+    ],
+    "joins": [
+     {
+      "name": "purchase_return",
+      "to_binding": "gen.sage.po_reth1",
+      "pairs": [
+       {
+        "from": "rethseq",
+        "to": "rethseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the purchase return the row belongs to (its Sage key) (measured 2026-12-06: 28 of 28 rows, 100.0%)"
+     },
+     {
+      "name": "receipt",
+      "to_binding": "portal.sage_po_receipt_header",
+      "pairs": [
+       {
+        "from": "rcphseq",
+        "to": "rcphseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage PO receipt (RCPHSEQ) (measured 2026-12-06: 28 of 28 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "itemno",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 25 of 28 rows, 89.3%)"
+     }
+    ]
+   },
+   "sage.po_retn": {
+    "decision": "extends",
+    "label": "PO return line amounts",
+    "about": "the quantities, weights, costs and taxes of a Sage PO return line",
+    "extends": "RelSagePoReth1",
+    "display": [
+     "rethseq",
+     "retlseq"
+    ],
+    "joins": [
+     {
+      "name": "purchase_return",
+      "to_binding": "gen.sage.po_reth1",
+      "pairs": [
+       {
+        "from": "rethseq",
+        "to": "rethseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the purchase return the row belongs to (its Sage key) (measured 2026-12-06: 28 of 28 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_serz": {
+    "decision": "extends",
+    "label": "PO proration line serial",
+    "about": "a serial number of a line in a Sage PO additional cost proration",
+    "extends": "RelSagePoPrxh",
+    "display": [
+     "prorseq",
+     "lineseq",
+     "serialnumf"
+    ],
+    "joins": [
+     {
+      "name": "proration",
+      "to_binding": "gen.sage.po_prxh",
+      "pairs": [
+       {
+        "from": "prorseq",
+        "to": "prorseq",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the proration the row belongs to (its Sage key) (measured 2026-12-06: 566 of 566 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.po_via": {
+    "decision": "type",
+    "label": "Purchase order ship-via (Sage)",
+    "about": "a Sage PO ship-via code: carrier name, address and its contact email (served as contact_email)",
+    "display": [
+     "code"
+    ],
+    "property_names": {
+     "email": "contact_email"
+    }
+   },
+   "sage.tv_addr": {
+    "decision": "type",
+    "label": "AvaTax address",
+    "about": "an address AvaTax validated for a Sage customer or vendor ship-to",
+    "display": [
+     "avacustven",
+     "avaidshpt"
+    ]
+   },
+   "sage.tv_arpst": {
+    "decision": "type",
+    "label": "AvaTax posted AR document",
+    "about": "an AR document posted to AvaTax: document number and type, batch, date, tax amounts, errors",
+    "display": [
+     "avadocnum",
+     "avadocdate"
+    ]
+   },
+   "sage.tv_his01": {
+    "decision": "type",
+    "label": "AvaTax tax history document",
+    "about": "a document AvaTax taxed: document, customer, origin and ship-to address, date, totals, tax",
+    "display": [
+     "avadocid",
+     "avacustnum"
+    ],
+    "joins": [
+     {
+      "name": "customer",
+      "to_binding": "portal.sage_ar_customer",
+      "pairs": [
+       {
+        "from": "avacustnum",
+        "to": "idcust",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage customer number (measured 2026-12-06: 39,366 of 39,441 rows, 99.8%)"
+     }
+    ]
+   },
+   "sage.tv_his02": {
+    "decision": "extends",
+    "label": "AvaTax tax history line",
+    "about": "a line of a document AvaTax taxed: item, quantity, amounts, exemption, tax and taxability, tax code, entity use, ship-to",
+    "extends": "RelSageTvHis01",
+    "display": [
+     "avatxhdrid",
+     "avalineno",
+     "avaitem"
+    ],
+    "joins": [
+     {
+      "name": "document",
+      "to_binding": "gen.sage.tv_his01",
+      "pairs": [
+       {
+        "from": "avatxhdrid",
+        "to": "avatxhdrid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the document the row belongs to (its Sage key) (measured 2026-12-06: 81,641 of 81,641 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "avaitem",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 65,223 of 81,278 rows, 80.2%)"
+     }
+    ]
+   },
+   "sage.tv_his03": {
+    "decision": "extends",
+    "label": "AvaTax tax history jurisdiction",
+    "about": "a jurisdiction's tax on a line of a document AvaTax taxed: base, exempt amount, rate, tax, type, jurisdiction",
+    "extends": "RelSageTvHis01",
+    "display": [
+     "avatxhdrid",
+     "avatxlinid",
+     "avajurname"
+    ],
+    "joins": [
+     {
+      "name": "document",
+      "to_binding": "gen.sage.tv_his01",
+      "pairs": [
+       {
+        "from": "avatxhdrid",
+        "to": "avatxhdrid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the document the row belongs to (its Sage key) (measured 2026-12-06: 138,249 of 138,249 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.tv_recon": {
+    "decision": "type",
+    "label": "AvaTax reconciliation",
+    "about": "a reconciliation of a document between Sage and AvaTax: document, date, type, status, result, Sage and AvaTax totals and tax",
+    "display": [
+     "avadocnum",
+     "avadocdate"
+    ]
+   },
+   "sage.tv_wrk01": {
+    "decision": "type",
+    "label": "AvaTax work document",
+    "about": "a document in the AvaTax work tables: document, customer, origin and ship-to address, date, totals, tax",
+    "display": [
+     "avadocid",
+     "avacustnum"
+    ],
+    "joins": [
+     {
+      "name": "customer",
+      "to_binding": "portal.sage_ar_customer",
+      "pairs": [
+       {
+        "from": "avacustnum",
+        "to": "idcust",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage customer number (measured 2026-12-06: 5,586 of 5,612 rows, 99.5%)"
+     }
+    ]
+   },
+   "sage.tv_wrk02": {
+    "decision": "extends",
+    "label": "AvaTax work line",
+    "about": "a line of a document in the AvaTax work tables: item, quantity, amounts, tax, tax code",
+    "extends": "RelSageTvWrk01",
+    "display": [
+     "avatxhdrid",
+     "avalineno",
+     "avaitem"
+    ],
+    "joins": [
+     {
+      "name": "document",
+      "to_binding": "gen.sage.tv_wrk01",
+      "pairs": [
+       {
+        "from": "avatxhdrid",
+        "to": "avatxhdrid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the document the row belongs to (its Sage key) (measured 2026-12-06: 12,212 of 12,212 rows, 100.0%)"
+     },
+     {
+      "name": "item",
+      "to_binding": "portal.sage_ic_item",
+      "pairs": [
+       {
+        "from": "avaitem",
+        "to": "itemno",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the Sage item (measured 2026-12-06: 10,876 of 12,108 rows, 89.8%)"
+     }
+    ]
+   },
+   "sage.tv_wrk03": {
+    "decision": "extends",
+    "label": "AvaTax work jurisdiction",
+    "about": "a jurisdiction's tax on a line in the AvaTax work tables",
+    "extends": "RelSageTvWrk01",
+    "display": [
+     "avatxhdrid",
+     "avatxlinid",
+     "avajurname"
+    ],
+    "joins": [
+     {
+      "name": "document",
+      "to_binding": "gen.sage.tv_wrk01",
+      "pairs": [
+       {
+        "from": "avatxhdrid",
+        "to": "avatxhdrid",
+        "compare": "text_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the document the row belongs to (its Sage key) (measured 2026-12-06: 25,465 of 25,465 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.tx_audd": {
+    "decision": "extends",
+    "label": "Tax tracking line",
+    "about": "a line of a Sage tax tracking document: item class, base, tax rate, tax, withheld and recoverable amounts in source, home and reporting currency",
+    "extends": "RelSageTxAudh",
+    "display": [
+     "sequence",
+     "itemclass"
+    ],
+    "joins": [
+     {
+      "name": "document",
+      "to_binding": "gen.sage.tx_audh",
+      "pairs": [
+       {
+        "from": "sequence",
+        "to": "sequence",
+        "compare": "integer_id"
+       }
+      ],
+      "tier": "verified",
+      "why": "the document the row belongs to (its Sage key) (measured 2026-12-06: 147,491 of 147,491 rows, 100.0%)"
+     }
+    ]
+   },
+   "sage.tx_audh": {
+    "decision": "type",
+    "label": "Tax tracking document",
+    "about": "a document Sage tax tracking recorded for an authority: type, fiscal period, customer or vendor, date, source application, document type and number, amounts, recoverable tax, currency and rate",
+    "display": [
+     "docnumber",
+     "authority",
+     "custvend"
+    ]
+   },
+   "sage.tx_auth": {
+    "decision": "type",
+    "label": "Tax authority",
+    "about": "a Sage tax authority: description, currency, maximum and minimum tax, base, liability timing, recoverable rate, accounts, tax type",
+    "display": [
+     "authority",
+     "desc"
+    ]
+   },
+   "sage.tx_class": {
+    "decision": "type",
+    "label": "Tax class",
+    "about": "a Sage tax class of an authority: class type and axis, number, description, exempt",
+    "display": [
+     "authority",
+     "class",
+     "desc"
+    ]
+   },
+   "sage.tx_grp": {
+    "decision": "type",
+    "label": "Tax group",
+    "about": "a Sage tax group: type, description, currency, its authorities and whether each taxes, calculation method, surtax",
+    "display": [
+     "groupid",
+     "desc"
+    ]
+   },
+   "sage.tx_rate": {
+    "decision": "type",
+    "label": "Tax rate",
+    "about": "Sage tax rates of an authority by transaction type and buyer class, per item class",
+    "display": [
+     "authority",
+     "ttype",
+     "buyerclass"
+    ]
+   },
+   "sage.tx_stated": {
+    "decision": "type",
+    "label": "Tax statement authority detail",
+    "about": "an authority line of a Sage tax statement version: authority, description, audit level, taxable, surtax, base, recovery and liability accounts",
+    "display": [
+     "groupid",
+     "version",
+     "authority"
+    ]
+   },
+   "sage.tx_stateh": {
+    "decision": "type",
+    "label": "Tax statement version",
+    "about": "a Sage tax statement version of a group: type, version, date, description, calculation method, currency, authorities",
+    "display": [
+     "groupid",
+     "version"
     ]
    },
    "silver.assembly_order_damage": {

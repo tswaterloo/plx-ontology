@@ -51,7 +51,7 @@ _NAME = {"object_type", "note", "anchor", "markings"}
 # business.json: what a raw relation is to the business (``_business``)
 BUSINESS_DECISIONS = ("type", "extends", "links", "skip")
 _BUSINESS = {"decision", "label", "about", "display", "text", "extends", "links_to", "joins",
-             "reason", "identifiers"}
+             "reason", "identifiers", "property_names"}
 _BUSINESS_NEEDS = {"type": {"about"}, "extends": {"about", "extends"},
                    "links": {"about", "links_to"}, "skip": {"reason"}}
 _JOIN = {"name", "to_binding", "pairs", "tier", "why", "unique_target", "where",
@@ -264,7 +264,7 @@ def _business(sources: Any) -> dict[str, dict[str, dict[str, Any]]]:
                       "a skipped relation is a system or log table: reason starts "
                       "'system: ' or 'log: '")
                 _need(not set(spec) & {"about", "display", "text", "joins", "extends",
-                                       "links_to", "identifiers"}, at,
+                                       "links_to", "identifiers", "property_names"}, at,
                       "a skipped relation declares a label and its reason only")
             else:
                 _text(spec["about"], at, "about")
@@ -282,6 +282,14 @@ def _business(sources: Any) -> dict[str, dict[str, dict[str, Any]]]:
                     _columns(spec["display"], at, "display", 3)
                 if "text" in spec:
                     _columns(spec["text"], at, "text", 40)
+                if "property_names" in spec:   # column -> the name the type serves it under
+                    pn = spec["property_names"]
+                    _need(isinstance(pn, dict) and pn, at,
+                          "property_names maps columns to property names")
+                    _columns(sorted(pn), at, "property_names", 8)
+                    _need(all(isinstance(v, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", v)
+                              for v in pn.values()) and len(set(pn.values())) == len(pn), at,
+                          "property_names: distinct lower-case snake names")
                 if "identifiers" in spec:   # column -> its kind, or {kind, identifies}
                     ids = spec["identifiers"]
                     _need(isinstance(ids, dict) and ids, at,

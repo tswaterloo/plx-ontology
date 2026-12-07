@@ -34,7 +34,7 @@ from operating import measures as _ms
 from operating import open_refs
 from operating.ontology_tools_identity import ToolError
 from operating.po_pilot import bc_pilot_po_sql, pilot_column_sql as _rec_pilot
-from operating.pg import business_views as bv, row_reads
+from operating.pg import business_views as bv, row_reads, stock_reads
 
 # a BC pilot purchase order, by the one record class (``po_pilot``): every pilot flag, count
 # and filter of the purchase order reads below is this expression, never the raw column
@@ -199,7 +199,7 @@ def po_pilot_left_out_sql(table: str = "purchase_orders") -> str:
     ``table`` (a PO's own lines, receipts and invoices carry its class and flag)."""
     pilot = next(p for p in _ms.parameters_of(_ms.measures()["open_purchase_orders"])
                  if p["id"] == "bc_pilot")
-    text = pilot["excludes_where"].replace("to_jsonb(purchase_orders)", f"to_jsonb({table})")
+    text = _ms.on_alias(pilot["excludes_where"], "purchase_orders", table)
     return f"({text}) IS NOT TRUE"
 
 
@@ -1281,14 +1281,14 @@ class PackageTools:
             return {"error": err}
 
     def _run_scoped(self, actor: Any, work: Any) -> Any:
-        """Execute ``work(pg)`` inside ONE REPEATABLE READ READ ONLY transaction as
-        ``plx_sql_reader`` over the caller's guarded ``<biz>_sql`` views, with DOOR v2, RLS,
-        people exclusion, column markings, and comms reader settings enforced."""
+        """``work(pg)`` in ONE REPEATABLE READ READ ONLY transaction as ``plx_sql_internal``
+        (fixed statements: the guarded ``<biz>_sql`` views and raw links, ``raw``), with DOOR
+        v2, RLS, people exclusion, column markings and comms reader settings enforced."""
         from operating.ontology_tools_sql import Door, reader_grant
         conn, scope = self._sql._reader(actor)
         door = Door(reader_grant(scope, full=self._sql._full(actor)))
         comms = self._sql._comms_settings(scope, actor)
-        return self._sql._scoped(conn, door, work, extra=comms)
+        return self._sql._scoped(conn, door, work, extra=comms, raw=True)
 
     # ------------------------------------------------------------------ 1. purchase_order_package
 
@@ -3542,7 +3542,7 @@ class PackageTools:
                 row = pg.execute("SELECT (current_date - interval '18 months')::date").fetchone()
                 since_eff = row[0].isoformat() if row and row[0] else (bv.today() - dt.timedelta(days=540)).isoformat()
 
-            # 1. Matching products LEFT JOIN stock (canonical product_handle = p.handle, exposing stock_source)
+            # 1. Matching products LEFT JOIN stock (product_handle = p.handle): on_hand NULL = not stated, never 0
             products: list[dict[str, Any]] = []
             if queries:
                 pats = [f"%{q}%" for q in queries]
@@ -3550,16 +3550,15 @@ class PackageTools:
                     pg,
                     "SELECT p.item_code, p.name, p.item_type, p.category, p.uom, p.active, "
                     "p.blocked, p.unit_cost, p.unit_cost_currency, p.unit_price, "
-                    "p.unit_price_currency, COALESCE(s.on_hand, p.on_hand, 0) AS on_hand, "
-                    "COALESCE(s.on_hand_unit, p.on_hand_unit) AS on_hand_unit, "
+                    "p.unit_price_currency, s.on_hand AS on_hand, s.on_hand_unit AS on_hand_unit, s.status AS stock_status, s.as_of AS stock_as_of, "
                     "s.stock_source, p.source_systems, p.handle, p.withheld "
                     "FROM products p LEFT JOIN stock s ON s.product_handle = p.handle "
                     "WHERE p.item_code ILIKE ANY(%(pats)s) OR p.name ILIKE ANY(%(pats)s) "
                     "ORDER BY p.active DESC NULLS LAST, p.name",
                     "SELECT p.item_code, p.name, p.item_type, p.category, p.uom, p.active, "
                     "p.blocked, p.unit_cost, p.unit_cost_currency, p.unit_price, "
-                    "p.unit_price_currency, COALESCE(s.on_hand, p.on_hand, 0) AS on_hand, "
-                    "COALESCE(s.on_hand_unit, p.on_hand_unit) AS on_hand_unit, "
+                    "p.unit_price_currency, s.on_hand AS on_hand, "
+                    "s.on_hand_unit AS on_hand_unit, "
                     "p.source_systems, p.handle, p.withheld "
                     "FROM products p LEFT JOIN stock s ON s.item_code = p.item_code "
                     "WHERE p.item_code ILIKE ANY(%(pats)s) OR p.name ILIKE ANY(%(pats)s) "
@@ -3570,6 +3569,7 @@ class PackageTools:
                     truncated_sections=truncated_sections,
                     withheld_out=withheld,
                 )
+                stock_reads.say_expired(pg, products)   # "N kg in expired lots", beside on_hand
 
             def pricing_history(cust_name: str, section: str) -> list[dict[str, Any]]:
                 clauses = [

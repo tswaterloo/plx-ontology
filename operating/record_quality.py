@@ -256,14 +256,29 @@ def line(result: Mapping[str, Any]) -> str:
 def _baseline(prior: Mapping[str, Any], kind: str, day: str) -> Optional[dict[str, Any]]:
     """What a run on ``day`` is compared with: the last run of an earlier day. A status already
     written today passes on its own baseline, so a second run in a day does not reset the
-    change to nothing; None when there is no earlier run or it read no count."""
+    change to nothing. An earlier run that read no count carries its own baseline forward (an
+    unreadable night does not start the next one afresh); None when there is none."""
     was = (prior.get("disagreements") or {}).get(kind) or {}
     seen = str(prior.get("checked_at") or "")[:10]
     if seen < day:
         if isinstance(was.get("count"), int) and isinstance(was.get("of"), int):
             return {"day": seen, "count": was["count"], "of": was["of"]}
-        return None
+        return was.get("baseline")   # that run could not read it: its baseline stands, unchanged
     return was.get("baseline")
+
+
+def track(prior: Mapping[str, Any], kind: str, d: dict[str, Any], day: str) -> None:
+    """Give disagreement ``d`` (``count`` of ``of``) of ``kind`` its change since ``prior``'s
+    last run of an earlier day (``baseline``, ``change``, ``share_change``): the one reading
+    of "is it getting worse" for every standing disagreement (the numbers check's stock items
+    use it too, ``numbers_check.run``)."""
+    base = _baseline(prior, kind, day)
+    read = isinstance(d.get("count"), int) and isinstance(d.get("of"), int)
+    d["baseline"] = base
+    d["change"] = d["count"] - base["count"] if base and read else None
+    # the share, not the count: a count that rises with the table is no worsening
+    d["share_change"] = round(100.0 * (d["count"] / d["of"] - base["count"] / base["of"]), 4) \
+        if base and read and d["of"] > 0 and base["of"] > 0 else None
 
 
 def write_status(state: Path, result: Mapping[str, Any], now: Optional[datetime] = None) -> Path:
@@ -274,13 +289,7 @@ def write_status(state: Path, result: Mapping[str, Any], now: Optional[datetime]
     now = now or datetime.now(timezone.utc)
     prior = read_status(state) or {}
     for kind, d in (result.get("disagreements") or {}).items():
-        base = _baseline(prior, kind, now.date().isoformat())
-        read = isinstance(d.get("count"), int) and isinstance(d.get("of"), int)
-        d["baseline"] = base
-        d["change"] = d["count"] - base["count"] if base and read else None
-        # the share, not the count: a count that rises with the table is no worsening
-        d["share_change"] = round(100.0 * (d["count"] / d["of"] - base["count"] / base["of"]), 4) \
-            if base and read and d["of"] > 0 and base["of"] > 0 else None
+        track(prior, kind, d, now.date().isoformat())
     tmp.write_text(json.dumps({"schema": SCHEMA, "checked_at": now.isoformat(),
                                "line": line(result), **result}, default=str))
     os.chmod(tmp, 0o600)

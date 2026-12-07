@@ -17,16 +17,18 @@ from operating.pg.business_views import (
     Cell, Reader, Rec, Row, Thing, _binds, _marks, _marks_size, _rep_handle, _text,
     binding_rank, customer_things, fill, money, name_linked, party_handle, pick,
     to_date, unique_things, view)
+from operating.pg.business_views_contract import RECORD_GRAIN
 from operating.pg.business_views_chain import (
     LOT_PRODUCT_LINK, LOT_QC_RL_LINK, PO_SUPPLIER_LINK, _fill_num, _single_linked, lot_things,
 )
 from operating.pg.business_views_links import (
-    build_supplier_name_index, build_unique_index, coa_mail_parties, extract_ref_tokens,
-    norm_lot, norm_upper, resolve_solid_then_lead, resolve_two_hop_po, set_col_handle,
-    single_linked_with_marks,
+    PoNumbers, build_supplier_name_index, build_unique_index, coa_mail_parties,
+    extract_ref_tokens, norm_lot, norm_upper, resolve_solid_then_lead, resolve_two_hop_po,
+    set_col_handle, single_linked_with_marks,
 )
 from operating.pg.business_views_supply import (
-    PO_PROPS, product_things, purchase_model, record_first, supplier_things,
+    ORDER_SUPPLIER_MEMOS, ORDER_SUPPLIER_READS, PO_PROPS, billed_suppliers, order_supplier_of,
+    product_things, purchase_model, record_first, supplier_things,
 )
 
 DOC_SCHEMES = BUSINESS_SCHEMES + ("graph-mail", "sharepoint")
@@ -187,13 +189,20 @@ RECEIPT_PO_LINK = "Receipt.receives"
        ("lot_number", "text", "lot number (linked Lot, else supplier_lot_number)"),
        ("lab_id", "text", "QC lab identifier (FileMaker lab_id)"),
        ("expiry_date", "date", "expiry date as stated"),
-       ("receipt_handle", "text", "handle of linked receipt (join receipts on handle)"),
-       ("po_handle", "text", "handle of linked purchase order (join purchase_orders on handle)"),
+       ("receipt_handle", "text", "handle of linked receipt (join receipts on handle): Sage "
+        "and BC by their line keys; a FileMaker line by its receipt key (idreceipt, which "
+        "FileMaker fills on few lines), else the one FileMaker receiving header naming the PO "
+        "item the line received (a lead). NULL for a FileMaker line received under no header "
+        "(it names no PO item, or one no header names) or a PO item two headers name: "
+        "FileMaker states no receipt for it, not a missing link"),
+       ("po_handle", "text", "handle of linked purchase order (join purchase_orders on "
+        "handle): its receipt's order, else the order of the PO line it received "
+        "(ReceiptLine.receives_line); NULL for a FileMaker line naming no PO item"),
        ("product_handle", "text", "handle of linked item (join products on handle)"),
        ("lot_handle", "text", "handle of linked lot (join lots on handle)")],
       reads=("ReceiptLine", "Receipt", "PurchaseOrderLine", "PurchaseOrder", "Product", "Lot"),
       memos=("products", "lots", "purchase_orders"),
-      covers=False, version=5, classed=True)
+      covers=False, version=6, classed=True, grain=RECORD_GRAIN)
 def _receipt_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records("ReceiptLine", RECEIPT_LINE_PROPS)
     if not recs:
@@ -363,7 +372,7 @@ SO_NUM_PROPS = ("order_number", "sage_order_number", "bc_number")
        ("order_handle", "text", "handle of linked sales order (join sales_orders on handle)")],
       reads=("Quote", "ForwarderQuote", "Customer", "SalesOrder"),
       memos=("customers",),
-      covers=False, version=2)
+      covers=False, version=4, grain=RECORD_GRAIN)
 def _quotes(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     q_recs = rd.records("Quote", QUOTE_PROPS)
     fq_recs = _doc_records(rd, "ForwarderQuote", FQ_PROPS)
@@ -455,9 +464,11 @@ FB_PO_LINK = "FreightBill.for_purchase_order"
        ("po_reference", "text", "PO or order reference as stated (else linked PO/SO number)"),
        ("incoterm", "text", "incoterm, when stated"),
        ("order_handle", "text", "handle of linked sales order (join sales_orders on handle)"),
-       ("po_handle", "text", "handle of linked purchase order (join purchase_orders on handle)")],
+       ("po_handle", "text", "handle of linked purchase order (join purchase_orders on handle): "
+        "its link, else the one order po_reference names by a number that order alone holds "
+        "exactly (business_views_links.PoNumbers with no supplier)")],
       reads=("FreightBill", "SalesOrder", "PurchaseOrder"),
-      covers=False, version=2)
+      covers=False, version=4, grain=RECORD_GRAIN)
 def _freight_bills(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = _doc_records(rd, "FreightBill", FREIGHT_BILL_PROPS)
     if not recs:
@@ -477,8 +488,7 @@ def _freight_bills(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     po_by_id = {r.object_id: t for t in po_things for r in t.members}
     fb_to_po = _doc_linked(rd, FB_PO_LINK, recs, po_recs)
     fb_to_po_lead = _doc_linked(rd, FB_PO_LINK, recs, po_recs, tiers=("lead",))
-    po_by_num = build_unique_index(
-        po_things, ("po_number", "sage_po_number", "fm_po_number"), min_len=4, require_digit=True)
+    po_numbers = PoNumbers(po_things)
 
     for thing in fb_things:
         row = Row(thing)
@@ -536,14 +546,9 @@ def _freight_bills(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                         row.read_record(m.object_id, "*")
         else:
             tokens = extract_ref_tokens(po_ref)
-            if po_thing is None and tokens:
-                matched_pos: dict[str, Thing] = {}
-                for tok in tokens:
-                    cand_po = po_by_num.get(tok)
-                    if cand_po is not None:
-                        matched_pos[cand_po.rep.object_id] = cand_po
-                if len(matched_pos) == 1:
-                    cand_po = next(iter(matched_pos.values()))
+            if po_thing is None:   # no supplier on a bill: a number one order holds exactly
+                cand_po = po_numbers.resolve(po_ref).thing
+                if cand_po is not None:
                     set_col_handle(row, "po_handle", cand_po)
                     row.derive("po_handle", row, "po_reference")
                     po_thing = cand_po
@@ -613,9 +618,9 @@ def _safe_clusters(rd: Reader, otype: str, recs: Mapping[str, Rec]) -> list[Thin
        ("batch_handle", "text", "handle of linked batch (join batches on handle)")],
       reads=("CertificateOfAnalysis", "PurchaseOrder", "PurchaseOrderLine", "SalesOrder",
              "SalesInvoice", "Customer", "Supplier", "Lot", "ReceiptLine", "Receipt",
-             "Product", "Batch"),
-      memos=("customers", "suppliers", "products", "lots"),
-      covers=False, version=2)
+             "Product", "Batch", *ORDER_SUPPLIER_READS),
+      memos=("customers", "suppliers", "products", "lots", *ORDER_SUPPLIER_MEMOS),
+      covers=False, version=4, labels=("product_code", "lot"), grain=RECORD_GRAIN)
 def _certificates_of_analysis(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = _doc_records(rd, "CertificateOfAnalysis", COA_PROPS)
     if not recs:
@@ -638,6 +643,7 @@ def _certificates_of_analysis(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     if po_recs:
         po_to_sup = rd.linked(PO_SUPPLIER_LINK, po_recs, suppliers)
         coa_to_po = _doc_linked(rd, COA_PO_LINK, recs, po_recs, tiers=COA_LINK_TIERS)
+    po_billed = billed_suppliers(rd, po_recs)
 
     so_recs = rd.records("SalesOrder", SO_NUM_PROPS)
     si_recs = rd.records("SalesInvoice", ("invoice_number",))
@@ -951,11 +957,12 @@ def _certificates_of_analysis(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                 sup_all_marks = {m for m in email_rmarks if m} | set(sup_thing.link_marks)
                 sup_all_extra = [email_oid]
         if sup_thing is None and po_thing is not None:
-            sup_thing, hop_lm = single_linked_with_marks(
-                [e for m in po_thing.members for e in po_to_sup.get(m.object_id, ())], sup_things)
-            if sup_thing is not None:
-                sup_all_marks = po_all_marks | set(hop_lm) | set(sup_thing.link_marks)
-                sup_all_extra = [m.object_id for m in po_thing.members] + po_all_extra
+            got = order_supplier_of(po_thing, po_to_sup, po_billed, sup_things)
+            sup_thing = got[0] if got is not None else None
+            if got is not None:   # the order's supplier (ORDER_SUPPLIER_DOC), its reads joining
+                sup_all_marks = po_all_marks | set(got[2]) | set(got[0].link_marks)
+                sup_all_extra = ([m.object_id for m in po_thing.members] + po_all_extra
+                                 + list(got[1]))
                 if po_from_lot_text:
                     sup_src_col = "lot"
         set_col_handle(row, "supplier_handle", sup_thing, sup_all_marks, extra_oids=sup_all_extra)

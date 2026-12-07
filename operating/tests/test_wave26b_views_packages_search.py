@@ -417,9 +417,8 @@ class TestRecordsRevenueAndColumnsTests(unittest.TestCase):
         # 12-05: test records are left out by the one record class, a stated parameter
         # (test_records, off by default) every measure over a business record view carries
         ms = mmod.base_measures()
-        # the stored class, else (a table built before it) the is_test flag it held
-        test = ("coalesce(to_jsonb({0}) ->> 'record_class', CASE WHEN (to_jsonb({0}) ->> "
-                "'is_test') = 'true' THEN 'test' END, '') = 'test'")
+        # the stored class, read plain over the view (never the is_test flag or a row read)
+        test = "coalesce({0}.record_class, '') = 'test'"
         for mid in ("revenue", "gross_margin", "units_sold", "invoices_issued",
                     "orders_booked", "open_orders"):
             m = ms[mid]
@@ -908,13 +907,14 @@ class NeonReviewRegressionTests(unittest.TestCase):
         self.assertEqual(rows[0].col_marks["fields"], '["finance","pii"]')
         self.assertIn(rows[0].col_marks["fields"], store_ddl.MARKING_SETS)
 
-    def test_p1_5_currency_audit_margin_sql_uses_aliased_to_jsonb(self) -> None:
+    def test_p1_5_currency_audit_margin_sql_reads_the_class_over_its_alias(self) -> None:
         from operating import currency_audit, governed_truth
         margin_where = governed_truth.governed_where("gross_margin", alias="l")
         rendered = currency_audit._MARGIN_AUDIT_SQL.format(schema="biz_sql", margin_where=margin_where,
                                                       **currency_audit._FX_SQL)
-        self.assertIn("to_jsonb(l)", rendered)
-        self.assertNotIn("to_jsonb(sales_invoice_lines)", rendered)
+        self.assertIn(mmod.record_class_sql("l"), rendered)
+        self.assertNotIn("sales_invoice_lines.record_class", rendered)
+        self.assertNotIn("to_jsonb", rendered)
 
         executed_sqls: list[str] = []
 
@@ -931,8 +931,8 @@ class NeonReviewRegressionTests(unittest.TestCase):
 
         currency_audit.load_currency_audit_from_pg(_FakePg(), guarded_schema="biz_sql", year=2026)
         margin_sql = [s for s in executed_sqls if "margin_usd" in s][0]
-        self.assertIn("to_jsonb(l)", margin_sql)
-        self.assertNotIn("to_jsonb(sales_invoice_lines)", margin_sql)
+        self.assertIn(mmod.record_class_sql("l"), margin_sql)
+        self.assertNotIn("sales_invoice_lines.record_class", margin_sql)
 
     def test_p1_6_sales_orders_linked_orders_and_systems_propagate_peer_acl(self) -> None:
         sage = _rec("so_s", "SalesOrder", "portal.sage_oe_order_header", {
@@ -1024,12 +1024,16 @@ class NeonReviewRegressionTests(unittest.TestCase):
         }
         self.assertTrue(sql_narrow.has_nested_seq_scan(costly_plan))
 
-        # Nit 4: measures._scan() uses to_jsonb(view) AS _j without bare is_test column in CTE SELECT
+        # Nit 4: measures._scan() reads the record class as the plain column (the CTE projects
+        # record_class, the measures read it over the CTE's alias), no whole-row read of the
+        # invoice lines and no is_test column in their CTE SELECT
         scan_sql, _entry = mmod.statement(mmod.SCAN, unusual=True)
         sqlt.check(scan_sql, allowed_schema="")
-        self.assertIn("to_jsonb(sales_invoice_lines) AS _j", scan_sql)
-        # Ensure bare is_test is NOT projected as a column in sales_invoice_lines CTE
+        self.assertNotIn("to_jsonb(sales_invoice_lines)", scan_sql)
+        self.assertNotIn("sales_invoice_lines.record_class", scan_sql)
+        self.assertRegex(scan_sql, r"coalesce\(w\d+\.record_class, ''\) = 'pilot'")
         cte_head = scan_sql.split("FROM sales_invoice_lines", 1)[0].rsplit("SELECT ", 1)[-1]
+        self.assertIn("record_class", cte_head)
         self.assertNotIn("is_test", cte_head)
 
         # Nit 3: Pass 1 truncation_note cannot push payload over tight budget

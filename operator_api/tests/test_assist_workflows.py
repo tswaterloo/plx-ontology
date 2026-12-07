@@ -55,9 +55,10 @@ class FakeLog:
                                  "at": "2026-11-24T20:00:00+00:00", "what": what, "detail": json.loads(detail)})
             self._out = []
         elif s.startswith("INSERT INTO assist.job_log"):
-            jid, person, what, detail = params
+            jid, person, what, detail, *origin = params
             self.job_rows.append({"seq": len(self.job_rows) + 1, "job_id": jid, "person": person,
-                                  "at": "2026-11-24T20:00:00+00:00", "what": what, "detail": json.loads(detail)})
+                                  "at": "2026-11-24T20:00:00+00:00", "what": what, "detail": json.loads(detail),
+                                  "origin": origin[0] if origin else None})
             self._out = []
         elif "FROM assist.workflow_log WHERE workflow_id = %s" in s:
             self._out = [tuple(r[k] for k in ("seq", "workflow_id", "person", "at", "what", "detail"))
@@ -69,10 +70,10 @@ class FakeLog:
             self._out = [tuple(r[k] for k in ("seq", "workflow_id", "person", "at", "what", "detail"))
                          for r in self.wf_rows if r["workflow_id"] in params[0]]
         elif "FROM assist.job_log WHERE job_id = %s" in s:
-            self._out = [tuple(r[k] for k in ("seq", "job_id", "person", "at", "what", "detail"))
+            self._out = [tuple(r[k] for k in ("seq", "job_id", "person", "at", "what", "detail", "origin"))
                          for r in self.job_rows if r["job_id"] == params[0]]
         elif "FROM assist.job_log WHERE job_id = ANY" in s:
-            self._out = [tuple(r[k] for k in ("seq", "job_id", "person", "at", "what", "detail"))
+            self._out = [tuple(r[k] for k in ("seq", "job_id", "person", "at", "what", "detail", "origin"))
                          for r in self.job_rows if r["job_id"] in params[0]]
         elif "FROM assist.routines WHERE scope = ANY" in s:
             self._out = [tuple(r[k] for k in ("routine_id", "scope", "kind", "trigger", "description", "mined", "validated", "status"))

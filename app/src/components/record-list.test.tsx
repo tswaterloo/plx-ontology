@@ -20,6 +20,15 @@ vi.mock("@/lib/api", async (orig) => ({
         ] },
         column_keys: ["po_number", "status", "verdict"], sort: "po_number", direction: "desc", searchable: true, filters: [],
       });
+    if (_v === "stock")
+      return Promise.resolve({
+        view: "stock", title: "Stock", total: 2, offset: 0, more: false, next_offset: 2,
+        table: { key: "stock", title: "Stock", columns: ["Name", "On hand"], total: 2, rows: [
+          [cell("Item A", "/item/a"), { number: "1200", hidden: false, why: "7 kg in expired lots" }],
+          [cell("Item B", "/item/b"), { number: "40", hidden: false }],
+        ] },
+        column_keys: ["name", "on_hand"], sort: "name", direction: "asc", searchable: true, filters: [],
+      });
     if (asked.fail) return Promise.reject(new Error("down"));
     if (asked.hold) return new Promise(() => undefined);
     const all = f.filters?.status === "Open" ? [1] : Array.from({ length: 30 }, (_, i) => i + 1);
@@ -151,6 +160,15 @@ describe("a Records list", () => {
     expect(within(row).getByText("Its status isn't known, so lateness isn't judged.")).toBeInTheDocument();
     const pilot = screen.getByRole("link", { name: "PO100109" }).closest("tr")!;
     expect(within(pilot).getByText(/Business Central pilot order/)).toBeInTheDocument();
+  });
+
+  it("says beside an item's on hand how much of it sits in expired lots, and nothing for an item with none", async () => {
+    render(<RecordList view="stock" />);
+    const row = (await screen.findByRole("link", { name: "Item A" })).closest("tr")!;
+    expect(within(row).getByText("1,200")).toBeInTheDocument();
+    expect(within(row).getByText("7 kg in expired lots")).toBeInTheDocument();
+    const other = screen.getByRole("link", { name: "Item B" }).closest("tr")!;
+    expect(within(other).queryByText(/expired lots/)).toBeNull();
   });
 
   it("preserves active filter and page when leaving via a row click and restores it on remount", async () => {

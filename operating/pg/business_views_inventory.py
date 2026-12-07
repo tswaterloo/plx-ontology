@@ -22,19 +22,20 @@ from __future__ import annotations
 import datetime as dt
 from typing import Iterator, Mapping, Sequence
 
-from operating.pg.business_views import Reader, Rec, Row, Thing, fill, to_date, view
+from operating.pg.business_views import (
+    Reader, Rec, Row, Thing, _text, fill, money, pick, to_date, view)
+from operating.pg.business_views_contract import RECORD_GRAIN, inferred_currency
 from operating.pg.business_views_links import set_col_handle
 from operating.pg.business_views_production import _join, _number, _one, _product, _thing_of
-from operating.pg.business_views_supply import product_things
+from operating.pg.business_views_stock import (
+    PORTAL_LOT, expiry_is_placeholder, RAW_MONTH, RAW_MOVE, SAGE_MOVE, SAGE_STOCK, TRADE_MONTH, PACK_MONTH,
+    BULK_MONTH, FP_MONTH, stock_unit, to_stock_unit, unit_factors)
+from operating.pg.business_views_supply import product_things, supplier_things
 
-RAW_MOVE, PACK_MOVE = "RelPublicInventoryItem", "RelPublicPackagingInventoryItem"
-BULK_MOVE, FP_MOVE = "RelPublicBulkInventoryItem", "RelPublicFinishedProductInventoryItem"
-LOT_MOVE, PORTAL_LOT = "RelPublicAppInventoryTransaction", "RelPublicAppInventoryLot"
-BIN, BULK_LOT, SAGE_MOVE = "RelPublicAppBinLocation", "RelPublicBulkInventoryLabId", "RelSageIcHist"
-SAGE_STOCK = "RelSageIcItemLocation"
-RAW_MONTH, TRADE_MONTH = "RelPublicInventoryRaw", "RelPublicInventoryTrade"
-PACK_MONTH, BULK_MONTH, FP_MONTH = ("RelPublicPackagingInventory", "RelPublicBulkInventory",
-                                    "RelPublicFinishedProductInventory")
+PACK_MOVE, BULK_MOVE, FP_MOVE = ("RelPublicPackagingInventoryItem", "RelPublicBulkInventoryItem",
+                                 "RelPublicFinishedProductInventoryItem")
+LOT_MOVE = "RelPublicAppInventoryTransaction"
+BIN, BULK_LOT = "RelPublicAppBinLocation", "RelPublicBulkInventoryLabId"
 
 # FileMaker ledger: (type, ledger name, category, item link, the move's name, its order links)
 FM_LEDGERS = (
@@ -66,27 +67,31 @@ def _orders(rd: Reader) -> tuple[dict[str, Rec], dict[str, Thing], dict[str, Rec
     return rd.memo("stock_orders", make)
 
 
+NO_ORDER = {"order_reference": None, "batch_handle": None, "assembly_order_handle": None}
+
+
 def _order(row: Row, rd: Reader, links: Mapping[str, Mapping[str, tuple[str, str]]],
            oid: str) -> None:
-    """``order_reference`` / ``order_handle``: the one batch or assembly order the move was
-    for (none when it names none, or two)."""
+    """``order_reference`` and the one of ``batch_handle`` / ``assembly_order_handle`` the move
+    was for: a FileMaker move names a production batch or an assembly order, each its own
+    link (none when it names none, or two)."""
     batches, bthings, aos, athings = _orders(rd)
     found = [(name, got[oid]) for name, got in links.items() if oid in got]
     if len(found) != 1:
-        row.values.update(order_reference=None, order_handle=None)
+        row.values.update(NO_ORDER)
         return
     name, (o_oid, marks) = found[0]
     things, props = ((bthings, ("batch_code", "batch_number")) if name == "batch"
                      else (athings, ("code", "ao_code", "mo_code")))
     order = _thing_of(things, o_oid)
     _join(row, order, marks)
+    row.values.update(NO_ORDER)
     if order is None:
-        row.values.update(order_reference=None, order_handle=None)
         return
     for prop in props:
         if fill(row, order, "order_reference", prop) is not None:
             break
-    set_col_handle(row, "order_handle", order)
+    set_col_handle(row, "batch_handle" if name == "batch" else "assembly_order_handle", order)
 
 
 HISTORY_COLS = [
@@ -114,13 +119,24 @@ HISTORY_COLS = [
     ("allocated", "numeric", "FileMaker: the quantity allocated to a batch or order"),
     ("unit", "text", "the unit when the source states one (FileMaker raw materials: kg on "
      "29% of lines; the Portal's and Sage's units)"),
-    ("order_reference", "text", "the batch code or assembly order the move was for "
-     "(FileMaker), the Portal's reference (type: id), or Sage's document number"),
-    ("order_handle", "text", "that batch or assembly order (join batches or assembly_orders "
-     "on handle)"),
+    ("order_reference", "text", "the batch code or assembly order code the move was for "
+     "(FileMaker), the Portal's reference (type: id), or Sage's document number (a sales "
+     "order, purchase order or receipt: no handle, the number only)"),
+    ("batch_handle", "text", "the production batch a FileMaker move was for (join batches "
+     "on handle); none for a move naming an assembly order, none or two"),
+    ("assembly_order_handle", "text", "the assembly order a FileMaker move was for (join "
+     "assembly_orders on handle); none for a move naming a batch, none or two"),
     ("bin", "text", "the Portal bin it moved from or in"),
     ("reason", "text", "the adjustment reason (FileMaker) or the note (Portal)"),
     ("recorded_by", "text", "who or which job recorded the move"),
+    ("location", "text", "Sage's location code of the move (Sage inventory history only)"),
+    ("stock_unit", "text", "Sage's stocking unit of the item (its item master's unit; Sage "
+     "inventory history only)"),
+    ("on_hand_change_stock_unit", "numeric", "on_hand_change restated in stock_unit with the "
+     "item's own Sage unit conversions (Sage inventory history only); NULL when the line's unit "
+     "is blank or Sage states no conversion of it for the item: never read as the stocking "
+     "unit. Summed per item it is the item's on hand to reconcile with "
+     "item_stock_by_location.on_hand"),
 ]
 
 
@@ -129,12 +145,12 @@ HISTORY_COLS = [
       "batches and assembly orders, adjustments, shipments, commitments and allocations, "
       "2016 on), the Portal's warehouse lot moves (since 2026-07) and Sage's inventory "
       "history: the day, the item and lot, the move, its signed effect on stock on hand and "
-      "the order it was for. Stock on hand at a day is the sum of on_hand_change up to it "
+      "the production batch or assembly order it was for. Stock on hand at a day is the sum of on_hand_change up to it "
       "within one ledger; stock_monthly states FileMaker's own month-start counts.",
       HISTORY_COLS,
       reads=(RAW_MOVE, PACK_MOVE, BULK_MOVE, FP_MOVE, LOT_MOVE, PORTAL_LOT, BIN, BULK_LOT,
-             SAGE_MOVE, "Product", "Batch", "AssemblyOrder"),
-      memos=("products",), version=1)
+             SAGE_MOVE, "Product", "Batch", "AssemblyOrder", "ItemUnitOfMeasure"),
+      memos=("products", "unit_factors"), version=4, grain=RECORD_GRAIN)
 def _stock_history(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     products, pthings = product_things(rd)
     yield from _fm_moves(rd, products, pthings)
@@ -185,6 +201,7 @@ def _fm_moves(rd: Reader, products: Mapping[str, Rec],
             row.values["bin"] = None
             fill(row, line, "reason", "adjustmentreason")
             fill(row, line, "recorded_by", "auditcreator")
+            row.values.update(location=None, stock_unit=None, on_hand_change_stock_unit=None)
             yield row
 
 
@@ -226,7 +243,7 @@ def _portal_moves(rd: Reader, products: Mapping[str, Rec],
         ref = rec.cell("reference_id")
         if kind and ref is not None and ref.value not in (None, ""):
             row.values["order_reference"] = f"{kind}: {ref.value}"
-        row.values["order_handle"] = None
+        row.values.update(batch_handle=None, assembly_order_handle=None)
         b_oid, b_marks = of_bin.get(oid, (None, None))
         if b_oid in bins:
             bin_thing = Thing([bins[b_oid]])
@@ -236,15 +253,40 @@ def _portal_moves(rd: Reader, products: Mapping[str, Rec],
             row.values["bin"] = None
         fill(row, line, "reason", "notes")
         fill(row, line, "recorded_by", "performed_by")
+        row.values.update(location=None, stock_unit=None, on_hand_change_stock_unit=None)
         yield row
+
+
+def _restate(row: Row, line: Thing, product: Thing | None, factors: Mapping) -> None:
+    """``stock_unit`` and the move restated in it (``stock.to_stock_unit``), each cited to the
+    record it is read from: the item master's unit, the line's own quantity, Sage's conversion."""
+    row.values["stock_unit"] = row.values["on_hand_change_stock_unit"] = None
+    stocking, ucell, urec = stock_unit(product) if product is not None else (None, None, None)
+    if ucell is not None:
+        row.read(ucell, "stock_unit", stocking, rec=urec)
+        row.read_record(urec.object_id, ucell.handle, column="stock_unit")
+    rec = line.rep
+    item, unit, qty = rec.cell("itemno"), row.values.get("unit"), row.values.get("on_hand_change")
+    got, factor = to_stock_unit(qty, unit, _text(item.value) if item is not None else None,
+                                stocking, factors)
+    if got is None:
+        return
+    row.values["on_hand_change_stock_unit"] = got
+    row.derive("on_hand_change_stock_unit", row, "on_hand_change")
+    if "on_hand_change" in row.cites:
+        row.cites["on_hand_change_stock_unit"] = row.cites["on_hand_change"]
+    if factor is not None:
+        row.read_record(factor[1].object_id, factor[2].handle, column="on_hand_change_stock_unit")
 
 
 def _sage_moves(rd: Reader, products: Mapping[str, Rec],
                 pthings: Mapping[str, Thing]) -> Iterator[Row]:
     recs = rd.records(SAGE_MOVE, ("transdate", "transtype", "app", "quantity", "unit",
-                                  "docnum", "audtuser"), include_empty=True)
+                                  "docnum", "audtuser", "itemno", "location"),
+                      include_empty=True)
     if not recs:
         return
+    factors = unit_factors(rd)
     of_item = _one(rd, f"{SAGE_MOVE}.item", recs, products)
     for oid, rec in recs.items():
         line = Thing([rec])
@@ -265,8 +307,10 @@ def _sage_moves(rd: Reader, products: Mapping[str, Rec],
             row.values[column] = None
         fill(row, line, "unit", "unit")
         fill(row, line, "order_reference", "docnum")
-        row.values.update(order_handle=None, bin=None, reason=None)
+        row.values.update(batch_handle=None, assembly_order_handle=None, bin=None, reason=None)
         fill(row, line, "recorded_by", "audtuser")
+        fill(row, line, "location", "location")
+        _restate(row, line, product, factors)
         yield row
 
 
@@ -285,11 +329,26 @@ MONTH_QUANTITIES = (("on_hand", "amtonhand_c"), ("allocated", "amtallocated_c"),
                     ("adjusted", "amtadjusted_c"), ("produced", "amtproduced_c"))
 
 
-@view("stock_monthly", "FileMaker's month-by-month inventory counts once per item and month "
-      "(written on the first of each month by FileMaker's server script; raw materials, "
-      "raw materials per supplier item, packaging, bulk and finished products): what was on "
-      "hand, allocated, committed, free, on order and expired that month, and what was "
-      "received, used, adjusted and produced in it. FileMaker states no unit on these lines.",
+def _monthly_supplier(row: Row, item: Thing, supplier: Thing | None,
+                      marks: str | None) -> None:
+    """A per-supplier line's supplier item number and the supplier offering it (each from its
+    own record, cited)."""
+    fill(row, item, "supplier_item_number", "supplier_item_number")
+    if supplier is None:
+        return
+    _join(row, supplier, marks)
+    fill(row, supplier, "supplier", "name")
+    set_col_handle(row, "supplier_handle", supplier)
+
+
+@view("stock_monthly", "FileMaker's month-by-month inventory counts once per item and month, "
+      "and per supplier item of a raw material (written on the first of each month by "
+      "FileMaker's server script; raw materials, raw materials per supplier item, packaging, "
+      "bulk and finished products): what was on hand, allocated, committed, free, on order and "
+      "expired that month, and what was received, used, adjusted and produced in it. A raw "
+      "material is counted as a whole and once per supplier item: never add the two "
+      "(per_supplier_item says which). FileMaker states no unit on these lines; its on order "
+      "0 states no figure (NULL).",
       [("month", "date", "the month (its first day)"),
        ("category", "text", "Raw, Pack, Bulk or FP"),
        ("per_supplier_item", "boolean", "true: the line counts one supplier's item of a raw "
@@ -297,26 +356,37 @@ MONTH_QUANTITIES = (("on_hand", "amtonhand_c"), ("allocated", "amtallocated_c"),
        ("item", "text", "the item counted"),
        ("item_code", "text", "its item code"),
        ("product_handle", "text", "the item (join products on handle)"),
+       ("supplier", "text", "the supplier of the supplier item a per-supplier line counts "
+        "(the supplier item's offered_by); empty on an item's whole count"),
+       ("supplier_handle", "text", "that supplier (join suppliers on handle)"),
+       ("supplier_item_number", "text", "the supplier item's own number, when it states one"),
        *((c, "numeric", f"FileMaker's {c.replace('_', ' ')} quantity of the month")
          for c, _p in MONTH_QUANTITIES),
        ("status", "text", "FileMaker's status of the line (Available, Conflict, ...)")],
-      reads=(RAW_MONTH, TRADE_MONTH, PACK_MONTH, BULK_MONTH, FP_MONTH, "SupplierItem", "Product"),
-      memos=("products",), version=1)
+      reads=(RAW_MONTH, TRADE_MONTH, PACK_MONTH, BULK_MONTH, FP_MONTH, "SupplierItem", "Product",
+             "Supplier"),
+      memos=("products", "suppliers"), version=3,
+      grain=("month", "category", "product_handle", "supplier_handle", "supplier_item_number"))
 def _stock_monthly(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     products, pthings = product_things(rd)
-    items = None
+    items: dict[str, Rec] = {}
+    item_supplier: dict[str, tuple[str, str]] = {}
+    sthings: dict[str, Thing] = {}
     for type_, category, item_link, via_supplier in FM_MONTHS:
         recs = rd.records(type_, ("dateinventory", "status_c",
                                   *(p for _c, p in MONTH_QUANTITIES)), include_empty=True)
         if not recs:
             continue
+        of_supplier_item: dict[str, tuple[str, str]] = {}
         if via_supplier:
-            if items is None:
-                items = rd.records("SupplierItem", (), include_empty=True)
+            if not items:
+                items = rd.records("SupplierItem", ("supplier_item_number",),
+                                   include_empty=True)
             of_supplier_item = _one(rd, f"{type_}.{item_link}", recs, items)
-            item_product = _one(rd, "SupplierItem.for_item",
-                                {i: items[i] for i, _ in of_supplier_item.values() if i in items},
-                                products)
+            counted = {i: items[i] for i, _ in of_supplier_item.values() if i in items}
+            item_product = _one(rd, "SupplierItem.for_item", counted, products)
+            srecs, sthings = supplier_things(rd)
+            item_supplier = _one(rd, "SupplierItem.offered_by", counted, srecs)
             of_item = {oid: item_product[s] for oid, (s, _m) in of_supplier_item.items()
                        if s in item_product}
         else:
@@ -326,12 +396,16 @@ def _stock_monthly(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             row = Row(line)
             fill(row, line, "month", "dateinventory", to_date)
             row.values["category"], row.values["per_supplier_item"] = category, via_supplier
+            row.values.update(supplier=None, supplier_handle=None, supplier_item_number=None)
             p_oid, p_marks = of_item.get(oid, (None, None))
             product = _thing_of(pthings, p_oid)
             _join(row, product, p_marks)
-            if via_supplier and p_oid is not None:
-                s_oid, s_marks = of_supplier_item[oid]
-                _join(row, Thing([items[s_oid]]), s_marks)
+            s_oid, s_marks = of_supplier_item.get(oid, (None, None))
+            if s_oid in items:
+                item = Thing([items[s_oid]])
+                _join(row, item, s_marks)
+                sup_oid, sup_marks = item_supplier.get(s_oid, (None, None))
+                _monthly_supplier(row, item, _thing_of(sthings, sup_oid), sup_marks)
             _product(row, product, "item", "item_code", "product_handle")
             for column, prop in MONTH_QUANTITIES:
                 _number(row, line, column, prop)
@@ -356,10 +430,11 @@ def _stock_monthly(rd: Reader, as_of: dt.date) -> Iterator[Row]:
        ("ownership", "text", "whose stock it is (PETRA, ...)"),
        ("supplier_lot", "text", "the supplier's lot number, when stated"),
        ("batch_number", "text", "the batch number, when stated"),
-       ("expiry_date", "date", "the expiry date, when stated"),
+       ("expiry_date", "date", "the expiry date, when stated (a date over 30 years away is a \"does not "
+        "expire\" placeholder and reads as none)"),
        ("received_date", "date", "the day it was received, when stated"),
        ("last_changed_date", "date", "the day the Portal last changed the lot")],
-      reads=(PORTAL_LOT, BIN, "Product"), memos=("products",), version=1)
+      reads=(PORTAL_LOT, BIN, "Product"), memos=("products",), version=3, grain=("lot",))
 def _lot_stock(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records(PORTAL_LOT, ("lot_number", "quantity_on_hand", "quantity_available",
                                    "quantity_reserved", "uom", "status", "ownership",
@@ -396,6 +471,8 @@ def _lot_stock(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         for column, prop in (("expiry_date", "expiry_date"), ("received_date", "received_date"),
                              ("last_changed_date", "updated_at")):
             fill(row, lot, column, prop, to_date)
+        if expiry_is_placeholder(row.values.get("expiry_date"), as_of):
+            row.values["expiry_date"] = None     # a "does not expire" date is no expiry
         yield row
 
 
@@ -403,9 +480,10 @@ SAGE_STOCK_NUMBERS: Sequence[tuple[str, str, str]] = (
     ("on_hand", "qtyonhand", "quantity on hand at the location"),
     ("on_order", "qtyonorder", "quantity on purchase orders for the location"),
     ("on_sales_orders", "qtysalordr", "quantity on sales orders from the location"),
-    ("committed", "qtycommit", "quantity committed"),
+    ("committed", "qtycommit", "quantity committed: NULL (Sage's field is a default 0 on "
+     "every location here, never filled: a declared blank)"),
     ("standard_unit_cost", "stdcost", "the standard unit cost (supply-cost marking; Sage's "
-     "home currency, per costing unit)"),
+     "home currency, per costing unit); NULL where Sage states 0, its unset default"),
     ("recent_unit_cost", "recentcost", "the most recent unit cost (supply-cost marking)"),
     ("last_unit_cost", "lastcost", "the last unit cost (supply-cost marking)"),
     ("total_cost", "totalcost", "the total cost of the stock at the location (finance-marked: "
@@ -413,23 +491,39 @@ SAGE_STOCK_NUMBERS: Sequence[tuple[str, str, str]] = (
 )
 
 
+# the money columns of an item location: Sage states them in its home currency
+# (``business_views_contract.CURRENCIES``); a standard cost of 0 is no cost (``BLANKS``)
+SAGE_COSTS = frozenset({"standard_unit_cost", "recent_unit_cost", "last_unit_cost",
+                        "total_cost"})
+
+
 @view("item_stock_by_location", "Every Sage item at each Sage location once (Sage's item "
       "location records: where finished-goods stock is counted): quantity on hand, on order, "
       "on sales orders and committed, the last receipt, shipment and use dates, and the unit, "
-      "recent, last and standard costs there.",
+      "recent, last and standard costs there (their currency is inferred: Sage's home currency, "
+      "see cost_currency_basis).",
       [("item", "text", "the item"),
        ("item_code", "text", "its item code"),
        ("product_handle", "text", "the item (join products on handle)"),
        ("location", "text", "the Sage location code (11 manufacturing, 15 distribution, ...)"),
-       *((c, "numeric", d) for c, _p, d in SAGE_STOCK_NUMBERS),
+       *((c, "money" if c in SAGE_COSTS else "numeric", d) for c, _p, d in SAGE_STOCK_NUMBERS),
+       ("unit", "text", "the stocking unit on_hand, on_order, on_sales_orders and committed are "
+        "in (Sage's item master unit)"),
        ("cost_unit", "text", "the unit the costs are per"),
+       ("cost_currency_basis", "text", "inferred_home_currency when the cost currencies are "
+        "inferred, not stated: the Sage item location record has no currency field, so the "
+        "currency is Sage's home currency as its invoice lines state their cost; NULL when no "
+        "cost is stated"),
+       ("changed_date", "date", "the day Sage last changed this record: the day the quantities "
+        "are stated as of"),
        ("last_receipt_date", "date", "the day of the last receipt"),
        ("last_shipment_date", "date", "the day of the last shipment"),
        ("last_used_date", "date", "the day the item was last used")],
-      reads=(SAGE_STOCK, "Product"), memos=("products",), version=1)
+      reads=(SAGE_STOCK, "Product"), memos=("products",), version=4,
+      grain=("item_code", "location"))
 def _item_stock_by_location(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records(SAGE_STOCK, ("location", "costunit", "lastrcptdt", "lastshipdt",
-                                   "lastused", *(p for _c, p, _d in SAGE_STOCK_NUMBERS)),
+                                   "lastused", "audtdate", *(p for _c, p, _d in SAGE_STOCK_NUMBERS)),
                       include_empty=True)
     if not recs:
         return
@@ -443,9 +537,22 @@ def _item_stock_by_location(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         _join(row, product, p_marks)
         _product(row, product, "item", "item_code", "product_handle")
         fill(row, stock, "location", "location")
+        row.values["cost_currency_basis"] = None
         for column, prop, _d in SAGE_STOCK_NUMBERS:
-            _number(row, stock, column, prop)
+            if column in SAGE_COSTS:
+                cell, crec = pick(stock, prop)
+                money(row, column, cell, crec)
+                rule = inferred_currency(crec.binding, cell) if crec is not None else None
+                if rule is not None and row.values.get(column + "_currency"):
+                    row.values["cost_currency_basis"] = rule.basis
+            else:
+                _number(row, stock, column, prop)
         fill(row, stock, "cost_unit", "costunit")
+        stocking, ucell, urec = stock_unit(product) if product is not None else (None, None, None)
+        row.read(ucell, "unit", stocking, rec=urec)
+        if urec is not None:
+            row.read_record(urec.object_id, ucell.handle, column="unit")
+        fill(row, stock, "changed_date", "audtdate", to_date)
         for column, prop in (("last_receipt_date", "lastrcptdt"),
                              ("last_shipment_date", "lastshipdt"), ("last_used_date", "lastused")):
             fill(row, stock, column, prop, to_date)

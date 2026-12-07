@@ -150,7 +150,7 @@ class Bug1LatePoValueAndChaseDraftTests(unittest.TestCase):
         self.assertEqual(len(line_figs), 2)
         self.assertIn("500ml Pump Bottle", line_figs[0].value)
 
-    def test_po_open_late_lines_reads_open_past_due_lines(self):
+    def test_po_open_late_lines_states_nothing_from_raw_cards_when_the_view_is_unavailable(self):
         po_oid = "PurchaseOrder:bc.purchase_orders:106001"
         l1 = "PurchaseOrderLine:bc.purchase_order_lines:1"
         l2 = "PurchaseOrderLine:bc.purchase_order_lines:2"
@@ -180,8 +180,9 @@ class Bug1LatePoValueAndChaseDraftTests(unittest.TestCase):
             ]},
         })
         lines = bmod._po_open_late_lines(_FakeBackend(), view, po_oid)
-        self.assertEqual([l.item for l in lines], ["500ml Bottle", "Foil Lid"])
-        self.assertEqual([l.days_late for l in lines], [20, 15])
+        # the view is unavailable here: the raw cards' received quantities and dates (a migrated
+        # copy's own figures) are never read as a second answer; the figure is unavailable
+        self.assertEqual(lines, [])
 
 
 class Bug2SalesInvoiceAndCustomerLastInvoicesTests(unittest.TestCase):

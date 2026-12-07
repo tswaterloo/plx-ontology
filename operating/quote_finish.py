@@ -1,9 +1,9 @@
-"""Finishing a draft quote (``operating.quote_draft``): the customer's document in the PLX
-quote layout checked into the repo (``templates/plx/customer_quote.json``, learned from the
-PLX quotes staff sent), the email to the customer, and the record wherever quotes live.
+"""Finishing a draft quote (``operating.quote_draft``): its reference and validity, the
+email to the customer in the wording checked into the repo (``templates/plx/customer_quote
+.json``, learned from the PLX quotes staff sent), and the record wherever quotes live. The
+customer's document is a page the model designs (``quote_api.quote_lines``), never made
+here from a fixed layout.
 
-* **Document**: the template's header, one row for the quoted option with one price column
-  per tier, its terms and closing lines. Prices only: never a cost, margin or rate.
 * **Email**: the template's subject and lines, the document attached; prepared for the
   person's two-step confirm, never sent here.
 * **Record**: Sage is the live ERP and has no write path, so the quote is kept in the
@@ -69,50 +69,16 @@ def priced_rows(draft: Mapping[str, Any], figs: Mapping[str, Any]) -> dict[str, 
             "prices": [(t["quantity"], t["price"]) for t in opt["tiers"]]}
 
 
-def document_content(draft: Mapping[str, Any], figs: Mapping[str, Any], *, today: str,
-                     tpl: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
-    """``{"name", "content", "quote_number", "valid_until"}``: the customer's quote as Markdown
-    (headings, a table) in the template's layout, made into a file by the document maker."""
+def reference(draft: Mapping[str, Any], *, today: str,
+              tpl: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
+    """``{"quote_number", "valid_until"}``: the Workbench's reference for a finished quote
+    (the email's subject, the BC quote's external number, the Sage reference) and how long
+    its prices stand. The customer's document is no longer made here: it is a page the
+    model designs in the company's own quotation layout (``quote_api.quote_lines``)."""
     tpl = tpl or template()
-    rows = priced_rows(draft, figs)
-    number = quote_number(draft, today, tpl)
     valid = (dt.date.fromisoformat(today[:10])
              + dt.timedelta(days=int(tpl.get("valid_days") or 30))).isoformat()
-    cust = (draft.get("customer") or {}).get("name") or ""
-    product = rows["option"]["product"]
-    unit = product.get("selling_unit") or "unit"
-    values = {"customer": cust, "quote_number": number, "date": today[:10],
-              "valid_until": valid, "currency": draft["quote_currency"], "unit": unit}
-    lines = [f"# {_fill(tpl['title'], values)}", ""]
-    for label, key in tpl["header"]:
-        lines.append(f"**{label}** {values.get(key, '')}  ")
-    lines.append("")
-    cols = list(tpl["table"]["item_columns"])
-    tiers = [q for q, _ in rows["prices"]]
-    lines.append("| " + " | ".join(cols + [f"{int(qd.dec(q)):,}" if qd.dec(q) == int(qd.dec(q))
-                                            else q for q in tiers]) + " |")
-    lines.append("|" + "---|" * (len(cols) + len(tiers)))
-    case_qty = product.get("each_per_unit") or ""
-    item_cells = [product.get("item_code") or "", product.get("name") or "",
-                  f"{case_qty} {'EA' if case_qty else ''}".strip()]
-    money_sign = "US$" if draft["quote_currency"] == "USD" else "CA$"
-    lines.append("| " + " | ".join(item_cells + [f"{money_sign}{p}" for _, p in rows["prices"]])
-                 + " |")
-    lines.append("")
-    lines.append(f"{tpl['table']['quantity_row_label']} " + ", ".join(
-        f"{q} {unit}" for q in tiers))
-    lines.append("")
-    lines.append(_fill(tpl["table"]["price_note"], values))
-    lines.append("")
-    lines.append(f"**{tpl['terms_heading']}**")
-    for t in tpl["terms"]:
-        lines.append(f"- {_fill(t, values)}")
-    for note in draft.get("notes") or []:
-        lines.append(f"- {note}")
-    lines.append("")
-    lines.extend(tpl["closing"])
-    return {"name": f"{_fill(tpl['title'], values)} {number}", "content": "\n".join(lines),
-            "quote_number": number, "valid_until": valid}
+    return {"quote_number": quote_number(draft, today, tpl), "valid_until": valid}
 
 
 def email(draft: Mapping[str, Any], figs: Mapping[str, Any], doc: Mapping[str, Any], *,
@@ -148,9 +114,24 @@ def sage_entry(draft: Mapping[str, Any], figs: Mapping[str, Any], doc: Mapping[s
             "lines": [{"item_number": product.get("item_code"), "quantity": q,
                        "unit": product.get("selling_unit"), "unit_price": p}
                       for q, p in rows["prices"]],
+            # the misc charges Sage applies to this customer (``quote_document``), per tier
+            "charges": _charges(draft, rows["prices"]),
             "note": "Sage is the live ERP and the Workbench has no write path to it: key these "
                     "lines into a Sage O/E quote. Several tiers are several lines of one quote "
                     "or one quote per tier, as you quote them in Sage."}
+
+
+def _charges(draft: Mapping[str, Any], prices: Sequence[tuple[str, str]]) -> list[dict[str, Any]]:
+    from operating import quote_document as qdoc
+    rule = ((draft.get("document") or {}).get("charges") or {}) \
+        if isinstance(draft.get("document"), Mapping) else {}
+    out = []
+    for q, p in prices:
+        for c in qdoc.totals(qd.dec(q) * qd.dec(p), rule)["charges"]:
+            out.append({"for_quantity": q, "misc_charge": c.get("code"),
+                        "description": c.get("description"),
+                        "amount": format(c["extended"], "f"), "basis": c.get("basis")})
+    return out
 
 
 def bc_change(draft: Mapping[str, Any], figs: Mapping[str, Any], doc: Mapping[str, Any],
@@ -200,5 +181,5 @@ def bc_change(draft: Mapping[str, Any], figs: Mapping[str, Any], doc: Mapping[st
             "customer": cust, "item": items[0]}
 
 
-__all__ = ["TEMPLATE", "bc_change", "document_content", "email", "priced_rows", "quote_number",
+__all__ = ["TEMPLATE", "bc_change", "email", "priced_rows", "quote_number", "reference",
            "sage_entry", "template"]

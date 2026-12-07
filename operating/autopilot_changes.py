@@ -52,6 +52,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from . import day_coverage
+from .pg.stock_reads import READABLE
 
 TZ = ZoneInfo("America/New_York")
 HABIT_DAYS = 30
@@ -156,10 +157,7 @@ def _stamp(at: datetime) -> str:
     return at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.999999Z")
 
 
-# the row may be read by the AI and its class carries no marking and is not blocked
-_READABLE = """{r}.ai_ok AND NOT a.blocked
-          AND coalesce(array_length(a.doc_marks, 1), 0) = 0
-          AND NOT EXISTS (SELECT 1 FROM unnest(a.rec_marks) m WHERE m NOT IN ('[]', ''))"""
+_READABLE = READABLE  # the row may be read by the AI and its class carries no marking
 
 
 def _event_candidates(pg: Any, stage: Stage, days: Sequence[str], at: datetime,

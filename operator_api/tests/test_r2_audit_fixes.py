@@ -307,16 +307,16 @@ class P1WeeklyReviewAssistTrustOpsTests(unittest.TestCase):
         self.assertIn("Sage sales invoices", rows[0]["detail"])
 
     def test_assist_test_artifact_job_filter_and_sidebar_alignment(self) -> None:
-        self.assertTrue(assist_jobs.is_test_artifact_job({"text": "New Assist screen test", "pieces": []}))
-        self.assertTrue(assist_jobs.is_test_artifact_job({"text": "Workbench execution test", "pieces": []}))
-        self.assertFalse(assist_jobs.is_test_artifact_job({"text": "Follow up with Croda on PO100109", "pieces": []}))
+        self.assertTrue(assist_jobs.is_test_job({"text": "Follow up", "origin": "test"}))
+        self.assertFalse(assist_jobs.is_test_job({"text": "New Assist screen test", "origin": None}))
+        self.assertFalse(assist_jobs.is_test_job({"text": "Follow up with Croda", "origin": "person"}))
 
         class FakeScreens(bs.ScreensMixin):
             def _held_good(self, key):   # the warm inbox is empty: the badge counts the jobs
                 return ("ts", SimpleNamespace(items=[])) if key[2][0] == "assist_drafts" else None
             def assist_jobs(self, _reader):
                 return {"jobs": [
-                    {"text": "New Assist screen test", "pieces": [{"status": "prepared", "decision": None}]},
+                    {"text": "A smoke job", "origin": "test", "pieces": [{"status": "prepared", "decision": None}]},
                     {"text": "Follow up with Croda", "pieces": [{"status": "prepared", "decision": None}]},
                 ]}
 

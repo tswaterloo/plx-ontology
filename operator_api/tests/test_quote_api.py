@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import copy
 import json
+import re
+from decimal import Decimal
 import tempfile
 import unittest
 from pathlib import Path
@@ -40,6 +42,16 @@ class Sender:
     def dispatch(self, kind, sender, payload):
         self.sent.append((kind, sender, payload))
         return {"status": "sent", "http_status": 202}
+
+
+def quote_design_mod():
+    from operator_api import quote_design
+    return quote_design
+
+
+def fx_today():
+    import datetime as dt
+    return dt.date.fromisoformat(fx.TODAY)
 
 
 class QuoteBackend(MockBackend):
@@ -114,9 +126,23 @@ class QuoteApiTests(unittest.TestCase):
         self.assertEqual(changed["status"], "ok", changed)
         self.assertEqual((changed["change"]["before"]["margin_pct"],
                           changed["change"]["after"]["margin_pct"]), ("30.0", "35.0"))
-        done = tool.call({"action": "finish", "id": did, "to": ["buyer@harbor.example"]})
+        # live 12-06 (defect 154): finish made the PDF from the fixed PLX template. The
+        # Ask finishes only with the page it designed; the draft stays open until then
+        bare = tool.call({"action": "finish", "id": did, "to": ["buyer@harbor.example"]})
+        self.assertEqual((bare["status"], bare["code"]), ("refused", "needs_document"))
+        self.assertIn("plx.make_document", bare["why"])
+        self.assertEqual(tool.call({"action": "get", "id": did})["draft"]["status"],
+                         self.backend.quote_store().get(self.ana.key, did)["status"])
+        self.assertNotEqual(tool.call({"action": "get", "id": did})["draft"]["status"],
+                            "finished")
+        made = self.made(self.ana)
+        theirs = tool.call({"action": "finish", "id": did, "file_id": self.made(self.ben)})
+        self.assertEqual(theirs["code"], "needs_document")      # another reader's file
+        done = tool.call({"action": "finish", "id": did, "to": ["buyer@harbor.example"],
+                          "file_id": made})
         self.assertEqual(done["status"], "ok", done)
         self.assertTrue(done["document"]["made"], done["document"])
+        self.assertEqual(done["document"]["file_id"], made)
         self.assertTrue(done["email"]["prepared"], done["email"])
         self.assertTrue(done["bc"]["prepared"], done["bc"])
         self.assertIn("cannot write", done["record"])
@@ -125,6 +151,7 @@ class QuoteApiTests(unittest.TestCase):
         ana = self.client(ANA)
         mail = ana.get(f"/api/prepared/{done['email']['prepared_id']}").json()
         self.assertIn(done["quote_number"], json.dumps(mail))
+        self.assertIn(made, json.dumps(mail))
         card = ana.get(f"/api/prepared/{done['bc']['prepared_id']}").json()
         self.assertEqual(card["actions"][0]["operation"], "sales_quote_create")
         self.assertIn("21.98", json.dumps(card))
@@ -142,6 +169,186 @@ class QuoteApiTests(unittest.TestCase):
                            "changes": [{"op": "set_margin", "pct": 40}]})
         self.assertEqual((again["status"], again["code"]), ("refused", "finished"))
         self.assertEqual(tool.call({"action": "get", "id": did})["draft"]["status"], "finished")
+
+    def made(self, who) -> str:
+        """A file ``who`` made in Ask (``plx.make_document``)."""
+        guard = self.backend._instruct_guard()
+        # each reader's own words: a file's id is its bytes' digest
+        doc = self.backend._prepare_document(who, {"kind": "pdf", "content": "# Quotation "
+                                                   + str(who.key), "name": "Quotation"},
+                                             [], guard)
+        return doc.download_url.rsplit("/", 1)[-1]
+
+    def quotation(self, got, *, typed_total=False):
+        """A quotation page as a model writes it over a draft's results (``quote_results``):
+        the letterhead, Sold To and Ship To, customer no. and salesperson, the item and
+        its surcharge, the tax and the totals, every figure and field a reference. With
+        ``typed_total`` the total is typed, as a careless model would."""
+        ids = {r["part"]: r["result"] for r in got["results"]}
+
+        def ref(part, column, row=0, fmt=""):
+            return "{{%s#row=%d.%s%s}}" % (ids[part], row, column, fmt)
+        party = "".join(f"<p>{ref('header', f'{side}_name')}</p><p>{ref('header', f'{side}_city')}, "
+                        f"{ref('header', f'{side}_province')} {ref('header', f'{side}_postal_code')}"
+                        "</p>" for side in ("sold_to", "ship_to"))
+        lines = "".join(
+            ("<tr><td>" + (f"{ref('lines', 'quantity', n)} {ref('lines', 'uom', n)}"
+                           if row["cells"][1] == "item" else "") + "</td>"
+             f"<td>{ref('lines', 'item_code', n)}</td><td>{ref('lines', 'description', n)}</td>"
+             f"<td>{ref('lines', 'extended_price', n, '|money')}</td></tr>")
+            for n, row in enumerate(got["lines"]["rows"]))
+        total = "2,314.49" if typed_total else ref("totals", "total", 0, "|money")
+        return ("<main data-plx-currency=\"USD\"><div data-plx-letterhead></div>"
+                "<h1>QUOTATION</h1><p>{{today}}</p>" + party
+                + f"<p>{ref('header', 'customer_no')} {ref('header', 'salesperson')}</p>"
+                + "<table>" + lines + "</table>"
+                + f"<p>{ref('taxes', 'authority')} {ref('taxes', 'amount', 0, '|money')}</p>"
+                + f"<p>Subtotal {ref('totals', 'subtotal', 0, '|money')}</p>"
+                + f"<p>Total {total}</p></main>")
+
+    def letterhead(self):
+        """The company's own quotation layout, as the sent-documents miner keeps it."""
+        units = [{"role": "fixed", "row": r, "col": 0, "text": t} for r, t in enumerate(
+            ("Petra Hygienic Systems", "90 Moyal Crt", "Concord, ON L4K 4R8", "CA"))]
+        units += [{"role": "fixed", "row": 12, "col": 0, "text": "Sold To"},
+                  {"role": "variable", "row": 13, "col": 0, "label": "x"}]
+        path = self.root / "state" / "doc-style" / "templates.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"templates": [{
+            "kind": "quote", "format": "pdf", "members": ["a", "b", "c"],
+            "exemplar": {"sent": "2026-06-01T00:00:00Z"}, "units": units}]}), "utf-8")
+
+    def test_the_quotation_carries_header_surcharge_and_tax_bound_to_the_draft(self):
+        """Fail-before (12-06, defect: the live Fairmont quotation lost the letterhead, Sold
+        To / Ship To, salesperson, the SURG surcharge and GST). The draft's answer carries its
+        header, lines with the surcharge Sage applies to the customer, taxes and totals as
+        results; a designed page binds every figure and field to them, to the cent."""
+        from operator_api import ask_refs, report_layout as rl, report_page as rpage
+        self.letterhead()
+        tool, got = self.start()
+        self.assertEqual([r["part"] for r in got["results"]],
+                         ["header", "lines", "taxes", "totals"])
+        lines = got["lines"]
+        self.assertEqual(lines["columns"][4:9], ["quantity", "uom", "unit_price",
+                                                  "extended_price", "currency"])
+        for part in got["results"]:   # no cost, margin or pricing basis reaches the customer
+            self.assertFalse({c for c in part["columns"] if "cost" in c or "margin" in c})
+        self.assertNotIn("margin", json.dumps(lines["rows"]))
+        self.assertEqual([r["cells"][1:4] for r in lines["rows"]],
+                         [["item", "ZZ-100", "Zed Wash Gallons"],
+                          ["charge", "SURG", "Transportation surcharge"]])
+        event = [{"type": "tool_call", "name": "plx.quote", "result": json.dumps(got)}]
+        root, out = rpage.fill(self.quotation(got), rl.sources_from_events(event, lambda q: {}),
+                               found=ask_refs.results(event), clean=lambda s: s,
+                               today=fx_today(), typed=rpage.typed_check(event, fx_today()),
+                               letterhead=rpage.letterhead_lines(self.backend.state_dir),
+                               internal=False, dated=True)
+        self.assertEqual(out.problems, [])
+        doc = rpage.document(root)
+        for want in ("90 Moyal Crt", "Harbor Naturals Dock", "T0L 1E0", "T1L 1J3", "HARB01",
+                     "SB", "Transportation surcharge", "2,041.00", "163.28", "GST", "110.21",
+                     "2,204.28", "2,314.49"):
+            self.assertIn(want, doc)
+        # a typed total is refused: every figure is the draft's
+        _root, typed = rpage.fill(self.quotation(got, typed_total=True),
+                                  rl.sources_from_events(event, lambda q: {}),
+                                  found=ask_refs.results(event), clean=lambda s: s,
+                                  today=fx_today(), typed=rpage.typed_check(event, fx_today()),
+                                  letterhead=rpage.letterhead_lines(self.backend.state_dir),
+                                  internal=False, dated=True)
+        self.assertTrue(typed.problems)
+        # a changed draft is a new result: a page bound to the old one never reads its prices
+        changed = tool.call({"action": "change", "id": got["draft"]["id"],
+                             "changes": [{"op": "set_margin", "pct": 40}]})
+        self.assertNotEqual(changed["lines"]["result"], lines["result"])
+        from operating import quote_finish as qf
+        self.assertFalse(hasattr(qf, "document_content"))
+
+    def test_the_quotes_page_finish_designs_the_pdf_and_prepares_the_email(self):
+        """Fail-before (12-06): the Quotes page finish made no PDF and prepared no email.
+        It has the page designed now (``quote_design``: the model's turn scripted here), a
+        refused page sent back with its problems, the PDF kept, the email prepared with it
+        attached for the person's confirm, nothing sent."""
+        from operating import report_pdf
+        from operator_api import quote_design
+        self.letterhead()
+        _tool, got = self.start()
+        prompts = []
+
+        def writer(prompt):
+            prompts.append(prompt)
+            return self.quotation(got, typed_total=len(prompts) == 1)
+        with mock.patch.object(quote_design, "writer_for", lambda: writer):
+            res = self.client(ANA).post(f"/api/quotes/{got['draft']['id']}/finish",
+                                        json={"to": ["buyer@harbor.example"]})
+        self.assertEqual(res.status_code, 200, res.text)
+        body = res.json()
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("REFUSED", prompts[1])
+        self.assertIn("row 12: Sold To", prompts[0])   # the company's own layout, by position
+        self.assertTrue(body["document"]["made"], body["document"])
+        if report_pdf._weasy() is not None:
+            self.assertEqual(body["document"]["kind"], "pdf")
+        fid = body["document"]["file_id"]
+        self.assertTrue(body["document"]["page_url"].endswith(f"{fid}/report.html"))
+        self.assertTrue(body["email"]["prepared"], body["email"])
+        ana = self.client(ANA)
+        mail = ana.get(f"/api/prepared/{body['email']['prepared_id']}").json()
+        self.assertIn(fid, json.dumps(mail))
+        page = ana.get(body["document"]["page_url"])
+        self.assertEqual(page.status_code, 200)
+        for want in ("Transportation surcharge", "110.21", "2,314.49", "T0L 1E0"):
+            self.assertIn(want, page.text)
+        self.assertEqual([c["misc_charge"] for c in body["sage"]["charges"]], ["SURG"])
+        self.assertEqual((self.fake.calls, self.mail.sent), ([], []))   # nothing sent
+        kept = self.backend.quote_store().get(self.ana.key, got["draft"]["id"])
+        self.assertEqual((kept["status"], kept["finish"]["document"]["file_id"]),
+                         ("finished", fid))
+
+    def test_a_designer_that_never_makes_a_valid_page_is_said_and_the_draft_stays_open(self):
+        _tool, got = self.start()
+        did = got["draft"]["id"]
+        prompts = []
+
+        def careless(prompt):
+            prompts.append(prompt)
+            return "<p>Total 2,314.49 USD</p>"
+        for writer, why in ((careless, "refused 3 times"), (lambda prompt: None,
+                                                            "did not answer")):
+            with mock.patch.object(quote_design_mod(), "writer_for", lambda w=writer: w):
+                res = self.client(ANA).post(f"/api/quotes/{did}/finish",
+                                            json={"to": ["buyer@harbor.example"]})
+            self.assertEqual(res.status_code, 422, res.text)
+            self.assertIn(why, res.text)
+            kept = self.backend.quote_store().get(self.ana.key, did)
+            self.assertEqual((kept["status"], kept.get("finish")), ("draft", None))
+        self.assertEqual(len(prompts), 3)   # three turns, each told what was refused
+        self.assertEqual((self.fake.calls, self.mail.sent), ([], []))
+
+    def test_a_draft_saved_before_the_header_still_opens_and_finishes(self):
+        _tool, got = self.start()
+        did = got["draft"]["id"]
+        store = self.backend.quote_store()
+        old = store.get(self.ana.key, did)
+        old.pop("document")
+        store.put(self.ana.key, old)
+        res = self.client(ANA).get(f"/api/quotes/{did}")
+        self.assertEqual(res.status_code, 200, res.text)
+        view = res.json()
+        self.assertIn("start it again", view["document_why"])
+        self.assertEqual([r["part"] for r in view["results"]], ["lines", "taxes", "totals"])
+        self.assertEqual([r["cells"][1] for r in view["lines"]["rows"]], ["item"])
+
+        def writer(prompt):
+            ids = {r["part"]: r["result"] for r in view["results"]}
+            return ("<main data-plx-currency=\"USD\"><h1>QUOTATION</h1><p>{{today}}</p>"
+                    "<p>{{%s#row=0.item_code}} {{%s#row=0.extended_price|money}}</p></main>"
+                    % (ids["lines"], ids["lines"]))
+        with mock.patch.object(quote_design_mod(), "writer_for", lambda: writer):
+            body = self.client(ANA).post(f"/api/quotes/{did}/finish",
+                                         json={"to": ["buyer@harbor.example"]}).json()
+        self.assertTrue(body["document"]["made"], body["document"])
+        self.assertTrue(body["email"]["prepared"])
 
     def test_a_draft_is_its_readers_own(self):
         _, got = self.start()

@@ -66,7 +66,7 @@ import subprocess
 import time
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from .autopilot_records import shown
+from .autopilot_records import _decimal, shown
 
 MODEL_ENV = "PLX_AUTOPILOT_DRAFT_MODEL"
 SECONDS_ENV = "PLX_AUTOPILOT_DRAFT_SECONDS"
@@ -879,16 +879,13 @@ def account_lines(ctx: Any, event: Mapping[str, Any], text: str) -> list[str]:
                        + ".")
         invs = [o for o in ctx.linked_many(records, ("SalesInvoice.billed_to",))
                 if o.startswith("SalesInvoice:")][:LINKED_READ]
-        rows = ctx.read(invs, ("invoice_number", "due_date", "remaining_amount",
-                               "currency")) if invs else {}
+        names = ctx.read(invs, ("invoice_number",)) if invs else {}
+        rows = ctx.read_receivables(invs) if invs else {}
         owed = []
-        for r in rows.values():
-            try:
-                left = Decimal(_v(r, "remaining_amount") or "0")
-            except InvalidOperation:
-                continue
-            if left > 0:
-                owed.append((_v(r, "due_date")[:10], r))
+        for oid, r in rows.items():
+            left = _decimal(_v(r, "remaining_amount"))   # the definition's; unstated is no figure
+            if left is not None and left > 0:
+                owed.append((_v(r, "due_date")[:10], {**names.get(oid, {}), **r}))
         for day, r in sorted(owed, key=lambda x: x[0])[:ACCOUNT_ROWS]:
             out.append(f"Invoice {_v(r, 'invoice_number')}: "
                        f"{_money(_v(r, 'remaining_amount'), _v(r, 'currency'))} open"

@@ -14,8 +14,9 @@ converted, never summed across units or currencies):
   inbound line with neither is never counted as supply and the gap says how many there
   are). Where the orders due by a date need more than that, ONE gap per item names the
   shortfall, the orders hit and the inbound orders counted. On hand is read from the
-  sources the schema declares (``ON_HAND``: a record's own on-hand quantity, or the lots
-  of an item, each lot its own figure), and for an item no record states it, the latest
+  the one stock definition (``operating.pg.stock_reads``: Sage, else FileMaker, else the
+  Portal warehouse; an item it does not state has no figure, never 0), and for an item it
+  does not state, the latest
   fresh hand-kept on-hand sheet (``proactive_sheets.sheet_on_hand``, its day in the event);
   while neither is served the rule is ``blocked`` (``on_hand_not_served``), never a clean
   "nothing short". Each order and purchase order
@@ -29,13 +30,13 @@ converted, never summed across units or currencies):
   (BC first). An invoice stating no due date or no remaining balance (Sage's invoice
   header serves neither) is ``not_evaluated`` by reason, never overdue. Every citation
   carries ``finance``: only a reader holding it sees the item.
-* ``unit_cost_jump``: per item, cost property, currency and per-unit, the latest purchase
+* ``unit_cost_jump``: per item, currency and per-unit, the latest purchase
   order line's unit cost against the average of up to ``TRAILING_LINES`` earlier lines
   within ``TRAILING_DAYS`` (at least ``MIN_HISTORY``), off by ``COST_CHANGE`` or more,
-  ordered within ``RECENT_DAYS`` of the run's day. Only costs the ontology declares per one
-  unit (``money_measure: unit_price``) on a purchase order line are read, never one whose
-  schema says it is not a unit price (``NOT_UNIT_COST``); a change of currency, unit or
-  cost source is a different series, never a jump. An order whose copy in another system
+  ordered within ``RECENT_DAYS`` of the run's day. The cost is the line definition's
+  ``unit_price`` (``operating.pg.po_line_reads``): an unverified migrated line states none and
+  is no cost; a change of currency or unit is a different series,
+  never a jump. An order whose copy in another system
   (a firm twin) states a total in the same currency differing by ``COST_CHANGE`` or more
   disputes its own figures (an order carried into BC at go-live with each line's total as
   its unit cost): none of its lines is read, counted ``order_copies_disagree``. The latest
@@ -67,12 +68,12 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
-import functools
 import json
 import sqlite3
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from . import order_value
+from operating.pg import po_line_reads, receivable_reads, stock_reads
 from ontology.units import unit_token
 from . import time_window
 
@@ -89,10 +90,10 @@ SO_LINE_ITEM = "SalesOrderLine.for_item"
 PO_LINE_OF = "PurchaseOrderLine.line_of"
 PO_LINE_ITEM = "PurchaseOrderLine.for_item"
 SO_LINE_PROPS = ("ordered_quantity", "outstanding_quantity", "shipped_quantity")
-PO_LINE_PROPS = ("ordered_quantity", "received_quantity", "bc_expected_receipt_date")
 STOCK_HORIZON_DAYS = 60
 # Where on hand is read: (record type, its on-hand property, the link from it to the item;
-# None: the item's own property). Only those the loaded schema declares are read.
+# None: the item's own property). Only those the loaded schema declares are read; the figure
+# itself is the one stock definition's (``operating.pg.stock_reads``), asked by those records.
 ON_HAND = (("Product", "quantity_on_hand", None),
            ("InventoryLot", "quantity_on_hand", "InventoryLot.of_item"))
 # Records whose absence the stock-out verdict rests on (another inbound order, a shipment
@@ -103,8 +104,7 @@ STOCK_ABSENCE_TYPES = ("SalesOrder", "SalesOrderLine", "PurchaseOrder", "Purchas
 INVOICE = "SalesInvoice"
 INVOICE_TWINS = "SalesInvoice.same_record_as"
 INVOICE_CUSTOMER = "SalesInvoice.billed_to"
-INVOICE_PROPS = ("status", "due_date", "remaining_amount", "invoice_number",
-                 "customer_number")
+INVOICE_PROPS = ("invoice_number", "customer_number")
 OPEN_INVOICE = frozenset({"open"})
 CLOSED_INVOICE = frozenset({"paid", "canceled", "cancelled", "corrective", "closed"})
 UNPOSTED_INVOICE = frozenset({"draft", "in review"})
@@ -114,7 +114,6 @@ MIN_OVERDUE_AMOUNT = Decimal("5")   # penny / rounding residues (e.g. $0.57) nev
 PO = "PurchaseOrder"
 PO_LINE = "PurchaseOrderLine"
 PO_TOTAL = "total_cost"
-NOT_UNIT_COST = frozenset({"unit_price"})   # gold stores extended totals here (ERP-M-033)
 COST_CHANGE = Decimal("0.25")
 TRAILING_LINES = 6
 TRAILING_DAYS = 365
@@ -181,6 +180,13 @@ def _currency(codes: Mapping[tuple, str | None], row: Mapping[str, Any]) -> str 
 
     code = codes.get((row["object_id"], row["property"], row["l1_handle"]))
     return currency_word(code) if code else None
+
+
+def _code(raw: Any) -> str | None:
+    """A stated currency code as its ISO 4217 code (None: not one)."""
+    from .proactive_engine_cards import currency_word
+
+    return currency_word(raw) if raw else None
 
 
 def _item_clusters(st: Any, settled: Sequence[str]) -> dict[str, str]:
@@ -263,6 +269,33 @@ def _outstanding(props: Mapping[str, list], ordered: str, done: str,
     return total - moved, unit, [order_row, done_row]
 
 
+def _outstanding_defined(line: str, row: Mapping[str, Any] | None
+                         ) -> tuple[Decimal, str | None, list, dict | None] | str | None:
+    """A purchase order line's quantity still due as the line definition states it
+    (``po_line_reads``): ordered less received, the order's status open, in the line's one
+    unit. ``(quantity, unit, cited rows, BC expected-date row)``; None when the definition
+    says the order is not open (closed, draft or unknown: no supply); a reason word when the
+    line, its ordered or its received quantity is not stated (a raw received of 0 is never
+    read for it: a mirrored line's is seeded)."""
+    from . import po_status
+
+    if row is None:
+        return "quantity_unknown"
+    if row["po_status"] != po_status.OPEN:
+        return None
+    ordered, received = _dec(row["ordered_quantity"]), _dec(row["received_quantity"])
+    if ordered is None or received is None:
+        return "quantity_unknown"
+
+    def cell(prop: str) -> dict[str, Any]:
+        return {"object_id": line, "property": prop, "value": row[prop],
+                "l1_handle": row["handles"].get(prop), "markings": "[]", "unit": row["uom"]}
+    expected = (cell("expected_date") if row["expected_date"]
+                and row["expected_basis"] == po_status.LINE_EXPECTED else None)
+    return ordered - received, unit_token(row["uom"]), [
+        cell("ordered_quantity"), cell("received_quantity")], expected
+
+
 def inbound_flows(st: Any, po_source: Any, as_of: date, wanted_items: set,
                   item_of: Callable[[str], str], cites: Callable, settled: Sequence[str]
                   ) -> dict[str, tuple[list, int, str | None]]:
@@ -292,8 +325,7 @@ def inbound_flows(st: Any, po_source: Any, as_of: date, wanted_items: set,
             item = po_item.get(link["from_object"])
             if item is not None and item_of(item["to_object"]) in wanted_items:
                 inbound.append((read, record, link))
-    po_props = _line_rows(st, "PurchaseOrderLine", PO_LINE_PROPS,
-                          [l["from_object"] for _r, _o, l in inbound])
+    defined = po_line_reads.stated(st.conn, [l["from_object"] for _r, _o, l in inbound])
     flows: dict[str, list] = defaultdict(list)
     undated: Counter = Counter()
     broken: dict[str, str] = {}
@@ -301,15 +333,15 @@ def inbound_flows(st: Any, po_source: Any, as_of: date, wanted_items: set,
         line = link["from_object"]
         item = po_item[line]
         top = item_of(item["to_object"])
-        props = po_props.get(line, {})
-        got = _outstanding(props, "ordered_quantity", "received_quantity")
+        got = _outstanding_defined(line, defined.get(line))
         if isinstance(got, str):
             broken.setdefault(top, got)
             continue
-        qty, unit, rows = got
+        if got is None:
+            continue                       # closed, draft or unknown by the definition
+        qty, unit, rows, expected = got
         if qty <= 0:
             continue
-        expected = _one(props.get("bc_expected_receipt_date"))
         need = read.need
         if expected is not None and _day(expected["value"]) is not None:
             day, date_rows = _day(expected["value"]), [expected]
@@ -398,42 +430,28 @@ def stock_out_risk(st: Any, as_of: date, *, gap: Callable, cites: Callable,
         book.undated_inbound += undated
         book.broken = book.broken or broken
 
-    # on hand now
+    # on hand now: the one stock definition (``stock_reads``), never an item record's own field;
+    # an item the definition does not state has no figure (never 0), and its lots are already
+    # inside the item's figure, so the lot sources are not added to it
     po_item = {l["from_object"]: l for l in st.links([PO_LINE_ITEM], settled)}
-    for object_type, prop, via in sources:
+    if sources:
         _tick(st)
-        if via is None:
-            records = {r for r in (*item_root, *so_item_ends(so_item, po_item))
-                       if item_of(r) in books}
-            held = st.values([object_type], [prop], objects=sorted(records))
-            # one item's records in several systems state one stock: read on the cluster's
-            # governing record that states it (BC first), never summed across copies
-            stating: dict[str, list[str]] = defaultdict(list)
-            for oid, entry in held.items():
-                if entry["props"].get(prop):
-                    stating[item_of(oid)].append(oid)
-            for top, holders in stating.items():
-                book = books[top]
-                row = _one(held[_governing(holders, binding_of)]["props"][prop])
-                qty = _dec(row["value"]) if row is not None else None
-                if qty is None:
-                    book.broken = book.broken or "on_hand_unreadable"
-                    continue
-                book.on_hand.append((qty, unit_token(row.get("unit")), cites([row])))
-        else:
-            ties = {l["from_object"]: l for l in st.links([via], settled)
-                    if item_of(l["to_object"]) in books}
-            held = st.values([object_type], [prop], objects=sorted(ties))
-            for oid, entry in held.items():
-                tie = ties[oid]
-                book = books[item_of(tie["to_object"])]
-                row = _one(entry["props"].get(prop))
-                qty = _dec(row["value"]) if row is not None else None
-                if qty is None:
-                    book.broken = book.broken or "on_hand_unreadable"
-                    continue
-                book.on_hand.append((qty, unit_token(row.get("unit")),
-                                     cites([row], tie["markings"])))
+        records = {r for r in (*item_root, *so_item_ends(so_item, po_item)) if item_of(r) in books}
+        held = stock_reads.as_values(stock_reads.stated(
+            st.conn, stock_reads.ITEM, records, object_type=ITEM))
+        # one item's records in several systems state one stock: the cluster's governing
+        # record that states it (BC first), never summed across copies
+        stating: dict[str, list[str]] = defaultdict(list)
+        for oid in held:
+            stating[item_of(oid)].append(oid)
+        for top, holders in stating.items():
+            book = books[top]
+            row = _one(held[_governing(holders, binding_of)]["props"][stock_reads.PROP])
+            qty = _dec(row["value"]) if row is not None else None
+            if qty is None:
+                book.broken = book.broken or "on_hand_unreadable"
+                continue
+            book.on_hand.append((qty, unit_token(row.get("unit")), cites([row])))
 
     # the hand-kept sheets: an item no record states its stock for, at its latest fresh
     # reading (the sheet's own unit; its day in the event)
@@ -556,8 +574,9 @@ def overdue_receivable(st: Any, as_of: date, *, gap: Callable, cites: Callable,
         customer_of.setdefault(link["from_object"], link)
     names = st.values(["Customer"], ("name",),
                       objects=sorted({l["to_object"] for l in customer_of.values()}))
-    money = [r for e in found.values() for r in e["props"].get("remaining_amount", ())]
-    codes = _currencies(st, money)
+    # what each invoice still owes, its due date and status: the receivable definition's
+    # (``receivable_reads``: Sage over BC, no pilot or test record, an unstated balance is None)
+    owed = receivable_reads.stated(st.conn, found)
     gaps = []
     counts: Counter = Counter()
     for top, group in sorted(members.items()):
@@ -565,31 +584,42 @@ def overdue_receivable(st: Any, as_of: date, *, gap: Callable, cites: Callable,
         record = _governing(group, po_status.binding_of)
         props = found[record]["props"]
         cause = [(record, FINANCE)]
-        status = _one(props.get("status"))
-        word = str(status["value"]).strip().lower() if status else None
+        figures = {o: owed[o] for o in group if o in owed}
+        if len({(f["remaining"], f["due_date"], f["currency"]) for f in figures.values()}) > 1:
+            skipped.note("balance_unknown", [record], cause)   # the copies' rows disagree
+            continue
+        fig = figures[record] if record in figures else next(iter(figures.values()), None)
+        if fig is None:
+            counts["not_stated"] += 1                          # pilot, test or no row: not ours
+            continue
+        word = str(fig["status"]).strip().lower() if fig["status"] else None
         if word in CLOSED_INVOICE or word in UNPOSTED_INVOICE:
             counts["closed" if word in CLOSED_INVOICE else "unposted"] += 1
             continue
-        if word is None:
-            skipped.note("status_missing", [record], cause)
-            continue
-        if word not in OPEN_INVOICE:
+        if word is not None and word not in OPEN_INVOICE:
             skipped.note("status_unmapped", [record], cause)
             continue
-        due_row = _one(props.get("due_date"))
-        due = _day(due_row["value"]) if due_row else None
+        due = _day(fig["due_date"]) if fig["due_date"] else None
         if due is None:
             skipped.note("due_date_unknown", [record], cause)
             continue
-        left_row = _one(props.get("remaining_amount"))
-        left = _dec(left_row["value"]) if left_row else None
+        left = _dec(fig["remaining"]) if fig["remaining"] is not None else None
         if left is None:
             skipped.note("balance_unknown", [record], cause)
             continue
-        currency = _currency(codes, left_row)
+        currency = _code(fig["currency"])
         if currency is None:
             skipped.note("currency_unknown", [record], cause)
             continue
+        if fig["kind"] not in (None, "invoice"):
+            counts["closed"] += 1                              # a credit or receipt is never overdue
+            continue
+        left_row = {"object_id": record, "property": "remaining_amount", "value": fig["remaining"],
+                    "l1_handle": fig["remaining_handle"], "markings": "[]"}
+        due_row = {"object_id": record, "property": "due_date", "value": fig["due_date"],
+                   "l1_handle": fig["due_handle"], "markings": "[]"}
+        status = {"object_id": record, "property": "status", "value": fig["status"],
+                  "l1_handle": fig["status_handle"], "markings": "[]"}
         counts["evaluated"] += 1
         if left <= 0 or due >= as_of:
             continue
@@ -610,12 +640,13 @@ def overdue_receivable(st: Any, as_of: date, *, gap: Callable, cites: Callable,
             summary=f"{_text(left)} {currency} unpaid {days} day{'' if days == 1 else 's'} "
                     f"past its due date {due.isoformat()}" + (f" ({who})" if who else ""),
             missing="Has the customer paid, and if not, when will they?",
-            why="The invoice's own system says it is open with a balance remaining, and its "
-                "due date has passed (the balance, its due date and its status cited).",
+            why="The receivable definition states a balance still owing on this invoice, and "
+                "its due date has passed (the balance and its due date cited).",
             priority="high" if days >= OVERDUE_HIGH_DAYS else "medium",
             about=(INVOICE, "remaining_amount"),
             groups=[cites([left_row], FINANCE), cites([due_row], FINANCE),
-                    cites([status], FINANCE), *([party] if party else [])],
+                    *([cites([status], FINANCE)] if fig["status_handle"] else []),
+                    *([party] if party else [])],
             extra=cites(props.get("invoice_number") or [], FINANCE),
             event={"days": days, "invoice_key": top, "amount": {
                 "value": _text(left), "currency": currency, "basis": "remaining_amount",
@@ -648,17 +679,26 @@ def overdue_receivable(st: Any, as_of: date, *, gap: Callable, cites: Callable,
 
 # --------------------------------------------------------------------------- unit cost
 
-@functools.lru_cache(maxsize=1)
-def cost_properties() -> tuple[str, ...]:
-    """The purchase order line's unit costs the schema declares (``money_measure:
-    unit_price``), less those it says are not unit prices (``NOT_UNIT_COST``)."""
-    from ontology.schema import load_schema
-
-    spec = load_schema().object_types.get(PO_LINE) or {}
-    return tuple(sorted(p["name"] for p in spec.get("properties", ())
-                        if p.get("value_type") == "money"
-                        and p.get("money_measure") == "unit_price"
-                        and p["name"] not in NOT_UNIT_COST))
+def definition_costs(st: Any, lines: Sequence[str]
+                     ) -> tuple[dict[str, dict], dict[tuple, str | None]]:
+    """The purchase order lines' unit costs as the one line definition states them
+    (``operating.pg.po_line_reads``), shaped as ``st.values`` gives a property: ``({line:
+    {"props": {"unit_price": [row]}}}, {(line, property, handle): currency code})``. An
+    unverified migrated line (a price no origin line checks) states none, so it is simply
+    no cost, and a line the definition does not state is absent: neither is noted as
+    unjudged, which would hide every other finding that cites the line. The row's unit is
+    the line's own, the price being per unit of its quantity."""
+    costs: dict[str, dict] = {}
+    codes: dict[tuple, str | None] = {}
+    for line, row in sorted(po_line_reads.stated(st.conn, lines).items()):
+        if row["unit_price"] is None:
+            continue
+        handle = row["handles"]["unit_price"]
+        costs[line] = {"props": {"unit_price": [{
+            "object_id": line, "property": "unit_price", "value": row["unit_price"],
+            "l1_handle": handle, "markings": "[]", "unit": row["uom"]}]}}
+        codes[(line, "unit_price", handle)] = row["currency"]
+    return costs, codes
 
 
 def unit_cost_jump(st: Any, as_of: date, *, gap: Callable, cites: Callable,
@@ -667,15 +707,12 @@ def unit_cost_jump(st: Any, as_of: date, *, gap: Callable, cites: Callable,
     from . import po_status
 
     skipped = skips()
-    props = cost_properties()
-    if not props:
-        return result([], status="blocked", reasons=["unit_cost_not_declared"])
     item_root = _item_clusters(st, settled)
     po_root = {m: top for top, members in po_source.clusters.items() for m in members}
     line_of = {l["from_object"]: l for l in st.links([PO_LINE_OF], settled)}
     for_item = {l["from_object"]: l for l in st.links([PO_LINE_ITEM], settled)}
     lines = sorted(set(line_of) & set(for_item))
-    costs = st.values([PO_LINE], props, objects=lines)
+    costs, codes = definition_costs(st, lines)
     orders = sorted({line_of[l]["to_object"] for l in costs})
     # an order's copies in another system (its firm twins): a copy whose total differs
     # from the order's own by COST_CHANGE or more (an order carried into BC at go-live with
@@ -705,8 +742,6 @@ def unit_cost_jump(st: Any, as_of: date, *, gap: Callable, cites: Callable,
         return False
 
     disputes = {o for o in orders if disputed(o)}
-    codes = _currencies(st, [r for e in costs.values() for rs in e["props"].values()
-                             for r in rs])
     # series (item, property, currency, per unit) -> {order cluster: (day, cost, rows, marks)}
     series: dict[tuple, dict[str, tuple]] = defaultdict(dict)
     for line, entry in sorted(costs.items()):

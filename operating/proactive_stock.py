@@ -59,6 +59,7 @@ import re
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ontology.units import unit_token
+from operating.pg import stock_reads
 
 from . import proactive_business as pb
 from operating.prose_style import some_of
@@ -412,52 +413,24 @@ def _stock(st: Any, sources: Sequence[tuple[str, str, str | None]],
     wanted = None if roots is None else set(roots)
     out: dict[str, tuple[Decimal, str | None, list]] = {}
     broken: dict[str, str] = {}
-    for object_type, prop, via in sources:
+    if sources:
         pb._tick(st)
-        if via is None:
-            held = (st.values([object_type], [prop]) if wanted is None else
-                    st.values([object_type], [prop],
-                              objects=sorted(_members(item_root, wanted))))
-            stating: dict[str, list[str]] = defaultdict(list)
-            for oid, entry in held.items():
-                if entry["props"].get(prop):
-                    stating[item_of(oid)].append(oid)
-            for top, holders in sorted(stating.items()):
-                if top in out:
-                    continue
-                from . import po_status
-                row = pb._one(held[pb._governing(holders, po_status.binding_of)]["props"][prop])
-                qty = pb._dec(row["value"]) if row is not None else None
-                if qty is None:
-                    broken.setdefault(top, "on_hand_unreadable")
-                    continue
-                out[top] = (qty, unit_token(row.get("unit")), cites([row]))
-            continue
-        held = st.values([object_type], [prop])
-        ties = {l["from_object"]: l for l in _touch(st, held, [via], settled)
-                if l["from_object"] in held}
-        lots: dict[str, list] = defaultdict(list)
-        for oid, entry in sorted(held.items()):
-            tie = ties.get(oid)
-            if tie is None or (wanted is not None and item_of(tie["to_object"]) not in wanted):
-                continue
-            row = pb._one(entry["props"].get(prop))
+        held = stock_reads.as_values(stock_reads.stated(
+            st.conn, stock_reads.ITEM,
+            None if wanted is None else sorted(_members(item_root, wanted)),
+            object_type=ITEM))
+        stating: dict[str, list[str]] = defaultdict(list)
+        for oid in held:
+            stating[item_of(oid)].append(oid)
+        for top, holders in sorted(stating.items()):
+            from . import po_status
+            row = pb._one(held[pb._governing(holders, po_status.binding_of)]["props"][
+                stock_reads.PROP])
             qty = pb._dec(row["value"]) if row is not None else None
-            top = item_of(tie["to_object"])
             if qty is None:
                 broken.setdefault(top, "on_hand_unreadable")
                 continue
-            lots[top].append((qty, unit_token(row.get("unit")), row, tie))
-        for top, found in lots.items():
-            if top in out or top in broken:
-                continue
-            units = {u for _q, u, _r, _t in found}
-            if len(units) != 1:
-                broken[top] = "unit_mismatch"
-                continue
-            out[top] = (sum((q for q, *_ in found), Decimal(0)), units.pop(),
-                        cites([r for _q, _u, r, _t in found],
-                              *(t["markings"] for *_, t in found)))
+            out[top] = (qty, unit_token(row.get("unit")), cites([row]))
     return out, broken
 
 
@@ -701,12 +674,14 @@ def expiring_lot_stock(st: Any, as_of: date, *, gap: Callable, cites: Callable,
     declared_items: set[str] = set()
     for object_type, prop, via in sources:
         pb._tick(st)
-        held = st.values([object_type], [prop, LOT_EXPIRY, LOT_NUMBER])
-        ties = {l["from_object"]: l for l in _touch(st, held, [via], settled)
-                if l["from_object"] in held}
-        for oid, entry in sorted(held.items()):
-            props = entry["props"]
-            row = pb._one(props.get(prop))
+        # every lot of the type the definition states a quantity for, with its date and state
+        stated = stock_reads.stated(st.conn, stock_reads.LOT, object_type=object_type)
+        held = st.values([object_type], [LOT_NUMBER], objects=sorted(stated))
+        ties = {l["from_object"]: l for l in _touch(st, stated, [via], settled)
+                if l["from_object"] in stated}
+        for oid in sorted(stated):
+            props = (held.get(oid) or {}).get("props") or {}
+            row = stated[oid]
             qty = pb._dec(row["value"]) if row is not None else None
             if qty is None or qty <= 0:
                 continue
@@ -714,7 +689,9 @@ def expiring_lot_stock(st: Any, as_of: date, *, gap: Callable, cites: Callable,
             if oid in ties:
                 declared_items.add(item_root.get(ties[oid]["to_object"],
                                                  ties[oid]["to_object"]))
-            expiry, day = _first(props, (LOT_EXPIRY,))
+            # the date is the definition's, from the row that states the quantity; a lot it
+            # states no expiry for is not expiring
+            day = pb._day(row["expiry"]) if row.get("expiry") else None
             if day is None:
                 skipped.note("expiry_unknown", [oid], [(oid, "[]")])
                 continue
@@ -725,7 +702,8 @@ def expiring_lot_stock(st: Any, as_of: date, *, gap: Callable, cites: Callable,
                 skipped.note("item_unknown", [oid], [(oid, "[]")])
                 continue
             near.append((day, oid, item_root.get(tie["to_object"], tie["to_object"]),
-                         [row, expiry, *(props.get(LOT_NUMBER) or ())[:1]], tie, qty,
+                         [row, {**row, "l1_handle": row.get("expiry_handle") or row["l1_handle"]},
+                          *(props.get(LOT_NUMBER) or ())[:1]], tie, qty,
                          unit_token(row.get("unit"))))
     # lots of the hand-kept sheets, for items no declared source states a lot of
     sheet_found: list[dict[str, Any]] = []
@@ -974,7 +952,7 @@ def lot_stock_on_hand(st: Any, lot_oids: Sequence[str], settled: Sequence[str],
                       cites: Callable) -> dict[str, dict[str, Any]]:
     """Resolve each ``Lot`` in ``lot_oids`` through ``Lot.of_item`` and its product's
     ``Product.same_record_as`` cluster (settled/corroborated twins, plus exact-code-matched
-    lead twins across ERP/FileMaker) to the governing ``Product.quantity_on_hand``.
+    lead twins across ERP/FileMaker) to the stock the one definition states for the item (``stock_reads``).
 
     Returns ``lot_oid -> {"qty": Decimal, "unit": str | None, "code": str | None,
     "item_root": str, "group": list, "row": dict}`` for lots with readable stock."""
@@ -1009,7 +987,8 @@ def lot_stock_on_hand(st: Any, lot_oids: Sequence[str], settled: Sequence[str],
                 seen.add(r[4])
                 nxt.add(r[4])
         frontier = nxt
-    vals = st.values([ITEM], ("quantity_on_hand", CODE), objects=sorted(seen))
+    vals = st.values([ITEM], (CODE,), objects=sorted(seen))
+    stated = stock_reads.stated(st.conn, stock_reads.ITEM, sorted(seen), object_type=ITEM)
 
     def _code_of(oid: str) -> str:
         row = pb._one(((vals.get(oid) or {}).get("props") or {}).get(CODE))
@@ -1031,11 +1010,11 @@ def lot_stock_on_hand(st: Any, lot_oids: Sequence[str], settled: Sequence[str],
                     cluster.add(v)
                     edge_marks.append(mark)
                     queue.append(v)
-        holders = [m for m in cluster if ((vals.get(m) or {}).get("props") or {}).get("quantity_on_hand")]
+        holders = [m for m in cluster if m in stated]
         if not holders:
             continue
         gov = pb._governing(holders, po_status.binding_of)
-        row = pb._one(vals[gov]["props"]["quantity_on_hand"])
+        row = stated[gov]
         qty = pb._dec(row["value"]) if row is not None else None
         if qty is None:
             continue

@@ -86,6 +86,20 @@ SENTENCES: dict[str, tuple[int, str]] = {
     "line_unreadable": (ENTER, "a line on the order can't be read"),
     "on_hand_reading_stale": (OURS, "the last stock count on hand is too old to rely on"),
     "dates_unreadable": (ENTER, "a date recorded on it is in a form that can't be read"),
+    # stock on hand and lots (``business_views_stock``)
+    "no_source_states_stock": (OURS, "no system of record states a quantity on hand for it "
+                                     "(Business Central's figure is a pilot system's and is "
+                                     "not read as stock)"),
+    "negative_as_stated": (ENTER, "the source states a negative quantity, shown as stated"),
+    "units_differ": (ENTER, "its stock is stated in different units, so it is not added up"),
+    "unit_not_stated": (ENTER, "the source states no unit for the quantity"),
+    "finished_quantity_remains": (ENTER, "QC says the lot is finished but the ledger shows "
+                                         "quantity remaining"),
+    "expiry_before_receipt": (ENTER, "the expiry date is before the day it was received, "
+                                     "kept as stated"),
+    "qc_status_unknown": (ENTER, "QC's status is a word this does not know, so the lot's state "
+                                 "is not judged"),
+    "expiry_placeholder": (ENTER, "the stated expiry was a 'does not expire' date, read as none"),
     # a purchase order's verdict reasons (``po_status``)
     "no_requested_date": (ENTER, "no requested-by date is recorded, so lateness isn't judged"),
     "status_unknown": (OURS, "its status isn't known, so lateness isn't judged"),

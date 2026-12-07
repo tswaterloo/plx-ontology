@@ -752,6 +752,7 @@ export function RecordList({
                               );
                             })()
                           )}
+                          {colKey === "on_hand" && !(isEmpty(c) || mutedZeroDays) && why}
                         </td>
                       );
                     })}

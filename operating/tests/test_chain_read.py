@@ -312,5 +312,27 @@ class ChainRead(Fixture, unittest.TestCase):
             self.assertEqual(self.call({"chain": odd})["error"]["code"], "not_found", odd)
 
 
+    def test_the_statement_text_carries_quotes_backslashes_and_wildcards_as_data(self):
+        """The chain builds its statements as text: every value it quotes reads back from
+        Postgres exactly as given, and a pattern matches only itself."""
+        import psycopg
+        from operating.ontology_tools_chain import _ids, _like
+        from operating.pg.sql_views import _literal
+        odd = ["'", "''", "\\", "\\'", "%", "_", "IN-1' OR '1'='1", "a'b\\c%d_e",
+               "IN-1\\", "x;--"]
+        with psycopg.connect(self.dsn) as c:
+            for v in odd:
+                self.assertEqual(c.execute(f"SELECT {_literal(v)}").fetchone()[0], v, v)
+                self.assertTrue(c.execute(f"SELECT {_literal(v)} ILIKE {_like(v)}")
+                                .fetchone()[0], v)
+            # a wildcard in the key is a character, never "anything"
+            for key, other in (("%", "IN-1"), ("_N-1", "IN-1"), ("IN-1\\", "IN-1"),
+                               ("a%", "abc"), ("a_c", "abc")):
+                self.assertFalse(c.execute(f"SELECT {_literal(other)} ILIKE {_like(key)}")
+                                 .fetchone()[0], key)
+            got = c.execute(f"SELECT ARRAY(SELECT unnest({_ids(odd)}))").fetchone()[0]
+            self.assertEqual(got, odd)
+
+
 if __name__ == "__main__":
     unittest.main()

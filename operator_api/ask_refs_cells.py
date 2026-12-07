@@ -165,6 +165,22 @@ def _cell_currency(res: "Result", row: Sequence[Any], col_name: str) -> Optional
     # 2. General row currency column ONLY for money-typed or money-like columns
     if not _is_money_col(res, clean):
         return None
+    return row_currency(res, row)
+
+
+def row_currency(res: "Result", row: Sequence[Any], col_name: str = "") -> Optional[str]:
+    """The currency the row ``row`` states: the cell's own ``<col>_currency`` partner, else
+    the result's one currency column (``currency``, ``ccy``, ``*_currency``), when it holds
+    an ISO code in this row; None otherwise. Whether the cell is money is not decided here:
+    a row that states a currency puts its untyped numbers in a money context
+    (``money_unsaid``), and ``|money`` takes its currency from it."""
+    if col_name:
+        partner = f"{_unquote_col(col_name).lower()}_currency"
+        for idx, c in enumerate(res.columns):
+            if c.lower() == partner and idx < len(row):
+                code = str(_plain(row[idx]) or "").strip().upper()
+                if code in _ISO_CURRENCY_CODES:
+                    return code
     ccy_cols = [
         idx for idx, c in enumerate(res.columns)
         if c.lower() in ("currency", "ccy", "revenue_currency", "value_currency",

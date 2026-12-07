@@ -43,11 +43,11 @@ class GovernedPredicatesTests(unittest.TestCase):
         self.assertIn("p.verdict", aliased_po)
         # a BC pilot order is left out of late (late_purchase_orders' bc_pilot is off by
         # default, as in every measure): the aliased predicate carries the measure's own guard
-        self.assertIn("(coalesce(to_jsonb(p) ->> 'record_class'", aliased_po)
-        self.assertIn("= 'pilot') IS NOT TRUE", aliased_po)
+        self.assertIn(f"({measures_mod.record_class_sql('p')} = 'pilot') IS NOT TRUE", aliased_po)
+        self.assertNotIn("to_jsonb", aliased_po)
         self.assertEqual(aliased_po, measures_mod.where_sql("late_purchase_orders")
                          .replace("verdict", "p.verdict")
-                         .replace("to_jsonb(purchase_orders)", "to_jsonb(p)"))
+                         .replace("purchase_orders.record_class", "p.record_class"))
 
         aliased_so = gt.open_order_where("o")
         self.assertIn("o.status", aliased_so)
@@ -351,7 +351,7 @@ class RecordChecksAndAlertsWiringTests(unittest.TestCase):
                       alerts_mod.RULES["po_late"].select)
         self.assertEqual(measures_mod.where_sql("late_purchase_orders", alias="r"),
                          measures_mod.where_sql("late_purchase_orders").replace(
-                             "to_jsonb(purchase_orders)", "to_jsonb(r)"))
+                             "purchase_orders.record_class", "r.record_class"))
         for rule_name, alias in (("po_due", "r"), ("po_undated", "r"), ("eta_slipped", "r"),
                                  ("vendor_no_reply", "p")):
             sql = alerts_mod.RULES[rule_name].select

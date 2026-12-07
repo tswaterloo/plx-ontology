@@ -1560,12 +1560,8 @@ def _insert_wf(pg: Any, workflow_id: str, person: str, what: str, detail: Option
 
 
 def _insert_job(pg: Any, job_id: str, person: str, what: str, detail: Optional[Mapping[str, Any]] = None) -> None:
-    if what not in aj.WHATS:
-        raise ValueError(f"unknown job log row {what!r}")
-    pg.execute(
-        f"INSERT INTO {aj.TABLE} (job_id, person, what, detail) VALUES (%s, %s, %s, %s)",
-        (job_id, person, what, json.dumps(dict(detail or {}), default=str)),
-    )
+    """A workflow's own rows in the job log: a job it requests came from a workflow."""
+    aj.insert_row(pg, job_id, person, what, detail, "workflow" if what == "requested" else None)
 
 
 def update_workflow(
@@ -1662,12 +1658,12 @@ def _job_states(pg: Any, job_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
     if not job_ids:
         return {}
     cur = pg.execute(
-        f"SELECT seq, job_id, person, at, what, detail FROM {aj.TABLE} WHERE job_id = ANY(%s) ORDER BY seq",
+        f"SELECT seq, job_id, person, at, what, detail, origin FROM {aj.TABLE} WHERE job_id = ANY(%s) ORDER BY seq",
         (list(job_ids),),
     )
     by: dict[str, list[dict[str, Any]]] = {}
     for r in cur.fetchall():
-        row = dict(zip(("seq", "job_id", "person", "at", "what", "detail"), r))
+        row = dict(zip(aj._COLS, r))
         by.setdefault(row["job_id"], []).append(row)
     return {jid: aj.fold(rows) for jid, rows in by.items() if any(x["what"] == "requested" for x in rows)}
 
