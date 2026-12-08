@@ -1,8 +1,7 @@
-"""Role routing and org-chart roster derivation (``operating.autopilot_roster``,
-``operating.autopilot``, ``operating.autopilot_qc_entry``): operational workflows route to
-their department staff (QA/QC -> quality, Purchasing -> purchasing, Accounting -> finance/AP/AR,
-Sales -> customer_service), IT/software/executive staff are excluded from operational pools,
-and an empty operational role never falls back to the approver roster."""
+"""Role routing (``operating.autopilot_roster``, ``operating.autopilot``,
+``operating.autopilot_qc_entry``): a role's members come only from what people did (owner
+12-08: people, not boxes; no department or job title puts anyone in or keeps anyone out), and
+an empty operational role never falls back to the approver roster."""
 from __future__ import annotations
 
 from datetime import date
@@ -44,66 +43,32 @@ class OperationalRoleRouting(unittest.TestCase):
             )
             self.assertEqual((owners, basis), (["pool:quality"], None))
 
-    def test_non_operational_staff_and_department_role_matching(self):
-        # Software engineers and IT/exec roles are excluded from operational pools even when
-        # their department happens to be "Production" or "IT".
-        self.assertTrue(roster.is_non_operational_staff("Production", "Software Engineer"))
-        self.assertTrue(roster.is_non_operational_staff("IT", "CEO"))
-        self.assertTrue(roster.is_non_operational_staff("IT", "Systems Administrator"))
-        self.assertFalse(roster.is_non_operational_staff("QA/QC", "QA/QC Manager"))
-        self.assertFalse(roster.is_non_operational_staff("QA/QC", "Senior QA/QC Technician"))
+    def test_no_title_or_department_decides_a_role(self):
+        for gone in ("DEPARTMENT_RULES", "is_non_operational_staff", "staff_matches_role",
+                     "derive_from_staff", "_non_operational_ids", "_has_operational_title"):
+            self.assertFalse(hasattr(roster, gone), gone)
 
-        for role in roster.DEPARTMENT_RULES:
-            self.assertFalse(roster.staff_matches_role(role, "Production", "Software Engineer"), role)
-            self.assertFalse(roster.staff_matches_role(role, "IT", "CEO"), role)
+    def test_qc_hold_reroute_follows_the_roster_and_never_guesses_without_one(self):
+        from operating import autopilot_engine as eng
 
-        # QA/QC department and titles match quality only
-        for dept, title in (
-            ("QA/QC", "QA/QC Manager"),
-            ("QA/QC", "Senior QA/QC Technician"),
-            ("QA/QC", "QA/QC Technician"),
-            ("Quality", "Regulatory Compliance Specialist"),
-        ):
-            self.assertTrue(roster.staff_matches_role("quality", dept, title), (dept, title))
-            self.assertFalse(roster.staff_matches_role("purchasing", dept, title), (dept, title))
+        class Q:
+            def __init__(self):
+                self.calls = 0
 
-        # Other operational departments match their intended roles
-        self.assertTrue(roster.staff_matches_role("purchasing", "Purchasing", "Senior Buyer"))
-        self.assertTrue(roster.staff_matches_role("finance", "Accounting", "Controller"))
-        self.assertTrue(roster.staff_matches_role("payables", "Accounting", "AP Clerk"))
-        self.assertTrue(roster.staff_matches_role("receivables", "Accounting", "AR Specialist"))
-        self.assertTrue(roster.staff_matches_role("customer_service", "Sales", "Account Manager"))
-        self.assertTrue(roster.staff_matches_role("production_planning", "Production", "Production Planner"))
-        self.assertTrue(roster.staff_matches_role("rnd", "R&D", "Formulation Chemist"))
+            def items(self):
+                self.calls += 1
+                return []
+        q = Q()
+        # no roster: nothing rerouted and the queue is not even read (never a title's guess)
+        self.assertEqual(eng._reconcile_qc_hold_owners(q, "s", roles=None,
+                                                       staff_rows=[{"person_id": "u-x",
+                                                                    "department": "IT",
+                                                                    "title": "CEO"}]), 0)
+        self.assertEqual(q.calls, 0)
+        self.assertEqual(eng._reconcile_qc_hold_owners(q, "s", roles={"quality": ["u-ali"]}), 0)
+        self.assertEqual(q.calls, 1)
 
-    def test_derive_from_staff_routes_qc_holds_to_qa_department_only(self):
-        staff_rows = [
-            {"person_id": "u-ali", "department": "QA/QC", "title": "QA/QC Manager"},
-            {"person_id": "u-luis", "department": "QA/QC", "title": "Senior QA/QC Technician"},
-            {"person_id": "u-deep", "department": "QA/QC", "title": "QA/QC Technician"},
-            {"person_id": "u-theo", "department": "Production", "title": "Software Engineer"},
-            {"person_id": "u-vince", "department": "IT", "title": "CEO"},
-            {"person_id": "u-buyer", "department": "Purchasing", "title": "Buyer"},
-            {"person_id": "u-sales", "department": "Sales", "title": "Account Manager"},
-            {"person_id": "u-ap", "department": "Accounting", "title": "AP Specialist"},
-        ]
-        p = people()
-        with mock.patch.object(p, "identity_clear", return_value=True):
-            qa_members = roster.derive_from_staff(staff_rows, "quality", p)
-            self.assertEqual(qa_members, ["u-ali", "u-deep", "u-luis"])
-            self.assertNotIn("u-theo", qa_members)
-            self.assertNotIn("u-vince", qa_members)
-
-            purch_members = roster.derive_from_staff(staff_rows, "purchasing", p)
-            self.assertEqual(purch_members, ["u-buyer"])
-
-            sales_members = roster.derive_from_staff(staff_rows, "customer_service", p)
-            self.assertEqual(sales_members, ["u-sales"])
-
-            ap_members = roster.derive_from_staff(staff_rows, "payables", p)
-            self.assertEqual(ap_members, ["u-ap"])
-
-    def test_qc_entry_keyer_skips_non_operational_staff(self):
+    def test_qc_entry_keyer_is_whoever_keyed_it_last_whatever_their_title(self):
         peers = [
             (date(2026, 10, 20), "Batch:2", {"tested_by": {"value": "theo"}}),
             (date(2026, 10, 19), "Batch:1", {"tested_by": {"value": "ali"}}),
@@ -120,9 +85,10 @@ class OperationalRoleRouting(unittest.TestCase):
         with mock.patch.object(
             ap, "_people_maps", return_value=(directory, {}, ("petrasoap.com",)),
         ), mock.patch.object(p, "identity_clear", return_value=True):
+            # theo keyed the latest batch's QC: he is the keyer, whatever the directory says
             self.assertEqual(
                 qc.keyer(None, peers, "tested_by", p, staff_rows=staff_rows),
-                "u-ali",
+                "u-theo",
             )
 
 

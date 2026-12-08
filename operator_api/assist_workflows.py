@@ -76,34 +76,6 @@ def _iso(v: Any) -> str:
     return v.isoformat() if isinstance(v, dt.datetime) else str(v or "")
 
 
-_ROLE_TEMPLATE_PRIORITY: dict[str, tuple[str, ...]] = {
-    "purchasing": (
-        "late-pos-weekly", "po-goes-late", "reconcile-supplier-invoices",
-        "qa-coa-followup", "daily-morning-brief",
-    ),
-    "customer_service": (
-        "customer-order-status-digest", "uninvoiced-shipments-check",
-        "mail-from-sender", "qc-hold-impact", "daily-morning-brief",
-    ),
-    "finance_ap": (
-        "reconcile-supplier-invoices", "ap-ar-overdue-review",
-        "late-pos-weekly", "po-goes-late", "daily-morning-brief",
-    ),
-    "finance": (
-        "ap-ar-overdue-review", "uninvoiced-shipments-check",
-        "reconcile-supplier-invoices", "daily-morning-brief",
-    ),
-    "quality": (
-        "qc-hold-impact", "qa-coa-followup", "daily-morning-brief",
-    ),
-    "production": (
-        "qc-hold-impact", "late-pos-weekly", "customer-order-status-digest",
-        "daily-morning-brief",
-    ),
-    "engineering": (
-        "daily-morning-brief", "teams-from-sender", "mail-from-sender",
-    ),
-}
 
 _INTERNAL_MC_TEMPLATE_IDS = frozenset({"mc-question-prep"})
 
@@ -161,18 +133,8 @@ def _templates(backend: Any = None, reader: Optional[Reader] = None) -> list[m.A
         trigger_summary=aw.describe_trigger(t["trigger_kind"], t["trigger"]),
         instruction=t["instruction"],
     ) for t in aw.TEMPLATES if allow_internal_mc or not _is_internal_mc_template(t)]
-    if reader is None:
-        return items
-    try:
-        from .home_needs import reader_primary_role
-        role = reader_primary_role(backend, reader)
-    except Exception:  # noqa: BLE001 - role ordering is best-effort
-        role = None
-    priority = _ROLE_TEMPLATE_PRIORITY.get(role or "")
-    if not priority:
-        return items
-    rank = {tid: idx for idx, tid in enumerate(priority)}
-    return sorted(items, key=lambda t: (rank.get(t.template_id, len(priority)), 0))
+    # every template in the catalogue's order: none is put first for a department or title
+    return items
 
 
 def _load_jobs(pg: Any, job_ids: Sequence[str]) -> dict[str, m.AssistJob]:

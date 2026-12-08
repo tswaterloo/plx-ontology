@@ -35,7 +35,7 @@ import type { CardEvidence, AskActiveRun, AskChatUpdate, AskChats, AskRunStop, A
   BriefingView,
   Brief,
   RecordPack,
-  AlertKinds,
+  AlertKinds, AlertAudience,
   MeetingFollowUpResponse,
   MyActionItemsResponse,
   ApprovalsQueue,
@@ -1738,6 +1738,17 @@ export function getMyActionItems(person?: string | null, signal?: AbortSignal, a
 /** The alert registry: each alert type's measured precision, kind and default. */
 export function getAlertKinds(signal?: AbortSignal): Promise<AlertKinds> {
   return getFresh<AlertKinds>("/api/alert-kinds", 60_000, signal);
+}
+
+/** Which alert types are yours: what you chose, what was suggested from your work (with why),
+ *  and whether each reaches you. Never decided by a department or a job title. */
+export async function getAlertAudience(signal?: AbortSignal): Promise<AlertAudience> {
+  return (await (await call("/api/alerts/audience", { signal })).json()) as AlertAudience;
+}
+
+/** Say one alert type is yours ("mine"), not yours ("not_mine"), or let the suggestion decide (null). */
+export async function setAlertAudience(eventType: string, choice: "mine" | "not_mine" | null): Promise<AlertAudience> {
+  return (await (await call(`/api/alerts/audience/${encodeURIComponent(eventType)}`, { method: "PUT", json: { choice } })).json()) as AlertAudience;
 }
 
 // Your own "needs my reply" list: only your mailbox and one-to-one chats; drafts are sent
@@ -4302,6 +4313,8 @@ export interface TileFace {
   asked_at: number | null;
   note: string | null;
   changed: TileChanged | null;
+  /** The answer's own check, as it ended (a tile shows only the finished state). */
+  checked?: Pick<import("./checked").AnswerChecked, "state" | "against" | "why"> | null;
 }
 
 export interface TileWorking {

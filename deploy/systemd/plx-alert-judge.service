@@ -1,0 +1,38 @@
+# The model's alerts (operating/alert_judge.py): what changed in the business records since the
+# last run (the change feed, consumer alert_judge), one shared model pass per group of people
+# who may see the same changes, then one pass per person with their people-map notes; the
+# model's reasons are written as private alerts (biz.alerts, rule model_alert) the read door
+# re-checks. No model call when nothing changed. Who is judged and with which model:
+# @PLX_HOME@/.config/plx/alert-judge.env (PLX_ALERT_JUDGE_PEOPLE: addresses or "all";
+# PLX_ALERT_JUDGE_MODEL: sonnet, opus or off). Not enabled by the build: write that file, then
+# systemctl enable --now plx-alert-judge.timer. Ceilings: PLX_ALERT_JUDGE_RUN_USD / _DAY_USD.
+# Old fixed-threshold alerts stay for everyone until PLX_ALERT_JUDGE_HOME=1 (Home shows
+# alert_judge.mine) and the person is named. Sends nothing; reads no business system.
+[Unit]
+Description=PLX alerts by the model's judgement (what changed, per person)
+After=postgresql.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@PLX_USER@
+Group=@PLX_GROUP@
+WorkingDirectory=@PLX_CURRENT@
+EnvironmentFile=/etc/plx/workbench-api.env
+EnvironmentFile=@PLX_HOME@/.config/plx/plx.env
+EnvironmentFile=-@PLX_HOME@/.config/plx/alert-judge.env
+UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY PLX_WORKBENCH_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET
+Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PGAPPNAME=%N
+Environment=PLX_ONTOLOGY_PG=only
+ExecCondition=/bin/sh -c '/data/venv/bin/python3 -c "import ontology.window_lock" 2>/dev/null || exit 0; exec /data/venv/bin/python3 -m ontology.window_lock check delta'
+ExecStart=/data/venv/bin/python3 -m operator_api.alert_judge_cli run
+Slice=plx-bg.slice
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=20
+IOWeight=20
+MemoryHigh=1500M
+MemoryMax=2G
+TimeoutStartSec=1h
+UMask=0077

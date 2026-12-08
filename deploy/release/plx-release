@@ -707,11 +707,26 @@ PY
 # Paths the API process never reads: the Next app, docs, tests, the host's deploy tooling (units,
 # Caddy, backups and this script are installed or run on their own). Anything else counts.
 API_IGNORED='^(app/|docs/|desktop/|devloop/|deploy/(ops|release|spark|systemd|backup)/|deploy/Caddyfile$)|(^|/)tests/|^[^/]*\.md$'
+# unit_config_changed <unit>: 0 when the unit file or any of its drop-ins is newer than the unit's
+# start (or systemd wants a daemon-reload), so a drop-in-only fix counts as a change and gets the
+# normal restart path instead of "kept: no change".
+unit_config_changed() {
+  local u=$1 t start paths f
+  [ "$(systemctl show -p NeedDaemonReload --value "$u" 2>/dev/null)" = yes ] && return 0
+  t=$(systemctl show -p ActiveEnterTimestamp --value "$u" 2>/dev/null)
+  start=$(date -d "$t" +%s 2>/dev/null) || return 1
+  paths="$(systemctl show -p FragmentPath --value "$u" 2>/dev/null) $(systemctl show -p DropInPaths --value "$u" 2>/dev/null)"
+  for f in $paths; do
+    [ -e "$f" ] && [ "$(stat -c %Y "$f")" -gt "$start" ] && return 0
+  done
+  return 1
+}
 # unit_unchanged <plx-app|plx-api>: 0 (prints the release it runs) when that release and current
 # hold the same app tree (plx-app) or differ only in API_IGNORED paths (plx-api); 1 when unknown
 unit_unchanged() {
   local ran cur a b; ran=$(runs_release "$1"); cur=$(current_id)
   [ -n "$ran" ] && [ -d "$PLX_RELEASES/$ran" ] || return 1
+  unit_config_changed "$1" && return 1
   [ "$ran" = "$cur" ] && { echo "$ran"; return 0; }
   if [ "$1" = plx-app ]; then
     a=$(release_field "$ran" app_tree); b=$(release_field "$cur" app_tree)

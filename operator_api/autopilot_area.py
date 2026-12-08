@@ -1162,59 +1162,9 @@ class AutopilotAreaMixin(AssistSwitchMixin):
                         return True
                 return False
             _qc_autopilots = frozenset({"qc_hold", "lot_on_hold", "quality_hold", "batch_hold"})
-            _qc_role_re = re.compile(r"\b(?:qa\s*/\s*qc|qa|qc|quality|lab(?:oratory)?|regulatory)\b", re.I)  # guard-ok: org-chart QA/QC/lab/regulatory role check for QC hold routing
-
-            def _load_qc_staff_sets() -> tuple[set[str], set[str], set[str], set[str]]:
-                from operating import autopilot_roster as roster
-                rows: list[dict[str, Any]] = []
-                if getattr(self, "pg_dsn", None) and callable(getattr(self, "pg", None)):
-                    try:
-                        with self.pg().connection() as conn:
-                            if conn.execute("SELECT to_regclass('biz.staff') IS NOT NULL").fetchone()[0]:
-                                for pid, email, dept, title, reports in conn.execute(
-                                    "SELECT person_id, email, to_jsonb(s)->>'department', "
-                                    "to_jsonb(s)->>'title', "
-                                    "COALESCE((to_jsonb(s)->>'reports_count')::int, 0) "
-                                    "FROM biz.staff s WHERE person_id IS NOT NULL"
-                                ).fetchall():
-                                    rows.append({
-                                        "person_id": str(pid or "").strip().lower(),
-                                        "email": str(email or "").strip().lower(),
-                                        "department": str(dept or "").strip(),
-                                        "title": str(title or "").strip(),
-                                        "reports_count": int(reports or 0),
-                                    })
-                    except Exception:  # guard-ok: best-effort staff lookup falls back to org capture
-                        rows = []
-                if not rows:
-                    rows = roster._load_staff_rows()
-                known_ids: set[str] = set()
-                qa_ids: set[str] = set()
-                exec_ids: set[str] = set()
-                non_op_ids: set[str] = set()
-                for row in rows:
-                    idents = [
-                        str(row.get("person_id") or "").strip().lower(),
-                        str(row.get("email") or "").strip().lower(),
-                    ]
-                    idents = [x for x in idents if x]
-                    if not idents:
-                        continue
-                    known_ids.update(idents)
-                    dept = str(row.get("department") or "").strip()
-                    title = str(row.get("title") or "").strip()
-                    reports_count = int(row.get("reports_count") or 0)
-                    if dept.lower() in ("exec", "executive") or reports_count >= 5:
-                        exec_ids.update(idents)
-                    elif roster.is_non_operational_staff(department=dept, title=title):
-                        non_op_ids.update(idents)
-                    elif roster.staff_matches_role("quality", department=dept, title=title) or bool(
-                        _qc_role_re.search(f"{dept} {title}")
-                    ):
-                        qa_ids.update(idents)
-                return known_ids, qa_ids, exec_ids, non_op_ids
-
-            qc_staff_loaded: list[Optional[tuple[set[str], set[str], set[str], set[str]]]] = [None]
+            # a QC hold reaches a reader whose alert routing holds the QC hold types (they
+            # chose them, or they were suggested from their work), never by title or department
+            qc_routed: list[Optional[bool]] = [None]
             is_owner_reader = self._apa_is_owner(reader)
 
             def _is_misrouted_qc_hold(qitem: Mapping[str, Any]) -> bool:
@@ -1227,26 +1177,15 @@ class AutopilotAreaMixin(AssistSwitchMixin):
                     return False
                 if is_owner_reader:
                     return False
-                if qc_staff_loaded[0] is None:
-                    qc_staff_loaded[0] = _load_qc_staff_sets()
-                known_ids, qa_ids, exec_ids, non_op_ids = qc_staff_loaded[0]
-                if not known_ids:
-                    return False
                 owner = str(qitem.get("owner") or "").strip().lower()
                 reader_ids = {str(x).strip().lower() for x in mine_ids if x and x != "unknown"}
-                email = str(getattr(reader, "email", "") or "").strip().lower()
-                if email:
-                    reader_ids.add(email)
-                check_ids = set(reader_ids)
-                if owner and not owner.startswith(autopilot_queue.POOL_PREFIX):
-                    check_ids.add(owner)
-                if check_ids & exec_ids:
-                    return False
-                if check_ids & non_op_ids:
-                    return True
-                if check_ids & known_ids:
-                    return not bool(check_ids & qa_ids)
-                return False
+                if owner and not owner.startswith(autopilot_queue.POOL_PREFIX) \
+                        and owner in reader_ids:
+                    return False   # prepared for this reader by name: theirs
+                if qc_routed[0] is None:
+                    from .home_needs import _reader_broadcast_scopes
+                    qc_routed[0] = "qc" in _reader_broadcast_scopes(self, reader)
+                return not qc_routed[0]
 
             items = [i for i in self._ap_visible(  # type: ignore[attr-defined]
                 reader, also=self._apa_to_me(hands, mine_ids), pools=self._apa_pools(reader)) or ()

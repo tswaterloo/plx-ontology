@@ -1017,7 +1017,8 @@ class PageDoor(unittest.TestCase):
             self.put_alert(c, "lot_on_hold", "quality_hold", one, late[one])
             self.put_alert(c, "customer_order_at_risk", "customer_order_at_risk", one, late[one])
             try:
-                quality = bf.Routing(frozenset({"QUALITY"}))       # not purchasing
+                # a reader who chose quality holds (not purchasing): their choice, never a department
+                quality = bf.Routing().choosing(chosen=("lot_on_hold",))
                 screens, reader = self.screens(FULL, routing=quality)
                 b = screens.briefing(reader)
                 self.assertEqual({g.event_type for g in b.groups}, {"lot_on_hold"})
@@ -1579,14 +1580,17 @@ class HomeAtRiskTotal(unittest.TestCase):
 
 
 class RoutingLatenessAndCosAlerts(unittest.TestCase):
-    def test_qc_hold_routing_blocks_super_admin_non_qa_and_allows_owner_and_quality(self):
+    def test_routed_is_the_readers_choice_or_suggestion_never_a_role_or_department(self):
         from operating import briefing as bf
-        self.assertFalse(ps.routed("lot_on_hold", bf.Routing(frozenset({"PROD"}), role="SUPER_ADMIN")))
-        self.assertFalse(ps.routed("quality_hold_aging", bf.Routing(frozenset({"IT"}), role="SUPER_ADMIN")))
-        self.assertTrue(ps.routed("lot_on_hold", bf.Routing(frozenset({"IT"}), role="SUPER_ADMIN", is_owner=True)))
-        self.assertTrue(ps.routed("lot_on_hold", bf.Routing(frozenset({"EXEC"}))))
-        self.assertTrue(ps.routed("lot_on_hold", bf.Routing(frozenset({"QUALITY"}))))
+        self.assertFalse(ps.routed("lot_on_hold", bf.Routing().choosing()))
+        self.assertTrue(ps.routed("lot_on_hold", bf.Routing(is_owner=True)))
+        self.assertTrue(ps.routed("lot_on_hold", bf.Routing().choosing(chosen=("lot_on_hold",))))
+        self.assertTrue(ps.routed("quality_hold_aging", bf.Routing().choosing(
+            suggested={"quality_hold_aging": "you chase held batches"})))
+        self.assertFalse(ps.routed("quality_hold_aging", bf.Routing().choosing(
+            suggested={"quality_hold_aging": "x"}, declined=("quality_hold_aging",))))
         self.assertTrue(ps.routed("lot_on_hold", bf.Routing(basis="not_an_employee", everything=True)))
+        self.assertFalse(ps.routed("lot_on_hold", None))
 
     def test_cos_system_monitoring_reply_alerts_are_dropped_while_business_stays(self):
         now = dt.datetime(2026, 11, 26, 6, 0, tzinfo=dt.timezone.utc)

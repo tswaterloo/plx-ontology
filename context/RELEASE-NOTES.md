@@ -385,6 +385,10 @@ Changed:
 Changed:
 - Ask workspace: plx.shell, a sandboxed bash + python with the person's data
 
+## Update 2026-12-08
+Changed:
+- Plx-release restart: a changed plx-api drop-in or unit file counts as an API change (warm switch), so drop-in fixes load
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

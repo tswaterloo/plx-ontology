@@ -1260,39 +1260,30 @@ QC_HOLD_AUTOPILOTS = frozenset({"qc_hold", "lot_on_hold", "quality_hold"})
 
 
 def _staff_role_sets(pg: Any) -> tuple[set[str], set[str], dict[str, set[str]]]:
-    """Read ``biz.staff`` department and title metadata (when columns exist) to identify
-    ``(quality_ids_lower, non_operational_ids_lower, role_pools_by_person_lower)``."""
-    def _load() -> tuple[set[str], set[str], dict[str, set[str]]]:
-        if pg.execute("SELECT to_regclass('biz.staff')").fetchone()[0] is None:
-            return set(), set(), {}
-        from operating import autopilot_roster as ar_roster
-        rows = pg.execute(
-            "SELECT person_id, to_jsonb(s)->>'department', to_jsonb(s)->>'title' "
-            "FROM biz.staff s WHERE person_id IS NOT NULL"
-        ).fetchall()
-        quality_ids: set[str] = set()
-        non_op_ids: set[str] = set()
-        pools_by_person: dict[str, set[str]] = {}
-        for pid, dept, title in rows:
+    """``(quality_ids_lower, non_operational_ids_lower, role_pools_by_person_lower)`` from the
+    autopilot roster (``PLX_AUTOPILOT_ROLES_FILE``: who does each role's work, from what they
+    did), never from ``biz.staff`` departments or job titles; nobody is "non-operational" by
+    title (an empty set). No roster file named or readable: no pools (logged, never guessed)."""
+    import json as _json
+    import os as _os
+    from .autopilot_queue import ROLES_ENV
+    path = _os.environ.get(ROLES_ENV)
+    if not path:
+        return set(), set(), {}
+    try:
+        raw = _json.loads(open(path, encoding="utf-8").read())
+    except (OSError, ValueError) as error:
+        LOG.warning("assist matters: autopilot roster not read: %s", type(error).__name__)
+        return set(), set(), {}
+    roles = raw.get("roles") if isinstance(raw, dict) else None
+    pools: dict[str, set[str]] = {}
+    for role, members in (roles or {}).items():
+        for pid in members if isinstance(members, list) else ():
             pl = str(pid or "").strip().lower()
-            if not pl:
-                continue
-            if ar_roster.is_non_operational_staff(dept, title):
-                non_op_ids.add(pl)
-                continue
-            for role in ar_roster.DEPARTMENT_RULES:
-                if ar_roster.staff_matches_role(role, dept, title):
-                    pools_by_person.setdefault(pl, set()).add(f"pool:{role}")
-                    if role == "quality":
-                        quality_ids.add(pl)
-        return quality_ids, non_op_ids, pools_by_person
-
-    return _pg_staff_cached(
-        pg,
-        "role_sets",
-        _load,
-        lambda v: (set(v[0]), set(v[1]), {k: set(s) for k, s in v[2].items()}),
-    )
+            if pl:
+                pools.setdefault(pl, set()).add(f"pool:{role}")
+    quality = {p for p, ps in pools.items() if "pool:quality" in ps}
+    return quality, set(), pools
 
 
 def _expand_owner_role_pools(pg: Any, owners: Sequence[str]) -> list[str]:

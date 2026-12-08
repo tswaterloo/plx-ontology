@@ -285,10 +285,6 @@ class P08FullReadLeadershipVisibilityTests(unittest.TestCase):
         # Direct full-read executive IS recognized as a team leader
         self.assertTrue(team_access.is_leader(types.SimpleNamespace(_is_owner=lambda r: False), direct_exec))
 
-        # Home primary role and broadcast scopes treat full-read View-As executive as executive
-        backend_stub = types.SimpleNamespace(pg_dsn=None)
-        self.assertEqual(home_needs.reader_primary_role(backend_stub, view_as_exec), "executive")
-        self.assertEqual(home_needs._reader_broadcast_scopes(backend_stub, view_as_exec), home_needs.ALL_BROADCAST_SCOPES)
 
         # Team scope (used by Insights /api/insights -> scope="everyone" vs "self")
         with tempfile.TemporaryDirectory() as tmp:

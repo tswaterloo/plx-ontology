@@ -203,6 +203,11 @@
      "skip_h": 1,
      "why": "every 15 min"
     },
+    "plx-alert-judge.timer": {
+     "late_h": 7,
+     "skip_h": 4,
+     "why": "every 3 hours; a run whose model call failed for anyone fails (their changes are judged again next run)"
+    },
     "plx-write-readiness.timer": {
      "late_h": 2,
      "why": "every 15 min"

@@ -69,6 +69,11 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
+/** The person added the production schedule to their Home (a module they choose; owner 12-08). */
+function withSchedule() {
+  window.localStorage.setItem("workbench.home.v2:employee:h5", JSON.stringify({ v: 2, density: "comfortable", tilesReasoned: true, mods: [{ key: "sched", type: "schedule", size: "xl" }, { key: "needs", type: "needs", size: "l" }] }));
+}
+
 describe("Home, 12-05 owner walk", () => {
   it("a failed draft keeps the item's own words, says no draft yet, and asks again on Try again", async () => {
     render(<WHome />);
@@ -137,7 +142,14 @@ describe("Home, 12-05 owner walk", () => {
     expect(within(section).queryByTestId("needs-keys")).toBeNull();
   });
 
+  it("a work role never puts the Schedule strip on Home; the person adds it", async () => {
+    render(<WHome />);
+    await screen.findByRole("region", { name: /Needs/ });
+    expect(screen.queryByTestId("home-schedule-banner")).toBeNull();
+  });
+
   it("the Schedule strip's late figure is the governed late_orders count, the same as Pulse", async () => {
+    withSchedule();
     render(<WHome />);
     const strip = await screen.findByTestId("home-schedule-banner");
     await waitFor(() => expect(strip).toHaveTextContent("48 late sales orders"));
@@ -147,6 +159,7 @@ describe("Home, 12-05 owner walk", () => {
 
   it("the Schedule strip says when it could not be read, never a placeholder standing for figures", async () => {
     api.scheduleFails = true;
+    withSchedule();
     render(<WHome />);
     const strip = await screen.findByTestId("home-schedule-banner");
     await waitFor(() => expect(strip).toHaveTextContent("Not available now"));
@@ -154,6 +167,7 @@ describe("Home, 12-05 owner walk", () => {
 
   it("a strip whose late figure was not read shows no late figure rather than another count", async () => {
     api.schedule = { open_backlog: { past_required_date_count: 73, late_active_count: null } };
+    withSchedule();
     render(<WHome />);
     const strip = await screen.findByTestId("home-schedule-banner");
     await waitFor(() => expect(strip).not.toHaveTextContent("Reading"));

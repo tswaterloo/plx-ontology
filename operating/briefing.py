@@ -12,18 +12,17 @@ more widely, writes to a business system or sends anything.
 * **Event types** (``EVENT_TYPES``): each gap kind maps to one event type; a kind no type
   names is not an event (it stays on the needs-attention list). An unknown kind is never
   guessed into a type.
-* **Routing**: an event goes to the departments its type names (``departments``) and the
-  Portal department codes the gap's follow-up names as who can answer (the one resolver,
-  ``operating.answerers``). A reader is routed an event when one of its departments (the
-  Portal-confirmed memberships with the Entra department's code,
-  ``EmployeeEntitlement.routing_departments``) is among them; Executive or a Portal admin
-  role (ADMIN or above) is routed every type. A reader with no department on record is routed nothing
-  (``no_department_on_record``): the events it may see are counted as other teams'.
+* **Routing** (``Routing``, people not boxes, owner 12-08): an event type is for a reader
+  when they chose it, or the model suggested it from the people map's notes about what they
+  handle (with its reason, shown on the item as ``for_you``), unless they declined it; the
+  owner is routed every type they did not decline. No department, job title or org-chart
+  role decides it. A reader with nothing chosen or suggested (``nothing_chosen``) is told
+  so and where to choose; the events it may see are counted as of types not chosen for it.
   Routing never widens what a reader sees: it only chooses among visible events.
 * **Yours** (``operating.involvement``): an event about a record the reader is involved
   in (named on it, mentioned in their own mailbox, or its supplier or customer writes to
   them), read as the reader from the ontology's links and their employee identity, is in
-  their briefing even when not routed to their department, and ranked before the rest.
+  their briefing even when its type is not routed to them, and ranked before the rest.
   It only chooses among the events the reader's own trimmed inbox holds.
 * **Ranking** (``RANK_BASIS``), over what the reader sees only: the reader's own first,
   then customer orders affected,
@@ -68,10 +67,8 @@ more widely, writes to a business system or sends anything.
   figures: count accepted, the amounts never shown); vendor mail: no count.
 * **Since your last visit**: an event first seen after the reader's previous visit
   (``proactive_engine.last_visit``); ``new_this_generation``: first seen by the latest run.
-* **Next action**: a sentence per event type from its own facts, in the words of the
-  reader's department when it acts on the type differently (``NEXT_ACTIONS_BY_DEPARTMENT``:
-  Quality decides a hold, Purchasing chases the supplier of an order at risk, Sales tells
-  the customer); an Executive or admin reader gets the general one. A suggestion only.
+* **Next action**: a sentence per event type from its own facts, the same for every
+  reader. A suggestion only.
 * **Today in one line** (``today_line``): what is new (since the last visit, else in the
   latest run) by type, worst first, else what is still open with the soonest expiry, and a
   count of what the reader can't open; the digest opens with it.
@@ -86,7 +83,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from . import alert_kinds, copy_gate
 from .copy_gate import say_date
@@ -96,7 +93,6 @@ TOP_ITEMS = 7        # shown one by one; the rest are grouped by type with their
 MAX_ITEMS = 2000     # the ranked items a briefing holds (each group pages through them)
 MAX_READ = 2000      # inbox entries read per briefing (the inbox keeps its own order)
 DIGEST_ITEMS = 7
-EVERYTHING = frozenset({"EXEC"})
 
 # The one late list (``mcp_server.LATE_PO_KINDS``, Home's ``late_total``): a purchase order
 # the status rule holds late (``days_late`` stated) is late; one of those kinds due today
@@ -112,348 +108,279 @@ LATE_TYPES = ("po_late", "po_due")   # the late list's event types (one late rul
 
 EVENT_TYPES: dict[str, dict[str, Any]] = {
     "po_late": {"kinds": LATE_KINDS, "label": "Late purchase order",
-                "departments": ("PROC",), "check": ("late_or_unconfirmed_po",),
+                "check": ("late_or_unconfirmed_po",),
                 "seen": tuple(f"{k}:late" for k in LATE_KINDS)},
-    "po_due": {"kinds": (), "label": "Due today, not confirmed", "departments": ("PROC",),
-               "check": ("late_or_unconfirmed_po",),
+    "po_due": {"kinds": (), "label": "Due today, not confirmed", "check": ("late_or_unconfirmed_po",),
                "seen": tuple(f"{k}:not_late" for k in LATE_KINDS)},
     # open with no requested-by date recorded: never late, listed as its own group
     "po_undated": {"kinds": ("undated_po",), "label": "Open, no due date recorded",
-                   "departments": ("PROC",), "check": ("late_or_unconfirmed_po",)},
+                   "check": ("late_or_unconfirmed_po",)},
     "eta_slipped": {"kinds": ("eta_slipped",), "label": "Delivery date slipped",
-                    "departments": ("PROC", "OPS"), "check": ("eta_slipped",)},
+                    "check": ("eta_slipped",)},
     "vendor_no_reply": {"kinds": ("vendor_no_reply",), "label": "Supplier has not replied",
-                        "departments": ("PROC",), "check": ("vendor_no_reply",),
+                        "check": ("vendor_no_reply",),
                         "hidden": "none"},
     "vendor_terms_unapplied": {"kinds": ("vendor_terms_unapplied",),
                                "label": "Supplier terms not applied",
-                               "departments": ("PROC",), "check": ("vendor_terms_unapplied",),
+                               "check": ("vendor_terms_unapplied",),
                                "hidden": "none"},
     "negative_margin": {"kinds": ("negative_margin",), "label": "Order lost money on item cost",
-                        "departments": ("FIN", "SALES", "ACCTMGMT"),
                         "check": ("negative_margin",)},
     # its days are the days LEFT to expiry: fewer is more urgent (``COUNTDOWN``)
     "lot_near_expiry": {"kinds": ("lot_near_expiry",), "label": "Lot near expiry",
-                        "departments": ("QUALITY", "QA", "QC", "WH", "PROD"),
                         "check": ("lot_attention",), "days": "left"},
     "lot_on_hold": {"kinds": ("lot_on_hold",), "label": "Batch on quality hold",
-                    "departments": ("QUALITY", "QA", "QC", "PROD"), "check": ("lot_attention",)},
+                    "check": ("lot_attention",)},
     "quote_accepted_no_order": {"kinds": ("quote_accepted_no_order",),
                                 "label": "Accepted quote with no order",
-                                "departments": ("SALES", "ACCTMGMT"),
                                 "check": ("accepted_quote_no_order",)},
     "quantity_mismatch": {"kinds": ("po_receipt_quantity_mismatch",
                                     "invoice_quantity_mismatch"),
-                          "label": "Quantity mismatch", "departments": ("PROC", "WH", "FIN"),
-                          "check": ("po_receipt_quantity_mismatch",
+                          "label": "Quantity mismatch", "check": ("po_receipt_quantity_mismatch",
                                     "invoice_quantity_mismatch")},
     "customer_order_at_risk": {"kinds": ("order_at_risk", "po_impact", "po_impact_margin"),
                                "label": "Late PO hits a customer order",
-                               "departments": ("ACCTMGMT", "SALES", "OPS", "PROC"),
                                "check": ("orders_at_risk",)},
     # a customer order open past its own required date (whatever holds it up)
     "customer_order_late": {"kinds": ("late_customer_order",),
                             "label": "Customer order past its required date",
-                            "departments": ("ACCTMGMT", "SALES", "OPS"),
                             "check": ("late_customer_order",)},
     # NOT late: past the required date by more than this customer's orders usually are (a
     # sub-population of the late ones judged against the customer's history; the SQL rule
     # ``customer_order_slower_than_usual``): its own type, never counted as the late orders
     "customer_order_slower_than_usual": {
         "kinds": (), "label": "Customer order slower than this customer's orders usually are",
-        "departments": ("ACCTMGMT", "SALES", "OPS"), "check": ("late_customer_order",)},
+        "check": ("late_customer_order",)},
     # the business alerts (``operating.proactive_business``); the receivable and the cost
     # jump rest on finance-marked figures, so only a reader holding finance opens them
     "stock_out_risk": {"kinds": ("stock_out_risk",), "label": "Stock cannot cover open orders",
-                       "departments": ("OPS", "PROC", "SALES", "WH"),
                        "check": ("stock_out_risk",)},
     "overdue_receivable": {"kinds": ("overdue_receivable",),
                            "label": "Customer invoice overdue",
-                           "departments": ("FIN", "ACCTMGMT"),
                            "check": ("overdue_receivable",), "hidden": "none"},
     "unit_cost_jump": {"kinds": ("unit_cost_jump",), "label": "Purchase cost jumped",
-                       "departments": ("PROC", "FIN"), "check": ("unit_cost_jump",),
+                       "check": ("unit_cost_jump",),
                        "hidden": "none"},
     # the operations alerts (``operating.proactive_ops``): stalled work, ageing balances
     # (finance-marked), late or damaged production, Teams asks left unanswered (resting on
     # a person's chat: a reader who may not open one is never told it exists)
     "mc_task_stuck": {"kinds": ("mc_task_stuck",), "label": "Mission Control task stuck",
-                      "departments": ("OPS", "PROD"), "check": ("mc_task_stuck",)},
+                      "check": ("mc_task_stuck",)},
     "mc_approval_pending": {"kinds": ("mc_approval_pending",),
                             "label": "Approval waiting for a decision",
-                            "departments": ("OPS", "FIN", "PROC"),
                             "check": ("mc_approval_pending",)},
     "portal_approval_pending": {"kinds": ("portal_approval_pending",),
                                 "label": "Requisition waiting for approval",
-                                "departments": ("OPS", "FIN", "PROC"),
                                 "check": ("portal_approval_pending",)},
     "planner_task_overdue": {"kinds": ("planner_task_overdue",),
                              "label": "Planner task overdue",
-                             "departments": ("OPS", "PROD", "PROC", "SALES", "WH"),
                              "check": ("planner_task_overdue",), "hidden": "none"},
     "aged_receivable_worsening": {"kinds": ("aged_receivable_worsening",),
                                   "label": "Customer balance older",
-                                  "departments": ("FIN", "ACCTMGMT"),
                                   "check": ("aged_balance_worsening",), "hidden": "none"},
     "aged_payable_worsening": {"kinds": ("aged_payable_worsening",),
                                "label": "Supplier balance older",
-                               "departments": ("FIN", "PROC"),
                                "check": ("aged_balance_worsening",), "hidden": "none"},
     "production_late": {"kinds": ("production_late",), "label": "Production past due",
-                        "departments": ("PROD", "OPS"), "check": ("production_late",)},
+                        "check": ("production_late",)},
     "assembly_damage_spike": {"kinds": ("assembly_damage_spike",),
                               "label": "Assembly damage spiked",
-                              "departments": ("PROD", "QUALITY", "QA", "QC", "PROC"),
                               "check": ("assembly_damage_spike",)},
     "teams_unanswered_ask": {"kinds": ("teams_unanswered_ask",),
                              "label": "Teams question unanswered",
-                             "departments": ("OPS", "SALES", "PROC", "FIN", "PROD", "WH",
-                                             "ACCTMGMT", "QUALITY"),
                              "check": ("teams_unanswered_ask",), "hidden": "none"},
     # the chief-executive signals (``operating.proactive_ceo``); the demand drop and the
     # margin erosion state finance-marked figures, so only a reader holding finance opens them
     "customer_demand_drop": {"kinds": ("customer_demand_drop",),
                              "label": "Customer ordering much less",
-                             "departments": ("SALES", "ACCTMGMT", "FIN"),
                              "check": ("customer_demand_drop",), "hidden": "none"},
     "promise_date_slip": {"kinds": ("promise_date_slip",),
                           "label": "Customer orders missing their promised date",
-                          "departments": ("OPS", "SALES", "ACCTMGMT"),
                           "check": ("promise_date_slip",)},
     "margin_erosion": {"kinds": ("margin_erosion",), "label": "Margin eroding",
-                       "departments": ("FIN", "SALES", "PROC"),
                        "check": ("margin_erosion",), "hidden": "none"},
     "supplier_reliability": {"kinds": ("supplier_reliability",),
                              "label": "Supplier delivering later than before",
-                             "departments": ("PROC", "OPS"),
                              "check": ("supplier_reliability",)},
     # the order-to-cash and damage alerts (``operating.proactive_business``); a shipment no
     # invoice bills rests on an absence, so it shows only to a reader granted every invoice
     # audience (``REQUIRES_GRANT``)
     "shipped_not_invoiced": {"kinds": ("shipped_not_invoiced",),
                              "label": "Shipped but not invoiced",
-                             "departments": ("FIN", "ACCTMGMT", "OPS"),
                              "check": ("shipped_not_invoiced",)},
     "duplicate_customer_order": {"kinds": ("duplicate_customer_order",),
                                  "label": "Customer order entered twice",
-                                 "departments": ("SALES", "ACCTMGMT", "OPS"),
                                  "check": ("duplicate_customer_order",)},
     "recurring_component_damage": {"kinds": ("recurring_component_damage",),
                                    "label": "Item damaged repeatedly in assembly",
-                                   "departments": ("QUALITY", "QA", "QC", "PROC", "OPS"),
                                    "check": ("recurring_component_damage",)},
     # the two largest pains (``operating.proactive_chasers``): a customer chasing where an
     # order is rests on mail and on no shipment being recorded (``REQUIRES_GRANT``), so
     # what a reader may not open is never counted to it
     "customer_chasing_order": {"kinds": ("customer_chasing_order",),
                                "label": "Customer chasing an order",
-                               "departments": ("SALES", "ACCTMGMT", "CS", "OPS"),
                                "check": ("customer_chase",), "hidden": "none"},
     # pains found in the mail (``operating.proactive_mail_pains``): an expedite and a
     # shortage rest on mail and on no shipment or receipt being recorded
     # (``REQUIRES_GRANT``); a supplier's payment chase is finance-marked
     "expedite_unanswered": {"kinds": ("expedite_unanswered",),
                             "label": "Expedite with no answer",
-                            "departments": ("OPS", "PROC", "SALES", "CS"),
                             "check": ("expedite_requests",), "hidden": "none"},
     "supplier_shortage_open_orders": {"kinds": ("supplier_shortage_open_orders",),
                                       "label": "Supplier shortage hits open orders",
-                                      "departments": ("PROC", "OPS", "SALES"),
                                       "check": ("supplier_shortage",), "hidden": "none"},
     "return_unanswered": {"kinds": ("return_unanswered",),
                           "label": "Return or credit asked, no answer",
-                          "departments": ("CS", "SALES", "QUALITY", "QA", "FIN"),
                           "check": ("return_requests",), "hidden": "none"},
     "supplier_chasing_payment": {"kinds": ("supplier_chasing_payment",),
                                  "label": "Supplier chasing us for payment",
-                                 "departments": ("FIN", "PROC"),
                                  "check": ("payment_chase",)},
     "tell_before_they_ask": {"kinds": ("tell_before_they_ask",),
                              "label": "Tell the customer before they ask",
-                             "departments": ("SALES", "ACCTMGMT", "CS", "OPS"),
                              "check": ("customer_chase",), "hidden": "none"},
     # promises we made (``operating.proactive_commitments``): resting on no shipment,
     # invoice or later message being recorded (``REQUIRES_GRANT``)
     "commitment_due": {"kinds": ("commitment_due",), "label": "Promise due",
-                       "departments": ("SALES", "ACCTMGMT", "CS", "OPS"),
                        "check": ("commitments",), "hidden": "none"},
     "commitment_missed": {"kinds": ("commitment_missed",), "label": "Promise missed",
-                          "departments": ("SALES", "ACCTMGMT", "CS", "OPS"),
                           "check": ("commitments",), "hidden": "none"},
-    # a person's own mail waiting on their reply: shown to that person only, for every
-    # department (``proactive_engine.read_inbox``), never counted as hidden to another
+    # a person's own mail waiting on their reply: shown to that person only, whatever they
+    # chose (``proactive_engine.read_inbox``), never counted as hidden to anyone else
     "needs_my_reply": {"kinds": ("needs_my_reply", "reply_owed"), "label": "Needs your reply",
-                       "departments": (),
                        "check": ("needs_reply", "inbox_triage"), "hidden": "none"},
     # label and artwork changes (``operating.label_changes``): done with no approval, or
     # requested and not done (the tracked ones show on the item page only)
     "label_change": {"kinds": ("label_change_unapproved", "label_change_stale"),
-                     "label": "Label or artwork change", "departments": (
-                         "ARTWORK", "QA", "QC", "QUALITY", "PROD", "SALES", "ACCTMGMT"),
-                     "check": ("label_changes",), "hidden": "none"},
+                     "label": "Label or artwork change", "check": ("label_changes",), "hidden": "none"},
     # an open sales or manufacturing order a superseded label or artwork revision names
     # (``operating.label_revisions``); the revisions themselves are the item page's
     "label_revision_superseded": {"kinds": ("label_revision_superseded",),
                                   "label": "Open order on a superseded label",
-                                  "departments": ("ARTWORK", "QA", "QC", "QUALITY", "PROD",
-                                                  "SALES", "ACCTMGMT"),
                                   "check": ("label_revisions",), "hidden": "none"},
     # an R&D or sample project with no activity for days (``operating.rd_projects``); its
     # lines are the board's, never the briefing's
     "rd_project": {"kinds": ("rd_project_idle",), "label": "R&D or sample project idle",
-                   "departments": ("RND", "QUALITY", "QA", "QC", "SALES", "ACCTMGMT", "CS"),
                    "check": ("rd_projects",), "hidden": "none"},
     # mail threads waiting on someone (``operating.proactive_threads``): resting on no later
     # reply being recorded (``requires``: every audience of the conversation's copies)
     "approval_waiting": {"kinds": ("approval_waiting",), "label": "Approval waiting",
-                         "departments": ("FIN", "PROC", "SALES", "QUALITY", "OPS",
-                                         "ACCTMGMT", "PROD", "WH"),
                          "check": ("approvals_waiting",), "hidden": "none"},
     "chase_escalating": {"kinds": ("chase_escalating",), "label": "Chased repeatedly",
-                         "departments": ("SALES", "ACCTMGMT", "CS", "OPS", "PROC", "FIN",
-                                         "WH", "QUALITY"),
                          "check": ("chase_escalation",), "hidden": "none"},
     "internal_order_chase": {"kinds": ("internal_order_chase",),
                              "label": "Colleague's order chase unanswered",
-                             "departments": ("SALES", "ACCTMGMT", "CS", "OPS", "PROC", "WH"),
                              "check": ("internal_chases",), "hidden": "none"},
     "party_chase_unanswered": {"kinds": ("party_chase_unanswered",),
                                "label": "Customer or supplier chase unanswered",
-                               "departments": ("SALES", "ACCTMGMT", "CS", "OPS", "PROC",
-                                               "FIN", "WH", "QUALITY"),
                                "check": ("party_chases",), "hidden": "none"},
     "quality_hold_aging": {"kinds": ("quality_hold_aging",),
                            "label": "Quality hold open too long",
-                           "departments": ("QUALITY", "QA", "QC", "OPS"),
                            "check": ("quality_holds",)},
     "reject_trend": {"kinds": ("reject_trend",), "label": "Rejects rising",
-                     "departments": ("QUALITY", "QA", "QC", "PROC"),
                      "check": ("quality_holds",)},
     # receivables and payables (``operating.proactive_cash``), every figure finance-marked
     "customer_paying_slower": {"kinds": ("customer_paying_slower",),
                                "label": "Customer paying more slowly",
-                               "departments": ("FIN", "ACCTMGMT", "SALES"),
                                "check": ("customer_payment_behaviour",)},
     "early_pay_discount_missed": {"kinds": ("early_pay_discount_missed",),
                                   "label": "Early-pay discount missed",
-                                  "departments": ("FIN", "PROC"),
                                   "check": ("early_pay_discounts",)},
     "duplicate_supplier_invoice": {"kinds": ("duplicate_supplier_invoice",),
                                    "label": "Supplier invoice entered twice",
-                                   "departments": ("FIN", "PROC"),
                                    "check": ("duplicate_payables",)},
     "duplicate_supplier_payment": {"kinds": ("duplicate_supplier_payment",),
                                    "label": "Supplier paid twice",
-                                   "departments": ("FIN", "PROC"),
                                    "check": ("duplicate_payables",)},
     "customer_credits_rising": {"kinds": ("customer_credits_rising",),
                                 "label": "Customer credits and returns rising",
-                                "departments": ("FIN", "ACCTMGMT", "SALES", "QA"),
                                 "check": ("returns_and_credits",)},
     # operations (``operating.proactive_stock``): stock and value are finance-marked; a slow
     # item and an assembly shortfall rest on an absence (``REQUIRES_GRANT``)
     "slow_moving_stock": {"kinds": ("slow_moving_stock",), "label": "Stock not moving",
-                          "departments": ("OPS", "WH", "PROC", "FIN"),
                           "check": ("slow_moving_stock",)},
     "expiring_lot_stock": {"kinds": ("expiring_lot_stock",),
                            "label": "Lot with stock expiring soon",
-                           "departments": ("WH", "PROD", "QUALITY", "QA", "OPS"),
                            "check": ("expiring_lot_stock",), "days": "left"},
     "assembly_blocked_by_component": {"kinds": ("assembly_blocked_by_component",),
                                       "label": "Assembly order short of components",
-                                      "departments": ("PROD", "PROC", "OPS"),
                                       "check": ("assembly_component_shortfall",),
                                       "days": "left"},
     "certificate_expiring": {"kinds": ("certificate_expiring",),
                              "label": "Certificate expiring soon",
-                             "departments": ("QUALITY", "QA", "QC", "PROC"),
                              "check": ("certificate_expiry",), "days": "left"},
     "freight_cost_anomaly": {"kinds": ("freight_cost_anomaly",),
                              "label": "Freight bill far above usual",
-                             "departments": ("FIN", "WH", "OPS"),
                              "check": ("freight_cost_anomaly",)},
     # what each customer pays for the same product (``operating.proactive_prices``),
     # finance-marked
     "price_below_typical": {"kinds": ("price_below_typical",),
                             "label": "Customer paying far below the usual price",
-                            "departments": ("SALES", "ACCTMGMT", "FIN"),
                             "check": ("price_consistency",)},
     "customer_price_drop": {"kinds": ("customer_price_drop",),
                             "label": "Customer's price dropped",
-                            "departments": ("SALES", "ACCTMGMT", "FIN"),
                             "check": ("price_consistency",)},
     "price_below_cost": {"kinds": ("price_below_cost",),
                          "label": "Customer price below cost",
-                         "departments": ("SALES", "ACCTMGMT", "FIN"),
                          "check": ("price_consistency",)},
     # sales (``operating.proactive_sales``): the value is in the event, finance-marked; the
     # claim rests on no order being recorded (``REQUIRES_GRANT``)
     "priority_order_unfilled": {"kinds": ("priority_order_unfilled",),
                             "label": "Priority-listed order late or unscheduled",
-                            "departments": ("SALES", "ACCTMGMT", "OPS"),
                             "check": ("priority_fill_unmet",)},
     "stale_quote": {"kinds": ("stale_quote",), "label": "Quote not converted to an order",
-                    "departments": ("SALES", "ACCTMGMT", "OPS", "FIN"),
                     "check": ("stale_quote",)},
     # data quality (``operating.proactive_quality``): a duplicate is a proposal a person
     # confirms; a missing field rests on an absence (``REQUIRES_GRANT``)
     "duplicate_party_candidate": {"kinds": ("duplicate_party_candidate",),
                                   "label": "Customer or supplier entered twice",
-                                  "departments": ("FIN", "SALES", "PROC", "OPS"),
                                   "check": ("duplicate_parties",)},
     "key_field_missing": {"kinds": ("key_field_missing",), "label": "Key field missing",
-                          "departments": ("OPS", "FIN", "SALES", "PROC", "WH"),
                           "check": ("key_fields_missing",)},
     "twins_disagree": {"kinds": ("twins_disagree",), "label": "Systems disagree on a record",
-                       "departments": ("OPS", "FIN", "SALES", "PROC"),
                        "check": ("twin_disagreement",)},
     # integrity (``operating.proactive_integrity``): finance-marked but the tasks; a blocked
     # account's open orders rest on no closure being recorded (``REQUIRES_GRANT``)
     "inventory_adjustment": {"kinds": ("inventory_adjustment",),
                              "label": "Stock written down by hand",
-                             "departments": ("FIN", "WH", "OPS"),
                              "check": ("inventory_adjustment",)},
     "blocked_account_activity": {"kinds": ("blocked_account_activity",),
                                  "label": "Open orders with a blocked account",
-                                 "departments": ("FIN", "SALES", "PROC"),
                                  "check": ("blocked_account_activity",)},
     "gl_posting_errors": {"kinds": ("gl_posting_errors",),
                           "label": "Ledger batch failed to post",
-                          "departments": ("FIN",), "check": ("gl_posting_errors",)},
+                          "check": ("gl_posting_errors",)},
     "recurring_task_missed": {"kinds": ("recurring_task_missed",),
                               "label": "Recurring check missed a cycle",
-                              "departments": ("QUALITY", "QA", "QC", "OPS"),
                               "check": ("recurring_task_missed",)},
     # sheet readings (``operating.proactive_sheets``): finance-marked
     "unapplied_remittance": {"kinds": ("unapplied_remittance",),
                              "label": "Remittance not applied",
-                             "departments": ("FIN",), "check": ("cash_application",)},
+                             "check": ("cash_application",)},
     "short_payment": {"kinds": ("short_payment",), "label": "Customer paid short",
-                      "departments": ("FIN", "SALES"), "check": ("cash_application",)},
+                      "check": ("cash_application",)},
     "statement_difference": {"kinds": ("statement_difference",),
                              "label": "Supplier statement differs from our books",
-                             "departments": ("FIN", "PROC"),
                              "check": ("statement_reconciliation",)},
     # a record missing from, or differing in, the system it must reach (``REQUIRES_GRANT``)
     "sync_missing": {"kinds": ("sync_missing",), "label": "Record not keyed in its other system",
-                     "departments": ("OPS", "FIN", "SALES", "PROC"), "check": ("sync_gaps",),
+                     "check": ("sync_gaps",),
                      "days": "old"},
     "sync_mismatch": {"kinds": ("sync_mismatch",),
                       "label": "Record differs in its other system",
-                      "departments": ("OPS", "FIN", "SALES", "PROC"), "check": ("sync_gaps",),
+                      "check": ("sync_gaps",),
                       "days": "old"},
     "source_stale": {"kinds": ("source_stale",), "label": "Source not updated lately",
-                     "departments": ("OPS", "IT", "FIN"), "check": ("stale_captures",),
+                     "check": ("stale_captures",),
                      "days": "old"},
     # an item whose forecast demand exceeds on hand plus inbound (``REQUIRES_GRANT``)
     "reorder_soon": {"kinds": ("reorder_soon",), "label": "Reorder soon",
-                     "departments": ("PROC", "OPS", "WH"), "check": ("reorder_soon",)},
+                     "check": ("reorder_soon",)},
     # what the AI watcher raised from a cycle of changes (``operating.ai_watcher``), shown
     # only while its switch is on (``optional``: the type and its check are listed only
-    # when the check reports a run): routed by the departments the item names, and never
-    # counted for a reader who may not open it (it may rest on mail)
+    # when the check reports a run): routed as every type is, and never counted for a
+    # reader who may not open it (it may rest on mail)
     "watcher_attention": {"kinds": ("watcher_attention",), "label": "Watcher finding",
-                          "departments": (), "check": ("ai_watcher",), "hidden": "none",
+                          "check": ("ai_watcher",), "hidden": "none",
                           "optional": True},
 }
 TYPE_OF_KIND = {kind: name for name, spec in EVENT_TYPES.items() for kind in spec["kinds"]}
@@ -462,7 +389,7 @@ EVENT_KINDS = tuple(TYPE_OF_KIND)
 # (``HIDDEN_POLICY``): "count" (how many, never which, what or where) or "none" (not
 # even that some exist). See the module doc.
 # Event types of a person's own mail (``proactive_engine.read_inbox`` shows them to their
-# owner only): always the reader's own, routed whatever the department.
+# owner only): always the reader's own, routed whatever its type.
 OWN_MAIL = frozenset({"needs_my_reply", "reply_owed"})
 HIDDEN_POLICY = {name: spec.get("hidden", "count") for name, spec in EVENT_TYPES.items()}
 # A type whose days count down to a deadline (days left): its urgency is the horizon the
@@ -776,245 +703,98 @@ NEXT_ACTIONS = {
                              "invoice, confirm a payment, or correct our books.",
                              "statement_reconcile"),
 }
-# The next step in the words of the department that acts on it, for a reader routed by
-# department (an Executive or admin reader, routed every type, gets the general step above):
-# the first of the reader's departments, in the order listed, that names one.
-NEXT_ACTIONS_BY_DEPARTMENT: dict[str, dict[str, tuple[str, str]]] = {
-    "lot_on_hold": {
-        "QUALITY": ("Record why the batch is held and decide its release or rejection; "
-                    "production and shipping wait on the decision.", "hold_decide_release"),
-    },
-    "lot_near_expiry": {
-        "QUALITY": ("Decide before it expires: release it for use first, retest it to extend "
-                    "its date, or quarantine it for disposal.", "expiry_decide_quality"),
-        "WH": ("Pick this lot first (first expiring, first out), or tell Quality now if it "
-               "will not be used in time.", "expiry_pick_first"),
-        "PROD": ("Schedule this lot into production first, or tell Quality now if it will "
-                 "not be used in time.", "expiry_schedule_first"),
-    },
-    "customer_order_at_risk": {
-        "PROC": ("Chase the supplier of the late material for a firm date, then tell the "
-                 "account owner which date the customer order can now make.",
-                 "at_risk_chase_supplier"),
-        "SALES": ("Tell the customer before the date is missed: confirm with Purchasing when "
-                  "the late material arrives, then agree a new date or a partial shipment.",
-                  "at_risk_tell_customer"),
-        "OPS": ("Re-plan the work around the late material and confirm the new completion "
-                "date with the account owner.", "at_risk_replan"),
-    },
-    "negative_margin": {
-        "SALES": ("Before quoting this customer again, review the item's price against its "
-                  "cost: the order lost money on item cost.", "margin_review_price"),
-    },
-    "quantity_mismatch": {
-        "WH": ("Recount what was received against the packing slip and correct the receipt "
-               "if it is wrong.", "mismatch_recount"),
-        "FIN": ("Hold the invoice until the billed quantity matches what was received.",
-                "mismatch_hold_invoice"),
-    },
-    "assembly_damage_spike": {
-        "QUALITY": ("Review the recent damage entries for a common cause and hold the "
-                    "component lot if one is behind it.", "damage_quality_review"),
-        "PROC": ("Ask the component supplier about the lots behind the damage.",
-                 "damage_ask_supplier"),
-    },
-    "aged_receivable_worsening": {
-        "ACCTMGMT": ("Ask the customer about their overdue invoices and agree a date to pay.",
-                     "aged_ar_ask_customer"),
-    },
-    "stock_out_risk": {
-        "PROC": ("Expedite or add a purchase order for the item so it arrives before the "
-                 "first order hit ships.", "stock_expedite_supply"),
-        "SALES": ("Tell the customers hit before the date is missed and agree a later date "
-                  "or a partial shipment.", "stock_tell_customer"),
-        "OPS": ("Re-plan the orders hit around the stock that will arrive, and confirm the "
-                "new dates with the account owners.", "stock_replan"),
-        "WH": ("Count the item's stock and correct the record if it is wrong; the shortfall "
-               "rests on it.", "stock_count"),
-    },
-    "overdue_receivable": {
-        "FIN": ("Check for an unapplied payment or credit, then send the customer a payment "
-                "reminder (nothing is sent until you send it).", "receivable_check_remind"),
-        "SALES": ("Ask the customer when they will pay, and hold new orders on terms if "
-                  "Finance asks.", "receivable_ask_customer"),
-    },
-    "customer_demand_drop": {
-        "SALES": ("Call the customer: ask what changed and whether orders are going to "
-                  "another supplier.", "demand_call_customer"),
-        "ACCTMGMT": ("Review the account with the customer: open quotes, products they "
-                     "stopped buying and their plans.", "demand_review_account"),
-        "FIN": ("Update the forecast for this customer's lower orders.",
-                "demand_update_forecast"),
-    },
-    "promise_date_slip": {
-        "OPS": ("Find what delays this customer's orders (stock, capacity or shipping) and "
-                "re-plan the open ones.", "slip_replan"),
-        "SALES": ("Tell the customer the dates that will hold and stop promising dates "
-                  "Operations cannot meet.", "slip_tell_customer"),
-        "ACCTMGMT": ("Call the customer about the missed dates before they escalate, with "
-                     "the new dates from Operations.", "slip_call_customer"),
-    },
-    "margin_erosion": {
-        "FIN": ("Check whether cost went up or price went down on the recent orders, and "
-                "flag it for pricing.", "margin_check_cause"),
-        "SALES": ("Review the prices quoted to this customer or for this product against the "
-                  "earlier orders before quoting again.", "margin_review_quotes"),
-        "PROC": ("Check whether the item's purchase cost rose and whether a better price "
-                 "can be agreed.", "margin_check_cost"),
-    },
-    "supplier_reliability": {
-        "PROC": ("Ask the supplier why deliveries are later and get dates that hold, or "
-                 "line up another source.", "supplier_ask_why"),
-        "OPS": ("Plan with the supplier's later deliveries in mind and check the orders "
-                "that depend on its open purchase orders.", "supplier_plan_buffer"),
-    },
-    "unit_cost_jump": {
-        "PROC": ("Ask the supplier why the price changed and get the agreed price in "
-                 "writing before the next order.", "cost_jump_ask_supplier"),
-        "FIN": ("Check the cost against the supplier's invoice before it is paid, and "
-                "review the item's standard cost.", "cost_jump_check_invoice"),
-    },
-    "shipped_not_invoiced": {
-        "FIN": ("Raise the invoice for what shipped, or record the invoice that already "
-                "exists against the order.", "unbilled_invoice_now"),
-        "SALES": ("Confirm with the customer what was delivered so Finance can invoice it.",
-                  "unbilled_confirm_delivery"),
-        "OPS": ("Confirm the shipment really left and its quantities, so Finance can invoice "
-                "it.", "unbilled_confirm_shipment"),
-    },
-    "duplicate_customer_order": {
-        "SALES": ("Ask the customer whether the second order is wanted; draft the question "
-                  "(nothing is sent until you send it).", "duplicate_ask_customer"),
-        "OPS": ("Hold picking the later order until Sales confirms it is not a repeat.",
-                "duplicate_hold_picking"),
-    },
-    "recurring_component_damage": {
-        "QUALITY": ("Inspect the item's stock and its damage entries, and open a supplier "
-                    "complaint if it is the supplier's packaging.", "damage_inspect_complain"),
-        "PROC": ("Raise the damage with the supplier and ask for credit or a packaging "
-                 "change before the next order.", "damage_tell_supplier"),
-        "OPS": ("Check how the item is handled on the line and in storage.",
-                "damage_check_handling"),
-    },
-    "customer_chasing_order": {
-        "SALES": ("Reply to the customer with the drafted status and the date that will "
-                  "hold (nothing is sent until you send it).", "chase_reply_status"),
-        "OPS": ("Confirm what is holding the order up and the date it will ship, so Sales "
-                "can answer the customer.", "chase_confirm_date"),
-    },
-    "expedite_unanswered": {
-        "OPS": ("Confirm the date the order can ship or the PO can arrive, and answer the "
-                "expedite.", "expedite_confirm_date"),
-        "PROC": ("Chase the supplier for a firm date on the expedited purchase order.",
-                 "expedite_chase_supplier"),
-        "SALES": ("Tell the customer the date that will hold for the expedited order.",
-                  "expedite_tell_customer"),
-    },
-    "return_unanswered": {
-        "CS": ("Answer the customer's return or credit request: agree how the goods come "
-               "back, or say why not.", "return_answer"),
-        "SALES": ("Tell the customer whether the return or credit is agreed.",
-                  "return_tell_customer"),
-        "QUALITY": ("Find out what is wrong with the goods the customer wants to send back.",
-                    "return_check_quality"),
-        "FIN": ("Issue the agreed credit, or tell Sales why not.", "return_credit"),
-    },
-    "supplier_shortage_open_orders": {
-        "PROC": ("Ask the supplier for its new date or quantity, or find another source.",
-                 "shortage_ask_supplier"),
-        "OPS": ("Re-plan the open orders that depend on the short purchase order.",
-                "shortage_replan"),
-        "SALES": ("Tell the customers of the affected orders before their dates.",
-                  "shortage_tell_customers"),
-    },
-    "supplier_chasing_payment": {
-        "FIN": ("Check the supplier's invoice: pay it or tell the supplier when it will be "
-                "paid.", "payable_pay_or_date"),
-        "PROC": ("Make sure the supplier's chase is answered so supply is not held.",
-                 "payable_protect_supply"),
-    },
-    "tell_before_they_ask": {
-        "SALES": ("Send the customer the drafted note on where the order stands before its "
-                  "date (nothing is sent until you send it).", "chase_tell_first"),
-        "OPS": ("Check whether the order will be ready by its date and tell Sales.",
-                "chase_check_ready"),
-    },
-    "quality_hold_aging": {
-        "QUALITY": ("Test or review the held stock now and release or reject it.",
-                    "hold_release_or_reject"),
-        "OPS": ("Re-plan the orders waiting on the held stock, or ask QC for a decision.",
-                "hold_replan"),
-    },
-    "reject_trend": {
-        "QUALITY": ("Look at the rejects together and open a supplier complaint for the "
-                    "supplier's lots (the draft is on the alert).", "reject_open_complaint"),
-        "PROC": ("Raise the rejects with the supplier and ask for credit or replacement.",
-                 "reject_tell_supplier"),
-    },
-    "eta_slipped": {
-        "OPS": ("Check whether the plan still holds with the new date and move the work that "
-                "depends on it.", "date_moved_replan"),
-    },
-}
-# Departments that act alike share a voice: Quality Assurance and Quality Control as
-# Quality, Account Management as Sales.
-VOICE_OF = {"QA": "QUALITY", "QC": "QUALITY", "ACCTMGMT": "SALES"}
 SUSPECT_WORDS = "suspect source data"
+# What a reader with no alert types chosen or suggested is told (never "no department").
+NOTHING_CHOSEN = ("No alert types are chosen for you yet: choose the ones that are yours in "
+                  "Alerts. Items about your own records still reach you.")
 
 
 @dataclass(frozen=True)
 class Routing:
-    """Where a reader's work is routed: department codes and the Portal role; ``basis``
-    says where they came from (``employee``, ``fixture`` or a reason none is known)."""
-    departments: frozenset[str] = frozenset()
-    role: str = ""
+    """Which alert types are for one reader, and why: the one definition the briefing, the
+    SQL alerts, Home and Assist's suggestions read (owner 12-08: people, not boxes). Never a
+    department, a job title or an org-chart role:
+
+    * ``chosen`` / ``declined``: what the person said, with options, and the Workbench
+      remembers (``operating.watchlists.WatchStore.audience``); declining outranks
+      everything else, the owner's too;
+    * ``suggested``: the types the model picked from the people map's notes about what the
+      person actually handles (``operator_api.people_map``), each with its reason, as the
+      person may read those notes (``operator_api.notebook.about_person``);
+    * ``everything``: the owner, or a reader that is no employee (a fixture or local
+      session).
+
+    An item about the reader's own records is theirs whatever its type (``involvement``).
+    Routing never widens what a reader sees: it only chooses among visible events."""
+    chosen: frozenset[str] = frozenset()
+    declined: frozenset[str] = frozenset()
+    suggested: tuple[tuple[str, str], ...] = ()
     basis: str = "employee"
     everything: bool = False
     is_owner: bool = False
 
     @classmethod
-    def of(cls, entitlement: Any) -> "Routing":
-        """From an ``EmployeeEntitlement`` (None: not an employee, routed nothing)."""
+    def of(cls, entitlement: Any, *, chosen: Iterable[str] = (), declined: Iterable[str] = (),
+           suggested: Optional[Mapping[str, str]] = None) -> "Routing":
+        """From an ``EmployeeEntitlement`` (None: not an employee, routed nothing) and what
+        the person chose and the model suggested for them."""
         if entitlement is None or getattr(entitlement, "actor", None) is None:
             return cls(basis="not_an_employee")
-        departments = frozenset(getattr(entitlement, "routing_departments", ()) or ())
-        role = str(getattr(entitlement, "portal_role", "") or "")
         owner_fn = getattr(entitlement, "owner", None)
         code_fn = getattr(entitlement, "full_read_code", None)
         code = code_fn() if callable(code_fn) else None
         is_owner = bool(callable(owner_fn) and owner_fn()) or (
             isinstance(code, str) and code.endswith(":mail_all") and not code.endswith(":listed")
         )
-        return cls(departments, role, "employee" if departments or _admin(role) or is_owner
-                   else "no_department_on_record", is_owner=is_owner)
+        return cls(basis="employee", is_owner=is_owner).choosing(
+            chosen=chosen, declined=declined, suggested=suggested)
+
+    def choosing(self, *, chosen: Iterable[str] = (), declined: Iterable[str] = (),
+                 suggested: Optional[Mapping[str, str]] = None,
+                 suggestions_unread: bool = False) -> "Routing":
+        """This routing with the person's choices and the model's suggestions; ``basis``
+        says when nothing is chosen or suggested (``nothing_chosen``) or the suggestions
+        could not be read (``suggestions_unread``: said, never an empty silence)."""
+        from dataclasses import replace
+        chosen_set = frozenset(t for t in chosen if t in EVENT_TYPES)
+        declined_set = frozenset(t for t in declined if t in EVENT_TYPES)
+        picks = tuple(sorted((t, str(w or "")) for t, w in (suggested or {}).items()
+                             if t in EVENT_TYPES))
+        basis = self.basis
+        if basis in ("employee", "nothing_chosen", "suggestions_unread"):
+            basis = ("suggestions_unread" if suggestions_unread else "employee"
+                     if (chosen_set or picks or self.all_types) else "nothing_chosen")
+        return replace(self, chosen=chosen_set, declined=declined_set, suggested=picks,
+                       basis=basis)
 
     @property
     def all_types(self) -> bool:
-        """Routed every event type: told so, the owner, an Executive member or a Portal admin."""
-        return self.everything or self.is_owner or _admin(self.role) or bool(self.departments & EVERYTHING)
+        """Routed every event type (less what the person declined): the owner, or told so."""
+        return self.everything or self.is_owner
 
-    def routes(self, departments: Iterable[str]) -> bool:
-        return self.all_types or bool(self.departments & set(departments))
+    def routes(self, event_type: Any) -> bool:
+        """Whether alerts of ``event_type`` are for this reader. The late list is one choice
+        (``LATE_TYPES``: a late PO not yet stated late is "due today", the same list), so a
+        person who chose either gets both, and declining either declines both."""
+        if not isinstance(event_type, str):
+            return False
+        family = set(LATE_TYPES) if event_type in LATE_TYPES else {event_type}
+        if family & self.declined:
+            return False
+        return (self.all_types or bool(family & self.chosen)
+                or any(t in family for t, _ in self.suggested))
 
-
-def _admin(role: str) -> bool:
-    """The Portal's own admin test (roles.ts ``hasRole``: ADMIN or above; unknown: no)."""
-    from .employee_permissions_portal import is_admin
-
-    return bool(role) and is_admin(role)
-
-
-def event_departments(gap: Mapping[str, Any]) -> list[str]:
-    """The departments an event goes to: its type's and the codes its follow-up names."""
-    from . import answerers
-
-    kind = TYPE_OF_KIND.get(str(gap.get("kind")))
-    out = list(EVENT_TYPES[kind]["departments"]) if kind else []
-    codes = answerers.departments()
-    for who in (gap.get("follow_up") or {}).get("who_can_answer") or ():
-        if isinstance(who, str) and who in codes and who not in out:
-            out.append(who)
-    return out
+    def why(self, event_type: str) -> Optional[str]:
+        """Why this type is routed to the reader, in words (None: it is not)."""
+        if not self.routes(event_type):
+            return None
+        family = set(LATE_TYPES) if event_type in LATE_TYPES else {event_type}
+        if family & self.chosen:
+            return "You chose these alerts."
+        said = next((w for t, w in self.suggested if t in family), None)
+        if said is not None:
+            return ("Suggested from your work: " + said) if said else "Suggested from your work."
+        return "You see every alert type." if self.is_owner else None
 
 
 def _amount(event: Mapping[str, Any]) -> tuple[Decimal, str] | None:
@@ -1039,7 +819,6 @@ def _int(value: Any) -> int | None:
 class Item:
     gap: Mapping[str, Any]
     event_type: str
-    departments: list[str]
     order: int
     amount: tuple[Decimal, str] | None = None
     suspect: str | None = None
@@ -1073,7 +852,7 @@ def _item(gap: Mapping[str, Any], order: int, since: str | None, run_at: str | N
                 if verdict == "disagree" else None)
     basis = LINE_BASES.get(verdict, str(amount.get("basis") or ""))
     first = gap.get("first_seen") if isinstance(gap.get("first_seen"), str) else None
-    return Item(gap, kind, event_departments(gap), order, _amount(event),
+    return Item(gap, kind, order, _amount(event),
                 str(suspect)[:200] if suspect else None,
                 disagree, basis,
                 max(_int(event.get("orders_affected")) or 0, 0), days,
@@ -1341,7 +1120,7 @@ def _hidden(hidden: Mapping[str, int] | None, routing: Routing) -> dict[str, int
         name = TYPE_OF_KIND.get(kind)
         if name is None or HIDDEN_POLICY[name] != "count" or not int(n):
             continue
-        if routing.routes(event_departments({"kind": kind})):
+        if routing.routes(name):
             out[name] = out.get(name, 0) + int(n)
     return out
 
@@ -1358,9 +1137,12 @@ def build(inbox: Mapping[str, Any], *, routing: Routing, hidden: Mapping[str, in
     ``involved``: what the reader is involved in (``operating.involvement``), called with
     the records of every item the reader may see, in ranked order, returning an
     ``Involvement``. An item about the reader's own record (``yours``) is in their
-    briefing whether or not it is routed to their department, and every one of theirs is
+    briefing whether or not it is its type is routed to them, and every one of theirs is
     ranked before the rest (``RANK_BASIS``); it only ever chooses among items the reader's
     own trimmed inbox holds, so it never widens what they see."""
+    # a type the person chose is switched on for them (the registry lets a reader turn an off
+    # type on for themselves; a retired type never comes back)
+    enabled = tuple(set(enabled) | set(routing.chosen))
     if inbox.get("status") != "read":
         return {"schema": SCHEMA, "status": str(inbox.get("status") or "unavailable"),
                 "items": [], "top": 0, "groups": [], "checks": [], "types": [], "count": 0,
@@ -1411,12 +1193,12 @@ def build(inbox: Mapping[str, Any], *, routing: Routing, hidden: Mapping[str, in
     for item in visible:
         if item.event_type in OWN_MAIL and not item.yours:
             # a person's own mail (the inbox shows it to its owner only): theirs, whatever
-            # their department
+            # its type
             item.yours = [{"reason": "your_mail", "via": item.gap.get("object_id")}]
     mine: list[Item] = []
     others = 0
     for item in visible:
-        if item.yours or routing.routes(item.departments):
+        if item.yours or routing.routes(item.event_type):
             mine.append(item)
         else:
             others += 1
@@ -1506,8 +1288,9 @@ def read(inbox: Any, store: Any, *, reader: str, may_read: Any, held: Iterable[s
 
 
 def _routing_out(routing: Routing) -> dict[str, Any]:
-    return {"departments": sorted(routing.departments), "basis": routing.basis,
-            "everything": routing.all_types}
+    return {"basis": routing.basis, "everything": routing.all_types,
+            "chosen": sorted(routing.chosen), "declined": sorted(routing.declined),
+            "suggested": [{"event_type": t, "why": w} for t, w in routing.suggested]}
 
 
 def _first_found(event_type: str, kinds: Mapping[str, Any]) -> str | None:
@@ -1519,14 +1302,8 @@ def _first_found(event_type: str, kinds: Mapping[str, Any]) -> str | None:
 
 
 def next_action(event_type: str, routing: Routing | None = None) -> tuple[str, str]:
-    """The suggested next step of an event type for this reader: its department's words
-    (``NEXT_ACTIONS_BY_DEPARTMENT``) when it is routed by department, else the general one."""
-    voices = NEXT_ACTIONS_BY_DEPARTMENT.get(event_type) or {}
-    if routing is not None and not routing.all_types:
-        held = {VOICE_OF.get(d, d) for d in routing.departments}
-        for department, words in voices.items():
-            if department in held:
-                return words
+    """The suggested next step of an event type (one for every reader: never a
+    department's version of it)."""
     return NEXT_ACTIONS[event_type]
 
 
@@ -1579,7 +1356,8 @@ def _out(item: Item, n: int, kinds: Mapping[str, Any],
             "object_id": gap.get("object_id"), "object_type": gap.get("object_type"),
             "summary": summary, "why": follow_up.get("why"),
             "next_action": {"text": text, "rule": rule, "suggestion_only": True},
-            "facts": facts, "departments": item.departments,
+            "facts": facts,
+            "for_you": (routing.why(item.event_type) if routing is not None else None),
             "citations": list(gap.get("citations") or ()),
             **({"links": links} if links else {}),
             "acknowledged": item.acknowledged,
@@ -1778,8 +1556,8 @@ def today_line(briefing: Mapping[str, Any]) -> str:
     what sits in places it can't open)."""
     if briefing.get("status") != "read":
         return "Your briefing is not available yet: the watch list has not run on this data."
-    if (briefing.get("routing") or {}).get("basis") == "no_department_on_record":
-        return "No department is on record for you, so nothing is routed to you yet."
+    if (briefing.get("routing") or {}).get("basis") == "nothing_chosen":
+        return NOTHING_CHOSEN
     at_least = "" if briefing.get("counts_exact", True) else "at least "
     items = [i for i in briefing.get("items") or () if not i.get("acknowledged")]
     visit = bool(briefing.get("last_visit"))
@@ -1889,8 +1667,8 @@ def digest_text(briefing: Mapping[str, Any], *, first_name: str,
     tail = []
     other = int(briefing.get("other_teams") or 0)
     if other:
-        tail.append(f"{other} more you may see {'is' if other == 1 else 'are'} routed to "
-                    "other teams.")
+        tail.append(f"{other} more you may see {'is' if other == 1 else 'are'} of alert types "
+                    "not chosen for you.")
     for kind, n in (briefing.get("hidden_by_type") or {}).items():
         spec = EVENT_TYPES.get(kind)
         if spec and n:
@@ -1899,8 +1677,8 @@ def digest_text(briefing: Mapping[str, Any], *, first_name: str,
     for check in briefing.get("checks") or ():
         if check["status"] != "complete":
             tail.append(check["words"][0].upper() + check["words"][1:] + ".")
-    if (briefing.get("routing") or {}).get("basis") == "no_department_on_record":
-        tail.append("No department is on record for you, so nothing is routed to you yet.")
+    if (briefing.get("routing") or {}).get("basis") == "nothing_chosen":
+        tail.append(NOTHING_CHOSEN)
     if tail:
         lines += ["", *tail]
     lines += ["", "(Preview only: this digest is not sent.)"]

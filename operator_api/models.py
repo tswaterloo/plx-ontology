@@ -927,6 +927,9 @@ class WorkGroup(_Model):
     """Items grouped by what the person must do (Decide, Reply, Follow up, Heads up)."""
     title: str = ""
     items: list[WorkItem] = Field(default_factory=list)
+    at: Optional[int] = Field(None, json_schema_extra=_optional, description=(
+        "Which ``[[items]]`` mark of the answer's text the group stands at (0: the first); "
+        "none: printed under the answer."))
 
 
 class AnswerCheck(_Model):
@@ -941,6 +944,23 @@ class AnswerCheck(_Model):
     why: Optional[str] = Field(None, description="Why it was not checked.")
     disagrees: list[str] = Field(default_factory=list, description="Each claim it still "
                                  "disagrees with, with what the records show.")
+
+
+class AnswerChecked(_Model):
+    """The answer the session showed early and then checked itself in the same session
+    (``ask_checking``): ``checked`` (it held; anything written after is under the answer),
+    ``corrected`` (it did not hold; the answer is the corrected one, ``before`` the one shown
+    first), ``doubted`` (it did not hold and was not rewritten: the answer is the one shown,
+    ``why`` says what the check found) or ``unfinished`` (the session ended before the check's
+    result: never presented as checked)."""
+    state: Literal["checked", "corrected", "doubted", "unfinished"]
+    against: str = Field(description="What the answer was checked against, in the session's "
+                                     "words.")
+    why: Optional[str] = Field(None, json_schema_extra=_optional,
+                               description="What the check found (said when it did not hold).")
+    before: Optional[str] = Field(None, json_schema_extra=_optional,
+                                  description="The answer shown first, which the correction "
+                                              "replaced.")
 
 
 class AnswerInspect(_Model):
@@ -1130,6 +1150,10 @@ class AnswerPayload(_Model):
     check: Optional["AnswerCheck"] = Field(
         None, json_schema_extra=_optional,
         description="The second check of the answer against the database (Ask plan A4).")
+    checked: Optional[AnswerChecked] = Field(
+        None, json_schema_extra=_optional,
+        description="The session's own check of the answer it showed early: checked against "
+                    "what, and whether it held or was corrected (``ask_checking``).")
     inspect: Optional[AnswerInspect] = Field(
         None, json_schema_extra=_optional,
         description="The figures read again with no model call: second path, rows, period, "
@@ -1359,6 +1383,11 @@ class TokenEvent(_Model):
                         description="True: ``text`` is the answer so far in full (as the "
                                     "answer gate passed it) and replaces what was shown; "
                                     "false: ``text`` is appended.")
+    checking: Optional[str] = Field(
+        None, json_schema_extra=_optional,
+        description="Set when ``text`` is the answer the session has and is now checking: "
+                    "what it checks it against (``ask_checking``); the answer's ``checked`` "
+                    "says how the check ended.")
 
 
 class VerdictEvent(_Model):
@@ -3083,6 +3112,12 @@ class PersonQuestion(_Model):
     why: Optional[str] = None
 
 
+class PersonAlertPick(_Model):
+    """An alert type the model picked from a person's notes as theirs, with its reason."""
+    event_type: str
+    why: Optional[str] = None
+
+
 class PersonNotes(_Model):
     """What the Workbench noted about one person from what they do, as this reader may read
     it; ``hidden``: notes about them this reader may not read (counted, not shown)."""
@@ -3092,6 +3127,10 @@ class PersonNotes(_Model):
     notes: list[NotebookNote]
     hidden: int = 0
     questions: list[PersonQuestion] = Field(default_factory=list)
+    alerts: list[PersonAlertPick] = Field(
+        default_factory=list, json_schema_extra=_optional,
+        description="The alert types the model picked from these notes as this person's, "
+                    "each with its reason (only those whose every note this reader may read).")
 
 
 class PersonCorrectionRequest(_Model):
@@ -3399,6 +3438,32 @@ class AlertType(_Model):
     roles: list[str] = Field(default_factory=list)
 
 
+class AlertAudienceType(_Model):
+    """One alert type and whether it is for you: what you chose (``choice``), what the
+    model suggested from what you handle (``suggested``: its reason), and the result."""
+    event_type: str
+    label: str
+    choice: Optional[Literal["mine", "not_mine"]] = None
+    suggested: Optional[str] = Field(None, description="Why the model suggested it from the "
+                                     "notes about your work; null when it did not.")
+    routed: bool = Field(description="Its alerts reach you (your choice outranks the "
+                                     "suggestion; the owner gets every type not declined).")
+
+
+class AlertAudience(_Model):
+    """Which alert types are yours: never decided by a department or a job title."""
+    types: list[AlertAudienceType]
+    basis: str = Field(description="employee, nothing_chosen, suggestions_unread, "
+                       "not_an_employee or rights_unresolved.")
+    suggestions_read: bool = Field(True, description="False: the suggestions from your work "
+                                   "could not be read just now (your own choices still hold).")
+
+
+class AlertAudienceChoice(_Model):
+    """Your word on one alert type: ``mine``, ``not_mine`` or null (let the suggestion decide)."""
+    choice: Optional[Literal["mine", "not_mine"]] = None
+
+
 class AlertKinds(_Model):
     """The alert registry (operating/alert_kinds.json)."""
     rule: str
@@ -3409,6 +3474,9 @@ class AlertKinds(_Model):
 class BriefingItem(_Model):
     """One event routed to this reader, as its own grant shows it."""
     rank: int = Field(ge=1)
+    for_you: Optional[str] = Field(None, json_schema_extra=_optional,
+                                   description="Why alerts of this type reach you: you chose "
+                                   "them, or the reason they were suggested from your work.")
     id: str
     event_type: EventType
     label: str = Field(description="The event type in words, e.g. 'Late purchase order'.")
@@ -3548,7 +3616,6 @@ class Briefing(_Model):
                                            "no count are absent).")
     rank_basis: str
     routing_basis: str
-    departments: list[str] = Field(default_factory=list)
     last_visit: Optional[str] = None
     as_of: Optional[str] = None
     complete: bool
@@ -4342,13 +4409,8 @@ class TeamPerson(_Model):
 
 
 class TeamStanding(_Model):
-    """Where a person stands among the people of their role (``operator_api.team_rank``), last
-    28 days, by contribution and by need, never by message counts; ``why`` says it in words."""
-    role: str
-    compared_with: str
-    of: int
-    output_rank: int = Field(description="1 = most closed and handled in the role.")
-    need_rank: int = Field(description="1 = most waiting on them and slowest to reply in the role.")
+    """A person's own figures (``operator_api.team_rank``) over the window, never a score, a
+    rank or a role group; ``why`` says them in words."""
     closed: int
     replies: int
     handled: int = Field(description="Records created or changed in BC, Portal, Sage, FileMaker, "
@@ -6853,6 +6915,13 @@ class ChartSpec(_Model):
     trend: bool = Field(False, json_schema_extra=_optional,
                         description="A scatter's least-squares line and correlation r.")
     bins: Optional[int] = Field(None, ge=1, le=40, json_schema_extra=_optional)
+    over_time: dict[str, Literal["flow", "level"]] = Field(
+        default_factory=dict, json_schema_extra=_optional, description=(
+            "Per value column, what it is over time as the requester said: flow (added up "
+            "when a long series is drawn by week, month or year) or level (each period's "
+            "last value). A column not named is a level, never added up."))
+    over_time_why: Optional[str] = Field(None, max_length=300, json_schema_extra=_optional,
+                                         description="The requester's reason for over_time.")
 
 
 class AskChartSeries(_Model):

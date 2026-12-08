@@ -1064,7 +1064,17 @@ export function answerToMarkdown(
   if (heading) {
     blocks.push(`## ${heading}`);
   }
-  const direct = answer.direct_answer?.trim();
+  // an items block's place in the text (``[[items]]``): its groups written there as lists
+  let mark = 0;
+  const direct = answer.direct_answer
+    ?.replace(/^[ \t]*\[\[items\]\][ \t]*$/gm, () => {
+      const at = mark++;
+      return (answer.work_items ?? [])
+        .filter((g) => g.at === at)
+        .map((g) => [`**${g.title}**`, ...(g.items ?? []).map((i) => `- ${[i.who, i.when].filter(Boolean).join(", ")}${i.who || i.when ? ": " : ""}${i.text}`)].join("\n"))
+        .join("\n\n");
+    })
+    .trim();
   if (direct) {
     blocks.push(direct);
   } else {

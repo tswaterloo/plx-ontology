@@ -896,7 +896,8 @@ class ObjectWorkspace:
 
     def briefing(self, *, inbox: Any = None, since_visit: bool = False) -> dict[str, Any]:
         """This reader's briefing (``operating.briefing``): the proactive events of the
-        gap inbox its grant shows, routed to it by department, ranked, with the count of
+        gap inbox its grant shows, of the alert types routed to it (``routing``), ranked,
+        with the count of
         those routed to it that it may not see (never named) and what is new since its last
         visit. ``not_configured`` without a grant or a store."""
         from operating import briefing as bf
@@ -972,11 +973,17 @@ class ObjectWorkspace:
                       tuple(sorted(identity.object_ids)), identity.basis)
 
     def routing(self) -> Any:
-        """Where this reader's work is routed (``operating.briefing.Routing``): an
-        employee's Portal-confirmed and Entra departments and Portal role; a reader that is
-        no employee (a fixture or local session) is routed every visible event. An
-        employee whose rights cannot be resolved is routed nothing."""
+        """Which alert types are for this reader (``operating.briefing.Routing``): the ones
+        they chose (remembered in their watch store, ``WatchStore.audience``), less the ones
+        they declined; the owner every type. The model's suggestions from the people map's
+        notes are added by the API (``page_sql.suggested_alerts``), which may read them as
+        the reader. A reader that
+        is no employee (a fixture or local session) is routed every visible event. An
+        employee whose rights cannot be resolved is routed nothing. Choices that cannot be
+        read raise: never a reader silently routed nothing."""
         from operating import briefing as bf
+        from operating import proactive_engine as pe
+        from operating import watchlists as wl
         from operating.employee_permissions import employee_principals
 
         if not employee_principals(self.actor):
@@ -986,7 +993,12 @@ class ObjectWorkspace:
             entitlement = gate.entitlement(self.actor) if gate is not None else None
         except Exception:  # noqa: BLE001 - an unresolved employee is routed nothing
             return bf.Routing(basis="rights_unresolved")
-        return bf.Routing.of(entitlement)
+        path = getattr(self.store_status, "store_path", None)
+        said = (wl.WatchStore(wl.watch_path(path)).audience(pe.reader_key(self.actor))
+                if path is not None else {})
+        return bf.Routing.of(entitlement,
+                             chosen=[t for t, c in said.items() if c == "mine"],
+                             declined=[t for t, c in said.items() if c == "not_mine"])
 
     def briefing_seen(self, *, inbox: Any = None) -> str:
         """Mark this reader's briefing seen now: its next "since your last visit"."""

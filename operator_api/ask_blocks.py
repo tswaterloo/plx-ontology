@@ -161,10 +161,18 @@ def _line(value: Any) -> Optional[str]:
     return " ".join(value.split()) if isinstance(value, str) and value.strip() else None
 
 
+# Where an items block stood in the answer's text: the app prints the block's groups there
+# (live 12-08: "These need you first:" followed by nothing, the items printed under the whole
+# answer). No digits, so no figure check ever reads it.
+ITEMS_MARK = "[[items]]"
+
+
 def take_items(text: str) -> tuple[str, list[dict[str, Any]]]:
-    """(``text`` without its readable items blocks, their groups in order). A block that is
-    not JSON of the shape stays in the text."""
+    """(``text`` with each readable items block replaced by ``ITEMS_MARK`` on a line of its
+    own, their groups in order, each with ``at``: the number of the mark it stands at). A
+    block that is not JSON of the shape stays in the text."""
     groups: list[dict[str, Any]] = []
+    marks = [0]
 
     def one(match: "re.Match[str]") -> str:
         try:
@@ -186,11 +194,17 @@ def take_items(text: str) -> tuple[str, list[dict[str, Any]]]:
                     return match.group(0)
                 rows.append({k: _line(i.get(k)) for k in ("source", "who", "when", "ref")}
                             | {"text": what})
-            out.append({"title": _line(g.get("title")) or "", "items": rows})
+            out.append({"title": _line(g.get("title")) or "", "items": rows,
+                        "at": marks[0]})
         groups.extend(out)
-        return ""
+        marks[0] += 1
+        return "\n\n" + ITEMS_MARK + "\n\n"
 
-    return _ITEMS.sub(one, text or "").strip(), groups
+    out = _ITEMS.sub(one, text or "")
+    if marks[0]:   # the mark on a line of its own, one blank line either side
+        out = re.sub(r"\s*\n" + re.escape(ITEMS_MARK) + r"\n\s*", "\n\n" + ITEMS_MARK + "\n\n",
+                     "\n" + out + "\n")
+    return out.strip(), groups
 
 
 def link_items(groups: list[dict[str, Any]], events: Any) -> list[dict[str, Any]]:
@@ -219,5 +233,6 @@ def link_items(groups: list[dict[str, Any]], events: Any) -> list[dict[str, Any]
                 if label:
                     row["source"] = label
             rows.append(row)
-        out.append({"title": g["title"], "items": rows})
+        out.append({"title": g["title"], "items": rows,
+                    **({"at": g["at"]} if isinstance(g.get("at"), int) else {})})
     return out

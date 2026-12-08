@@ -10,7 +10,7 @@ from unittest.mock import patch
 from operating.assist_matters import ensure_items_view
 from operating.autopilot_reading import audiences_readable, may_show
 from operating.purchasing_loop import EvidenceCitation, LifecycleEvent, prepared_updates
-from operator_api.insights import Spec, _dept_filtered_specs
+from operator_api.insights import Spec
 
 
 class TestOwnMailAudienceDoor(unittest.TestCase):
@@ -186,34 +186,6 @@ class TestPoUpdateCopyHygiene(unittest.TestCase):
         change = u.proposal["arguments"]["change"]
         self.assertEqual(change["trackingNumber"], "1Z999AA10123456784")
         self.assertEqual(change["shippedAt"], "2026-11-12T12:00:00.000Z")
-
-
-class TestFinanceMeasuresDeptScope(unittest.TestCase):
-    def _spec(self, iid: str, group: str) -> Spec:
-        return Spec(id=iid, title=iid, about=iid, sql="SELECT 1", chart="line", group=group, scope="everyone")
-
-    def test_finance_measures_hidden_for_production_purchasing_quality_but_kept_for_finance_and_exec(self) -> None:
-        specs = [
-            self._spec("measure_revenue", "Measures: Finance"),
-            self._spec("measure_gross_margin", "Measures: Finance"),
-            self._spec("measure_batches_produced", "Measures: Production"),
-            self._spec("measure_purchases_ordered", "Measures: Purchasing"),
-            self._spec("stock_vs_open_orders", "Operations"),
-        ]
-        backend = SimpleNamespace()
-        reader = SimpleNamespace()
-        for dept in ("production", "purchasing", "quality"):
-            with patch("operator_api.home_needs.reader_primary_role", return_value=dept):
-                kept = [s.id for s in _dept_filtered_specs(backend, reader, specs, everyone=False)]
-            self.assertNotIn("measure_revenue", kept)
-            self.assertNotIn("measure_gross_margin", kept)
-            self.assertIn("measure_batches_produced", kept)
-        with patch("operator_api.home_needs.reader_primary_role", return_value="finance"):
-            kept_fin = [s.id for s in _dept_filtered_specs(backend, reader, specs, everyone=False)]
-        self.assertIn("measure_revenue", kept_fin)
-        with patch("operator_api.home_needs.reader_primary_role", return_value="production"):
-            kept_exec = [s.id for s in _dept_filtered_specs(backend, reader, specs, everyone=True)]
-        self.assertIn("measure_revenue", kept_exec)
 
 
 if __name__ == "__main__":

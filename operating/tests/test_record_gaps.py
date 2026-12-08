@@ -1,0 +1,218 @@
+"""``operating.pg.record_gaps``: a row the source mirror holds, due (first captured no later
+than the newest capture the served store holds for its binding) and not served is a gap, for
+every binding the schema reads from the mirror (none listed by hand). A served row, a row
+captured after the delta's reach, a row the binding's filter leaves out, one with no key and
+one that does not parse are counted, never gaps; a binding the check cannot judge says why.
+12-08 live: FileMaker's lines of PO5702-PO5707 were captured 12-04 and served only 12-08, so
+every reader saw those orders unpriced."""
+from __future__ import annotations
+
+import io
+import json
+import sqlite3
+from contextlib import redirect_stdout
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+from ontology.project import object_id_of
+from operating.pg import record_gaps as rg
+
+REL = "public.generated_purchase_order_item"
+
+
+def _schema(**extra):
+    def binding(bid, rel, key=("id",), **kw):
+        return {"id": bid, "source": "portal_api", "relation": rel, "key": list(key), **kw}
+    types = {"Line": {"bindings": [binding("p.item", REL,
+                                           where=[{"path": "kind", "op": "eq",
+                                                   "value": "PO"}])]},
+             # the Portal ETL re-inserts these rows under fresh ids: not judged
+             "Copy": {"bindings": [binding("p.copy", "public.app_production_task")]},
+             # a filter over a link, not a column: not judged
+             "Odd": {"bindings": [binding("p.odd", "public.odd",
+                                          where=[{"link": "x", "op": "present"}])]},
+             # another source family: not this check's
+             "Mail": {"bindings": [{"id": "m.mail", "source": "graph_mail", "key": ["id"]}]},
+             **extra}
+    return SimpleNamespace(object_types=types, link_types={})
+
+
+def _mirror(rows):
+    """rows: (relation, key id, first capture, row dict or raw text, missing)."""
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE row_current (relation TEXT, key_json TEXT, run_index INTEGER, "
+               "row_json TEXT, first_seen_capture INTEGER, missing_from_source_since TEXT, "
+               "deleted_in_source TEXT, absent_since_capture INTEGER)")
+    for i, (rel, key, first, row, missing) in enumerate(rows):
+        db.execute("INSERT INTO row_current VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)",
+                   (rel, json.dumps({"id": key}), i, row if isinstance(row, str)
+                    else json.dumps(row), first, missing))
+    return db
+
+
+class _Pg:
+    """Held objects (and which are missing from the source), their handles' captures, open
+    removals and the people exclusion, per binding."""
+
+    def __init__(self, served, captures, removed=None, excluded=(), missing=()):
+        self.served, self.captures = served, captures
+        self.removed, self.excluded, self.missing = removed or {}, set(excluded), set(missing)
+
+    def execute(self, sql, params=()):
+        if sql is rg.HELD_OF:
+            return iter([(o, o in self.missing) for o in self.served.get(params[0], ())])
+        if sql is rg.HANDLES_OF:
+            return iter([(f"api://{REL}/%7B%7D@5a1c29f59e06162d-{c}",)
+                         for c in self.captures.get(params[0], ())])
+        if sql is rg.REMOVED:
+            return iter([(o, b) for o, b in self.removed.items()
+                         if o.split(":")[1] in params[0]])
+        if sql is rg.EXCLUDED:
+            return iter([(o,) for o in sorted(self.excluded) if o.split(":")[1] in params[0]])
+        raise AssertionError(sql)
+
+
+def _oid(n, tid="Line", bid="p.item"):
+    return object_id_of(tid, bid, {"id": n})
+
+
+class RecordGapsTests(unittest.TestCase):
+    def test_each_captured_row_is_served_in_flight_or_a_gap_and_the_rest_counted(self):
+        rows = [(REL, 1, 100, {"id": 1, "kind": "PO"}, None),        # served
+                (REL, 2, 100, {"id": 2, "kind": "PO"}, None),        # the gap (PO5702's line)
+                (REL, 3, 900, {"id": 3, "kind": "PO"}, None),        # captured after reach
+                (REL, 4, 100, {"id": 4, "kind": "SO"}, None),        # the filter leaves it out
+                (REL, 5, 100, {"kind": "PO"}, None),                 # no key column
+                (REL, 6, 100, "{not json", None),                    # does not parse
+                (REL, 7, 100, {"id": 7, "kind": "PO"}, "2026-12-01"),  # gone from the source
+                ("public.app_production_task", 8, 100, {"id": 8}, None),
+                ("public.odd", 9, 100, {"id": 9}, None)]
+        pg = _Pg({"p.item": [_oid(1)], "p.copy": [], "p.odd": []},
+                 {"p.item": [100, 500], "p.copy": [100], "p.odd": [100]})
+        out = rg.audit(lambda: pg, _mirror(rows), _schema())
+        item = out["bindings"]["p.item"]
+        self.assertEqual({k: item[k] for k in ("captured", "served", "gap", "in_flight",
+                                                 "filtered", "no_key", "unreadable")},
+                         {"captured": 6, "served": 1, "gap": 1, "in_flight": 1, "filtered": 1,
+                          "no_key": 1, "unreadable": 1})
+        self.assertEqual((item["gaps"], item["reach"], out["gap"]), ([_oid(2)], 500, 1))
+        self.assertEqual(out["bindings"]["p.copy"]["not_checked"], "etl_reinserted")
+        self.assertEqual(out["bindings"]["p.odd"]["not_checked"], "where_over_link")
+        self.assertNotIn("m.mail", out["bindings"])
+        self.assertIn("graph_mail", out["families_not_checked"])
+        self.assertNotIn("portal_api", out["families_not_checked"])
+
+    def test_what_the_store_keeps_out_on_purpose_is_counted_never_a_gap(self):
+        """Review 12-08: an open removal (a source soft delete, with or without its object
+        row), an object missing from the source and the people exclusion are decisions of
+        the store: counted by kind (removals by basis), never gaps, so a queue never
+        re-projects them every run. A held object is served whatever a view later decides
+        about it (a never-for-AI or pilot row is still a held record, not a gap)."""
+        rows = [(REL, n, 100, {"id": n, "kind": "PO"}, None) for n in range(1, 7)]
+        pg = _Pg({"p.item": [_oid(1), _oid(2), _oid(4)]}, {"p.item": [100]},
+                 removed={_oid(1): "source_soft_delete",        # held, soft-deleted
+                          _oid(3): "missing_from_source",       # removal, no object row
+                          'Other:x.y:{"id":3}': "source_soft_delete"},  # another binding
+                 excluded={_oid(5)}, missing={_oid(2)})
+        item = rg.audit(lambda: pg, _mirror(rows), _schema())["bindings"]["p.item"]
+        self.assertEqual({k: item[k] for k in ("served", "removed", "missing", "excluded",
+                                                 "gap")},
+                         {"served": 1, "removed": 2, "missing": 1, "excluded": 1, "gap": 1})
+        self.assertEqual(item["removed_by"], {"source_soft_delete": 1,
+                                              "missing_from_source": 1})
+        self.assertEqual(item["gaps"], [_oid(6)])
+
+    def test_no_removal_read_no_binding_judged(self):
+        """Without the removals and the exclusion every held-out record would read as a
+        gap: nothing is judged, every binding is said read_failed (fail closed)."""
+        class NoRemovals(_Pg):
+            def execute(self, sql, params=()):
+                if sql is rg.REMOVED:
+                    raise RuntimeError("canceled")
+                return super().execute(sql, params)
+        rows = [(REL, 1, 100, {"id": 1, "kind": "PO"}, None)]
+        out = rg.audit(lambda: NoRemovals({}, {"p.item": [100]}), _mirror(rows), _schema())
+        self.assertEqual((out["gap"], out["failed"]), (0, 3))
+        self.assertTrue(all(b["not_checked"].startswith("read_failed")
+                            for b in out["bindings"].values()))
+
+    def test_a_binding_never_served_is_not_judged_and_said(self):
+        """No served version: nothing measures the delta's reach (and a binding the
+        projector never projects is no gap of the delta): said, never counted as gaps."""
+        rows = [(REL, n, 100, {"id": n, "kind": "PO"}, None) for n in range(3)]
+        out = rg.audit(lambda: _Pg({}, {}), _mirror(rows), _schema())
+        self.assertEqual(out["bindings"]["p.item"]["not_checked"], "no_served_version")
+        self.assertEqual(out["gap"], 0)
+
+    def test_no_row_lost_or_doubled_at_1_10_60(self):
+        for n in (1, 10, 60):
+            rows = [(REL, i, 100, {"id": i, "kind": "PO"}, None) for i in range(n)]
+            rows += [(REL, i, 100, {"id": i, "kind": "PO"}, None) for i in range(n)]  # 2nd run
+            served = [_oid(i) for i in range(0, n, 2)]
+            pg = _Pg({"p.item": served}, {"p.item": [100]})
+            out = rg.audit(lambda: pg, _mirror(rows), _schema())["bindings"]["p.item"]
+            self.assertEqual((out["captured"], out["served"], out["gap"]),
+                             (n, len(served), n - len(served)))
+            self.assertEqual(out["gaps"], sorted(_oid(i) for i in range(1, n, 2)))
+
+    def test_a_binding_whose_read_keeps_failing_is_said_never_taken_as_complete(self):
+        """12-08 on the standby: a long read was cancelled (conflict with recovery). Each
+        binding reads on a fresh connection and is retried; one still failing is
+        ``read_failed`` and counted, and a queue is refused from such a partial audit."""
+        rows = [(REL, 1, 100, {"id": 1, "kind": "PO"}, None)]
+        calls = {"n": 0}
+
+        def flaky():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("conflict with recovery")
+            return _Pg({"p.item": [], "p.copy": [], "p.odd": []}, {"p.item": [100]})
+        out = rg.audit(flaky, _mirror(rows), _schema())
+        self.assertEqual((out["bindings"]["p.item"]["gap"], out["failed"]), (1, 0))
+
+        def broken():
+            raise RuntimeError("down")
+        out = rg.audit(broken, _mirror(rows), _schema())
+        self.assertEqual(out["bindings"]["p.item"]["not_checked"], "read_failed: RuntimeError")
+        self.assertEqual((out["gap"], out["failed"]), (0, 3))   # every judged binding
+        with mock.patch.object(rg, "audit", return_value=out), \
+                mock.patch("psycopg.connect") as connect, mock.patch("sqlite3.connect"):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(rg.main(["queue", "L", "--max", "5", "--dsn", "x"]), 2)
+            connect.assert_not_called()
+        self.assertIn("no queue from a partial audit", buf.getvalue())
+
+    def test_queue_takes_gaps_once_in_order_and_the_summary_keeps_counts(self):
+        report = {"bindings": {"b": {"gap": 3, "gaps": ["x2", "x1", "x3"]},
+                               "a": {"gap": 2, "gaps": ["x1", "y"]}}, "gap": 5}
+        self.assertEqual(rg.to_queue(report, 3), ["x1", "y", "x2"])
+        report["bindings"]["b"]["gaps"] = [f"z{i}" for i in range(50)]
+        short = rg.summary(report)["bindings"]["b"]
+        self.assertEqual((short["gap"], len(short["gap_sample"])), (3, rg.SAMPLE))
+        self.assertNotIn("gaps", short)
+
+    def test_capture_of_reads_only_mirror_handles(self):
+        self.assertEqual(rg.capture_of(f"api://{REL}/x@5a1c29f59e06162d-154329"), 154329)
+        for bad in ("graph-mail://a/b@1", None, 7, "api://x/y@gen"):
+            self.assertIsNone(rg.capture_of(bad))
+
+    def test_an_unreadable_mirror_fails_closed_with_exit_2(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = rg.main(["audit", "--state", "/nonexistent/state", "--dsn", "x"])
+        self.assertEqual(code, 2)
+        self.assertIn("mirror_unreadable", buf.getvalue())
+
+    def test_gaps_exit_1_and_none_exit_0(self):
+        for gaps, code in ((1, 1), (0, 0)):
+            report = {"bindings": {}, "gap": gaps, "failed": 0}
+            with mock.patch.object(rg, "audit", return_value=report), \
+                    mock.patch("psycopg.connect"), \
+                    mock.patch("sqlite3.connect"), redirect_stdout(io.StringIO()):
+                self.assertEqual(rg.main(["audit", "--dsn", "x"]), code)
+
+
+if __name__ == "__main__":
+    unittest.main()

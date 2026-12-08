@@ -310,6 +310,52 @@ class WatchMixin:
     def watch_read(self, reader: Reader, request: m.WatchReadRequest) -> m.WatchReadResult:
         return self._watch(reader, lambda ctx: mark_read(ctx, request.alert_ids))
 
+    def alert_audience(self, reader: Reader) -> m.AlertAudience:
+        """Which alert types are the reader's (``briefing.Routing``): their own choices from
+        their watch store and the model's suggestions from the notes about their work."""
+        from .page_sql import reader_scope, suggested_alerts
+        picks, picks_read = suggested_alerts(self, reader)
+        said = self._watch(reader, lambda ctx: wl.WatchStore(ctx.path).audience(ctx.reader)
+                           if ctx.path is not None else {}, fast=True)
+        try:
+            routing = reader_scope(self, reader).routing
+        except Exception:  # noqa: BLE001 - said: nothing routed is shown as such
+            routing = None
+        return audience_view(said, picks, picks_read, routing)
+
+    def alert_audience_choose(self, reader: Reader, event_type: str,
+                              choice: Optional[str]) -> m.AlertAudience:
+        """Remember the reader's choice for one alert type, then their audience as it is now."""
+        from . import page_sql
+
+        def write(ctx: WatchContext) -> None:
+            if ctx.path is None:
+                raise UserFacing("not_configured", "Alerts are not set up here.", 409)
+            try:
+                wl.WatchStore(ctx.path).choose(ctx.reader, event_type, choice)
+            except wl.RuleRefused as refused:
+                raise UserFacing("invalid_request", " ".join(refused.problems), 422) from None
+        self._watch(reader, write)
+        page_sql.forget_scope(self, reader)
+        return self.alert_audience(reader)
+
+
+def audience_view(said: Mapping[str, str], picks: Mapping[str, str], picks_read: bool,
+                  routing: Any) -> m.AlertAudience:
+    """Every alert type a person may be routed (the retired ones aside), with their choice,
+    the suggestion and whether it reaches them."""
+    from operating import alert_kinds
+    from operating import briefing as bf
+    routes = getattr(routing, "routes", None)
+    types = [m.AlertAudienceType(
+        event_type=t, label=spec["label"],
+        choice=said.get(t) if said.get(t) in ("mine", "not_mine") else None,
+        suggested=(picks[t] or "Suggested from your work.") if t in picks else None,
+        routed=bool(callable(routes) and routes(t)))
+        for t, spec in bf.EVENT_TYPES.items() if not alert_kinds.retired(t)]
+    basis = str(getattr(routing, "basis", "") or "unread")
+    return m.AlertAudience(types=types, basis=basis, suggestions_read=picks_read)
+
 
 class MockWatchMixin(WatchMixin):
     """The demo server's watchlists: its own file in a temporary directory, every demo

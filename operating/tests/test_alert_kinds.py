@@ -51,8 +51,9 @@ class Registry(unittest.TestCase):
         kinds = {k["kind"] for k in ak.registry()["kinds"]}
         for t in ak.registry()["types"]:
             self.assertIn(t["kind"], kinds, t["type"])
-        # the merge: dozens of detector types, about eighteen alert kinds
-        alerts = [k for k in ak.registry()["kinds"] if k["surface"] == "alert"]
+        # the merge: dozens of detector types, about eighteen alert kinds (plus the model's)
+        alerts = [k for k in ak.registry()["kinds"] if k["surface"] == "alert"
+                  and k["kind"] != "model_alert"]
         self.assertLessEqual(len(alerts), 21)
         self.assertGreater(len(types), 3 * len(alerts))
 
@@ -109,7 +110,8 @@ class Registry(unittest.TestCase):
     def test_every_active_non_retired_type_is_on_or_restored_pending_recheck(self):
         """Every kept (non-retired) alert type in the registry is either hand-verified ON
         or one of the 4 restored operational types pending post-fix live re-check."""
-        restored_off = {"po_due", "eta_slipped", "vendor_no_reply", "customer_order_at_risk"}
+        restored_off = {"po_due", "eta_slipped", "vendor_no_reply", "customer_order_at_risk",
+                        "model_alert"}   # the model's alerts: off until measured, opt-in
         active = [t for t in ak.registry()["types"] if not t.get("retired")]
         off = {t["type"] for t in active if t["default"] != "on"}
         self.assertEqual(off, restored_off, f"unexpected active OFF types: {off - restored_off}")

@@ -67,6 +67,7 @@ export function AlertFired({ item, now = new Date() }: { item: BriefingItem; now
         <Row label="Whose" testId="alert-owner">
           {item.yours === true ? "Yours" : item.yours === false ? "Not routed to you" : <span className="text-faint">Owner not on record</span>}
           {(item.why_yours ?? [])[0] && <span className="text-muted">: {readable((item.why_yours ?? [])[0])}</span>}
+          {item.for_you && <span className="block text-muted" data-testid="alert-for-you">{item.for_you}</span>}
         </Row>
         {(item.counterpart || typeof item.orders_affected === "number") && (
           <Row label="Touches">

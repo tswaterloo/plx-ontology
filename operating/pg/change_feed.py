@@ -58,7 +58,10 @@ PRUNED = "_pruned"   # change_cursors row: the newest seq pruned
 # every consumer that reads the feed; any other name is refused (a typo would otherwise
 # start a cursor nobody reads and hold rows until they age out)
 CONSUMERS = frozenset({"proactive_incremental", "ai_watcher", "autopilot_follow",
-                       "vendor_watch", "truth_check"})
+                       "vendor_watch", "truth_check", "alert_judge"})
+# consumers switched on by a setting (their timer is enabled by hand): none is expected to
+# follow before its first cursor write; once it has one it is watched like every other
+OPT_IN = frozenset({"alert_judge"})
 KINDS = {"n": "new", "c": "changed", "r": "removed", "l": "linked", "m": "migrated"}
 SOURCES = ("delta", "whole_steps", "migration", "links", "purge")
 KEEP_DAYS = float(os.environ.get("PLX_CHANGE_FEED_KEEP_DAYS", "7"))

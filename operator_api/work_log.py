@@ -1185,6 +1185,43 @@ class WorkLog:
             return None
         return detail if isinstance(detail, dict) else None
 
+    def asks_matching(self, reader: Optional[str], words: Sequence[str]
+                      ) -> Optional[list[dict[str, Any]]]:
+        """Every kept Ask answer (``kind`` ask, ``verb`` asked) whose question or kept answer
+        holds any of ``words`` (case-insensitive; none: every one), newest first, as rows
+        (``seq``, ``at``, ``reader``, ``reader_name``, ``title``, ``detail`` JSON text):
+        ``reader``'s own, or everyone's (None: the owner's read). A chat its reader deleted is
+        left out; every row passes the people exclusion now. None while the exclusion cannot
+        decide (fail closed: nothing shown). Nothing is cut: every match is returned
+        (``plx.history`` pages them)."""
+        guard = self.guard()
+        if guard is None or getattr(guard, "unavailable", "absent"):
+            return None
+        where = ["e.kind = 'ask'", "e.verb = 'asked'",
+                 "NOT EXISTS (SELECT 1 FROM thread_hidden h WHERE h.reader = e.reader "
+                 "AND h.thread = e.thread)"]
+        args: list[Any] = []
+        if reader is not None:
+            where.append("e.reader = ?")
+            args.append(reader)
+        said = [w.lower() for w in words if w and w.strip()]
+        if said:
+            ors = []
+            for word in said:
+                like = "%" + word.replace("\\", "\\\\").replace("%", "\\%") \
+                    .replace("_", "\\_") + "%"
+                ors.append("lower(e.title) LIKE ? ESCAPE '\\' OR "
+                           "lower(coalesce(e.detail, '')) LIKE ? ESCAPE '\\'")
+                args += [like, like]
+            where.append("(" + " OR ".join(ors) + ")")
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT e.seq, e.at, e.reader, e.reader_name, e.title, e.detail, e.people "
+                "FROM event e WHERE " + " AND ".join(where) + " ORDER BY e.seq DESC",
+                args).fetchall()
+        return [{k: r[k] for k in ("seq", "at", "reader", "reader_name", "title", "detail")}
+                for r in rows if not _row_excluded(guard, r)]
+
     def written(self, keys: Sequence[str]) -> set[str]:
         """Which of these ``once`` keys are already in the log."""
         with self._lock:

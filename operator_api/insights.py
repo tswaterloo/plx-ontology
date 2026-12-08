@@ -1349,101 +1349,6 @@ class NotKept(Exception):
     """``insight_result(kept_only=True)``: nothing kept would answer the tile now."""
 
 
-_ROLE_INSIGHT_PRIORITY: dict[str, tuple[str, ...]] = {
-    "executive": (
-        "revenue_this_month_outlook", "receivables_to_chase", "customers_waiting",
-        "customers_below_cost", "customers_price_dropped", "customers_lost",
-        "supplier_lead_time", "stock_vs_open_orders",
-    ),
-    "owner": (
-        "revenue_this_month_outlook", "receivables_to_chase", "customers_waiting",
-        "customers_below_cost", "customers_price_dropped", "customers_lost",
-        "supplier_lead_time", "stock_vs_open_orders",
-    ),
-    "purchasing": (
-        "supplier_lead_time", "stock_vs_open_orders", "requests_topics",
-        "waiting_on_others", "approvals_waiting", "decisions_said",
-    ),
-    "customer_service": (
-        "customers_waiting", "customers_reply_unknown", "customer_mail", "stock_vs_open_orders",
-        "customers_lost", "complaints_latest", "feedback_topics",
-        "customers_price_dropped", "customers_below_cost", "requests_topics",
-    ),
-    "finance_ap": (
-        "supplier_lead_time", "revenue_this_month_outlook", "receivables_to_chase",
-        "customers_below_cost", "customers_price_dropped", "approvals_waiting",
-    ),
-    "finance": (
-        "receivables_to_chase", "revenue_this_month_outlook", "customers_below_cost",
-        "customers_price_dropped", "customers_lost", "supplier_lead_time",
-    ),
-    "quality": (
-        "complaints_latest", "feedback_topics", "approvals_waiting",
-        "approvals_decided", "approval_speed", "stock_vs_open_orders",
-        "planner_open", "decisions_said",
-    ),
-    "production": (
-        "stock_vs_open_orders", "supplier_lead_time", "approvals_waiting",
-        "planner_open", "requests_topics", "decisions_said",
-    ),
-    "engineering": (
-        "approvals_waiting", "planner_open", "decisions_said",
-        "team_waiting", "colleagues_waiting", "team_output",
-    ),
-}
-
-
-# Department-scoped built-in insights: full-access leaders (Vince,
-# Ricardo, Rishi, Stephen / PLX_FULL_READERS / owners) see every department's tiles;
-# departmental staff only see tiles belonging to their own department (in addition to
-# their own self-scoped tiles and any custom insights they create within their door ACL).
-_DEPT_INSIGHT_ALLOWED_ROLES: dict[str, frozenset[str]] = {
-    "revenue_this_month_outlook": frozenset({"finance", "finance_ap"}),
-    "receivables_to_chase": frozenset({"finance", "finance_ap"}),
-    "customers_below_cost": frozenset({"finance", "finance_ap"}),
-    "customers_price_dropped": frozenset({"finance", "finance_ap", "customer_service"}),
-    "customers_lost": frozenset({"customer_service", "finance"}),
-    "customer_mail": frozenset({"customer_service", "finance"}),
-    "customers_waiting": frozenset({"customer_service", "finance"}),
-    "customers_reply_unknown": frozenset({"customer_service", "finance"}),
-    "supplier_lead_time": frozenset({"purchasing", "production", "finance_ap", "finance"}),
-}
-
-
-def _dept_filtered_specs(backend: Any, reader: Any, specs: list[Spec],
-                         everyone: bool) -> list[Spec]:
-    """Filter out-of-department built-in Insights for non-full-access staff while keeping
-    full visibility for company-wide leaders (``everyone=True``) and ordering the kept
-    tiles with the reader's department first."""
-    try:
-        from .home_needs import reader_primary_role
-        role = reader_primary_role(backend, reader)
-    except Exception:  # noqa: BLE001 - best-effort role lookup
-        role = None
-    if not everyone and role and role not in ("executive", "owner"):
-        specs = [
-            s for s in specs
-            if (
-                s.id not in _DEPT_INSIGHT_ALLOWED_ROLES
-                or role in _DEPT_INSIGHT_ALLOWED_ROLES[s.id]
-            )
-            and (
-                s.group != "Measures: Finance"
-                or role in ("finance", "finance_ap")
-            )
-        ]
-    priority = _ROLE_INSIGHT_PRIORITY.get(role or "")
-    if not priority:
-        return specs
-    rank = {iid: idx for idx, iid in enumerate(priority)}
-    return sorted(specs, key=lambda s: (rank.get(s.id, len(priority)), 0))
-
-
-def _role_ordered_specs(backend: Any, reader: Any, specs: list[Spec]) -> list[Spec]:
-    """Backwards-compatible alias ordering specs by reader role without filtering."""
-    return _dept_filtered_specs(backend, reader, specs, everyone=True)
-
-
 def _home_fit(backend: Any, reader: Any, specs: Sequence[Spec]) -> Optional[m.HomeFit]:
     """Home's start for ``reader`` from their work (``home_fit``); a failure is logged and said
     as ``unread`` (the dashboard itself is never lost to it)."""
@@ -1483,11 +1388,11 @@ class InsightsMixin:
     def _builtin_for(self, reader: Any, everyone: bool) -> list[Spec]:
         """The built-ins ``reader`` is shown: the scope's own, less the views over the
         communications findings (message text) for a reader without full read over every
-        source and mailbox (``feedback.owner_open``), and gated by department for
-        non-full-access staff."""
-        specs = [s for s in declared() if (everyone or s.scope != "full")
-                 and (not reads_findings(s) or self._findings_open(reader))]
-        return _dept_filtered_specs(self, reader, specs, everyone)
+        source and mailbox (``feedback.owner_open``). No department or title hides one:
+        each reads AS the reader, through their door, so the permission rules (finance
+        and quality markings, the people exclusion) already decide what it shows them."""
+        return [s for s in declared() if (everyone or s.scope != "full")
+                and (not reads_findings(s) or self._findings_open(reader))]
 
     @staticmethod
     def _findings_open(reader: Any) -> bool:

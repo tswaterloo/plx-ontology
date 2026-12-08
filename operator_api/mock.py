@@ -1017,12 +1017,17 @@ class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMix
                  # three demo orders the late-order check could not judge (no lines)
                  "rules": [{"rule": "late_customer_order", "not_evaluated": len(_UNJUDGED),
                             "not_evaluated_by_reason": {"no_order_lines": len(_UNJUDGED)}}]}
-        found = bf.build(inbox, routing=bf.Routing(frozenset({"PROC", "QUALITY"})),
+        found = bf.build(inbox, routing=bf.Routing(basis="fixture", everything=True),
                          hidden={"lot_on_hold": 3, "vendor_no_reply": 1},
                          last_visit=_iso(24), since_visit=since_visit)
         for item in found["items"]:
             labels.setdefault(item["object_id"], item["object_id"].split(":")[-1])
         return found, labels
+
+    def alert_routing(self, reader: Reader) -> Any:
+        """The demo is a fixture: every alert type is routed (``home_needs.reader_routing``)."""
+        from operating import briefing as bf
+        return bf.Routing(basis="fixture", everything=True)
 
     def briefing(self, reader: Reader, *, since_visit: bool = False) -> m.Briefing:
         from operating import briefing as bf

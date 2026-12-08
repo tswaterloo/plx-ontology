@@ -585,6 +585,40 @@ def hosts_open(backend: Any, reader: Any, handles: Sequence[str],
     return True
 
 
+def withheld_now(backend: Any, reader: Any, answer: Mapping[str, Any], *, budget: Any = None,
+                 rechecked: Optional[list[str]] = None,
+                 shared_owner_key: Optional[str] = None) -> Optional[str]:
+    """Why a kept Ask answer is not shown to ``reader`` now (one of ``REASONS``), or None:
+    the one decision for every place a kept answer is shown again (a reopened chat turn,
+    ``plx.history``). Its cited sources and query results (``backend.ask_withheld``), an
+    instruction's meetings (``backend.instruction_withheld``) and a data notebook note it used
+    (``notebook.closed``); anything undecidable withholds it (``UNDECIDED``, logged).
+    ``shared_owner_key``: a shared thread's owner, whose door is never the reader's."""
+    from . import notebook
+    from .ask_drafts import cited_handles
+    try:
+        handles = cited_handles(answer)
+        if shared_owner_key is not None:
+            try:
+                held = backend.ask_withheld(reader, handles, answer=answer, rechecked=rechecked,
+                                            budget=budget, shared_owner_key=shared_owner_key)
+            except TypeError:
+                # test doubles with narrower ask_withheld signatures
+                held = backend.ask_withheld(reader, handles, answer=answer,
+                                            rechecked=rechecked, budget=budget)
+        else:
+            held = backend.ask_withheld(reader, handles, answer=answer, rechecked=rechecked,
+                                        budget=budget)
+        again = getattr(backend, "instruction_withheld", None)
+        held = held or (again(reader, answer) if again else None)
+        # a data notebook note the answer used is a source too
+        held = held or (SOURCE_CLOSED if notebook.closed(backend, reader, answer) else None)
+    except Exception as error:  # noqa: BLE001 - undecidable: withheld, said so
+        LOG.warning("kept answer not decided: %s", type(error).__name__)
+        held = UNDECIDED
+    return held or None
+
+
 class Budget:
     """One page request's time for re-reading kept results and re-opening host sources:
     ``REOPEN_SECONDS`` in all, at most ``CHECK_SECONDS`` per read. A page must not hang on a
@@ -606,4 +640,4 @@ class Budget:
 
 __all__ = ["Budget", "MOVED", "host_opens", "hosts_open", "NOT_KEPT", "REASONS", "RECHECKED",
            "REFUSED", "SOURCE_CLOSED", "UNDECIDED", "UNREAD", "UPDATING", "check", "keeps_out",
-           "names_any", "reads_view", "reason", "recheck", "saved_result"]
+           "names_any", "reads_view", "reason", "recheck", "saved_result", "withheld_now"]

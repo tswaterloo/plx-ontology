@@ -89,101 +89,39 @@ def _reader(email: str, *, view_as: bool = False) -> SimpleNamespace:
 
 
 class MultiPersonaBroadcastAndRoleTests(unittest.TestCase):
-    def test_broadcast_scopes_match_each_employees_actual_department_and_title(self) -> None:
+    def test_broadcast_scopes_follow_what_each_person_chose_never_their_title(self) -> None:
+        """Owner 12-08 (people, not boxes): the same directory rows that once decided scopes by
+        title now decide nothing; each person's own routing does."""
+        from operating import briefing as bf
+        cases = {
+            "diane@petrasoap.com": (bf.Routing().choosing(chosen=("po_late",)), {"purchasing"}),
+            "ali@petrasoap.com": (bf.Routing().choosing(suggested={"lot_on_hold": "releases holds"}),
+                                  {"qc"}),
+            # an AP clerk who said customer drops are theirs gets them, whatever the title says
+            "urmela@petrasoap.com": (bf.Routing().choosing(chosen=("customer_demand_drop",)),
+                                     {"sales"}),
+            "ricardo@petrasoap.com": (bf.Routing().choosing(), set()),
+            "vince@petrasoap.com": (bf.Routing(is_owner=True).choosing(), {"qc", "purchasing", "sales"}),
+        }
         with patch.object(hn, "_load_staff_rows", return_value=STAFF_ROSTER):
-            # Owner sees all company-wide scopes
-            with patch("operator_api.feedback.owner_open", return_value=True):
-                self.assertEqual(
-                    hn._reader_broadcast_scopes(None, _reader("alex@example.com")),
-                    hn.ALL_BROADCAST_SCOPES,
-                )
-            with patch("operator_api.feedback.owner_open", return_value=False):
-                # GM / top ops leader (27 reports, no manager) sees all scopes
-                self.assertEqual(
-                    hn._reader_broadcast_scopes(None, _reader("vince@petrasoap.com")),
-                    hn.ALL_BROADCAST_SCOPES,
-                )
-                # IC Production/Tech gets zero broadcast clutter
-                self.assertEqual(
-                    hn._reader_broadcast_scopes(None, _reader("ricardo@petrasoap.com")),
-                    frozenset(),
-                )
-                # Diane: Sourcing & Procurement Coordinator under AD dept Customer Service -> purchasing ONLY
-                self.assertEqual(
-                    hn._reader_broadcast_scopes(None, _reader("diane@petrasoap.com")),
-                    frozenset({"purchasing"}),
-                )
-                # Viktoria: Account Manager -> sales ONLY
-                self.assertEqual(
-                    hn._reader_broadcast_scopes(None, _reader("viktoria@petrasoap.com")),
-                    frozenset({"sales"}),
-                )
-                # Urmela: Accounts Payable Clerk -> purchasing ONLY (never sales demand drops)
-                self.assertEqual(
-                    hn._reader_broadcast_scopes(None, _reader("urmela@petrasoap.com")),
-                    frozenset({"purchasing"}),
-                )
-                # Connie: Finance (AR/general) -> sales
-                self.assertEqual(
-                    hn._reader_broadcast_scopes(None, _reader("connie@petrasoap.com")),
-                    frozenset({"sales"}),
-                )
-                # Ali: QA/QC Manager with 8 direct reports -> qc ONLY (never late POs or sales margin loss)
-                self.assertEqual(
-                    hn._reader_broadcast_scopes(None, _reader("ali@petrasoap.com")),
-                    frozenset({"qc"}),
-                )
-                # Nichole: QC/QA Technician -> qc ONLY
-                self.assertEqual(
-                    hn._reader_broadcast_scopes(None, _reader("nichole@petrasoap.com")),
-                    frozenset({"qc"}),
-                )
-                # Hannah & Oleg: Production managers -> purchasing ONLY (never QC or sales)
-                self.assertEqual(
-                    hn._reader_broadcast_scopes(None, _reader("hannah@petrasoap.com")),
-                    frozenset({"purchasing"}),
-                )
-                self.assertEqual(
-                    hn._reader_broadcast_scopes(None, _reader("oleg@petrasoap.com")),
-                    frozenset({"purchasing"}),
-                )
-                # Greg: Marketing manager (1 report) -> sales ONLY (never 111 Late POs)
-                self.assertEqual(
-                    hn._reader_broadcast_scopes(None, _reader("greg.m@petrasoap.com")),
-                    frozenset({"sales"}),
-                )
+            for email, (routing, want) in cases.items():
+                with patch.object(hn, "reader_routing", return_value=routing):
+                    self.assertEqual(hn._reader_broadcast_scopes(None, _reader(email)),
+                                     frozenset(want), email)
+            # routing that cannot be read reaches no broadcast group (fail closed)
+            with patch.object(hn, "reader_routing", return_value=None):
+                self.assertEqual(hn._reader_broadcast_scopes(None, _reader("ali@petrasoap.com")),
+                                 frozenset())
 
-    def test_role_tailored_insights_and_workflow_templates_differ_by_department(self) -> None:
+    def test_insights_and_workflow_templates_are_the_same_list_for_every_department(self) -> None:
         builtins = list(api_ins.declared())
-        with patch.object(hn, "_load_staff_rows", return_value=STAFF_ROSTER), \
-                patch("operator_api.feedback.owner_open", return_value=False):
-            diane_ins = [s.id for s in api_ins._role_ordered_specs(None, _reader("diane@petrasoap.com"), builtins)]
-            viktoria_ins = [s.id for s in api_ins._role_ordered_specs(None, _reader("viktoria@petrasoap.com"), builtins)]
-            connie_ins = [s.id for s in api_ins._role_ordered_specs(None, _reader("connie@petrasoap.com"), builtins)]
-            urmela_ins = [s.id for s in api_ins._role_ordered_specs(None, _reader("urmela@petrasoap.com"), builtins)]
-            ali_ins = [s.id for s in api_ins._role_ordered_specs(None, _reader("ali@petrasoap.com"), builtins)]
-            hannah_ins = [s.id for s in api_ins._role_ordered_specs(None, _reader("hannah@petrasoap.com"), builtins)]
-
-            # Every persona keeps the exact same full set of tiles (none hidden), only ordered by role
-            full_set = {s.id for s in builtins}
-            for ordered in (diane_ins, viktoria_ins, connie_ins, urmela_ins, ali_ins, hannah_ins):
-                self.assertEqual(set(ordered), full_set)
-                self.assertEqual(len(ordered), len(builtins))
-
-            self.assertEqual(diane_ins[0], "supplier_lead_time")
-            self.assertEqual(viktoria_ins[0], "customers_waiting")
-            self.assertEqual(connie_ins[0], "receivables_to_chase")
-            self.assertEqual(urmela_ins[0], "supplier_lead_time")
-            self.assertEqual(ali_ins[0], "complaints_latest")
-            self.assertEqual(hannah_ins[0], "stock_vs_open_orders")
-
-            # Starter workflow templates also lead with each department's real workflows
-            self.assertEqual(api_wf._templates(None, _reader("diane@petrasoap.com"))[0].template_id, "late-pos-weekly")
-            self.assertEqual(api_wf._templates(None, _reader("viktoria@petrasoap.com"))[0].template_id, "customer-order-status-digest")
-            self.assertEqual(api_wf._templates(None, _reader("urmela@petrasoap.com"))[0].template_id, "reconcile-supplier-invoices")
-            self.assertEqual(api_wf._templates(None, _reader("connie@petrasoap.com"))[0].template_id, "ap-ar-overdue-review")
-            self.assertEqual(api_wf._templates(None, _reader("ali@petrasoap.com"))[0].template_id, "qc-hold-impact")
-            self.assertEqual(api_wf._templates(None, _reader("nichole@petrasoap.com"))[0].template_id, "qc-hold-impact")
+        with patch.object(hn, "_load_staff_rows", return_value=STAFF_ROSTER):
+            from operator_api import assist_workflows as aw
+            a = [t.template_id for t in aw._templates(None, _reader("diane@petrasoap.com"))]
+            b = [t.template_id for t in aw._templates(None, _reader("ali@petrasoap.com"))]
+        self.assertEqual(a, b)
+        self.assertFalse(hasattr(api_ins, "_role_ordered_specs"))
+        self.assertTrue(builtins)
 
 
 class OpenWorkUnlockAndFailClosedTests(unittest.TestCase):

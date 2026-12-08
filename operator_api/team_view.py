@@ -882,14 +882,11 @@ def enrich_from_pg(
         except Exception:  # noqa: BLE001
             LOG.warning("team_view: biz.meetings enrichment failed", exc_info=True)
 
-    # Enrich missing department/title/roles from biz.staff so staff without snapshot role
-    # tags fall into their real org-chart department or title rather than "No role".
+    # Enrich missing department/title from biz.staff (shown as the directory says them).
     try:
         with _subtx():
             has_staff = bool(pg.execute("SELECT to_regclass('biz.staff') IS NOT NULL").fetchone()[0])
             if has_staff:
-                from operating import autopilot_roster as ar_roster
-                from operating import team_activity as ta
                 for pid, email, dept, title in pg.execute(
                     "SELECT person_id, email, to_jsonb(s)->>'department', to_jsonb(s)->>'title' "
                     "FROM biz.staff s WHERE person_id IS NOT NULL"
@@ -907,14 +904,8 @@ def enrich_from_pg(
                         slot_row["department"] = dept_s
                     if title_s and not slot_row.get("job_title"):
                         slot_row["job_title"] = title_s
-                    if not slot_row.get("roles") and (dept_s or title_s):
-                        if not ar_roster.is_non_operational_staff(dept_s, title_s):
-                            inferred = [
-                                r for r in ar_roster.DEPARTMENT_RULES
-                                if r in ta.ROLE_LABELS and ar_roster.staff_matches_role(r, dept_s, title_s)
-                            ]
-                            if inferred:
-                                slot_row["roles"] = inferred
+                    # the directory's department and title are shown as the directory says
+                    # them; a work role is never inferred from them (people, not boxes)
     except Exception:  # noqa: BLE001 - best-effort org-chart enrichment
         LOG.warning("team_view: biz.staff org-chart enrichment failed", exc_info=True)
 
@@ -985,9 +976,8 @@ class TeamViewMixin:
 
     def my_roles(self, reader: Reader) -> list[str]:
         """The reader's own work roles in the team snapshot (``team_activity.ROLE_LABELS``
-        keys, e.g. ``purchasing``), falling back to ``biz.staff`` org-chart role resolution
-        when the snapshot has no role tags (e.g. executive CEO under legacy AD dept ``IT``
-        or newly added Finance/Quality/Purchasing staff)."""
+        keys, e.g. ``purchasing``); none when the snapshot holds none for them (never a
+        role guessed from the org chart or a title)."""
         from operating import team_activity as ta
         roles: set[str] = set()
         try:
@@ -997,25 +987,8 @@ class TeamViewMixin:
         except Exception:  # noqa: BLE001 - a default, never a page failure
             LOG.warning("team_view: my_roles snapshot read failed", exc_info=True)
             roles = set()
-        kept = sorted(r for r in roles if r in ta.ROLE_LABELS)
-        if kept:
-            return kept
-        try:
-            from .home_needs import reader_primary_role
-            primary = reader_primary_role(self, reader)
-        except Exception:  # noqa: BLE001 - best-effort org-chart role fallback
-            LOG.debug("team_view: my_roles org-chart fallback failed", exc_info=True)
-            primary = None
-        fallback_map = {
-            "executive": ["finance"],
-            "finance": ["finance"],
-            "finance_ap": ["finance", "payables"],
-            "purchasing": ["purchasing"],
-            "quality": ["quality"],
-            "customer_service": ["customer_service"],
-            "production": ["production_planning"],
-        }
-        return [r for r in fallback_map.get(primary or "", ()) if r in ta.ROLE_LABELS]
+        # the work roles the snapshot learned from what they did; never a title's guess
+        return sorted(r for r in roles if r in ta.ROLE_LABELS)
 
     def _team_scope(self, reader: Reader) -> tuple[bool, frozenset[str], Callable[[str], bool], bool]:
         """(sees everyone, the reader's own ids, whether a person is shown to nobody)."""

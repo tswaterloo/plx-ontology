@@ -63,9 +63,9 @@ class TimeOrderTest(unittest.TestCase):
         self.assertNotIn("aggregation", out)
 
     def test_additive_reads_the_catalogue(self):
-        self.assertTrue(ch._additive({"id": "revenue"}))
-        self.assertFalse(ch._additive({"id": "no-such"}))
-        self.assertFalse(ch._additive(None))
+        self.assertTrue(ch._additive({"id": "revenue"})[0])
+        self.assertFalse(ch._additive({"id": "no-such"})[0])
+        self.assertFalse(ch._additive(None)[0])
 
 
 if __name__ == "__main__":

@@ -815,6 +815,31 @@ class WatchStore:
                 "SELECT rule_id, text, spec, description, at, baseline_at, state, note "
                 "FROM rules WHERE reader = ? ORDER BY at DESC", (reader,))]
 
+    def audience(self, reader: str) -> dict[str, str]:
+        """The alert types this person said are theirs (``mine``) or not (``not_mine``)."""
+        with closing(_connect(self.path)) as conn:
+            return {r["event_type"]: r["choice"] for r in conn.execute(
+                "SELECT event_type, choice FROM audience WHERE reader = ?", (reader,))}
+
+    def choose(self, reader: str, event_type: str, choice: str | None) -> dict[str, Any]:
+        """Remember the person's choice for one alert type: ``mine``, ``not_mine`` or None
+        (forget it: the model's suggestion decides again). An unknown type or choice is
+        refused, never stored."""
+        from . import briefing as bf
+        if event_type not in bf.EVENT_TYPES:
+            raise RuleRefused(["That is not an alert type."])
+        if choice not in ("mine", "not_mine", None):
+            raise RuleRefused(["Choose mine, not mine, or neither."])
+        with closing(_connect(self.path)) as conn:
+            if choice is None:
+                conn.execute("DELETE FROM audience WHERE reader = ? AND event_type = ?",
+                             (reader, event_type))
+            else:
+                conn.execute("INSERT OR REPLACE INTO audience (reader, event_type, choice, at) "
+                             "VALUES (?, ?, ?, ?)", (reader, event_type, choice,
+                                                     _now(self.clock)))
+        return {"event_type": event_type, "choice": choice}
+
     def signal_reads(self, reader: str) -> set[str]:
         with closing(_connect(self.path)) as conn:
             return {r[0] for r in conn.execute(

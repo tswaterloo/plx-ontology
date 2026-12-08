@@ -72,55 +72,6 @@ ACTIVITY_RULES = {
     "production_planning": ("production_materials_internal",),
     "rnd": ("rnd_sample_project",),
 }
-# Org-chart department and job-title routing rules (``biz.staff`` / org capture): ensures
-# operational roles reach the actual department staff (such as QA/QC technicians who work
-# on the floor rather than sending high-volume email) while keeping IT/software engineers and
-# executives out of operational pools unless explicitly opted in.
-_NON_OPERATIONAL_TITLE_RE = re.compile(
-    r"\b(?:software(?:\s+engineer|\s+developer)?|developer|programmer|devops|"
-    r"systems?\s+engineer|site\s+reliability|sre|data\s+engineer|ml\s+engineer|"
-    r"ai\s+engineer|it\s+(?:manager|director|specialist|support|admin(?:istrator)?|engineer|lead)|"
-    r"information\s+technology|chief\s+executive|ceo|president|founder|co-founder)\b",
-    re.IGNORECASE,
-)
-_NON_OPERATIONAL_DEPT_RE = re.compile(
-    r"^(?:it|information\s+technology|software|engineering|executive|exec)$",
-    re.IGNORECASE,
-)
-DEPARTMENT_RULES: dict[str, tuple[re.Pattern[str], re.Pattern[str]]] = {
-    "quality": (
-        re.compile(r"\b(?:qa\s*/\s*qc|qa|qc|quality(?:\s+(?:assurance|control))?|regulatory)\b", re.I),
-        re.compile(r"\b(?:qa\s*/\s*qc|qa|qc|quality(?:\s+(?:assurance|control|manager|tech(?:nician)?|inspector|specialist|coordinator|analyst))?|regulatory)\b", re.I),
-    ),
-    "purchasing": (
-        re.compile(r"\b(?:purchasing|procurement|supply\s+chain|sourcing)\b", re.I),
-        re.compile(r"\b(?:buyer|purchas(?:er|ing)|procurement|supply\s+chain|sourcing|materials?\s+buyer)\b", re.I),
-    ),
-    "finance": (
-        re.compile(r"\b(?:finance|accounting|accounts?\s+(?:payable|receivable)|controller)\b", re.I),
-        re.compile(r"\b(?:accountant|accounting|finance|financial|controller|bookkeeper|billing|accounts?\s+(?:payable|receivable)|\bap\b|\bar\b)\b", re.I),
-    ),
-    "receivables": (
-        re.compile(r"\b(?:accounts?\s+receivable|\bar\b|billing|collections?|finance|accounting)\b", re.I),
-        re.compile(r"\b(?:accounts?\s+receivable|\bar\b|billing|collections?|credit\s+(?:analyst|controller|specialist))\b", re.I),
-    ),
-    "payables": (
-        re.compile(r"\b(?:accounts?\s+payable|\bap\b|finance|accounting)\b", re.I),
-        re.compile(r"\b(?:accounts?\s+payable|\bap\b|payables?)\b", re.I),
-    ),
-    "customer_service": (
-        re.compile(r"\b(?:sales|customer\s+service|account\s+management|client\s+services?|order\s+entry)\b", re.I),
-        re.compile(r"\b(?:account\s+(?:manager|executive)|sales|customer\s+service|client\s+service|csr|order\s+entry)\b", re.I),
-    ),
-    "production_planning": (
-        re.compile(r"\b(?:production\s+planning|planning|scheduling|operations|manufacturing|production)\b", re.I),
-        re.compile(r"\b(?:production\s+(?:planner|manager|coordinator|supervisor|lead|scheduler)|planner|scheduler|operations\s+(?:manager|director)|manufacturing)\b", re.I),
-    ),
-    "rnd": (
-        re.compile(r"\b(?:r\s*&\s*d|rnd|research|formulation|product\s+development|lab(?:oratory)?)\b", re.I),
-        re.compile(r"\b(?:chemist|formulator|r\s*&\s*d|rnd|research|product\s+development|npd)\b", re.I),
-    ),
-}
 # Measured over the 90 days before 2026-10-06: 0.3 keeps each role to the few people whose
 # work it is (label artwork, touched by many, is no role's evidence; the owner's share of any
 # one role stays under it).
@@ -128,102 +79,6 @@ ACTIVITY_FOCUS = 0.3
 ROLE_NAMES = frozenset(RULES) | frozenset(ACTIVITY_RULES)
 CHUNK = 2000
 MAX_MEMBERS = 30
-
-
-def _has_operational_title(title: str) -> bool:
-    """True when an explicit job title clearly names an operational/business role
-    (e.g. 'Account Executive', 'CM Operations Director', 'Buyer', 'QA/QC Manager')
-    that should override a legacy AD 'IT' department bucket."""
-    job = str(title or "").strip()
-    if not job:
-        return False
-    return any(title_re.search(job) for _dept_re, title_re in DEPARTMENT_RULES.values())
-
-
-def is_non_operational_staff(department: str = "", title: str = "") -> bool:
-    """True for IT, software engineering, or executive roles that should not be auto-routed
-    operational department queues (such as QA/QC holds or production planning) unless
-    explicitly opted in. An explicit non-IT operational job title (such as 'Account Executive'
-    or 'Operations Director') overrides a legacy AD 'IT' department grouping."""
-    dept = str(department or "").strip()
-    job = str(title or "").strip()
-    if job and _NON_OPERATIONAL_TITLE_RE.search(job):
-        return True
-    if dept and _NON_OPERATIONAL_DEPT_RE.match(dept):
-        if job and _has_operational_title(job):
-            return False
-        return True
-    return False
-
-
-def staff_matches_role(role: str, department: str = "", title: str = "") -> bool:
-    """True when a staff member's org-chart department or job title belongs to ``role``
-    (always False for IT/software engineers and executives so e.g. a software engineer listed
-    under Production never receives operational QA/QC or planning queues)."""
-    rule = DEPARTMENT_RULES.get(role)
-    if rule is None:
-        return False
-    if is_non_operational_staff(department=department, title=title):
-        return False
-    dept_re, title_re = rule
-    dept = str(department or "").strip()
-    job = str(title or "").strip()
-    if role == "production_planning":
-        if job and title_re.search(job):
-            return True
-        if dept and re.search(r"\b(?:planning|scheduling|operations|manufacturing)\b", dept, re.I):
-            return True
-        return False
-    if role in ("receivables", "payables"):
-        if job and title_re.search(job):
-            return True
-        specific = (
-            r"\b(?:accounts?\s+receivable|\bar\b|billing|collections?)\b"
-            if role == "receivables"
-            else r"\b(?:accounts?\s+payable|\bap\b|payables?)\b"
-        )
-        return bool(dept and re.search(specific, dept, re.I))
-    return bool((dept and dept_re.search(dept)) or (job and title_re.search(job)))
-
-
-def derive_from_staff(
-    staff_rows: Sequence[Mapping[str, Any]],
-    role: str,
-    people: Any = None,
-) -> list[str]:
-    """Cleared staff ``person_id`` values whose org-chart department or title matches ``role``."""
-    if role not in ROLE_NAMES:
-        raise KeyError(role)
-    if people is not None and getattr(people, "unavailable", None):
-        return []
-    matched: list[str] = []
-    for row in staff_rows:
-        pid = str(row.get("person_id") or "").strip().lower()
-        if not pid:
-            continue
-        if people is not None and not people.identity_clear(pid):
-            continue
-        if staff_matches_role(
-            role,
-            department=str(row.get("department") or ""),
-            title=str(row.get("title") or ""),
-        ):
-            matched.append(pid)
-    return sorted(set(matched))[:MAX_MEMBERS]
-
-
-def _non_operational_ids(staff_rows: Sequence[Mapping[str, Any]] | None) -> set[str]:
-    if not staff_rows:
-        return set()
-    out: set[str] = set()
-    for row in staff_rows:
-        pid = str(row.get("person_id") or "").strip().lower()
-        if pid and is_non_operational_staff(
-            department=str(row.get("department") or ""),
-            title=str(row.get("title") or ""),
-        ):
-            out.add(pid)
-    return out
 
 
 def _load_staff_rows() -> list[dict[str, str]]:
@@ -292,16 +147,13 @@ def derive_activity(people: Any, role: str, found: Mapping[str, Mapping[str, set
                     min_share: float = 0.1,
                     staff_rows: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
     """A role of ``ACTIVITY_RULES`` from ``activity``'s conversations combined with org-chart
-    department/title matching when ``staff_rows`` is supplied (module doc)."""
+    (module doc); ``staff_rows`` is no longer read: no department or title adds anyone."""
     from . import workflows as wf
     flows = set(ACTIVITY_RULES[role])
     fallback = set(wf.load()["fallback"].values()) | {"unclassified"}
-    blocked = _non_operational_ids(staff_rows)
     scores: dict[str, int] = {}
     focus: dict[str, float] = {}
     for who, by_flow in found.items():
-        if str(who).strip().lower() in blocked:
-            continue
         mine = set().union(*(c for f, c in by_flow.items() if f in flows)) if any(
             f in flows for f in by_flow) else set()
         named = set().union(*(c for f, c in by_flow.items() if f not in fallback)) if any(
@@ -315,21 +167,17 @@ def derive_activity(people: Any, role: str, found: Mapping[str, Mapping[str, set
     by_activity = sorted((w for w, s in scores.items() if s >= min_records and top
                           and s / top >= min_share and focus[w] >= ACTIVITY_FOCUS),
                          key=lambda w: (-scores[w], w))
-    by_org = derive_from_staff(staff_rows, role, people) if staff_rows else []
-    members = list(dict.fromkeys([*by_org, *by_activity]))[:MAX_MEMBERS]
+    members = list(by_activity)[:MAX_MEMBERS]
     evidence: dict[str, dict[str, Any]] = {}
-    org_set = set(by_org)
     for w in members:
         ev: dict[str, Any] = {}
         if w in scores:
             ev["score"] = scores[w]
             ev["focus"] = round(focus[w], 3)
-        if w in org_set:
-            ev["org_department"] = True
         evidence[w] = ev
     return {"status": "complete", "role": role, "window": [since, until], "members": members,
             "evidence": evidence,
-            "candidates": len(scores) + len(org_set - set(scores)), "excluded_dropped": excluded,
+            "candidates": len(scores), "excluded_dropped": excluded,
             "portal_flags_unresolved": 0}
 
 
@@ -351,7 +199,6 @@ def derive(st: Any, people: Any, role: str, since: str, until: str, *,
     wanted = set(rule.get("workflows") or ())
     unwanted = set(rule.get("not_workflows") or ())
     directory, addresses_of, domains = ap._people_maps(people)
-    blocked = _non_operational_ids(staff_rows)
     sent: dict[str, set[str]] = defaultdict(set)
     addressed: dict[str, set[str]] = defaultdict(set)
     systems: dict[str, Counter] = defaultdict(Counter)
@@ -395,8 +242,6 @@ def derive(st: Any, people: Any, role: str, since: str, until: str, *,
             actors[who] |= recs
     scores: dict[str, float] = {}
     for who in set(sent) | set(addressed) | set(actors):
-        if str(who).strip().lower() in blocked:
-            continue
         own = sent.get(who, set()) | actors.get(who, set())
         scores[who] = len(own) + 0.5 * len(addressed.get(who, set()) - own)
     excluded = sum(1 for who in scores if not people.identity_clear(who))
@@ -405,9 +250,7 @@ def derive(st: Any, people: Any, role: str, since: str, until: str, *,
     by_activity = sorted((w for w, s in scores.items()
                           if s >= min_records and top and s / top >= min_share),
                          key=lambda w: (-scores[w], w))
-    by_org = derive_from_staff(staff_rows, role, people) if staff_rows else []
-    members = list(dict.fromkeys([*by_activity, *by_org]))[:MAX_MEMBERS]
-    org_set = set(by_org)
+    members = list(by_activity)[:MAX_MEMBERS]
     flags = 0
     if rule.get("portal_flag"):
         otype, prop = rule["portal_flag"]
@@ -421,13 +264,11 @@ def derive(st: Any, people: Any, role: str, since: str, until: str, *,
               "addressed": len(addressed.get(w, ())),
               "system": len(actors.get(w, ())),
               "systems": dict(systems.get(w, {}))}
-        if w in org_set:
-            ev["org_department"] = True
         evidence[w] = ev
     return {"status": "complete", "role": role, "window": [since, until],
             "members": members,
             "evidence": evidence,
-            "candidates": len(scores) + len(org_set - set(scores)),
+            "candidates": len(scores),
             "excluded_dropped": excluded,
             "portal_flags_unresolved": flags}
 

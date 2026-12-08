@@ -12,6 +12,7 @@ connections. A failed or timed-out read raises ``PageDoorUnavailable``: a page t
 its numbers are unavailable, never "none"."""
 from __future__ import annotations
 
+import logging
 import os
 import re
 import threading
@@ -258,8 +259,8 @@ def dating_words(d: m.PoDating) -> str:
 # ``alerts`` view shows an alert only when the reader may read every row it was computed
 # from, as the door is at read time (people exclusion, classes and column classes now).
 # Only the alert types on for the reader (on by default, or named by one of their own
-# watch rules) and routed to them (``briefing.Routing``: their departments or role) are
-# listed; a type on but routed elsewhere is counted as other teams'. A type whose rule has
+# watch rules) and routed to them (``briefing.Routing``: chosen by them or suggested from
+# their work) are listed; a type on but not routed to them is counted, never listed. A type whose rule has
 # not finished within ``alerts.STALE_MINUTES`` shows "unavailable since", never old items.
 
 ALERTS_SWITCH = "PLX_ALERTS_SQL"
@@ -297,10 +298,6 @@ def _paged(name: str) -> bool:
     return rule is not None and not rule.comms
 
 
-_QC_HOLD_EVENT_TYPES = frozenset({
-    "lot_on_hold", "quality_hold", "quality_hold_aging", "qc_hold", "batch_hold",
-})
-_QC_HOLD_DEPARTMENTS = ("QUALITY", "QA", "QC", "LAB", "REGULATORY")
 _NON_LIVE_OPEN_STATES = frozenset({"nothing_outstanding", "stale", "copy_of_record"})
 _NOREPLY_WHY_RE = re.compile(  # guard-ok: RFC/operational automated no-reply addresses filtered out of reply-owed alerts
     r"(?:^|[\s<(\"'])(?:no-?reply|do-?not-?reply|updates|newsletter|notifications?|"
@@ -316,22 +313,11 @@ _COS_SYSTEM_RE = re.compile(  # guard-ok: operational system monitoring subjects
 
 
 def routed(event_type: str, routing: Any) -> bool:
-    """Routed to this reader (``briefing.Routing``); unknown routing routes nothing.
-    Quality/QC holds route strictly to Quality/QA/QC/Lab/Regulatory, the company owner,
-    or Executive/fixture-everything routing -- never broadcast via Portal SUPER_ADMIN/ADMIN
-    to general IT or Production staff."""
+    """Routed to this reader (``briefing.Routing.routes``: what they chose, what the model
+    suggested from their work, the owner every type); unknown routing routes nothing."""
     from operating import briefing as bf
-    spec = bf.EVENT_TYPES.get(event_type)
     routes = getattr(routing, "routes", None)
-    if not (spec and callable(routes)):
-        return False
-    if event_type in _QC_HOLD_EVENT_TYPES:
-        if getattr(routing, "everything", False) or getattr(routing, "is_owner", False):
-            return True
-        depts = {str(d).strip().upper() for d in (getattr(routing, "departments", ()) or ())}
-        return bool(depts & (set(_QC_HOLD_DEPARTMENTS) | set(bf.EVERYTHING)))
-    depts = spec.get("departments") or ()
-    return bool(routes(depts))
+    return event_type in bf.EVENT_TYPES and callable(routes) and bool(routes(event_type))
 
 
 import threading as _threading
@@ -590,55 +576,28 @@ def reader_scope(backend: Any, reader: Any) -> ReaderScope:
     return got
 
 
-_STAFF_ROLE_TO_ROUTING_DEPTS: dict[str, tuple[str, ...]] = {
-    "executive": ("EXEC",),
-    "owner": ("EXEC",),
-    "finance": ("FIN",),
-    "finance_ap": ("FIN", "PROC"),
-    "purchasing": ("PROC",),
-    "quality": ("QUALITY", "QA", "QC"),
-    "customer_service": ("ACCTMGMT", "SALES"),
-    "production": ("WH", "PROD", "OPS"),
-    "warehouse": ("WH", "SHIP", "OPS", "PROD"),
-    "operations": ("OPS", "PROD", "WH"),
-}
+def _switched_on(scope: Any) -> tuple[str, ...]:
+    """The types on for the reader beyond the registry's default: their watch rules' and the
+    ones they chose as theirs (a retired type stays off: ``alert_kinds.shown``)."""
+    return tuple(dict.fromkeys([*scope.enabled, *getattr(scope.routing, "chosen", ())]))
 
 
-def _enrich_routing_from_staff(backend: Any, reader: Any, routing: Any) -> Any:
-    """When an employee's entitlement has no routing departments on record (for example under
-    View-As or when Entra department is unmapped/blank) or when ``biz.staff`` identifies a
-    company-wide executive leader (e.g. CEO with ``reports_count >= 15`` whose AD department
-    is legacy ``IT``), enrich ``routing.departments`` from the org chart (``biz.staff``).
-    Never widens Postgres row/column ACLs; only routes already-readable alert categories."""
-    from operating import briefing as bf
-    if not isinstance(routing, bf.Routing):
-        return routing
-    # Never alter fixture or non-employee routings.
-    if routing.basis in ("fixture", "not_an_employee"):
-        return routing
+def suggested_alerts(backend: Any, reader: Any) -> tuple[dict[str, str], bool]:
+    """The alert types the model picked from the people map's notes about ``reader`` (their
+    own, or the person viewed as), each with its reason, as the reader may read those notes
+    (``notebook.about_person``); second: whether they could be read (False: said on the
+    routing as ``suggestions_unread``, never an empty silence)."""
+    from . import notebook
+    oid = notebook.reader_oid(reader)
+    if not oid:
+        return {}, True
     try:
-        from .home_needs import reader_primary_role
-        role = reader_primary_role(backend, reader)
-    except Exception:  # noqa: BLE001 - best-effort org-chart routing enrichment
-        role = None
-    if not role:
-        return routing
-    extra = _STAFF_ROLE_TO_ROUTING_DEPTS.get(role)
-    if not extra:
-        return routing
-    # Always elevate a verified executive leader; for departmental staff, fill in when
-    # routing has no departments on record (e.g. no_department_on_record under View-As).
-    if role not in ("executive", "owner") and (routing.departments or routing.all_types):
-        return routing
-    merged = frozenset(routing.departments) | frozenset(extra)
-    basis = "employee" if merged else routing.basis
-    return bf.Routing(
-        departments=merged,
-        role=routing.role,
-        basis=basis,
-        everything=routing.everything,
-        is_owner=routing.is_owner,
-    )
+        got = notebook.about_person(backend, reader, oid)
+    except Exception as error:  # noqa: BLE001 - said on the routing, never silent
+        logging.getLogger("operator_api.page_sql").warning(
+            "alerts: suggested alert types not read: %s", type(error).__name__)
+        return {}, False
+    return {str(a["event_type"]): str(a.get("why") or "") for a in got.get("alerts") or ()}, True
 
 
 def _reader_scope(backend: Any, reader: Any) -> ReaderScope:
@@ -651,6 +610,9 @@ def _reader_scope(backend: Any, reader: Any) -> ReaderScope:
     from .page_parts import last_visit_of
     from .page_core import CORE_PRIORITY
     worker = getattr(backend, "access_worker", None) or backend.reads
+    # the model's picks from the notes about the reader, read before the door job (the
+    # notebook decides them as the reader may read them)
+    picks, picks_read = suggested_alerts(backend, reader)
 
     def job(view: Any) -> ReaderScope:
         try:
@@ -661,7 +623,10 @@ def _reader_scope(backend: Any, reader: Any) -> ReaderScope:
             routing = view.routing()
         except Exception:  # noqa: BLE001 - unresolved: unavailable, not routed nothing
             return None  # type: ignore[return-value]
-        routing = _enrich_routing_from_staff(backend, reader, routing)
+        if isinstance(routing, bf.Routing) and routing.basis in ("employee", "nothing_chosen"):
+            # the person's own choices (from the view) with the model's suggestions
+            routing = routing.choosing(chosen=routing.chosen, declined=routing.declined,
+                                       suggested=picks, suggestions_unread=not picks_read)
         seen: list = []
         # one request: the reader's policy kept for the session (``HostAccess.request``),
         # not decided again outside one at each visit
@@ -857,7 +822,7 @@ def alert_home(backend: Any, reader: Any, *, limit: int = 25
     list).
     The late POs' rule not current: ``alerts_stale`` (raised), never the old list."""
     scope = reader_scope(backend, reader)
-    types = [t for t in alert_types(scope.enabled, home=True)
+    types = [t for t in alert_types(_switched_on(scope), home=True)
              if t != "po_late" and routed(t, scope.routing)]
     from . import po_closing
     gone = po_closing.params(backend, reader)
@@ -1192,7 +1157,7 @@ def alert_suggestion_items(backend: Any, reader: Any, types: Collection[str], *,
     is_fixture = is_fixture_routing(scope.routing, reader)
     ownership = reader_suggestion_ownership(backend, reader, is_fixture=is_fixture)
     base_routed = [
-        t for t in alert_types(scope.enabled, suggestions=True)
+        t for t in alert_types(_switched_on(scope), suggestions=True)
         if t in wanted and routed(t, scope.routing)
     ]
     if ownership is not None:
@@ -1274,7 +1239,7 @@ def alert_briefing(backend: Any, reader: Any, *, since_visit: bool = False,
     """The briefing (Home's counts and Watching) from the alerts table: every type on for
     the reader and routed to them, counted per type (as of its rule's last finished run);
     the oldest ``top`` one by one; a type not current is a group saying "unavailable
-    since", with no items; types on but routed elsewhere counted as other teams'. A failed
+    since", with no items; types on but not routed to the reader counted (other_teams). A failed
     read is ``unavailable``, never an empty briefing."""
     from operating import alert_kinds
     try:
@@ -1283,7 +1248,7 @@ def alert_briefing(backend: Any, reader: Any, *, since_visit: bool = False,
         return m.Briefing(status="unavailable", count=0, new_since_visit=0,
                           since_visit=since_visit, other_teams=0, rank_basis="",
                           routing_basis="", complete=False, digest_preview="")
-    on = alert_types(scope.enabled)
+    on = alert_types(_switched_on(scope))
     mine = [t for t in on if routed(t, scope.routing)]
     others = [t for t in on if t not in mine and _paged(t)]
     # the types the registry gathers into a Home section (Financials) are counted and their
@@ -1300,6 +1265,9 @@ def alert_briefing(backend: Any, reader: Any, *, since_visit: bool = False,
     counts = dict(counts)
     rows = _filter_reply_rows(rows, counts)
     items = [alert_item(r, ids, i + 1, scope.visit) for i, r in enumerate(rows)]
+    why = getattr(scope.routing, "why", None)
+    for item in items:
+        item.for_you = why(item.event_type) if callable(why) else None
     # a gathered type counts and lists only while its rule is current, like every other
     items += [_impact_item(r, ids, len(items) + i + 1, scope.visit)
               for i, r in enumerate(biggest) if runs.get(str(r.get("rule")), (False, None))[0]]
@@ -1333,8 +1301,10 @@ def alert_briefing(backend: Any, reader: Any, *, since_visit: bool = False,
         if ("po_late" in mine and runs.get("po_late", (False, None))[0]) else None,
         home_count=sum(n for t, n in mine_counts.items() if alert_kinds.needs_you(t)),
         watching_count=sum(n for t, n in mine_counts.items() if not alert_kinds.home(t)),
-        rank_basis="oldest first", routing_basis="every alert type on for you, routed to "
-        "your departments, that you may read (routing: "
+        rank_basis="oldest first", routing_basis="nothing_chosen"
+        if getattr(scope.routing, "basis", "") == "nothing_chosen"
+        else "every alert type on for you, routed to "
+        "you (chosen by you or suggested from your work), that you may read (routing: "
         f"{clean_enum(getattr(scope.routing, 'basis', '') or 'unknown', 'routing_basis')})",
         last_visit=scope.visit,
         as_of=_iso(min(as_of)) if as_of else None,
@@ -1352,7 +1322,7 @@ def alert_briefing_items(backend: Any, reader: Any, event_type: str, *, offset: 
         scope = reader_scope(backend, reader)
     except PageDoorUnavailable:
         raise alerts_not_read() from None
-    if event_type not in alert_types(scope.enabled) or not routed(event_type, scope.routing):
+    if event_type not in alert_types(_switched_on(scope)) or not routed(event_type, scope.routing):
         return m.BriefingItems(event_type=event_type, total=0, offset=offset)
     try:
         counts, rows, ids, runs = alerts_read(
@@ -1384,7 +1354,7 @@ def alert_briefing_groups_items(
         scope = reader_scope(backend, reader)
     except PageDoorUnavailable:
         raise alerts_not_read() from None
-    enabled = set(alert_types(scope.enabled))
+    enabled = set(alert_types(_switched_on(scope)))
     allowed = [t for t in dict.fromkeys(event_types) if t in enabled and routed(t, scope.routing)]
     if not allowed:
         return [], []

@@ -176,9 +176,11 @@ def fit(backend: Any, reader: Any, specs: Sequence[Any]) -> m.HomeFit:
     """The start of ``reader``'s Home from their own work (module doc), over the built-in
     tiles ``specs`` they may be shown."""
     from operating import measures as ms
-    from .home_needs import reader_primary_role
+    from . import feedback as fb
     from .insights import MEASURE_TILE
-    if reader_primary_role(backend, reader) in ("owner", "executive"):
+    session = getattr(reader, "session", None)
+    # who may read the whole company (a permission, never a title): the company basis
+    if fb.owner_open(session) or fb.has_full_read_access(session):
         return m.HomeFit(basis="company", window_days=WINDOW_DAYS)
     held = _held(backend)
     if held.error:

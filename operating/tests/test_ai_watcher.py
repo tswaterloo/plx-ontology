@@ -746,7 +746,9 @@ class ReadTest(World):
         import copy
         from operating import alert_kinds as ak
         merged = aw.merge_briefing(found, self.served, **grant)
-        routing = bf.Routing(departments=frozenset({"PROC"}))
+        # suggested (routed, not switched on): an off type still needs the reader's switch
+        routing = bf.Routing().choosing(chosen=("po_late",),
+                                        suggested={"watcher_attention": "you follow PO moves"})
         self.assertEqual(bf.build(merged, routing=routing, hidden=None, last_visit=None)["items"], [])
         self.assertEqual(bf.build(merged, routing=routing, hidden=None, last_visit=None,
                                   enabled=("watcher_attention",))["items"], [])
@@ -762,8 +764,10 @@ class ReadTest(World):
             self.assertEqual(bf.build(merged, routing=routing, hidden=None, last_visit=None)["items"], [])
             brief = bf.build(merged, routing=routing, hidden=None, last_visit=None,
                              enabled=("watcher_attention",))
-            self.assertEqual([i["event_type"] for i in brief["items"]], ["watcher_attention"])
-            self.assertEqual(brief["items"][0]["summary"], "PO moved")
+            # a reader who chose the watcher's findings gets every one they may see (no
+            # department on a finding chooses among them any more: owner 12-08)
+            self.assertEqual({i["event_type"] for i in brief["items"]}, {"watcher_attention"})
+            self.assertIn("PO moved", [i["summary"] for i in brief["items"]])
 
     def test_feedback_on_an_item_suppresses_it_for_whom_it_covers(self) -> None:
         grant = {"may_read": lambda key: True, "held": ("finance",), "decide": admit}

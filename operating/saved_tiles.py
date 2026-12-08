@@ -192,6 +192,18 @@ class TileStore:
                 (reader, *ids)).fetchall()
         return {r["tile_id"]: self._answer(r) for r in rows}
 
+    def pinned(self, reader: Optional[str]) -> list[dict[str, Any]]:
+        """Every pinned answer (a row holding an answer), newest first: ``reader``'s own, or
+        everyone's (None). Nothing is cut."""
+        sql = "SELECT * FROM answers WHERE answer IS NOT NULL"
+        args: tuple[Any, ...] = ()
+        if reader is not None:
+            sql += " AND reader = ?"
+            args = (reader,)
+        with self._db() as conn:
+            rows = conn.execute(sql + " ORDER BY coalesce(asked_at, 0) DESC", args).fetchall()
+        return [self._answer(r) for r in rows]
+
     def answer(self, reader: str, tile_id: str) -> Optional[dict[str, Any]]:
         return self.answers(reader, [tile_id]).get(tile_id)
 

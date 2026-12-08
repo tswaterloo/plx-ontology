@@ -1,0 +1,10 @@
+[Unit]
+Description=PLX alerts by the model's judgement, every 3 hours
+
+[Timer]
+OnCalendar=*-*-* 00/3:25:00
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

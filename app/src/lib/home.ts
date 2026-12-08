@@ -7,8 +7,8 @@ import type { Briefing, HomeResponse } from "./types";
  */
 export function headline(home: HomeResponse | null, briefing: Briefing | null): { text: string; sub?: string } | null {
   const na = home?.needs_attention;
-  if (briefing?.routing_basis === "no_department_on_record" && (briefing.items ?? []).length === 0)
-    return { text: "No department on record for you, so nothing is routed to you." };
+  if (briefing?.routing_basis === "nothing_chosen" && (briefing.items ?? []).length === 0)
+    return { text: "No alert types are chosen for you yet: choose yours in Alerts." };
   if (!na || na.status !== "read") return null;
   const late = na.late_total ?? (na.late_pos ?? []).length;
   // the late-PO check last ran on older data or code than the records show and is

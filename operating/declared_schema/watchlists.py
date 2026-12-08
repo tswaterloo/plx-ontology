@@ -23,5 +23,13 @@ CREATE TABLE IF NOT EXISTS signal_reads (reader TEXT NOT NULL, alert_id TEXT NOT
   at TEXT NOT NULL, PRIMARY KEY (reader, alert_id));
 """
 
+# Which alert types a person said are theirs or not (``WatchStore.audience``): their own
+# choice, remembered; it outranks the model's suggestion (``operating.briefing.Routing``).
+_AUDIENCE = """
+CREATE TABLE IF NOT EXISTS audience (reader TEXT NOT NULL, event_type TEXT NOT NULL,
+  choice TEXT NOT NULL CHECK (choice IN ('mine', 'not_mine')), at TEXT NOT NULL,
+  PRIMARY KEY (reader, event_type));
+"""
+
 STORE = "watchlists"
-STEPS = ((1, "initial", (_DDL,)),)
+STEPS = ((1, "initial", (_DDL,)), (2, "audience", (_AUDIENCE,)))

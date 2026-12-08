@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import sqlite3
 import tempfile
 import time
@@ -789,6 +790,17 @@ class Matters(unittest.TestCase):
             self.assertEqual([i["summary"] for i in got["items"]], ["Batch on hold"])
 
     def test_qc_hold_reroute_moves_non_qa_matters_to_quality_pool_idempotently(self):
+        # who does quality work is the autopilot roster's, from what people did (owner 12-08:
+        # people, not boxes); the directory's departments and titles below decide nothing
+        import tempfile
+        from unittest import mock as _mock
+        roles = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        json.dump({"roles": {"quality": ["u-ali"]}}, roles)
+        roles.close()
+        self.addCleanup(os.unlink, roles.name)
+        patcher = _mock.patch.dict("os.environ", {"PLX_AUTOPILOT_ROLES_FILE": roles.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.pg.execute("ALTER TABLE biz.staff ADD COLUMN department text, ADD COLUMN title text")
         self.pg.execute(
             "INSERT INTO biz.staff (person_id, email, name, department, title) VALUES "

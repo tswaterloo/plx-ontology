@@ -1070,6 +1070,112 @@
         "title": "AgentLease",
         "type": "object"
       },
+      "AlertAudience": {
+        "additionalProperties": false,
+        "description": "Which alert types are yours: never decided by a department or a job title.",
+        "properties": {
+          "basis": {
+            "description": "employee, nothing_chosen, suggestions_unread, not_an_employee or rights_unresolved.",
+            "title": "Basis",
+            "type": "string"
+          },
+          "suggestions_read": {
+            "default": true,
+            "description": "False: the suggestions from your work could not be read just now (your own choices still hold).",
+            "title": "Suggestions Read",
+            "type": "boolean"
+          },
+          "types": {
+            "items": {
+              "$ref": "#/components/schemas/AlertAudienceType"
+            },
+            "title": "Types",
+            "type": "array"
+          }
+        },
+        "required": [
+          "types",
+          "basis"
+        ],
+        "title": "AlertAudience",
+        "type": "object"
+      },
+      "AlertAudienceChoice": {
+        "additionalProperties": false,
+        "description": "Your word on one alert type: ``mine``, ``not_mine`` or null (let the suggestion decide).",
+        "properties": {
+          "choice": {
+            "anyOf": [
+              {
+                "enum": [
+                  "mine",
+                  "not_mine"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Choice"
+          }
+        },
+        "title": "AlertAudienceChoice",
+        "type": "object"
+      },
+      "AlertAudienceType": {
+        "additionalProperties": false,
+        "description": "One alert type and whether it is for you: what you chose (``choice``), what the\nmodel suggested from what you handle (``suggested``: its reason), and the result.",
+        "properties": {
+          "choice": {
+            "anyOf": [
+              {
+                "enum": [
+                  "mine",
+                  "not_mine"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Choice"
+          },
+          "event_type": {
+            "title": "Event Type",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "routed": {
+            "description": "Its alerts reach you (your choice outranks the suggestion; the owner gets every type not declined).",
+            "title": "Routed",
+            "type": "boolean"
+          },
+          "suggested": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the model suggested it from the notes about your work; null when it did not.",
+            "title": "Suggested"
+          }
+        },
+        "required": [
+          "event_type",
+          "label",
+          "routed"
+        ],
+        "title": "AlertAudienceType",
+        "type": "object"
+      },
       "AlertKind": {
         "additionalProperties": false,
         "properties": {
@@ -1565,6 +1671,57 @@
         "title": "AnswerCheck",
         "type": "object"
       },
+      "AnswerChecked": {
+        "additionalProperties": false,
+        "description": "The answer the session showed early and then checked itself in the same session\n(``ask_checking``): ``checked`` (it held; anything written after is under the answer),\n``corrected`` (it did not hold; the answer is the corrected one, ``before`` the one shown\nfirst), ``doubted`` (it did not hold and was not rewritten: the answer is the one shown,\n``why`` says what the check found) or ``unfinished`` (the session ended before the check's\nresult: never presented as checked).",
+        "properties": {
+          "against": {
+            "description": "What the answer was checked against, in the session's words.",
+            "title": "Against",
+            "type": "string"
+          },
+          "before": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The answer shown first, which the correction replaced.",
+            "title": "Before"
+          },
+          "state": {
+            "enum": [
+              "checked",
+              "corrected",
+              "doubted",
+              "unfinished"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "why": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the check found (said when it did not hold).",
+            "title": "Why"
+          }
+        },
+        "required": [
+          "state",
+          "against"
+        ],
+        "title": "AnswerChecked",
+        "type": "object"
+      },
       "AnswerExtras": {
         "additionalProperties": false,
         "description": "What the host prints under an answer from its own ledger (``ask_extras``), no model\ncall: the basis and options of a decision-shaped question, and facts found but not\nstated in the answer.",
@@ -1899,6 +2056,17 @@
               }
             ],
             "description": "The second check of the answer against the database (Ask plan A4)."
+          },
+          "checked": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AnswerChecked"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The session's own check of the answer it showed early: checked against what, and whether it held or was corrected (``ask_checking``)."
           },
           "cited": {
             "anyOf": [
@@ -10703,13 +10871,6 @@
             "title": "Data Notes",
             "type": "array"
           },
-          "departments": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Departments",
-            "type": "array"
-          },
           "digest_preview": {
             "description": "The daily digest text this reader would get. Preview only: never sent.",
             "title": "Digest Preview",
@@ -11577,6 +11738,18 @@
             ],
             "title": "First Seen"
           },
+          "for_you": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why alerts of this type reach you: you chose them, or the reason they were suggested from your work.",
+            "title": "For You"
+          },
           "home": {
             "description": "Shown on My work.",
             "title": "Home",
@@ -12258,6 +12431,31 @@
             ],
             "description": "A scatter's point names.",
             "title": "Label"
+          },
+          "over_time": {
+            "additionalProperties": {
+              "enum": [
+                "flow",
+                "level"
+              ],
+              "type": "string"
+            },
+            "description": "Per value column, what it is over time as the requester said: flow (added up when a long series is drawn by week, month or year) or level (each period's last value). A column not named is a level, never added up.",
+            "title": "Over Time",
+            "type": "object"
+          },
+          "over_time_why": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The requester's reason for over_time.",
+            "title": "Over Time Why"
           },
           "split": {
             "anyOf": [
@@ -26243,6 +26441,32 @@
         "title": "Person",
         "type": "object"
       },
+      "PersonAlertPick": {
+        "additionalProperties": false,
+        "description": "An alert type the model picked from a person's notes as theirs, with its reason.",
+        "properties": {
+          "event_type": {
+            "title": "Event Type",
+            "type": "string"
+          },
+          "why": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Why"
+          }
+        },
+        "required": [
+          "event_type"
+        ],
+        "title": "PersonAlertPick",
+        "type": "object"
+      },
       "PersonCorrectionRequest": {
         "additionalProperties": false,
         "description": "A person's correction of what was noted about them, in their words, and the notes of\ntheirs it replaces.",
@@ -26329,6 +26553,14 @@
           "about": {
             "title": "About",
             "type": "string"
+          },
+          "alerts": {
+            "description": "The alert types the model picked from these notes as this person's, each with its reason (only those whose every note this reader may read).",
+            "items": {
+              "$ref": "#/components/schemas/PersonAlertPick"
+            },
+            "title": "Alerts",
+            "type": "array"
           },
           "hidden": {
             "default": 0,
@@ -36923,33 +37155,15 @@
       },
       "TeamStanding": {
         "additionalProperties": false,
-        "description": "Where a person stands among the people of their role (``operator_api.team_rank``), last\n28 days, by contribution and by need, never by message counts; ``why`` says it in words.",
+        "description": "A person's own figures (``operator_api.team_rank``) over the window, never a score, a\nrank or a role group; ``why`` says them in words.",
         "properties": {
           "closed": {
             "title": "Closed",
             "type": "integer"
           },
-          "compared_with": {
-            "title": "Compared With",
-            "type": "string"
-          },
           "handled": {
             "description": "Records created or changed in BC, Portal, Sage, FileMaker, SharePoint, Planner and Mission Control.",
             "title": "Handled",
-            "type": "integer"
-          },
-          "need_rank": {
-            "description": "1 = most waiting on them and slowest to reply in the role.",
-            "title": "Need Rank",
-            "type": "integer"
-          },
-          "of": {
-            "title": "Of",
-            "type": "integer"
-          },
-          "output_rank": {
-            "description": "1 = most closed and handled in the role.",
-            "title": "Output Rank",
             "type": "integer"
           },
           "replies": {
@@ -36967,10 +37181,6 @@
             ],
             "title": "Reply Minutes"
           },
-          "role": {
-            "title": "Role",
-            "type": "string"
-          },
           "waiting": {
             "title": "Waiting",
             "type": "integer"
@@ -36981,11 +37191,6 @@
           }
         },
         "required": [
-          "role",
-          "compared_with",
-          "of",
-          "output_rank",
-          "need_rank",
           "closed",
           "replies",
           "handled",
@@ -38112,6 +38317,18 @@
       "TokenEvent": {
         "additionalProperties": false,
         "properties": {
+          "checking": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set when ``text`` is the answer the session has and is now checking: what it checks it against (``ask_checking``); the answer's ``checked`` says how the check ended.",
+            "title": "Checking"
+          },
           "text": {
             "title": "Text",
             "type": "string"
@@ -40120,6 +40337,18 @@
         "additionalProperties": false,
         "description": "Items grouped by what the person must do (Decide, Reply, Follow up, Heads up).",
         "properties": {
+          "at": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Which ``[[items]]`` mark of the answer's text the group stands at (0: the first); none: printed under the answer.",
+            "title": "At"
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/WorkItem"
@@ -41819,6 +42048,112 @@
           }
         },
         "summary": "Alert Kinds Registry",
+        "tags": [
+          "briefing"
+        ]
+      }
+    },
+    "/api/alerts/audience": {
+      "get": {
+        "description": "Which alert types are yours: each with what you chose, what the model suggested\nfrom the notes about your work (with why) and whether its alerts reach you. No\ndepartment or job title decides it.",
+        "operationId": "alert_audience_api_alerts_audience_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertAudience"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          }
+        },
+        "summary": "Alert Audience",
+        "tags": [
+          "briefing"
+        ]
+      }
+    },
+    "/api/alerts/audience/{event_type}": {
+      "put": {
+        "description": "Say whether one alert type is yours (``mine``), not yours (``not_mine``), or let\nthe suggestion from your work decide (null). Remembered; your word outranks the\nsuggestion.",
+        "operationId": "alert_audience_choose_api_alerts_audience__event_type__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "event_type",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z_]{1,60}$",
+              "title": "Event Type",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AlertAudienceChoice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertAudience"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Alert Audience Choose",
         "tags": [
           "briefing"
         ]

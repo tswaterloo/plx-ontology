@@ -8,7 +8,12 @@ newest activity its evidence shows (``supported_at``), faded when nothing suppor
 (``faded_at``: kept, never deleted) and outranked by that person's own correction
 (``outranked_by``); ``person`` keeps each studied person's manager (who may confirm their
 notes) and the job's read-through mark; ``person_question`` the questions their notes
-suggest (their Home tiles)."""
+suggest (their Home tiles).
+
+Step 3 (people, not boxes): ``person_alert`` the alert types the model picked from a
+person's notes as theirs, each with its reason and the notes it rests on (read as the
+person may read those notes; the person's own choice outranks it,
+``operating.briefing.Routing``)."""
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS note (
@@ -57,5 +62,12 @@ CREATE TABLE IF NOT EXISTS person_question (
 CREATE INDEX IF NOT EXISTS person_question_about ON person_question (about);
 """
 
+_ALERTS = """
+CREATE TABLE IF NOT EXISTS person_alert (
+  about TEXT NOT NULL, event_type TEXT NOT NULL, why TEXT,
+  notes TEXT NOT NULL DEFAULT '[]', handles TEXT NOT NULL DEFAULT '[]', markings TEXT,
+  at TEXT NOT NULL, PRIMARY KEY (about, event_type));
+"""
+
 STORE = "notebook"
-STEPS = ((1, "initial", (_DDL,)), (2, "people", (_PEOPLE,)))
+STEPS = ((1, "initial", (_DDL,)), (2, "people", (_PEOPLE,)), (3, "alerts", (_ALERTS,)))

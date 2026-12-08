@@ -286,7 +286,7 @@ def _face(tile: Mapping[str, Any], held: Optional[Mapping[str, Any]], door: Opti
     under the reader's current access, the answer, its as-of and what changed."""
     out = dict(tile)
     out.update({"status": "new", "text": None, "charts": [], "as_of": None, "asked_at": None,
-                "note": None, "changed": None})
+                "note": None, "changed": None, "checked": None})
     if held is None:
         return out
     out["status"] = held["status"]
@@ -300,6 +300,11 @@ def _face(tile: Mapping[str, Any], held: Optional[Mapping[str, Any]], door: Opti
         return out
     out.update({"text": answer.get("direct_answer") or "", "charts": answer.get("charts") or [],
                 "as_of": held.get("as_of"), "asked_at": held.get("asked_at")})
+    # the answer's own check as it ended (``ask_checking``): a tile is pinned finished, so it
+    # never shows one still being checked
+    checked = answer.get("checked")
+    if isinstance(checked, dict) and checked.get("state"):
+        out["checked"] = {k: checked.get(k) for k in ("state", "against", "why")}
     reason, before = held.get("reason") or {}, held.get("before")
     if reason.get("why") in ("data", "access", "asked") and before:
         out["changed"] = {"why": reason["why"],

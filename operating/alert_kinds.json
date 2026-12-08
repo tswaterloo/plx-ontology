@@ -116,6 +116,11 @@
    "kind": "weekly_trends",
    "label": "Weekly trends",
    "surface": "weekly"
+  },
+  {
+   "kind": "model_alert",
+   "label": "Worth a look",
+   "surface": "alert"
   }
  ],
  "types": [
@@ -1777,6 +1782,18 @@
    ],
    "retired": true,
    "retired_reason": "retired: 27% precision (15 checked); noisy early detector superseded by dedicated R&D tracker"
+  },
+  {
+   "type": "model_alert",
+   "kind": "model_alert",
+   "label": "Worth a look (the model's judgement of what changed)",
+   "default": "off",
+   "home": false,
+   "actionable": true,
+   "precision": null,
+   "unmeasured": "not measurable yet: the model's alerts start with the people who opt in (PLX_ALERT_JUDGE_PEOPLE); hand-check 15 live items before it is on",
+   "roles": [],
+   "lane": "alerts-by-model-1208"
   }
  ]
 }

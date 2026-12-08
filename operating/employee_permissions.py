@@ -214,90 +214,6 @@ PORTAL_DEPARTMENT_CODES = {name.casefold(): code for name, code in (
     ("Quality Assurance", "QA"), ("Quality Control", "QC"),
     ("QA/QC", "QUALITY"), ("QA / QC", "QUALITY"),
     ("Sales & Business Development", "SALES"), ("Shipping", "SHIP"), ("Warehouse", "WH"))}
-# Additional real org-chart / Entra department names mapped for alert ROUTING only
-# (never widens file_clearance or qc_reader).
-_ROUTING_DEPARTMENT_ALIASES: dict[str, tuple[str, ...]] = {
-    "qa/qc": ("QUALITY", "QA", "QC"),
-    "qa / qc": ("QUALITY", "QA", "QC"),
-    "lab": ("QUALITY", "QA", "QC"),
-    "laboratory": ("QUALITY", "QA", "QC"),
-    "regulatory": ("QUALITY",),
-    "customer service": ("ACCTMGMT", "SALES"),
-    "client service": ("ACCTMGMT", "SALES"),
-    "accounting": ("FIN",),
-    "purchasing": ("PROC",),
-    "sourcing": ("PROC",),
-    "supply chain": ("PROC", "OPS"),
-    "sales": ("SALES",),
-    "receiving": ("WH",),
-    "shipping & receiving": ("SHIP", "WH"),
-    "logistics": ("WH", "OPS"),
-}
-
-
-def _normalize_department_token(raw: Any) -> tuple[str, ...]:
-    """Map one Portal department code or org/people department label to canonical routing codes."""
-    if not isinstance(raw, str):
-        return ()
-    text = raw.strip()
-    if not text:
-        return ()
-    upper = text.upper()
-    if upper in PORTAL_DEPARTMENT_CODES.values():
-        return (upper,)
-    folded = text.casefold()
-    out: list[str] = []
-    direct = PORTAL_DEPARTMENT_CODES.get(folded)
-    if direct:
-        out.append(direct)
-    out.extend(_ROUTING_DEPARTMENT_ALIASES.get(folded, ()))
-    return tuple(dict.fromkeys(out))
-
-
-def _routing_departments_for(
-    clearance_departments: Iterable[str] | None,
-    department: str | None,
-    job_title: str | None,
-    *,
-    people_departments: Iterable[str] | None = None,
-    full_read: Any = None,
-) -> frozenset[str]:
-    """Resolve alert routing departments with authoritative department priority:
-    1. Portal ``app_user_department_membership`` (``clearance_departments``) and explicit
-       ``people`` department records (``people_departments``) take priority; when present,
-       job-title keyword substrings are not consulted.
-    2. Otherwise, map the directory ``department`` label and fall back to ``job_title``
-       keywords only for employees lacking authoritative department memberships.
-    3. Full-read executives always include ``EXEC`` for alert routing.
-    """
-    authoritative: set[str] = set()
-    for token in clearance_departments or ():
-        authoritative.update(_normalize_department_token(token))
-    for token in people_departments or ():
-        authoritative.update(_normalize_department_token(token))
-    if authoritative:
-        if full_read is not None:
-            authoritative.add("EXEC")
-        return frozenset(authoritative)
-
-    codes: set[str] = set(_normalize_department_token(department))
-    if isinstance(job_title, str) and job_title.strip():
-        if job_title_matches(job_title, ("purchas", "procure", "buyer", "sourcing")):
-            codes.add("PROC")
-        if job_title_matches(job_title, ("quality", "qa", "qc", "chemist", "formulat", "regulat")):
-            codes.update(("QUALITY", "QA", "QC"))
-        if job_title_matches(job_title, ("financ", "accountant", "accounting", "controller", "payable", "receivable", "billing")):
-            codes.add("FIN")
-        if job_title_matches(job_title, ("sales", "account")):
-            if not job_title_matches(job_title, ("accountant", "accounting", "payable", "receivable")):
-                codes.update(("ACCTMGMT", "SALES"))
-        if job_title_matches(job_title, ("ceo", "president", "chief", "executive")):
-            codes.add("EXEC")
-    if full_read is not None:
-        codes.add("EXEC")
-    return frozenset(codes)
-
-
 def clearance_from_department_codes(codes: Iterable[str]) -> frozenset[str]:
     """The restricted classes these department codes read (file-clearance.ts@790256c:69-78
     clearanceFromDepartmentCodes)."""
@@ -1321,7 +1237,6 @@ class EmployeeEntitlement:
     # Where work is routed (``operating.briefing``), never what may be read: the Portal
     # department codes the system of record confirms, with the Entra department's code;
     # and the Portal role. Empty when unknown: nothing is routed by a guess.
-    routing_departments: frozenset[str] = frozenset()
     portal_role: str = ""
     # The declared full-read grant this employee holds (``FullReadAccess``), else None.
     full_read: FullReadAccess | None = None
@@ -1756,12 +1671,6 @@ class EmployeePermissionResolver:
                                    access.user_id, file_clearance,
                                    dict(p.library_security_classes),
                                    qc_document_reader=qc_reader, full_read=full_read,
-                                   routing_departments=_routing_departments_for(
-                                       access.clearance_departments,
-                                       department,
-                                       job_title,
-                                       full_read=full_read,
-                                   ),
                                    portal_role=access.role)
 
     def _fingerprint(self, actor: Actor | None, identities: frozenset[str],

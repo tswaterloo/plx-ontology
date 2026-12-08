@@ -74,9 +74,16 @@ def reproject_requests(state: "State", base: "Base", environ: Mapping[str, str],
         return 0
     wanted: set[tuple[str, Any]] = {(source, key) for source, key in records.values()}
     resolved = no_record = 0
+    mirror_keys = _mirror_keys() if any(oid not in handles for oid in unknown) else {}
     for oid in unknown:
         found = {hit for hit in map(record_of_handle, sorted(handles.get(oid, ())))
                  if hit is not None and hit[0] in SOURCES}
+        if not found and oid not in handles:
+            # never served (no version to name its record: a captured row the delta never
+            # projected, ``operating.pg.record_gaps``): its binding's capture key, the
+            # mirror's (relation, key JSON) the object id's native key is
+            hit = _capture_key(oid, mirror_keys)
+            found = {hit} if hit is not None else set()
         if found:
             resolved += 1
             wanted.update((source, _tuple(key)) for source, key in found)
@@ -98,3 +105,39 @@ def reproject_requests(state: "State", base: "Base", environ: Mapping[str, str],
                            "mail_withheld": withheld, "gone": gone,
                            "by_source": {s: len(k) for s, k in sorted(by_source.items())}}
     return opened
+
+
+def _mirror_keys() -> dict[str, str]:
+    """binding id -> relation of every binding the schema reads from the source mirror
+    (``portal_api``); {} when the schema cannot be read (said by the caller's counts)."""
+    try:
+        from ontology.schema import load_schema
+        schema = load_schema()
+    except Exception:  # noqa: BLE001 - no schema: no capture key, counted no_record
+        return {}
+    return {b["id"]: b["relation"] for spec in schema.object_types.values()
+            for b in spec.get("bindings") or ()
+            if b.get("source") == "portal_api" and b.get("relation") and b.get("key")}
+
+
+def _capture_key(object_id: str, relations: Mapping[str, str]) -> tuple[str, Any] | None:
+    """("portal_api", (relation, key JSON)) of an object id whose binding reads the source
+    mirror: the id's native key is the canonical JSON of the binding key, which is the
+    mirror's ``key_json`` of the row (``ontology.project.object_id_of``); None for any
+    other binding or an id that does not parse. A key the mirror does not hold reads no
+    row: the delta projects nothing and the entry leaves the queue as ``gone``."""
+    import json
+    from ontology.delta import _tuple
+    from ontology.project import native_key_of
+    parts = object_id.split(":", 2)
+    if len(parts) != 3 or parts[1] not in relations:
+        return None
+    try:
+        key = json.loads(native_key_of(object_id))
+    except ValueError:
+        return None
+    if not isinstance(key, dict) or not key:
+        return None
+    return "portal_api", _tuple((relations[parts[1]],
+                                 json.dumps(key, sort_keys=True, separators=(",", ":"),
+                                            ensure_ascii=False)))

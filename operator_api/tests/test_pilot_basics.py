@@ -38,7 +38,10 @@ class TA10QuietCustomersAndBuyerRoleTests(unittest.TestCase):
             today = pg.execute("SELECT (now() AT TIME ZONE 'America/New_York')::date").fetchone()[0]
             pg.execute(
                 "CREATE TABLE sales_invoice_lines (customer text, customer_chain text, "
-                "revenue_currency text, invoice_date date, revenue numeric, pilot boolean)"
+                "revenue_currency text, invoice_date date, revenue numeric, pilot boolean, "
+                # the view's columns the tile now reads (record_class: test and pilot records
+                # are left out; document_kind: invoices, not credit notes)
+                "record_class text, document_kind text DEFAULT 'invoice')"
             )
             # 26DA9 Delta Hotels sorts first alphabetically, but has low revenue and 2 invoice days
             rows = [
@@ -72,65 +75,6 @@ class TA10QuietCustomersAndBuyerRoleTests(unittest.TestCase):
                 ["Sweat Houz", "26DA9 Delta Hotels Toronto", "Amazon Warehouse"],
             )
 
-    def test_purchasing_buyer_under_legacy_cs_dept_gets_purchasing_role_and_no_customers_lost(self) -> None:
-        from operating import team_activity as ta
-        with tempfile.TemporaryDirectory() as tmp:
-            snap_path = Path(tmp) / "team-activity.json"
-            snap_path.write_text(
-                json.dumps({
-                    "schema": ta.SCHEMA,
-                    "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-                    "people": {
-                        "ross-oid": {"name": "Ross Pennino", "roles": ["purchasing"]},
-                        "cs-oid": {"name": "Sam Sales", "roles": ["customer_service"]},
-                    },
-                }),
-                encoding="utf-8",
-            )
-            reader = SimpleNamespace(
-                session=SimpleNamespace(owner=False, roles=[]),
-                email="ross@petrasoap.com",
-                person_id="ross-oid",
-                key="ross-oid",
-            )
-            backend = SimpleNamespace(
-                _team_file=lambda: snap_path,
-                _my_oids=lambda _r: frozenset({"ross-oid"}),
-            )
-            staff_rows = [{"person_id": "ross-oid", "email": "ross@petrasoap.com",
-                           "department": "Customer Service", "title": "", "reports_count": 0, "manager": "Boss"}]
-            with mock.patch.object(hn, "_matched_staff_rows", return_value=staff_rows), \
-                    mock.patch("operator_api.feedback.owner_open", return_value=False), \
-                    mock.patch("operator_api.feedback.has_full_read_access", return_value=False):
-                self.assertEqual(hn.reader_primary_role(backend, reader), "purchasing")
-                specs = list(ins.builtin())
-                buyer_specs = ins._dept_filtered_specs(backend, reader, specs, everyone=False)
-                buyer_ids = [s.id for s in buyer_specs]
-                self.assertNotIn("customers_lost", buyer_ids)
-                self.assertEqual(buyer_ids[0], "supplier_lead_time")
-
-            # Executive / Sales / Finance keep customers_lost
-            exec_specs = ins._dept_filtered_specs(backend, reader, list(ins.builtin()), everyone=True)
-            self.assertIn("customers_lost", [s.id for s in exec_specs])
-            cs_reader = SimpleNamespace(
-                session=SimpleNamespace(owner=False, roles=[]),
-                email="sam@petrasoap.com",
-                person_id="cs-oid",
-                key="cs-oid",
-            )
-            cs_backend = SimpleNamespace(
-                _team_file=lambda: snap_path,
-                _my_oids=lambda _r: frozenset({"cs-oid"}),
-            )
-            cs_rows = [{"person_id": "cs-oid", "email": "sam@petrasoap.com",
-                        "department": "Customer Service", "title": "Account Rep", "reports_count": 0, "manager": "Boss"}]
-            with mock.patch.object(hn, "_matched_staff_rows", return_value=cs_rows), \
-                    mock.patch("operator_api.feedback.owner_open", return_value=False), \
-                    mock.patch("operator_api.feedback.has_full_read_access", return_value=False):
-                cs_ids = [s.id for s in ins._dept_filtered_specs(cs_backend, cs_reader, list(ins.builtin()), everyone=False)]
-                self.assertIn("customers_lost", cs_ids)
-
-
 class TA9PlannerOpenStaleSeparationTests(unittest.TestCase):
     def test_planner_open_separates_over_90d_stale_tasks_from_active_open_workload(self) -> None:
         db, dsn = pg_testdb.create_db()
@@ -138,7 +82,9 @@ class TA9PlannerOpenStaleSeparationTests(unittest.TestCase):
         sql = {s.id: s for s in ins.builtin()}["planner_open"].sql
         with psycopg.connect(dsn, autocommit=True) as pg:
             pg.execute("CREATE TABLE staff (person_id text, name text, department text)")
-            pg.execute("CREATE TABLE records (type text, fields jsonb)")
+            # Planner tasks are Mission Control items (the business view the tile reads)
+            pg.execute("CREATE TABLE mission_control_items (item_kind text, fields jsonb, "
+                       "due_date date, completed_at timestamptz)")
             pg.execute("INSERT INTO staff VALUES ('p-luis', 'Luis M. Garcia', 'IT'), ('p-ana', 'Ana Ops', 'Ops')")
             now = dt.datetime.now(dt.timezone.utc)
             recent_due = (now - dt.timedelta(days=10)).isoformat()
@@ -155,8 +101,10 @@ class TA9PlannerOpenStaleSeparationTests(unittest.TestCase):
             ]
             for assignees, due_at, completed_at in tasks:
                 pg.execute(
-                    "INSERT INTO records VALUES ('PlannerTask', %s::jsonb)",
-                    (json.dumps({"assignees": assignees, "due_at": due_at, "completed_at": completed_at}),),
+                    "INSERT INTO mission_control_items VALUES ('planner_task', %s::jsonb, "
+                    "%s::timestamptz::date, %s::timestamptz)",
+                    (json.dumps({"assignees": json.dumps(assignees)}), due_at or None,
+                     completed_at or None),
                 )
             cur = pg.execute(sql)
             cols = [c.name for c in cur.description]

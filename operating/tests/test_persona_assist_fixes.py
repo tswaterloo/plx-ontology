@@ -27,20 +27,11 @@ from operator_api import assist_routes as ar
 
 
 class RoleRoutingFixTests(unittest.TestCase):
-    def test_explicit_operational_title_overrides_legacy_it_department(self) -> None:
-        # Real Petra AD cases: Account Executive & CM Operations Director listed under dept='IT'
-        self.assertFalse(roster.is_non_operational_staff("IT", "Account Executive"))
-        self.assertTrue(roster.staff_matches_role("customer_service", "IT", "Account Executive"))
-        self.assertFalse(roster.is_non_operational_staff("IT", "CM Operations Director and Private Brands GM"))
-        self.assertTrue(roster.staff_matches_role("production_planning", "IT", "CM Operations Director and Private Brands GM"))
-
-    def test_true_it_engineering_and_executive_staff_remain_non_operational(self) -> None:
-        self.assertTrue(roster.is_non_operational_staff("IT", ""))
-        self.assertTrue(roster.is_non_operational_staff("IT", "IT Manager"))
-        self.assertTrue(roster.is_non_operational_staff("IT", "Software Engineer"))
-        self.assertTrue(roster.is_non_operational_staff("Production", "Software Engineer"))
-        self.assertTrue(roster.is_non_operational_staff("IT", "CEO"))
-        self.assertFalse(roster.staff_matches_role("customer_service", "IT", "IT Manager"))
+    def test_no_title_or_department_puts_anyone_in_or_out_of_a_role(self) -> None:
+        """Owner 12-08 (people, not boxes): a role's members come from what they did only."""
+        for gone in ("DEPARTMENT_RULES", "is_non_operational_staff", "staff_matches_role",
+                     "derive_from_staff", "_non_operational_ids"):
+            self.assertFalse(hasattr(roster, gone), gone)
 
 
 class AssistRoutesPrecisionTests(unittest.TestCase):

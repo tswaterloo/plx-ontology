@@ -464,6 +464,15 @@ class AConsumerThatCannotWriteItsCursor(unittest.TestCase):
         self.assertEqual(check["state"], "breach", check)
         self.assertIn("truth_check (never read it)", check["detail"])
         self.assertIn("ai_watcher (1 rows behind", check["detail"])
+        # an opt-in consumer (switched on by a setting) is not expected before its first
+        # read; once it has a cursor, falling behind is named like any other
+        self.assertNotIn("alert_judge", check["detail"])
+        with psycopg.connect(self.dsn) as pg, pg.cursor() as cur:
+            change_feed.commit(cur, "alert_judge", 0)
+            cur.execute("UPDATE ontology.change_cursors SET updated_at = now() - "
+                        "interval '7 hours' WHERE consumer = 'alert_judge'")
+        check = ops_health.change_feed_check(datetime.now(timezone.utc), t, self.dsn)
+        self.assertIn("alert_judge (1 rows behind", check["detail"])
         self.assertEqual(ops_health.change_feed_check(datetime.now(timezone.utc), t, None)
                          ["state"], "unknown")
 

@@ -1,0 +1,351 @@
+"""Records a capture holds that the served ontology does not: the completeness check between
+the source mirror and ``ontology.objects``, and their repair through the delta's
+re-projection queue (``ontology.reproject``).
+
+Why (Ross, 12-08): FileMaker's lines of PO5702-PO5707 (``public.generated_purchase_order_item``
+11502-11507, item cost 0.775 x 10,752) were captured on 12-04 at 18:04 UTC and reached the
+ontology only on 12-08 at 18:00 (change feed kind ``n``), when FileMaker changed them again; in
+between every reader saw the Portal's migrated copy with no origin line to price it, so the
+lines read unpriced and Ask said "no price". Items 11509-11510 and order 5733 (PO5708),
+captured 12-07, were still not served a day later. A record the delta never projected, or a
+layer apply left out, stays out until its source row changes: nothing compared what the capture
+holds with what is served.
+
+One rule for every binding the schema reads from the source mirror (``source`` portal_api: the
+Portal's own tables and its FileMaker and Sage mirrors), no list of relations: per binding,
+every current captured row of its relation (not missing from the source, not deleted, not
+absent) that the binding's ``where`` keeps, named by the object id the projector gives it
+(``ontology.project.object_id_of`` over the binding's key), is
+
+* ``served`` when ``ontology.objects`` holds that id (not missing from the source, no open
+  removal),
+* ``removed`` (by its removal's basis), ``missing`` or ``excluded`` when the served store holds
+  it out on purpose: an open ``ontology.object_removals`` row (a source soft delete, a
+  missing-from-source removal), ``objects.missing_from_source_since`` set, or the people
+  exclusion (``ontology.people_excluded_objects``). These are decisions, never gaps: queueing
+  them would re-project what the store keeps out, every run,
+* ``in_flight`` when it was first captured after the newest capture the served store holds for
+  the relation (the delta has not reached it yet: the served handles name their capture,
+  ``api://...@<generation>-<capture>``), so a fresh row is never called a gap,
+* ``gap`` otherwise: captured, due, not served.
+
+Counted beside them, never gaps: ``filtered`` (the binding's ``where`` leaves the row out),
+``no_key`` (a key column absent or blank), ``unreadable`` (no captured row of the key
+parses), and per binding ``not_checked`` with its reason: a ``where`` over a link (not a
+column), a relation the Portal ETL re-inserts under fresh ids
+(``ontology.project.ETL_REINSERTED``: which copy is served waits on the mirror), a binding
+the served store holds no version of (no capture to measure reach by). Only the portal_api source is
+read here; the other capture families (mail, BC, SharePoint, the capture stores) are listed
+in the output as not checked, never as complete.
+
+``audit`` reads only. ``queue LABEL --max N`` queues the first ``N`` gaps (by binding and id)
+into ``ontology.reproject`` (``link_gaps.queue``: refused while ``LABEL`` still has entries);
+the delta opens each by its capture key (``ontology.delta_reproject``) and projects it.
+
+    python3 -m operating.pg.record_gaps audit [--state DIR] [--json]
+    python3 -m operating.pg.record_gaps queue LABEL --max 5000 [--state DIR]
+
+Exit 0: no gap; 1: gaps (listed); 2: the check could not run, or some binding was not
+read. Reads the served ontology and the source mirror; writes only ``ontology.reproject`` (in
+no content digest). Stdlib and psycopg.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+from pathlib import Path
+import re
+import sys
+from typing import Any, Callable, Iterator, Mapping, Sequence
+
+log = logging.getLogger(__name__)
+
+SOURCE = "portal_api"
+SAMPLE = 20            # gap ids kept per binding in the report (ids only, never values)
+TRIES = 3              # reads of one binding before it is said read_failed
+_CAPTURE = re.compile(r"-([0-9]+)$")
+
+# the objects the store holds of a binding, each with whether it is missing from the source
+HELD_OF = """
+SELECT o.object_id, o.missing_from_source_since IS NOT NULL FROM ontology.objects o
+WHERE o.binding_id = %s
+"""
+# the open removals (object id, basis) and the people exclusion's objects, read once per audit
+# (each held out on purpose, with or without an object row: never a gap)
+REMOVED = """
+SELECT object_id, min(basis) FROM ontology.object_removals
+WHERE until IS NULL AND split_part(object_id, ':', 2) = ANY(%s) GROUP BY 1
+"""
+EXCLUDED = ("SELECT DISTINCT object_id FROM ontology.people_excluded_objects "
+            "WHERE split_part(object_id, ':', 2) = ANY(%s)")
+# the served versions' handles of a binding: the newest capture among them is the delta's reach
+HANDLES_OF = """
+SELECT v.l1_handle FROM ontology.objects o
+JOIN ontology.object_versions v ON v.object_id = o.object_id AND v.superseded_at IS NULL
+WHERE o.binding_id = %s
+"""
+# the current captured rows of a relation the source still holds
+CAPTURED = ("SELECT key_json, first_seen_capture, row_json FROM row_current "
+            "WHERE relation = ? AND missing_from_source_since IS NULL "
+            "AND deleted_in_source IS NULL AND absent_since_capture IS NULL "
+            "ORDER BY key_json, run_index")
+
+
+def mirror_bindings(schema: Any) -> Iterator[tuple[str, Mapping[str, Any]]]:
+    """(type id, binding) of every binding the schema reads from the source mirror."""
+    for tid, spec in sorted(schema.object_types.items()):
+        for b in spec.get("bindings") or ():
+            if b.get("source") == SOURCE and b.get("relation") and b.get("key"):
+                yield tid, b
+
+
+def capture_of(handle: Any) -> int | None:
+    """The capture id a mirror handle names (its ``-<capture>`` suffix), else None."""
+    if not isinstance(handle, str) or not handle.startswith("api://"):
+        return None
+    m = _CAPTURE.search(handle)
+    return int(m.group(1)) if m else None
+
+
+def _not_checked(binding: Mapping[str, Any]) -> str | None:
+    from ontology.project import ETL_REINSERTED
+    if binding["relation"] in ETL_REINSERTED.get(SOURCE, {}):
+        return "etl_reinserted"
+    if any("path" not in w for w in binding.get("where") or ()):
+        return "where_over_link"
+    return None
+
+
+def _expected(tid: str, binding: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]
+              ) -> tuple[str, str | None]:
+    """(``unreadable`` | ``filtered`` | ``no_key`` | ``kept``, the object id) of one captured
+    key's rows (``unreadable``: no row of it parses as a JSON object)."""
+    from ontology.project import _blank, _cell, _predicate, object_id_of
+    if not rows:
+        return "unreadable", None
+    kept = [r for r in rows if all(_predicate(r, w) for w in binding.get("where") or ())]
+    if not kept:
+        return "filtered", None
+    key: dict[str, Any] = {}
+    for column in binding["key"]:
+        present, value = _cell(kept[0], column)
+        if not present or _blank(value) or isinstance(value, (dict, list)):
+            return "no_key", None
+        key[column] = value
+    return "kept", object_id_of(tid, binding["id"], key)
+
+
+def audit_binding(pg: Any, mirror: Any, tid: str, binding: Mapping[str, Any],
+                  held_out: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """The counts of one binding (module doc) and its gap ids (all of them, sorted).
+    ``held_out``: object id -> why the store keeps it out (``removed:<basis>`` or
+    ``excluded``), of any binding (``held_out_of``)."""
+    out: dict[str, Any] = {"type": tid, "relation": binding["relation"]}
+    reason = _not_checked(binding)
+    if reason is not None:
+        out["not_checked"] = reason
+        return out
+    held = {r[0]: bool(r[1]) for r in pg.execute(HELD_OF, (binding["id"],))}
+    held_out = held_out or {}
+    reach = max((c for c in (capture_of(r[0]) for r in pg.execute(HANDLES_OF, (binding["id"],)))
+                 if c is not None), default=None)
+    counts = dict.fromkeys(("captured", "unreadable", "filtered", "no_key", "served",
+                            "removed", "missing", "excluded", "in_flight", "gap"), 0)
+    removed_by: dict[str, int] = {}
+    gaps: list[str] = []
+    seen: set[str] = set()
+
+    def judge(key_json: str, first: int, rows: list[dict[str, Any]]) -> None:
+        counts["captured"] += 1
+        state, oid = _expected(tid, binding, rows)
+        if state != "kept" or oid is None:
+            counts[state] += 1
+            return
+        if oid in seen:        # two captured keys naming one object: one record
+            return
+        seen.add(oid)
+        why = held_out.get(oid)
+        if why == "excluded":
+            counts["excluded"] += 1
+        elif why is not None:
+            counts["removed"] += 1
+            basis = why.removeprefix("removed:")
+            removed_by[basis] = removed_by.get(basis, 0) + 1
+        elif oid in held and held[oid]:
+            counts["missing"] += 1
+        elif oid in held:
+            counts["served"] += 1
+        elif reach is None or first > reach:
+            counts["in_flight"] += 1
+        else:
+            counts["gap"] += 1
+            gaps.append(oid)
+
+    current: str | None = None
+    first = 0
+    rows: list[dict[str, Any]] = []
+    for key_json, first_seen, row_json in mirror.execute(CAPTURED, (binding["relation"],)):
+        if key_json != current:
+            if current is not None:
+                judge(current, first, rows)
+            current, first, rows = key_json, int(first_seen), []
+        first = min(first, int(first_seen))
+        try:
+            row = json.loads(row_json)
+        except ValueError:
+            row = None
+        if isinstance(row, dict):
+            rows.append(row)
+    if current is not None:
+        judge(current, first, rows)
+    if reach is None and counts["captured"] and not held:
+        # the served store holds no version of this binding: nothing measures the delta's
+        # reach, and a binding the projector does not project is no gap of the delta
+        out["not_checked"] = "no_served_version"
+        out["captured"] = counts["captured"]
+        return out
+    out.update(counts, reach=reach, gaps=sorted(gaps))
+    if removed_by:
+        out["removed_by"] = removed_by
+    return out
+
+
+def held_out_of(pg: Any, bindings: Sequence[str]) -> dict[str, str]:
+    """object id -> ``excluded`` (the people exclusion) or ``removed:<basis>`` (an open
+    removal) of the objects of ``bindings``: what the store keeps out on purpose."""
+    ids = sorted(set(bindings))
+    out = {oid: f"removed:{basis}" for oid, basis in pg.execute(REMOVED, (ids,))}
+    out.update((oid, "excluded") for (oid,) in pg.execute(EXCLUDED, (ids,)))
+    return out
+
+
+def audit(connect: Callable[[], Any], mirror: Any, schema: Any,
+          tries: int = TRIES) -> dict[str, Any]:
+    """Every mirror binding's counts; ``gap`` the total; gap ids per binding. Each binding
+    is read on its own connection (``connect()``, short statements: a hot standby cancels a
+    long snapshot); a read that fails ``tries`` times is said (``not_checked``
+    ``read_failed: <error>``, counted in ``failed``), never taken as no gap."""
+    from ontology.delta import SOURCES
+    by: dict[str, Any] = {}
+    held_out: dict[str, str] | None = None
+    error = None
+    for _ in range(tries):
+        try:
+            pg = connect()
+            try:
+                held_out = held_out_of(pg, [b["id"] for _t, b in mirror_bindings(schema)])
+            finally:
+                close = getattr(pg, "close", None)
+                if close is not None:
+                    close()
+            error = None
+            break
+        except Exception as exc:  # noqa: BLE001 - retried, then the audit is not run
+            error = f"{type(exc).__name__}"
+    if held_out is None:
+        # without the removals and the exclusion every held-out record would read as a gap:
+        # no binding is judged (fail closed), each said read_failed
+        log.warning("record_gaps: removals/exclusion not read: %s", error)
+        by = {b["id"]: {"type": tid, "relation": b["relation"],
+                        "not_checked": f"read_failed: {error}"}
+              for tid, b in mirror_bindings(schema)}
+        return {"source": SOURCE, "bindings": by, "gap": 0, "failed": len(by),
+                "families_not_checked": sorted(s for s in SOURCES if s != SOURCE)}
+    for tid, binding in mirror_bindings(schema):
+        error = None
+        for _ in range(tries):
+            try:
+                pg = connect()
+                try:
+                    by[binding["id"]] = audit_binding(pg, mirror, tid, binding, held_out)
+                finally:
+                    close = getattr(pg, "close", None)
+                    if close is not None:
+                        close()
+                error = None
+                break
+            except Exception as exc:  # noqa: BLE001 - retried, then said per binding
+                error = f"{type(exc).__name__}"
+        if error is not None:
+            log.warning("record_gaps: %s not read: %s", binding["id"], error)
+            by[binding["id"]] = {"type": tid, "relation": binding["relation"],
+                                 "not_checked": f"read_failed: {error}"}
+    return {"source": SOURCE, "bindings": by,
+            "gap": sum(b.get("gap", 0) for b in by.values()),
+            "failed": sum(1 for b in by.values()
+                          if str(b.get("not_checked", "")).startswith("read_failed")),
+            "families_not_checked": sorted(s for s in SOURCES if s != SOURCE)}
+
+
+def to_queue(report: Mapping[str, Any], limit: int) -> list[str]:
+    """The first ``limit`` gap records, by binding then id, each once."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for bid in sorted(report["bindings"]):
+        for oid in report["bindings"][bid].get("gaps") or ():
+            if oid not in seen and len(out) < limit:
+                seen.add(oid)
+                out.append(oid)
+    return out
+
+
+def summary(report: Mapping[str, Any]) -> dict[str, Any]:
+    """The report with each binding's gap ids cut to a sample (the count stays whole)."""
+    out = dict(report)
+    out["bindings"] = {bid: {**{k: v for k, v in b.items() if k != "gaps"},
+                             **({"gap_sample": list(b["gaps"][:SAMPLE])} if b.get("gaps")
+                                else {})}
+                       for bid, b in report["bindings"].items()}
+    return out
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("audit", "queue"):
+        p = sub.add_parser(name)
+        if name == "queue":
+            p.add_argument("label")
+            p.add_argument("--max", type=int, required=True)
+        p.add_argument("--state", default="/data/plx-state")
+        p.add_argument("--dsn", default=None)
+        p.add_argument("--json", action="store_true", help="every gap id, not a sample")
+    args = parser.parse_args(argv)
+    import sqlite3
+    import psycopg
+    from ontology.schema import load_schema
+    from operating.pg import config, link_gaps
+    path = Path(args.state) / "case-runtime" / "source-mirror.sqlite"
+    try:
+        mirror = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        mirror.execute("PRAGMA query_only = 1")
+    except sqlite3.Error as exc:
+        print(json.dumps({"error": f"mirror_unreadable: {type(exc).__name__}"}))
+        return 2
+    dsn = args.dsn or config.dsn()
+
+    def connect() -> Any:
+        pg = psycopg.connect(dsn, autocommit=True)
+        pg.execute("SET statement_timeout = '600s'")
+        return pg
+    try:
+        report = audit(connect, mirror, load_schema())
+        if args.command == "queue":
+            if report["failed"]:
+                report["queue"] = {"queued": 0, "refused": f"{report['failed']} bindings "
+                                   "not read: no queue from a partial audit"}
+            else:
+                with psycopg.connect(dsn) as pg:
+                    report["queue"] = link_gaps.queue(pg, args.label,
+                                                      to_queue(report, args.max))
+    finally:
+        mirror.close()
+    print(json.dumps(report if args.json else summary(report), indent=1, sort_keys=True,
+                     default=str))
+    return 2 if report["failed"] else 1 if report["gap"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

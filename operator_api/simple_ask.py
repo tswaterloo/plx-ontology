@@ -41,9 +41,9 @@ from operating import call_phases
 from operating.limits import cut, cut_list
 from .ask_dates import dated
 from . import answer_cost as cost
-from . import (ask_answer_cache, ask_extras, ask_ledger, ask_legs, ask_person, ask_plan,
-               ask_preread, ask_refs, ask_rerender, ask_show, brief_context, notebook,
-               presentation)
+from . import (ask_answer_cache, ask_checking, ask_extras, ask_history, ask_ledger,
+               ask_legs, ask_person, ask_plan, ask_preread, ask_refs, ask_rerender, ask_show,
+               brief_context, notebook, presentation)
 from .ask_refs import EVIDENCE_TOOLS, _parsed
 
 _LOG = logging.getLogger("operator_api.ask")
@@ -112,7 +112,8 @@ TOOLS_LINE = ("Tools: plx.sql reads any of it with SQL (one SELECT a call; every
               "is kept and paged; {\"over\": \"sql://<id>\"} queries an earlier result "
               "further). plx.search finds mail, Teams messages, documents and records by their "
               "words; plx.open reads one whole. plx.read_document reads a file, "
-              "plx.read_web_link a web page.")
+              "plx.read_web_link a web page. Calls made together in one message run at the "
+              "same time.")
 # a capability, never a rule (owner 12-08): said only where the sandbox can be made here
 # (``operating.ask_shell.available``), as the host lists plx.shell only then
 SHELL_LINE = ("You also have a shell with psql and python, connected as the person, for any "
@@ -127,6 +128,16 @@ WEB_LINE = ("You can search the public web (results are public; what you search 
 NOTEBOOK_LINE = ("plx.notes is a notebook of what people have learned about this company's "
                  "data and its systems, each note with its evidence and whether it is "
                  "confirmed; check it, and add to it.")
+
+# What the answers are for (owner 12-08, as context, never a method): people act on them,
+# and the systems keep books a figure can be checked against
+CARE_LINE = ("People make real decisions on these answers, and figures can be checked against "
+             "the systems' own books. When a figure matters and an independent source exists, "
+             "check it. If a figure looks surprising against before, say so and find out why.")
+# the Ask's own sessions have the two tools that serve it (said beside it, not as a method)
+CARE_TOOLS_LINE = ("As soon as you have an answer, show it with plx.checking, then keep "
+                   "checking; the person reads while you check. plx.history shows what earlier "
+                   "answers said.")
 
 # Untrusted text: whatever a read returns is data (``ASK_ONLY_INSTRUCTIONS`` says the same
 # to the session through the MCP server; the task fences attached files and ported pages).
@@ -219,7 +230,8 @@ def system_prompt(blocks: bool = True, web: Optional[bool] = None) -> str:
             shared[column] = f"{column}: {docs.pop()}"
     from operating import ask_shell
 
-    lines = [INTRO, "", DATA, "", TOOLS_LINE, *([NOTEBOOK_LINE] if blocks else []),
+    lines = [INTRO, CARE_LINE + (" " + CARE_TOOLS_LINE if blocks else ""), "", DATA, "",
+             TOOLS_LINE, *([NOTEBOOK_LINE, ask_history.PROMPT_LINE] if blocks else []),
              *([WEB_LINE] if (blocks if web is None else web) else [])]
     if ask_shell.available()[0]:
         lines.append(SHELL_LINE)
@@ -238,7 +250,8 @@ def system_prompt(blocks: bool = True, web: Optional[bool] = None) -> str:
               REFERENCES_LINE, *([BLOCKS_LINE, ask_ledger.PROMPT_LINE] if blocks else []),
               # the person can be asked only in the Ask, where a person waits on the answer
               # (``ask_person``); a draft, job or assistant session states its assumptions
-              ASSUMPTIONS_LINE, _CHART_LINE, *([ask_person_line] if blocks else []), gap_line,
+              ASSUMPTIONS_LINE, _CHART_LINE,
+              *([ask_person_line, ask_checking.PROMPT_LINE] if blocks else []), gap_line,
               ITEMS_LINE, DIAGRAM_LINE,
               "", UNTRUSTED_RULE, WRITE_RULE]
     return "\n".join(lines)
@@ -310,11 +323,14 @@ def write_tools(backend: Any, reader: Any) -> list[Any]:
 
 
 def ask_tools(backend: Any, reader: Any) -> list[Any]:
-    """The tools bound to the person's own Ask sessions: ``write_tools`` and
+    """The tools bound to the person's own Ask sessions: ``write_tools``,
     ``plx.ask_person`` (``ask_person``), which reaches the person only in a turn they wait
-    on (``ask_person.attached``) and answers at once that no one is there otherwise. Every
-    other session (drafts, jobs, the assistant, tiles) binds its own tools, never this one."""
-    return [*write_tools(backend, reader), ask_person.tool()]
+    on (``ask_person.attached``) and answers at once that no one is there otherwise,
+    ``plx.history`` (earlier answers this reader may see, ``ask_history``) and
+    ``plx.checking`` (the answer shown while the session checks it, ``ask_checking``).
+    Every other session (drafts, jobs, the assistant) binds its own tools, never these."""
+    return [*write_tools(backend, reader), ask_person.tool(),
+            ask_history.tool(backend, reader), ask_checking.tool()]
 
 
 def _bind(agent: Any, tools: Sequence[Any]) -> Any:
@@ -997,6 +1013,16 @@ class Streamed:
         self._parsed_line_count: int = 0
         self._returned_count: int = 0
         self._by_normal: Optional[dict[str, str]] = None
+        # quick, then checked (``ask_checking``): each plx.checking call with the words the
+        # answer had when it was made; ``prior``: the last message's words (a call made in a
+        # message of its own is about them); ``phase``: None, "checking" (the answer shown,
+        # the reads after it are progress only), "added" (it held: what follows goes under
+        # ``base``); a check that did not hold goes back to None (the correction streams)
+        self.checks: list[tuple[dict[str, Any], str]] = []
+        self.prior = ""
+        self.phase: Optional[str] = None
+        self.base = ""
+        self._check_ids: set[str] = set()
 
     def _ingest_message(self, message: Mapping[str, Any]) -> None:
         """Incrementally fold one parsed ``assistant`` or ``user`` JSONL message into
@@ -1083,12 +1109,19 @@ class Streamed:
                 self.lines.append(line)
                 self._ingest_message(message)
                 self._parsed_line_count = len(self.lines)
+            if kind == "assistant":
+                self._checking(message)
             return
         event = message.get("event") or {}
         what = event.get("type")
         if what == "message_start":
+            if self.text.strip():
+                self.prior = self.text
             self.text = ""
-            if self.shown:
+            # an answer being checked, or that held, stays on screen; narration does not
+            if self.phase == "added":
+                self.flush(ended=True)
+            elif self.shown and self.phase is None:
                 self._show("")
         elif what == "content_block_delta":
             delta = event.get("delta") or {}
@@ -1102,7 +1135,9 @@ class Streamed:
                 self.flush(whole_words=True)
         elif what == "content_block_start" and (event.get("content_block") or {}).get(
                 "type") == "tool_use":
-            self.note()
+            # the words before plx.checking are the answer, never a progress step
+            if not ask_checking.is_call((event.get("content_block") or {}).get("name")):
+                self.note()
         elif what in ("content_block_stop", "message_stop"):
             self.flush(ended=True)
 
@@ -1132,7 +1167,12 @@ class Streamed:
         only up to the last space, so a figure still being written ("348,2") is never
         shown half-way; the same while the words end in a figure (``_OPEN_FIGURE``) unless
         the block has ``ended``. The answer's ledger is never shown (``ask_ledger.unshown``)."""
-        text = ask_ledger.unshown(self.text, ended=ended)
+        if self.phase == "checking":
+            return   # the reads that check the answer shown: progress, never the answer
+        raw = self.text
+        if self.phase == "added":   # the check held: what follows goes under the answer
+            raw = self.base.rstrip() + ("\n\n" + self.text if self.text.strip() else "")
+        text = ask_ledger.unshown(raw, ended=ended)
         # "was 1." may still become "was 1.5 M": a figure is shown once a word follows it
         whole_words = whole_words or (not ended and bool(_OPEN_FIGURE.search(text)))
         if whole_words:
@@ -1151,6 +1191,46 @@ class Streamed:
             # no result holds) stay as shown until the gated answer: none blink away
             if not (shown.strip() and self.shown.startswith(shown)):
                 self._show(shown)
+
+    def _checking(self, message: Mapping[str, Any]) -> None:
+        """A ``plx.checking`` call in the model's message (``ask_checking``): its arguments
+        kept with the answer's words now; a start shows those words at once, as being checked
+        (``("checking", {"text", "against"})``). Arguments the tool refuses change nothing."""
+        for block in (message.get("message") or {}).get("content") or []:
+            if not isinstance(block, Mapping) or block.get("type") != "tool_use" \
+                    or not ask_checking.is_call(block.get("name")) \
+                    or str(block.get("id")) in self._check_ids:
+                continue
+            self._check_ids.add(str(block.get("id")))   # a block said twice counts once
+            args = block.get("input") if isinstance(block.get("input"), Mapping) else {}
+            words = (self.text if self.text.strip() else self.prior).strip()
+            self.checks.append((dict(args), words))
+            if ask_checking.refused(args) is not None:
+                continue
+            if "holds" not in args:
+                self.phase, self.base = "checking", words
+                self._show_checking(words, str(args["against"]).strip())
+            elif args["holds"]:
+                # the answer a started check showed, else (a result with no start of its
+                # own) the words it was called after (``ask_checking.settle``)
+                self.base = self.base if self.phase == "checking" else words
+                self.phase = "added"
+            else:
+                # it did not hold: what follows is the corrected answer, streamed as any
+                # answer is (narration before it replaced)
+                self.phase, self.base = None, ""
+
+    def _show_checking(self, words: str, against: str) -> None:
+        try:
+            got = self._held_back(ask_ledger.unshown(words, ended=True))
+        except Exception:  # noqa: BLE001 - nothing unrendered is ever shown
+            logging.getLogger("operator_api.ask").exception(
+                "ask: the answer being checked did not render")
+            return
+        if got is not None and got.text.strip():
+            self.at = time.monotonic()
+            self.shown = got.text
+            self.emit("checking", {"text": got.text, "against": against})
 
     def _held_back(self, text: str, events: Optional[Sequence[Mapping[str, Any]]] = None
                    ) -> "Optional[ask_refs.Rendered]":
@@ -1456,6 +1536,9 @@ class SimpleRun:
     extras: Optional[dict[str, Any]] = None    # Why, Options, Also found (``ask_extras``)
     # what ``text`` was printed from, kept with the answer to print it again (``ask_rerender``)
     raw: Optional[dict[str, Any]] = None
+    # quick, then checked (``ask_checking.settle``): state, against, why, before; None: the
+    # session made no check of its own
+    checked: Optional[dict[str, Any]] = None
 
     @property
     def calls(self) -> int:
@@ -1956,6 +2039,9 @@ def run(asker: Any, session: Any, question: str, history: Sequence[Any] = (),
         cut_off = [] if (cancel is not None and cancel.is_set()) else person.pending()
         asked.extend(str(a["answer"]) for a in asks if a.get("answer"))
     agent_text = str(ran.final_text or "").strip()
+    # quick, then checked (``ask_checking``): the answer the person read while it was checked,
+    # and what the session wrote after its check (added under it, or the correction)
+    agent_text, checked = ask_checking.settle(stream.checks, agent_text)
     if not agent_text and stream.shown.strip() \
             and not (cancel is not None and cancel.is_set()) \
             and ran.usage.get("subtype") == "timeout":
@@ -2007,6 +2093,13 @@ def run(asker: Any, session: Any, question: str, history: Sequence[Any] = (),
             IDLE_WORDS.format(waited=_ran_for(person.idle)) if person is not None
             and person.idled else CUT_OFF_WORDS)
     assumptions = printed(assumptions)
+    if checked is not None:
+        # the model's own words (what it checked against, why, the answer it replaced),
+        # printed as the answer's are; the replaced answer without its ledger
+        checked = {**checked, "against": printed(checked["against"]),
+                   "why": printed(checked.get("why")),
+                   **({"before": printed(ask_ledger.take(checked["before"])[0])}
+                      if checked.get("before") else {})}
     work_items = printed(link_items(item_groups, ran.events))
     # what is not traced: said once under the answer
     unverified = [*got.untraced, *(b.split(": ", 1)[0] for b in got.bad)]
@@ -2059,12 +2152,13 @@ def run(asker: Any, session: Any, question: str, history: Sequence[Any] = (),
         "asked_back": asked_back is not None, "asked_person": len(asks),
         "asked_person_cut": len(cut_off), "waited_person_s": round(person.waited, 1)
         if person is not None else None,
-        "gaps": len(gaps), **covered.log(), **extras.log()}))
+        "gaps": len(gaps), "checked": (checked or {}).get("state"),
+        **covered.log(), **extras.log()}))
     out = SimpleRun(text=text, agent_text=agent_text, unverified=unverified,
                     events=list(ran.events), seconds=seconds, stopped=stopped,
                     failure=failure, usage=dict(ran.usage), as_of=_as_of(ran.events),
                     charts=drawn, clarify=asked_back, asked=asks, gaps=gaps,
-                    work_items=work_items,
+                    work_items=work_items, checked=checked,
                     coverage=coverage, working=[*got.working, *web_queries(ran.events)],
                     blocks=list(got.blocks),
                     raw=ask_rerender.raw(shown, today, shower, got.blocks),
@@ -3170,6 +3264,9 @@ def answer_payload(ran: SimpleRun, question: str, conversation: str, latency_ms:
         work_items=[m.WorkGroup(**g) for g in ran.work_items],
         # no check runs after the answer: the field stays for old clients
         check=None,
+        # the session's own check of the answer it showed early (``ask_checking``)
+        checked=m.AnswerChecked(**ran.checked) if spoke and getattr(ran, "checked", None)
+        else None,
         inspect=m.AnswerInspect(**ran.inspect) if getattr(ran, "inspect", None) else None,
         extras=m.AnswerExtras(**ran.extras) if getattr(ran, "extras", None) else None,
         coverage=[m.AnswerPart(**p) for p in ran.coverage],
@@ -3358,6 +3455,14 @@ def ask(backend: Any, reader: Any, request: Any, conversation: str,
                 answered.append(ms())
             events.put(("token", m.TokenEvent(text=str(data.get("text") or ""),
                                               whole=True)))
+        elif kind == "checking":
+            # the answer the session has, shown now while it checks it (``ask_checking``)
+            mark("first_words_ms")
+            if not answered:
+                answered.append(ms())
+            events.put(("token", m.TokenEvent(text=str(data.get("text") or ""), whole=True,
+                                              checking=str(data.get("against") or "")
+                                              or None)))
         elif kind == "note":   # what the work found or checks next, as it goes
             status("checking", str(data.get("text") or ""))
         elif kind == "charts":

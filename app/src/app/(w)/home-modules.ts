@@ -1,35 +1,30 @@
 "use client";
 
-// Home as a set of modules a person arranges: which modules, in what order, how wide, and which
-// metrics they watch. Each department starts from its own preset (picked from the work roles the
-// server knows for the reader; the owner starts from the company-wide one), and anyone can add,
-// remove, resize and reorder from there, then go back to their department's default. Metrics only
-// ever come from the Insights list the server scopes to the reader, so a preset never shows a
-// figure the person may not see. Kept per person (keyed by who is signed in) in this browser.
+// Home as a set of modules a person arranges: which modules, in what order, how wide. Everyone
+// starts from the same Home (no department, role or title picks it: owner 12-08, people not
+// boxes); what fills it is theirs (their suggested tiles, their alerts, their own work), and they
+// add, remove, resize and reorder from there, remembered per person (keyed by who is signed in)
+// in this browser. "Reset" goes back to that start.
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { takeHomePins } from "@/lib/home-pins";
 
 export type Section = "decisions" | "holds" | "customers" | "waiting" | "other";
 // "pulse", "kpi", "late" and "insight" showed a formula's result; they are no longer laid out
 // (owner 12-08: no formulas as truth) and a saved layout holding them gets the "tiles" module.
-export type ModType = "ask" | "needs" | "today" | "pulse" | "kpi" | "late" | "assist" | "insight" | "assist-view" | "workflow" | "tiles";
+export type ModType = "ask" | "needs" | "today" | "pulse" | "kpi" | "late" | "assist" | "insight" | "assist-view" | "workflow" | "tiles" | "schedule";
 /** The module types whose content is a formula's result: never laid out on Home any more. */
 export const FORMULA_MODS: ReadonlySet<ModType> = new Set<ModType>(["pulse", "kpi", "late", "insight"]);
 export type Size = "s" | "m" | "l" | "xl";
 export type Mod = { key: string; type: ModType; size: Size; sections?: Section[]; metrics?: string[]; insight?: string; cols?: number; h?: number; view?: Record<string, unknown>; workflow?: string; title?: string };
 /** Columns each width preset spans on the 12-column grid; a dragged width overrides it. */
 export const SPAN: Record<Size, number> = { s: 4, m: 6, l: 8, xl: 12 };
-export type Preset = "exec" | "purchasing" | "quality" | "sales" | "production" | "finance";
-export type Layout = { v: 2; preset: Preset; mods: Mod[]; density: "comfortable" | "compact"; tilesReasoned?: boolean; holdsDecluttered?: boolean; customersDecluttered?: boolean; execCustomersDecluttered?: boolean; pricingSplit?: boolean; asksOnly?: boolean; pricingBack?: boolean; waitingBack?: boolean; quietBuyerCleaned?: boolean; execGridBalanced?: boolean; execListsPaired?: boolean };
+export type Layout = { v: 2; mods: Mod[]; density: "comfortable" | "compact"; tilesReasoned?: boolean; holdsDecluttered?: boolean; customersDecluttered?: boolean; execCustomersDecluttered?: boolean; pricingSplit?: boolean; asksOnly?: boolean; pricingBack?: boolean; waitingBack?: boolean; quietBuyerCleaned?: boolean; execGridBalanced?: boolean; execListsPaired?: boolean };
 
 // 12-01 walk: "Decisions" held 72 pricing alerts under 5 people asks; pricing alerts are their own section
 export const SECTIONS: Section[] = ["decisions", "holds", "customers", "waiting", "other"];
 export const SECTION_LABEL: Record<Section, string> = { decisions: "Decisions", holds: "Quality holds", customers: "Customers ordering less", waiting: "Waiting on others", other: "Late orders and other alerts" };
 export const SIZES: Size[] = ["s", "m", "l", "xl"];
 export const SIZE_LABEL: Record<Size, string> = { s: "Narrow", m: "Half", l: "Wide", xl: "Full" };
-
-export const PRESETS: Preset[] = ["exec", "purchasing", "quality", "sales", "production", "finance"];
-export const PRESET_LABEL: Record<Preset, string> = { exec: "Company-wide", purchasing: "Purchasing", quality: "Quality", sales: "Sales and service", production: "Production", finance: "Finance" };
 
 /** What each module is, for the gallery and the edit chrome. */
 export const MODULES: { type: ModType; title: string; about: string; sizes: Size[]; size: Size }[] = [
@@ -38,6 +33,7 @@ export const MODULES: { type: ModType; title: string; about: string; sizes: Size
   { type: "today", title: "Today", about: "Your next meeting with its prep, and the rest of the day.", sizes: ["s", "m"], size: "s" },
   { type: "tiles", title: "Tiles", about: "Your questions, each answered from the data with how it was worked out.", sizes: ["m", "l", "xl"], size: "xl" },
   { type: "assist", title: "Assist", about: "Work ready for your approval and what is running.", sizes: ["s", "m"], size: "s" },
+  { type: "schedule", title: "Production schedule", about: "Today's production schedule at a glance.", sizes: ["l", "xl"], size: "xl" },
 ];
 
 /** The sections a Needs-you card lists, in order: the ones it chose first, then every other, so a
@@ -47,31 +43,20 @@ export function needsOrder(chosen: Section[] | undefined): Section[] {
   return picked.length === 1 ? picked : [...picked, ...SECTIONS.filter((s) => !picked.includes(s))];
 }
 
-// Needs you: what people ask of the reader. Pricing alerts are not asks (owner 12-02): they stay
-// in Insights alerts, not here.
-export const NEEDS_ORDER: Record<Preset, Section[]> = {
-  exec: ["decisions", "waiting"],
-  purchasing: ["decisions", "waiting"],
-  quality: ["holds", "decisions", "waiting"],
-  sales: ["decisions", "waiting", "customers"],
-  production: ["decisions", "waiting"],
-  finance: ["decisions", "waiting"],
-};
-
 let seq = 0;
 const k = (t: ModType) => `${t}-${Date.now().toString(36)}-${(seq++).toString(36)}`;
 
-/** A department's starting Home: Ask, the department's tiles (saved questions answered from the
- *  data; which ones is the server's, operator_api/tile_questions.json), Needs you, Today and Assist. */
-export function presetLayout(p: Preset): Layout {
+/** Everyone's starting Home: Ask, their tiles (the questions suggested from what they do and their
+ *  own), Needs you (every section: what is in it is theirs), Today and Assist. */
+export function startLayout(): Layout {
   const mods: Mod[] = [
     { key: "ask", type: "ask", size: "xl" },
     { key: "tiles", type: "tiles", size: "xl" },
-    { key: "needs", type: "needs", size: "l", sections: NEEDS_ORDER[p] },
+    { key: "needs", type: "needs", size: "l" },
     { key: "today", type: "today", size: "s" },
     { key: "assist", type: "assist", size: "s" },
   ];
-  return { v: 2, preset: p, mods, density: "comfortable", holdsDecluttered: true, customersDecluttered: true, execCustomersDecluttered: true, pricingSplit: true, asksOnly: true, pricingBack: true, waitingBack: true, quietBuyerCleaned: true, execGridBalanced: true, execListsPaired: true, tilesReasoned: true };
+  return { v: 2, mods, density: "comfortable", holdsDecluttered: true, customersDecluttered: true, execCustomersDecluttered: true, pricingSplit: true, asksOnly: true, pricingBack: true, waitingBack: true, quietBuyerCleaned: true, execGridBalanced: true, execListsPaired: true, tilesReasoned: true };
 }
 
 /** A saved layout's formula modules (measure cards, Pulse, late POs, Insights lists) come off; the
@@ -185,98 +170,14 @@ export function formatHomeMetric(
   return out;
 }
 
-/** The start of a person's Home from what they work on (the server's ``home`` on the Insights
- * list, operator_api/home_fit.py): the company view for the company basis. Null otherwise: the
- * org-chart department's start stands. */
-export function fitLayout(
-  fit: { basis: string; measures?: string[] | null } | null | undefined,
-  _fallback: Preset,
-  _measures?: readonly { id: string; sql?: string | null }[],
-): Layout | null {
-  // the work basis used to lay out measure cards (formulas); a reader's tiles are now their
-  // department's questions plus their own, so only the company basis picks a start here
-  if (!fit) return null;
-  return fit.basis === "company" ? presetLayout("exec") : null;
-}
-
-export interface PresetReaderAccess {
-  accessLabel?: string | null;
-  teamLeader?: boolean;
-  canReadFinance?: boolean;
-  fullRead?: boolean;
-}
-
-/** The preset a reader starts from, from their work roles and access grants on the team snapshot. */
-export function presetFor(
-  roles: string[] | undefined,
-  owner: boolean | undefined,
-  access?: PresetReaderAccess,
-): Preset {
-  const r = (roles ?? []).map((x) => x.toLowerCase());
-  const has = (re: RegExp) => r.some((x) => re.test(x));
-  const hasExecAccess = Boolean(
-    owner ||
-      access?.fullRead ||
-      access?.canReadFinance ||
-      access?.teamLeader ||
-      (access?.accessLabel && /full[- ]?read/i.test(access.accessLabel)),
-  );
-  if (hasExecAccess && r.length === 0) return "exec";
-  if (has(/\b(ceo|cfo|coo|chief|president|executive|exec|founder|vp|vice\s+president|managing\s+director|general\s+manager|full[_\s-]?read)\b/)) return "exec";
-  if (has(/purchas|procure|buyer|supply|sourc/)) return "purchasing";
-  if (has(/quality|qa|qc|regulat|lab\b|chemist|formulat|r\s*&\s*d|research/)) return "quality";
-  if (has(/financ|accounting|accountant|controller|payable|receivable|billing/)) return "finance";
-  if (has(/sales|customer|service|account\s+manag|commercial|marketing/)) return "sales";
-  if (has(/production|operations|plant|manufactur|warehouse|shipping|receiving|logistics|inventory|maintenance|packag|compound|batch|planning|schedul|facility/)) return "production";
-  return hasExecAccess ? "exec" : "production";
-}
-
-/** Build the Home modules shown during View-As from the viewed person's server-scoped Insights catalog.
- *  When the viewed person has executive/finance metrics (e.g. CEO / full-read / finance leadership),
- *  they receive the executive KPI strip and lists; otherwise infer their department preset from the
- *  server's role-ordered catalog and include only metrics their catalog permits. */
-export function viewAsHomeMods(catalog: readonly { id: string }[], fallbackMods: readonly Mod[]): Mod[] {
-  const ids = new Set(catalog.map((c) => c.id));
-  const hasExecKpis = ids.has("measure_revenue") || ids.has("measure_gross_margin");
-  const topId = catalog[0]?.id ?? "";
-  let sourceMods: readonly Mod[] = fallbackMods;
-  if (hasExecKpis) {
-    sourceMods = presetLayout("exec").mods;
-  } else if (topId === "supplier_lead_time") {
-    sourceMods = presetLayout("purchasing").mods;
-  } else if (topId === "stock_vs_open_orders") {
-    sourceMods = presetLayout("production").mods;
-  } else if (
-    topId === "complaints_latest" ||
-    topId === "feedback_topics" ||
-    (topId === "approvals_waiting" && !ids.has("supplier_lead_time"))
-  ) {
-    sourceMods = presetLayout("quality").mods;
-  } else if (topId === "customers_waiting" || topId === "customer_mail") {
-    sourceMods = presetLayout("sales").mods;
-  }
-  const out: Mod[] = [];
-  for (const m of sourceMods) {
-    if (m.type === "kpi" || m.type === "insight") {
-      if (m.insight === "@late") {
-        out.push(m);
-      } else if (m.insight && ids.has(m.insight)) {
-        out.push(m);
-      }
-      continue;
-    }
-    if (m.type === "pulse") {
-      const kept = (m.metrics ?? []).filter((id) => id === "@late" || ids.has(id));
-      if (kept.length > 0) out.push({ ...m, metrics: kept });
-      continue;
-    }
-    out.push(m);
-  }
-  return out.filter((m) => !FORMULA_MODS.has(m.type));
+/** Home shown while viewing as someone: the start (their own arrangement is kept in their
+ *  browser), without the formula modules. */
+export function viewAsHomeMods(fallbackMods: readonly Mod[]): Mod[] {
+  return fallbackMods.filter((m) => !FORMULA_MODS.has(m.type));
 }
 
 const SIZE_OK = new Set<string>(SIZES);
-const TYPE_OK = new Set<string>(["ask", "needs", "today", "pulse", "kpi", "late", "assist", "insight", "assist-view", "workflow", "tiles"]);
+const TYPE_OK = new Set<string>(["ask", "needs", "today", "pulse", "kpi", "late", "assist", "insight", "assist-view", "workflow", "tiles", "schedule"]);
 const ID = /^@?[\w-]{1,80}$/;
 
 export function clean(raw: unknown, fallback: Layout): Layout {
@@ -296,27 +197,9 @@ export function clean(raw: unknown, fallback: Layout): Layout {
       ...(typeof m.title === "string" ? { title: m.title.slice(0, 160) } : {}),
     }))
     .slice(0, 40);
-  const preset = PRESETS.includes(o.preset as Preset) ? (o.preset as Preset) : fallback.preset;
-  const holdsDecluttered = o.holdsDecluttered === true;
-  const customersDecluttered = o.customersDecluttered === true;
-  const execCustomersDecluttered = o.execCustomersDecluttered === true;
-  const noCustomersByDefault = preset === "purchasing" || preset === "quality" || preset === "production";
-  const dropExecFinanceCustomers = !execCustomersDecluttered && (preset === "exec" || preset === "finance");
-  let migratedMods =
-    !holdsDecluttered && preset !== "quality"
-      ? mods.map((m) =>
-          m.type === "needs" && m.sections && m.sections.length > 1 && m.sections.includes("holds")
-            ? { ...m, sections: m.sections.filter((s) => s !== "holds") }
-            : m,
-        )
-      : mods;
-  if ((!customersDecluttered && noCustomersByDefault) || dropExecFinanceCustomers) {
-    migratedMods = migratedMods.map((m) =>
-      m.type === "needs" && m.sections && m.sections.length > 1 && m.sections.includes("customers")
-        ? { ...m, sections: m.sections.filter((s) => s !== "customers") }
-        : m,
-    );
-  }
+  // a saved layout's department preset (kept by older builds) is ignored: what it arranged
+  // stays as the person arranged it
+  let migratedMods = mods;
   // a layout saved while Pricing to review was a section drops it: pricing alerts are Insights
   // alerts, not asks; any section this build does not know is dropped the same way
   migratedMods = migratedMods.map((m) => {
@@ -324,74 +207,14 @@ export function clean(raw: unknown, fallback: Layout): Layout {
     const keep = m.sections.filter((s) => (SECTIONS as string[]).includes(s));
     return keep.length === m.sections.length ? m : { ...m, sections: keep.length ? keep : ["decisions"] };
   });
-  // 12-02 pilot: a layout saved before Needs you held asks only swaps the company "Customers
-  // waiting" list once (the reader's own replies owed are in Needs you); adding it back afterwards sticks
-  if (o.asksOnly !== true) {
-    migratedMods = migratedMods
-      .map((m) => (m.type === "insight" && m.insight === "customers_waiting" && preset === "exec"
-        ? { ...m, insight: "receivables_to_chase" }
-        : m));
-  }
-  // owner 12-02: "Customers waiting on us" (made true) is back beside Receivables to chase on a
-  // company-wide layout that lost it, once; removing it afterwards sticks
-  if (o.waitingBack !== true && preset === "exec" && !migratedMods.some((m) => m.type === "insight" && m.insight === "customers_waiting")) {
-    const at = migratedMods.findIndex((m) => m.type === "insight" && m.insight === "receivables_to_chase");
-    const mod: Mod = { key: "list-waiting", type: "insight", size: "m", insight: "customers_waiting" };
-    migratedMods = at >= 0 ? [...migratedMods.slice(0, at + 1), mod, ...migratedMods.slice(at + 1)] : [...migratedMods, mod];
-  }
-  // Purchasing buyers focus on supplier/PO lists rather than customer churn; swap a saved
-  // customers_lost module to supplier_lead_time once on purchasing presets (manual re-add sticks)
-  if (o.quietBuyerCleaned !== true && preset === "purchasing") {
-    const hasSupplier = migratedMods.some((m) => m.type === "insight" && m.insight === "supplier_lead_time");
-    migratedMods = migratedMods
-      .map((m) => (m.type === "insight" && m.insight === "customers_lost"
-        ? (hasSupplier ? null : { ...m, insight: "supplier_lead_time" })
-        : m))
-      .filter((m): m is Mod => m !== null);
-  }
-  // Balance the 12-column exec desk so late + assist + pulse fill one 4+4+4 row and
-  // receivables_to_chase + customers_waiting sit cleanly 6+6 across the full width (no right chasm).
-  if (o.execGridBalanced !== true && preset === "exec") {
-    const pulseIdx = migratedMods.findIndex((m) => m.type === "pulse" && m.size === "s");
-    const firstListIdx = migratedMods.findIndex(
-      (m) => m.type === "insight" && (m.insight === "receivables_to_chase" || m.insight === "customers_waiting"),
-    );
-    if (pulseIdx > firstListIdx && firstListIdx >= 0) {
-      const pulseMod = migratedMods[pulseIdx];
-      const without = migratedMods.filter((_, idx) => idx !== pulseIdx);
-      const insertAt = without.findIndex(
-        (m) => m.type === "insight" && (m.insight === "receivables_to_chase" || m.insight === "customers_waiting"),
-      );
-      if (insertAt >= 0) {
-        migratedMods = [...without.slice(0, insertAt), pulseMod, ...without.slice(insertAt)];
-      }
-    }
-  }
-  // Ensure paired exec bottom lists (Overdue receivables + Customers waiting) both sit at 6 cols (m)
-  // when neither was manually dragged to a custom column count, so legacy size:"l" saves pair 6+6 cleanly.
-  if (o.execListsPaired !== true && preset === "exec") {
-    const hasRec = migratedMods.some((m) => m.type === "insight" && m.insight === "receivables_to_chase");
-    const hasWait = migratedMods.some((m) => m.type === "insight" && m.insight === "customers_waiting");
-    if (hasRec && hasWait) {
-      migratedMods = migratedMods.map((m) =>
-        m.type === "insight" &&
-        (m.insight === "receivables_to_chase" || m.insight === "customers_waiting") &&
-        !m.cols &&
-        m.size !== "m"
-          ? { ...m, size: "m" }
-          : m,
-      );
-    }
-  }
   migratedMods = withoutFormulas(migratedMods, o.tilesReasoned === true);
-  return { v: 2, preset, mods: migratedMods, density: o.density === "compact" ? "compact" : "comfortable", holdsDecluttered: true, customersDecluttered: true, execCustomersDecluttered: true, pricingSplit: true, asksOnly: true, pricingBack: true, waitingBack: true, quietBuyerCleaned: true, execGridBalanced: true, execListsPaired: true, tilesReasoned: true };
+  return { v: 2, mods: migratedMods, density: o.density === "compact" ? "compact" : "comfortable", holdsDecluttered: true, customersDecluttered: true, execCustomersDecluttered: true, pricingSplit: true, asksOnly: true, pricingBack: true, waitingBack: true, quietBuyerCleaned: true, execGridBalanced: true, execListsPaired: true, tilesReasoned: true };
 }
 
-export function useHomeLayout(who: string, start: Preset, fitted?: Layout | null) {
+export function useHomeLayout(who: string) {
   const key = `workbench.home.v2:${who || "me"}`;
-  // the person's own saved arrangement wins; without one, the start learned from their work
-  // (``fitLayout``), else their org-chart department's
-  const fallback = useMemo(() => fitted ?? presetLayout(start), [fitted, start]);
+  // the person's own saved arrangement wins; without one, everyone's start
+  const fallback = useMemo(() => startLayout(), []);
   const [l, setL] = useState<Layout>(fallback);
   const [ready, setReady] = useState(false);
   useEffect(() => {
@@ -420,9 +243,8 @@ export function useHomeLayout(who: string, start: Preset, fitted?: Layout | null
     move: (key: string, d: -1 | 1) => edit((ms) => { const o = [...ms]; const i = o.findIndex((m) => m.key === key), j = i + d; if (i < 0 || j < 0 || j >= o.length) return o; [o[i], o[j]] = [o[j], o[i]]; return o; }),
     place: (key: string, before: string) => edit((ms) => { if (key === before) return ms; const m = ms.find((x) => x.key === key); if (!m) return ms; const rest = ms.filter((x) => x.key !== key); const i = rest.findIndex((x) => x.key === before); rest.splice(i < 0 ? rest.length : i, 0, m); return rest; }),
     density: (d: Layout["density"]) => save({ ...l, density: d }),
-    usePreset: (p: Preset) => save(presetLayout(p)),
-    /** Back to the start: the one learned from their work when there is one. */
-    reset: () => save(fitted ?? presetLayout(l.preset)),
+    /** Back to everyone's start. */
+    reset: () => save(startLayout()),
   };
 }
 

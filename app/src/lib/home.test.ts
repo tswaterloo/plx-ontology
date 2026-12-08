@@ -16,8 +16,8 @@ describe("Home headline", () => {
 
   it("says plainly when nothing is late, when nothing is routed, and claims nothing it could not read", () => {
     expect(headline(home(0), brief([it_(null)]))).toEqual({ text: "No late POs.", sub: "1 other item open." });
-    expect(headline(home(5), brief([], { routing_basis: "no_department_on_record" }))?.text).toBe(
-      "No department on record for you, so nothing is routed to you.",
+    expect(headline(home(5), brief([], { routing_basis: "nothing_chosen" }))?.text).toBe(
+      "No alert types are chosen for you yet: choose yours in Alerts.",
     );
     expect(headline(home(5, "unavailable"), null)).toBeNull();
     expect(headline(null, null)).toBeNull();

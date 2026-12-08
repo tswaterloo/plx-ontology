@@ -93,8 +93,7 @@ class ServerWorkflowTemplateFilterTests(unittest.TestCase):
         view_as_staff = _make_reader("owner@acme-mfg.example", view_as=True, object_id="emp-wh")
         staff = _make_reader("sam@acme-mfg.example", view_as=False, object_id="emp-wh")
 
-        with mock.patch("operator_api.feedback.is_admin", return_value=False), \
-             mock.patch("operator_api.home_needs.reader_primary_role", return_value="production"):
+        with mock.patch("operator_api.feedback.is_admin", return_value=False):
             owner_ids = [t.template_id for t in api_wf._templates(backend, owner)]
             view_as_ids = [t.template_id for t in api_wf._templates(backend, view_as_staff)]
             staff_ids = [t.template_id for t in api_wf._templates(backend, staff)]

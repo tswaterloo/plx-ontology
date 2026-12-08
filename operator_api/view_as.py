@@ -82,7 +82,7 @@ ROUTES = frozenset({
     # Ask history & optionality catalog (read-only; POST /api/ask remains refused)
     "/api/ask/chats", "/api/ask/optionality",
     # Alerts & Watching
-    "/api/approvals", "/api/watch", "/api/alert-kinds",
+    "/api/approvals", "/api/watch", "/api/alert-kinds", "/api/alerts/audience",
 })
 # Parameterized read-only GET/HEAD route prefixes allowed during View-As (every one
 # enforces the viewed person's own door and writes nothing).

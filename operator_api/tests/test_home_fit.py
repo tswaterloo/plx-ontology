@@ -82,7 +82,8 @@ class FitTests(unittest.TestCase):
         return [NS(id=tid) for tid, _e in MEASURES]
 
     def test_company_readers_keep_the_company_view(self) -> None:
-        with mock.patch("operator_api.home_needs.reader_primary_role", return_value="owner"):
+        # who may read the whole company (a permission, never a title) keeps the company view
+        with mock.patch("operator_api.feedback.owner_open", return_value=True):
             self.assertEqual(hf.fit(NS(), self._reader("x"), self._specs()).basis, "company")
 
     def test_a_failed_read_is_said_not_an_empty_home(self) -> None:
@@ -93,7 +94,7 @@ class FitTests(unittest.TestCase):
                 yield
         backend = NS(pg=lambda: Pool())
         hf._HELD.pop(id(backend), None)
-        with mock.patch("operator_api.home_needs.reader_primary_role", return_value=None), \
+        with mock.patch("operator_api.feedback.owner_open", return_value=False), \
                 self.assertLogs("operator_api.home_fit", "WARNING"):
             got = hf.fit(backend, self._reader("x"), self._specs())
         self.assertEqual((got.basis, got.measures), ("unread", []))
@@ -122,7 +123,7 @@ class FitTests(unittest.TestCase):
         hf._HELD[id(backend)] = empty
         empty.at = 1e18
         try:
-            with mock.patch("operator_api.home_needs.reader_primary_role", return_value=None), \
+            with mock.patch("operator_api.feedback.owner_open", return_value=False), \
                     self.assertLogs("operator_api.home_fit", "WARNING"):
                 self.assertEqual(hf.fit(backend, self._reader("p1"), self._specs()).basis, "unread")
         finally:
@@ -139,7 +140,7 @@ class FitTests(unittest.TestCase):
         backend = NS()
         hf._HELD[id(backend)] = held
         try:
-            with mock.patch("operator_api.home_needs.reader_primary_role", return_value=None), \
+            with mock.patch("operator_api.feedback.owner_open", return_value=False), \
                     mock.patch("operator_api.home_fit.person_ids", side_effect=lambda _b, r: [r.key[9:]]), \
                     mock.patch("operating.measures.measures", return_value=catalogue):
                 one = hf.fit(backend, self._reader("p1"), self._specs())

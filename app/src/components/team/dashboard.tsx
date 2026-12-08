@@ -201,31 +201,11 @@ function Hours({ hours, tall }: { hours: number[] | undefined; tall?: boolean })
   );
 }
 
-/** Normalize legacy "among No role" prose so standing copy always matches the Unassigned badge. */
-function sanitizeStandingWhy(why: string): string {
-  return why.replace(/\bamong\s+no role\b/gi, "among unassigned staff");
-}
-
 /** Resolve a person's standing for the active window (7d vs 28d), falling back gracefully when
  *  a payload only carries the 28d standing object. */
 export function standingFor(p: TeamPerson, period: Period) {
-  if (period === 7) {
-    if (p.standing_7) {
-      return { ...p.standing_7, why: sanitizeStandingWhy(p.standing_7.why) };
-    }
-    if (p.standing) {
-      return { ...p.standing, why: sanitizeStandingWhy(p.standing.why) };
-    }
-    return undefined;
-  }
-  return p.standing ? { ...p.standing, why: sanitizeStandingWhy(p.standing.why) } : undefined;
-}
-
-/** A person's place in their role as a share (0 first .. 1 last), for ordering across roles. */
-function standingShare(p: TeamPerson, which: "output" | "need", period: Period = 28): number {
-  const s = standingFor(p, period);
-  if (!s || s.of <= 1) return 1;
-  return ((which === "output" ? s.output_rank : s.need_rank) - 1) / (s.of - 1);
+  if (period === 7) return p.standing_7 ?? p.standing ?? undefined;
+  return p.standing ?? undefined;
 }
 
 function hasSupportActivity(p: TeamPerson, period: Period = 28): boolean {
@@ -238,35 +218,23 @@ function supportWaitingCount(p: TeamPerson, period: Period = 28): number {
   return Math.max(standingFor(p, period)?.waiting ?? 0, (p.awaiting_reply ?? 0) + (p.alerts ?? 0) + (p.tasks ?? 0));
 }
 
-/** Rank people for "Needs support": active staff with real open/waiting work always come before
- *  zero-activity rows so inactive staff are never ranked #1 above active colleagues. */
+/** "Most waiting on them": everyone with something waiting on them, most first (one stated
+ *  figure, never a score or a role group); ties by name. */
 export function rankNeedsSupport(rows: readonly TeamPerson[], period: Period = 28): TeamPerson[] {
   return [...rows]
     .filter((p) => standingFor(p, period) && (hasSupportActivity(p, period) || supportWaitingCount(p, period) > 0))
-    .sort((a, b) => {
-      const aActive = hasSupportActivity(a, period) ? 0 : 1;
-      const bActive = hasSupportActivity(b, period) ? 0 : 1;
-      if (aActive !== bActive) return aActive - bActive;
-      const aWait = supportWaitingCount(a, period);
-      const bWait = supportWaitingCount(b, period);
-      const aHasNeed = aWait > 0 || standingFor(a, period)?.reply_minutes != null ? 0 : 1;
-      const bHasNeed = bWait > 0 || standingFor(b, period)?.reply_minutes != null ? 0 : 1;
-      if (aHasNeed !== bHasNeed) return aHasNeed - bHasNeed;
-      const shareDiff = standingShare(a, "need", period) - standingShare(b, "need", period);
-      if (shareDiff !== 0) return shareDiff;
-      if (bWait !== aWait) return bWait - aWait;
-      return (a.name ?? "").localeCompare(b.name ?? "");
-    });
+    .filter((p) => supportWaitingCount(p, period) > 0)
+    .sort((a, b) => supportWaitingCount(b, period) - supportWaitingCount(a, period) || (a.name ?? "").localeCompare(b.name ?? ""));
 }
 
-/** Everyone, in the order given, each with their place in their role and why (team_rank). */
+/** Everyone, in the order given, each with their own figures in words (team_rank). */
 function StandingList({ people, which, period, onOpen, testId }: { people: TeamPerson[]; which: "output" | "need"; period: Period; onOpen: (key: string) => void; testId: string }) {
   if (people.length === 0) return <p className="py-4 text-[12.5px] text-muted">Nothing counted yet.</p>;
   return (
     <ul className="max-h-[420px] divide-y divide-border/60 overflow-y-auto" data-testid={testId}>
       {people.map((p) => {
         const s = standingFor(p, period)!;
-        const place = which === "output" ? s.output_rank : s.need_rank;
+        const figure = which === "output" ? `${s.handled.toLocaleString("en-US")} handled` : `${supportWaitingCount(p, period).toLocaleString("en-US")} waiting`;
         return (
           <li key={p.key}>
             <button
@@ -279,9 +247,7 @@ function StandingList({ people, which, period, onOpen, testId }: { people: TeamP
               <span className="flex items-baseline gap-2">
                 <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-fg group-hover:underline">{displayName(p.name)}</span>
                 <span className="num shrink-0 text-[11.5px] text-muted">
-                  {/^(?:no role|unassigned)$/i.test((s.compared_with ?? "").trim())
-                    ? `${place} of ${s.of} · Unassigned`
-                    : `${place} of ${s.of} in ${s.compared_with}`}
+                  {figure}
                 </span>
               </span>
               <span className="mt-0.5 block text-[11.5px] leading-4 text-faint" data-testid="team-standing-why">{s.why}</span>
@@ -526,15 +492,10 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
 
   const topActive = useMemo(
     () =>
-      // most output within their role (closed, replied, handled in the systems), synced with the active 7d/28d window
+      // records handled in the systems, most first (one stated figure; no role groups, no score)
       [...rows]
-        .filter((p) => standingFor(p, period))
-        .sort((a, b) => {
-          const aActive = total(a, period) > 0 ? 1 : 0;
-          const bActive = total(b, period) > 0 ? 1 : 0;
-          if (aActive !== bActive) return bActive - aActive;
-          return standingShare(a, "output", period) - standingShare(b, "output", period) || (a.name ?? "").localeCompare(b.name ?? "");
-        }),
+        .filter((p) => (standingFor(p, period)?.handled ?? 0) > 0)
+        .sort((a, b) => (standingFor(b, period)?.handled ?? 0) - (standingFor(a, period)?.handled ?? 0) || (a.name ?? "").localeCompare(b.name ?? "")),
     [rows, period],
   );
 
@@ -760,10 +721,10 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
               <div className="flex flex-wrap items-baseline justify-between gap-2">
                 <div>
                   <h2 className="text-[14px] font-semibold tracking-[-0.01em] text-fg">
-                    Most output in their role
+                    Records handled in the systems
                   </h2>
                   <p className="mt-0.5 text-[12px] text-faint">
-                    Asks closed, replies and records handled in the systems, last {period} days; each compared with their own role, never by messages sent
+                    Most first, last {period} days; each line says what they closed and replied to. A count, never a score or a role comparison
                   </p>
                 </div>
               </div>
@@ -793,10 +754,10 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
               <div className="flex items-baseline justify-between gap-2">
                 <div>
                   <h2 className="text-[14px] font-semibold tracking-[-0.01em] text-fg">
-                    Needs support
+                    Most waiting on them
                   </h2>
                   <p className="mt-0.5 text-[12px] text-faint">
-                    Most waiting on them and slowest to reply ({period}-day window), each compared with their own role
+                    Replies owed, tasks and alerts waiting on each person now, most first; each line says their reply time ({period}-day window)
                   </p>
                 </div>
               </div>

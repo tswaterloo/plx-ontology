@@ -264,53 +264,48 @@ class OperationalSuggestionOwnershipTests(unittest.TestCase):
                 [],
             )
 
-            # Empty staff directory for real non-fixture reader ALSO fails closed
+            # owner 12-08 (people, not boxes): a record naming the reader is theirs whatever
+            # the directory holds; with nothing chosen, nothing else is (never by title)
             with patch.object(hn, "_load_staff_rows", return_value=[]):
                 empty_dir = hn.reader_suggestion_ownership(None, _mk_reader("casey@synth.example"), is_fixture=False)
-                self.assertIsNotNone(empty_dir)
                 self.assertEqual(
                     [a for a in alerts if hn.suggestion_row_owned_by_reader(a[0], a[1], empty_dir)],
-                    [],
+                    [("po_late", "casey")],
                 )
-
-            # Non-operational / IT / Exec / Production staff get empty tokens & 0 alerts (no 2-letter collision!)
+            # no 2-letter initial ever matches a PO purchaser, for anyone
             for em in ("dev.admin@synth.example", "gm.lead@synth.example", "prod.mgr@synth.example",
                        "ap.clerk@synth.example", "qa.mgr@synth.example"):
                 own = hn.reader_suggestion_ownership(None, _mk_reader(em))
-                self.assertEqual(own["po_tokens"], frozenset(), em)
+                self.assertFalse({t for t in own["po_tokens"] if len(t) <= 2}, em)
+                # with nothing chosen, only a record naming them (Morgan Lee is the "ml"
+                # salesperson on that order): never one by their title or org size
                 self.assertEqual(
                     [a for a in alerts if hn.suggestion_row_owned_by_reader(a[0], a[1], own)],
-                    [],
+                    [("negative_margin", "ml")] if em == "gm.lead@synth.example" else [],
                     em,
                 )
 
-            # Casey: matches explicit purchaser="casey" (NOT 2-letter "cb") + unassigned CS orders, 0 Finance margin
-            casey_own = hn.reader_suggestion_ownership(None, _mk_reader("casey@synth.example"))
-            self.assertEqual(
-                [a for a in alerts if hn.suggestion_row_owned_by_reader(a[0], a[1], casey_own)],
-                [("po_late", "casey"), ("customer_order_late", "")],
-            )
-
-            # Taylor (Sourcing & Procurement Coordinator): unassigned PO only
-            buyer_own = hn.reader_suggestion_ownership(None, _mk_reader("buyer@synth.example"))
-            self.assertEqual(
-                [a for a in alerts if hn.suggestion_row_owned_by_reader(a[0], a[1], buyer_own)],
-                [("po_late", "")],
-            )
-
-            # Samira (Finance): all negative-margin alerts only
-            fin_own = hn.reader_suggestion_ownership(None, _mk_reader("fin@synth.example"))
-            self.assertEqual(
-                [a for a in alerts if hn.suggestion_row_owned_by_reader(a[0], a[1], fin_own)],
-                [("negative_margin", "elen"), ("negative_margin", "ml")],
-            )
-
-            # Elena (Account Executive): her own negative-margin & customer orders only
-            ae_own = hn.reader_suggestion_ownership(None, _mk_reader("acct.exec@synth.example"))
-            self.assertEqual(
-                [a for a in alerts if hn.suggestion_row_owned_by_reader(a[0], a[1], ae_own)],
-                [("negative_margin", "elen"), ("customer_order_late", "elen"), ("customer_order_late", "")],
-            )
+            # each person's own choice of alert types, never their title (owner 12-08)
+            chose = {"casey@synth.example": ("customer_order_late",),
+                     "buyer@synth.example": ("po_late",),
+                     "fin@synth.example": ("negative_margin",),
+                     "acct.exec@synth.example": ()}
+            with patch.object(hn, "reader_routing",
+                              side_effect=lambda _b, r: bf.Routing().choosing(chosen=chose[r.email])):
+                def owned(em):
+                    own = hn.reader_suggestion_ownership(None, _mk_reader(em))
+                    return [a for a in alerts if hn.suggestion_row_owned_by_reader(a[0], a[1], own)]
+                # Casey: her named PO (never the 2-letter "cb") and the unassigned orders she chose
+                self.assertEqual(owned("casey@synth.example"),
+                                 [("po_late", "casey"), ("customer_order_late", "")])
+                # the buyer chose late POs: the unassigned one, never Casey's
+                self.assertEqual(owned("buyer@synth.example"), [("po_late", "")])
+                # finance chose margin alerts: all of them
+                self.assertEqual(owned("fin@synth.example"),
+                                 [("negative_margin", "elen"), ("negative_margin", "ml")])
+                # Elena chose nothing: only the records that name her
+                self.assertEqual(owned("acct.exec@synth.example"),
+                                 [("negative_margin", "elen"), ("customer_order_late", "elen")])
 
     def test_alert_suggestion_items_strictly_narrows_routing_and_fails_closed_on_owner_db_error(self) -> None:
         now = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
@@ -321,33 +316,25 @@ class OperationalSuggestionOwnershipTests(unittest.TestCase):
         ]
         counts = {"po_late": 2, "negative_margin": 1}
         runs = {"po_late": (True, now), "negative_margin": (True, now)}
-        exec_scope = page_sql.ReaderScope(
-            visit=None,
-            routing=bf.Routing(departments=frozenset({"EXEC"}), role="admin", basis="employee", is_owner=True),
-            enabled=(),
-            rules=None,
-        )
-        cs_only_scope = page_sql.ReaderScope(
-            visit=None,
-            routing=bf.Routing(departments=frozenset({"ACCTMGMT"}), role="employee", basis="employee", is_owner=False),
-            enabled=(),
-            rules=None,
-        )
+        def scope(routing):
+            return page_sql.ReaderScope(visit=None, routing=routing, enabled=(), rules=None)
+        # owner 12-08 (people, not boxes): who gets a draft is the record's named owner, or
+        # whoever chose (or was suggested) its alert type; never a job title
+        by_reader = {
+            "dev.admin@synth.example": scope(bf.Routing(basis="employee").choosing()),
+            "buyer@synth.example": scope(bf.Routing().choosing(chosen=("po_late",))),
+            "casey@synth.example": scope(bf.Routing().choosing()),
+        }
+        exec_scope = scope(bf.Routing(is_owner=True, basis="employee"))
         with patch.object(hn, "_load_staff_rows", return_value=SYNTH_STAFF), \
                 patch.object(page_sql, "alerts_read", return_value=(counts, rows, {}, runs)), \
-                patch.object(page_sql, "_suggestion_record_owners", return_value={"po://1": "casey", "po://2": "", "so://1": "elen"}):
-            with patch.object(page_sql, "reader_scope", return_value=exec_scope):
-                dev_out = page_sql.alert_suggestion_items(None, _mk_reader("dev.admin@synth.example"), {"po_late", "negative_margin"})
-                self.assertEqual(dev_out["items"], [])
-                buyer_out = page_sql.alert_suggestion_items(None, _mk_reader("buyer@synth.example"), {"po_late", "negative_margin"})
-                self.assertEqual([i["object_id"] for i in buyer_out["items"]], ["po://2"])
-                casey_out = page_sql.alert_suggestion_items(None, _mk_reader("casey@synth.example"), {"po_late", "negative_margin"})
-                self.assertEqual([i["object_id"] for i in casey_out["items"]], ["po://1"])
-
-            # Strictly narrowing: if routing does NOT route po_late, buyer never gets po_late widened in
-            with patch.object(page_sql, "reader_scope", return_value=cs_only_scope):
-                narrow_out = page_sql.alert_suggestion_items(None, _mk_reader("buyer@synth.example"), {"po_late"})
-                self.assertEqual(narrow_out["items"], [])
+                patch.object(page_sql, "_suggestion_record_owners", return_value={"po://1": "casey", "po://2": "", "so://1": "elen"}), \
+                patch.object(page_sql, "reader_scope", side_effect=lambda _b, r: by_reader[r.email]):
+            dev_out = page_sql.alert_suggestion_items(None, _mk_reader("dev.admin@synth.example"), {"po_late", "negative_margin"})
+            self.assertEqual(dev_out["items"], [])
+            buyer_out = page_sql.alert_suggestion_items(None, _mk_reader("buyer@synth.example"), {"po_late", "negative_margin"})
+            # the unowned PO (their chosen type); never casey's PO, never margin they did not choose
+            self.assertEqual([i["object_id"] for i in buyer_out["items"]], ["po://2"])
 
         # Fail closed when _suggestion_record_owners returns None (DB lookup error)
         with patch.object(hn, "_load_staff_rows", return_value=SYNTH_STAFF), \

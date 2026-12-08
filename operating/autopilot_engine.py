@@ -843,27 +843,12 @@ def _reconcile_qc_hold_owners(
     the ``quality`` role pool (for example IT/software/executive staff): ensure one
     canonical ``pool:quality`` item exists for the subject/lot and settle each misrouted
     per-person row as ``superseded`` / ``rerouted_to_role_pool``."""
-    from . import autopilot_roster as roster
-
-    rows = list(staff_rows) if staff_rows is not None else roster._load_staff_rows()
-    non_op_ids: set[str] = set()
-    qa_ids: set[str] = set()
-    for row in rows:
-        pid = str(row.get("person_id") or "").strip().lower()
-        if not pid:
-            continue
-        dept = str(row.get("department") or "")
-        title = str(row.get("title") or "")
-        if roster.is_non_operational_staff(department=dept, title=title):
-            non_op_ids.add(pid)
-        elif roster.staff_matches_role("quality", department=dept, title=title):
-            qa_ids.add(pid)
-    if roles is not None:
-        for pid in roles.get("quality") or ():
-            pl = str(pid or "").strip().lower()
-            if pl and pl not in non_op_ids:
-                qa_ids.add(pl)
-    if not non_op_ids and not qa_ids:
+    # who does quality work is the roster's, from what people did (``autopilot_roster``);
+    # never a department or a job title (``staff_rows`` is no longer read). No roster: nothing
+    # is rerouted (never guessed)
+    qa_ids = {str(pid or "").strip().lower() for pid in (roles or {}).get("quality") or ()}
+    qa_ids.discard("")
+    if not qa_ids:
         return 0
 
     open_items = queue.items()
@@ -896,7 +881,7 @@ def _reconcile_qc_hold_owners(
         if not owner or owner.startswith(POOL_PREFIX):
             continue
         ol = owner.strip().lower()
-        misrouted = ol in non_op_ids or (bool(qa_ids) and ol not in qa_ids)
+        misrouted = ol not in qa_ids
         if not misrouted:
             continue
         key = _subj_key(it)

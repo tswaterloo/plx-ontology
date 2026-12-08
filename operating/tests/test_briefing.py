@@ -111,8 +111,12 @@ class Case(unittest.TestCase):
 BOX_OURS = "mail:00000000-0000-4000-8000-0000000000a1"     # a cleared person's mailbox
 BOX_OTHER = "mail:00000000-0000-4000-8000-0000000000b2"
 EVERYTHING = bf.Routing(basis="fixture", everything=True)
-PROC = bf.Routing(frozenset({"PROC"}))
-QUALITY = bf.Routing(frozenset({"QUALITY"}))
+# readers who chose these alert types (people, not boxes: what a buyer and a quality lead
+# might say is theirs, never a department code)
+BUYER_TYPES = ("po_late", "po_due", "po_undated", "eta_slipped", "vendor_no_reply",
+               "vendor_terms_unapplied", "quantity_mismatch", "customer_order_at_risk")
+PROC = bf.Routing().choosing(chosen=BUYER_TYPES)
+QUALITY = bf.Routing().choosing(chosen=("lot_on_hold", "lot_near_expiry", "quality_hold_aging"))
 
 
 def said(number: str) -> str:
@@ -1668,21 +1672,44 @@ class BriefingTest(Case):
         self.assertLess(order.index(cad), order.index(ids["small"]))
         self.assertLess(order.index(ids["small"]), order.index(ids["no_amount"]))
 
-    def test_routing_by_department_and_a_reader_with_none(self):
+    def test_routing_by_what_the_reader_chose_and_a_reader_with_nothing_chosen(self):
         w, ids = self.world()
         self.run_engine(w)
         proc = self.brief(PROC)
         self.assertNotIn(ids["hold"], [i["object_id"] for i in proc["items"]])
         self.assertEqual(proc["other_teams"], 1)
+        self.assertTrue(all(i["for_you"] == "You chose these alerts." for i in proc["items"]))
         quality = self.brief(QUALITY)
         self.assertEqual([i["object_id"] for i in quality["items"]], [ids["hold"]])
-        nobody = self.brief(bf.Routing(basis="no_department_on_record"))
+        nobody = self.brief(bf.Routing().choosing())
+        self.assertEqual(nobody["routing"]["basis"], "nothing_chosen")
         self.assertEqual((nobody["count"], nobody["other_teams"]), (0, 5))
-        self.assertIn("No department is on record",
+        self.assertIn("No alert types are chosen for you yet",
                       bf.digest_text(nobody, first_name="Synth"))
-        for role, count in (("ADMIN", 5), ("SUPER_ADMIN", 5), ("MANAGER", 0), ("SYNTH", 0)):
-            with self.subTest(role=role):
-                self.assertEqual(self.brief(bf.Routing(role=role))["count"], count)
+        # a Portal admin role routes nothing by itself: roles are permissions, not interests
+        self.assertEqual(self.brief(bf.Routing(basis="employee").choosing())["count"], 0)
+
+    def test_a_suggestion_routes_with_its_reason_and_the_persons_word_outranks_it(self):
+        w, ids = self.world()
+        self.run_engine(w)
+        why = "you release held batches (12 of the last 14)"
+        suggested = self.brief(bf.Routing().choosing(suggested={"lot_on_hold": why}))
+        hold = [i for i in suggested["items"] if i["object_id"] == ids["hold"]]
+        self.assertEqual(len(hold), 1)
+        self.assertEqual(hold[0]["for_you"], "Suggested from your work: " + why)
+        declined = self.brief(bf.Routing().choosing(suggested={"lot_on_hold": why},
+                                                    declined=("lot_on_hold",)))
+        self.assertNotIn(ids["hold"], [i["object_id"] for i in declined["items"]])
+        owner = bf.Routing(is_owner=True).choosing(declined=("lot_on_hold",))
+        self.assertTrue(owner.routes("po_late"))
+        self.assertFalse(owner.routes("lot_on_hold"))
+        # an unknown type is never chosen, suggested or routed (fail closed)
+        odd = bf.Routing().choosing(chosen=("no_such_type",), suggested={"other": "x"})
+        self.assertEqual((odd.chosen, odd.suggested, odd.basis), (frozenset(), (), "nothing_chosen"))
+        self.assertFalse(odd.routes("no_such_type"))
+        unread = bf.Routing().choosing(chosen=("po_late",), suggestions_unread=True)
+        self.assertEqual(unread.basis, "suggestions_unread")
+        self.assertTrue(unread.routes("po_late"))
 
     def test_hidden_items_are_counted_never_named_and_amounts_gated(self):
         w, ids = self.world()
@@ -2035,50 +2062,35 @@ class BriefingTest(Case):
         self.assertIn("1. Delivery date slipped: PO SYNTH-9", text)
         self.assertIn("(9000.00 USD order total)", text)
         self.assertIn("Next: Check whether the new date", text)
-        self.assertIn("1 more you may see is routed to other teams.", text)
+        self.assertIn("1 more you may see is of alert types not chosen for you.", text)
         self.assertTrue(text.endswith("(Preview only: this digest is not sent.)"))
 
-    def test_every_event_type_builds_with_a_next_step_for_every_department(self):
-        """One gap of every event kind, read by an admin and by a reader of each department
-        any type names: the briefing builds (an undated PO once had no next step and broke
-        every reader's briefing) and every item says a next step and a line of its type."""
+    def test_every_event_type_builds_with_a_next_step_for_every_reader(self):
+        """One gap of every event kind, read by the owner and by a reader who chose each type:
+        the briefing builds (an undated PO once had no next step and broke every reader's
+        briefing) and every item says a next step and a line of its type, the same step for
+        every reader (never a department's version of it)."""
         gaps = [{"id": f"pe-{n}", "kind": kind, "object_id": f"X:{n}", "summary": "s",
                  "first_seen": "2026-10-18"} for n, kind in enumerate(bf.EVENT_KINDS)]
         inbox = {"status": "read", "gaps": gaps, "complete": True}
-        departments = {d for spec in bf.EVENT_TYPES.values() for d in spec["departments"]}
-        for routing in [EVERYTHING, *(bf.Routing(frozenset({d})) for d in departments)]:
+        # every type that owns a gap kind (a kindless type is derived, as po_due from po_late,
+        # or retired): a person who chose it alone gets its events
+        from operating import alert_kinds
+        owning = [t for t in bf.EVENT_TYPES if bf.EVENT_TYPES[t]["kinds"]
+                  and not alert_kinds.retired(t) and t not in bf.OWN_MAIL]
+        for routing in [EVERYTHING, *(bf.Routing().choosing(chosen=(t,)) for t in owning)]:
             out = bf.build(inbox, routing=routing, hidden={}, last_visit=None)
             self.assertTrue(out["items"], routing)
             for item in out["items"]:
-                self.assertTrue(item["next_action"]["text"])
+                self.assertEqual(item["next_action"]["text"], bf.NEXT_ACTIONS[item["event_type"]][0])
                 self.assertIn(item["event_type"], bf.TODAY_WORDS)
         self.assertEqual(set(bf.TODAY_WORDS), set(bf.EVENT_TYPES))
-        self.assertLessEqual(set(bf.NEXT_ACTIONS_BY_DEPARTMENT), set(bf.EVENT_TYPES))
+        self.assertFalse(any("departments" in spec for spec in bf.EVENT_TYPES.values()))
+        # the late list is one choice: a late PO not yet stated late ("due today") is theirs too
+        late = bf.build(inbox, routing=bf.Routing().choosing(chosen=("po_late",)), hidden={},
+                        last_visit=None)
+        self.assertIn("po_due", {i["event_type"] for i in late["items"]})
 
-    def test_the_next_step_is_said_for_the_department_that_acts_on_it(self):
-        """A Quality reader is never told to "ask Quality"; Purchasing chases the supplier of
-        an order at risk while Sales tells the customer; an admin, routed everything, gets
-        the general step; QA and QC speak as Quality."""
-        gaps = [{"id": "pe-h", "kind": "lot_on_hold", "object_id": "Batch:1", "summary": "s"},
-                {"id": "pe-r", "kind": "order_at_risk", "object_id": "SalesOrder:1",
-                 "summary": "s", "event": {"orders_affected": 1}}]
-        inbox = {"status": "read", "gaps": gaps, "complete": True}
-
-        def steps(routing):
-            out = bf.build(inbox, routing=routing, hidden={}, last_visit=None)
-            return {i["event_type"]: i["next_action"]["text"] for i in out["items"]}
-        for code in ("QUALITY", "QA", "QC"):
-            hold = steps(bf.Routing(frozenset({code})))["lot_on_hold"]
-            self.assertNotIn("Ask Quality", hold)
-            self.assertIn("decide its release", hold)
-        self.assertIn("Ask Quality", steps(bf.Routing(frozenset({"PROD"})))["lot_on_hold"])
-        self.assertIn("Chase the supplier", steps(bf.Routing(frozenset({"PROC"})))[
-            "customer_order_at_risk"])
-        self.assertIn("Tell the customer", steps(bf.Routing(frozenset({"ACCTMGMT"})))[
-            "customer_order_at_risk"])
-        self.assertEqual(steps(EVERYTHING), {name: bf.NEXT_ACTIONS[name][0]
-                                             for name in ("lot_on_hold",
-                                                          "customer_order_at_risk")})
 
     def test_the_fewest_days_to_expiry_first_and_what_the_latest_check_found_new(self):
         """Days left to expiry count down (tomorrow before next month); days late count up;
@@ -2143,7 +2155,7 @@ class BriefingTest(Case):
         self.assertEqual(visit["today"], "Nothing new since your last visit; still open: "
                          "1 customer order at risk from late POs; 3 POs late; 2 lots near "
                          "expiry (the first in 4 days).")
-        quality = bf.build(inbox, routing=bf.Routing(frozenset({"QUALITY"})),
+        quality = bf.build(inbox, routing=QUALITY,
                            hidden={"lot_on_hold": 5}, last_visit=None)
         self.assertEqual(quality["today"], "Nothing new in the latest check; still open: "
                                            "2 lots near expiry (the first in 4 days); 5 "
@@ -2155,9 +2167,8 @@ class BriefingTest(Case):
                          "places you can't open.")
         self.assertEqual(bf.build(empty, routing=EVERYTHING, hidden={}, last_visit=None)[
             "today"], "Nothing routed to you needs attention today.")
-        none = bf.build(inbox, routing=bf.Routing(basis="no_department_on_record"),
-                        hidden={}, last_visit=None)
-        self.assertIn("No department is on record", none["today"])
+        none = bf.build(inbox, routing=bf.Routing().choosing(), hidden={}, last_visit=None)
+        self.assertIn("No alert types are chosen for you yet", none["today"])
         many = [gap(n, kind, run) for n, kind in enumerate(
             ("lot_on_hold", "lot_near_expiry", "quote_accepted_no_order",
              "invoice_quantity_mismatch", "undated_po"), start=10)]
@@ -2175,14 +2186,18 @@ class BriefingTest(Case):
                          routing=EVERYTHING, hidden={}, last_visit=None)["today"]
         self.assertNotIn("kinds, worst first", three)   # three or fewer: named, no count
 
-    def test_routing_from_an_employee_entitlement(self):
+    def test_routing_from_an_employee_entitlement_never_reads_a_department(self):
         class Ent:
             actor = object()
-            routing_departments = frozenset({"PROC"})
-            portal_role = "USER"
-        self.assertEqual(bf.Routing.of(Ent()).departments, {"PROC"})
-        Ent.routing_departments = frozenset()
-        self.assertEqual(bf.Routing.of(Ent()).basis, "no_department_on_record")
+            routing_departments = frozenset({"PROC"})   # an old field: never read
+            portal_role = "ADMIN"
+        got = bf.Routing.of(Ent())
+        self.assertEqual(got.basis, "nothing_chosen")
+        self.assertFalse(got.routes("po_late"))
+        chose = bf.Routing.of(Ent(), chosen=("po_late",), declined=("lot_on_hold",),
+                              suggested={"lot_on_hold": "x", "eta_slipped": "y"})
+        self.assertEqual((chose.routes("po_late"), chose.routes("lot_on_hold"),
+                          chose.routes("eta_slipped")), (True, False, True))
         self.assertEqual(bf.Routing.of(None).basis, "not_an_employee")
         Ent.actor = None
         self.assertEqual(bf.Routing.of(Ent()).basis, "not_an_employee")

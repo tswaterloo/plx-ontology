@@ -5,6 +5,8 @@ import { Loader2, RefreshCw } from "@/lib/icons";
 import { Pending } from "@/components/ui/skeleton";
 import { EmptyState } from "@/components/ui/empty-state";
 import { AlertKindsSection, DataHealthSection } from "@/components/watching/alert-kinds";
+import { AlertAudienceSection } from "@/components/watching/alert-audience";
+import { useViewingAs } from "@/components/view-as";
 import { AlertFeed, FiredKind, firedKinds } from "@/components/watching/fired";
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -18,22 +20,6 @@ import { cn } from "@/lib/cn";
 import { ApiError, noticeKind, plainError } from "@/lib/errors";
 import { objectHref, typeLabel } from "@/lib/format";
 import type { AlertKinds, Briefing, Watchlist, WatchRuleDraft } from "@/lib/types";
-
-/** A work role (team snapshot key) and the alert-type role codes (alert_kinds.json) it reads. */
-const ROLE_ALERT_CODES: Record<string, string[]> = {
-  purchasing: ["PROC"],
-  customer_service: ["CS", "SALES", "ACCTMGMT"],
-  quality: ["QUALITY", "QA", "QC"],
-  production_planning: ["PROD", "WH"],
-  finance: ["FIN"],
-  receivables: ["FIN"],
-  payables: ["FIN"],
-  rnd: ["RND"],
-};
-const ROLE_WORDS: Record<string, string> = {
-  purchasing: "purchasing", customer_service: "customer service", quality: "quality", production_planning: "production planning",
-  finance: "finance", receivables: "finance", payables: "finance", rnd: "R&D",
-};
 
 const EXAMPLES = ["Tell me when any order over $50k slips", "Alert me if a supplier is late twice in a month", "Tell me when a duplicate supplier invoice over $10k is found"];
 
@@ -82,19 +68,18 @@ export function AlertsView() {
     getBriefing(ctl.signal).then(setBriefing, (e) => !ctl.signal.aborted && setBriefingError(e));
     return () => ctl.abort();
   }, [round]);
-  // ?for=<role>: the alerts for one role (a pinned "Supplier issues" is ?for=purchasing)
-  const [forRole, setForRole] = useState<string | null>(null);
-  useEffect(() => setForRole(new URLSearchParams(window.location.search).get("for")), []);
-  const codes = forRole ? ROLE_ALERT_CODES[forRole] : undefined;
+  // which alert types reach you is yours to choose (AlertAudienceSection), never a role's set:
+  // an old pin's ?for=<role> shows every alert
+  const va = useViewingAs();
   // two tabs on one page: Alerts (no fragment) and Data health (#data-health). Records to fix
   // (data-health kinds) are counted and listed on their own tab only, never again under Alerts.
   const health = useHash() === "#data-health";
   const healthKinds = useMemo(() => new Set((reg?.kinds ?? []).filter((k) => k.surface === "data_health").map((k) => k.kind)), [reg]);
   const fired = useMemo(() => {
     if (!reg) return firedKinds(reg, briefing);
-    const types = reg.types.filter((t) => !healthKinds.has(t.kind) && (!codes || (t.roles ?? []).some((r) => codes.includes(r))));
+    const types = reg.types.filter((t) => !healthKinds.has(t.kind));
     return firedKinds({ ...reg, kinds: reg.kinds.filter((k) => !healthKinds.has(k.kind)), types }, briefing);
-  }, [reg, briefing, codes, healthKinds]);
+  }, [reg, briefing, healthKinds]);
   const healthTypes = new Set((reg?.types ?? []).filter((t) => healthKinds.has(t.kind)).map((t) => t.type));
   const healthGroups = briefing?.status === "read" ? (briefing.groups ?? []).filter((g) => healthTypes.has(g.event_type)) : [];
   const healthCount = healthGroups.reduce((n, g) => n + g.count, 0);
@@ -123,8 +108,8 @@ export function AlertsView() {
     });
   const unread = (data?.alerts ?? []).filter((a) => !a.read).map((a) => a.alert_id);
 
-  const alertsPinHref = forRole ? `/?show=alerts&for=${encodeURIComponent(forRole)}` : "/?show=alerts";
-  const alertsPinLabel = forRole && ROLE_WORDS[forRole] ? `Alerts · ${ROLE_WORDS[forRole]}` : "Alerts";
+  const alertsPinHref = "/?show=alerts";
+  const alertsPinLabel = "Alerts";
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-list">
@@ -225,14 +210,6 @@ export function AlertsView() {
           <div className="min-w-0 space-y-8">
             <section aria-labelledby="fired-title">
               <h2 id="fired-title" className="text-[15px] font-semibold">What fired</h2>
-              {codes && forRole && (
-                <p className="mt-0.5 text-[12px] text-muted" data-testid="fired-for">
-                  The {ROLE_WORDS[forRole]} alerts only.{" "}
-                  <Link href={ALERTS_HREF} onClick={() => setForRole(null)} className="font-medium text-fg underline underline-offset-2 hover:no-underline">
-                    Show every alert
-                  </Link>
-                </p>
-              )}
               {panelError ? (
                 <LoadProblem message={plainError(panelError)} busy={noticeKind(panelError) === "busy"} onRetry={retryKinds} />
               ) : !reg || !briefing ? (
@@ -390,6 +367,7 @@ export function AlertsView() {
             </>
             )}
             {/* a failed read is said once, under What fired */}
+            <AlertAudienceSection readOnly={Boolean(va)} onChanged={retryKinds} />
             {!kindsError && <AlertKindsSection compact data={{ reg, briefing, error: kindsError, retry: retryKinds }} />}
           </aside>
         </div>

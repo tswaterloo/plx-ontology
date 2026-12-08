@@ -48,6 +48,12 @@ MAX_TIME_POINTS = 180      # daily/weekly time-series past 6 months aggregate to
 WHOLE = frozenset({"pie", "donut", "waterfall", "histogram"})
 FACETED = frozenset({"bar", "line", "area", "waterfall", "kpi", "pie", "donut"})
 TIME_SERIES_KINDS = frozenset({"line", "area", "bar", "combo"})
+# what a value column is over time, as the chart's requester states it (``over_time``):
+# a flow (orders placed, money received: a period's values add up to the longer period's)
+# or a level (a balance, stock, price, rate or average: a state at a moment, never added
+# across periods). Unstated is a level: a long series is compressed by each period's last
+# value, never by a sum.
+OVER_TIME = ("flow", "level")
 _CURRENCY_COL = re.compile(r"(^|_)(currency|currency_code|ccy)$", re.I)
 _CODE = re.compile(r"^[A-Z]{3}$")
 _NUMBER = re.compile(r"^-?[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?$")
@@ -128,7 +134,38 @@ def _parse(raw: Any) -> dict[str, Any]:
         raise NotDrawn("The chart names its label column (x).")
     if kind == "heatmap" and not spec["split"] and len(spec["y"]) < 2:
         raise NotDrawn("A heatmap needs a split column or several value columns.")
+    spec["over_time"], spec["over_time_why"] = _over_time(raw, spec["y"] + spec["y2"])
     return spec
+
+
+def _over_time(raw: Mapping[str, Any], values: list[str]
+               ) -> tuple[dict[str, str], Optional[str]]:
+    """What the chart's requester says each value column is over time (``OVER_TIME``):
+    ``"over_time"`` one word for every value column or ``{column: word}``, and
+    ``"over_time_why"`` the reason, which a statement needs. An unknown word, a column the
+    chart does not draw or a statement with no reason draws nothing (``NotDrawn``); a column
+    left unstated is a level, never added up across periods."""
+    said, why = raw.get("over_time"), raw.get("over_time_why")
+    if why is not None and not isinstance(why, str):
+        raise NotDrawn("over_time_why is the reason in words.")
+    why = (why or "").strip()[:300] or None
+    if said is None or said == {}:
+        return {}, why
+    if isinstance(said, str):
+        said = {col: said for col in values}
+    if not isinstance(said, Mapping):
+        raise NotDrawn("over_time is flow or level, or {value column: flow or level}.")
+    out: dict[str, str] = {}
+    for col, word in said.items():
+        if col not in values:
+            raise NotDrawn(f"over_time names {col}, which the chart does not draw.")
+        word = word.strip().lower() if isinstance(word, str) else word
+        if word not in OVER_TIME:
+            raise NotDrawn(f"over_time of {col} is flow or level, not {word!r}.")
+        out[col] = word
+    if not why:
+        raise NotDrawn("over_time says why (over_time_why): what the values are over time.")
+    return out, why
 
 
 def columns_of(spec: Mapping[str, Any]) -> list[str]:
@@ -218,13 +255,20 @@ def _plain_title(title: str) -> str:
 
 def build(spec: Any, columns: Sequence[Any], rows: Sequence[Sequence[Any]], *,
           title: str = "", as_of: Any = None, sql: Optional[str] = None,
-          truncated: bool = False, additive: Optional[bool] = None) -> dict[str, Any]:
+          truncated: bool = False, additive: Optional[bool] = None,
+          never_sums: Optional[str] = None) -> dict[str, Any]:
     """``draw``, raising ``NotDrawn`` with the reason instead of returning None.
     ``truncated``: the result holds only the first rows of its statement's.
     ``additive``: the value is a sum or a count (a measure's catalogue entry says so): a
-    month or day with no row is then 0; otherwise (None, an average, a rate) it is a gap."""
+    month or day with no row is then 0; otherwise (None, an average, a rate) it is a gap.
+    ``never_sums``: why the result's own definition says its values never add up across
+    periods (a catalogue measure's point-in-time snapshot or rate): every value column is
+    then a level whatever the spec says, and the spec drawn says so (a pin keeps it)."""
     spec = spec if isinstance(spec, Mapping) and spec.get("kind") in KINDS \
         and "y2" in spec else _parse(spec)
+    if never_sums and "flow" in (spec.get("over_time") or {}).values():
+        spec = dict(spec, over_time={c: "level" for c in spec["over_time"]},
+                    over_time_why=never_sums)
     columns = [str(c) for c in columns]
     missing = [c for c in columns_of(spec) if c not in columns]
     if missing:
@@ -280,7 +324,7 @@ def build(spec: Any, columns: Sequence[Any], rows: Sequence[Sequence[Any]], *,
     if kind in TIME_SERIES_KINDS:
         _order_time_series(out, bool(additive))
         said = out.pop("aggregation", None)
-        _aggregate_time_series(out)
+        _aggregate_time_series(out, spec)
         if said:
             out["aggregation"] = said + (f"; {out['aggregation']}" if out.get("aggregation") else "")
     if kind in PERIODIC:
@@ -312,25 +356,41 @@ def _parse_iso_month(label: Any) -> Optional[tuple[int, int]]:
 
 
 def _bucket_series(labels: Sequence[str], series: Sequence[Mapping[str, Any]],
-                   bucket_fn: Any) -> tuple[list[str], list[dict[str, Any]]]:
-    """Aggregate ``labels`` and ``series`` into buckets keyed by ``bucket_fn(label)``,
-    summing non-null values with ``Decimal`` and preserving first-seen bucket order."""
+                   bucket_fn: Any, when_fn: Any, how: Sequence[str]
+                   ) -> tuple[list[str], list[dict[str, Any]]]:
+    """``labels`` and ``series`` in buckets keyed by ``bucket_fn(label)`` (first-seen
+    order), each series by its own ``how``: ``sum`` adds the bucket's non-null values with
+    ``Decimal`` (a flow); ``last`` keeps the value of its latest period by ``when_fn(label)``
+    (a level: a balance, stock or rate is never added up across periods). A bucket with no
+    value is None either way."""
     order: dict[str, list[int]] = {}
     for idx, lbl in enumerate(labels):
-        key = bucket_fn(lbl)
-        order.setdefault(key, []).append(idx)
-    new_labels = list(order.keys())
+        order.setdefault(bucket_fn(lbl), []).append(idx)
     new_series: list[dict[str, Any]] = []
-    for s in series:
+    for s, way in zip(series, how):
         vals = s.get("values") or ()
         agg_vals: list[Optional[float]] = []
         for idxs in order.values():
-            present = [Decimal(repr(vals[i])) for i in idxs
-                       if i < len(vals) and vals[i] is not None]
-            agg_vals.append(float(sum(present, Decimal(0))) if present else None)
-        entry = {**s, "values": agg_vals}
-        new_series.append(entry)
-    return new_labels, new_series
+            present = [i for i in idxs if i < len(vals) and vals[i] is not None]
+            if not present:
+                agg_vals.append(None)
+            elif way == "sum":
+                agg_vals.append(float(sum((Decimal(repr(vals[i])) for i in present),
+                                          Decimal(0))))
+            else:
+                agg_vals.append(vals[max(present, key=lambda i: (when_fn(labels[i]), i))])
+        new_series.append({**s, "values": agg_vals})
+    return list(order), new_series
+
+
+def _how(spec: Mapping[str, Any], series: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Per series, ``sum`` when the requester said its value column is a flow, else
+    ``last``. A split's series are one value column's; otherwise each is named for its
+    column."""
+    said = spec.get("over_time") or {}
+    cols = [*spec.get("y", ()), *spec.get("y2", ())]
+    return ["sum" if said.get(cols[0] if len(cols) == 1 else s.get("name")) == "flow"
+            else "last" for s in series]
 
 
 MAX_FILL_POINTS = 600      # a month span longer than this is ordered but not filled
@@ -387,12 +447,15 @@ def _order_time_series(out: dict[str, Any], additive: bool) -> None:
                               f"shown as {'zero' if additive else 'no data'}")
 
 
-def _aggregate_one(labels: list[str], series: list[dict[str, Any]]
-                   ) -> tuple[list[str], list[dict[str, Any]], Optional[str]]:
-    """Aggregate one time-series (``labels``, ``series``) when it has more than
-    ``MAX_TIME_POINTS`` points into weekly (or monthly / yearly) totals.
-    Returns ``(labels, series, disclosure)``; unchanged with ``None`` disclosure when
-    below the cap or not a calendar time-series."""
+_UNIT = {"day": "daily", "week": "weekly", "month": "monthly", "year": "yearly"}
+
+
+def _aggregate_one(labels: list[str], series: list[dict[str, Any]], how: Sequence[str]
+                   ) -> tuple[list[str], list[dict[str, Any]], Optional[tuple[int, str, int, str]]]:
+    """One time series (``labels``, ``series``) of more than ``MAX_TIME_POINTS`` points
+    in weekly (or monthly / yearly) buckets, each series by its ``how`` (``_bucket_series``).
+    Returns ``(labels, series, (points, their period, buckets, the bucket's period))``;
+    unchanged with None below the cap or when not a calendar time series."""
     from datetime import timedelta
     n = len(labels)
     if n <= MAX_TIME_POINTS:
@@ -402,65 +465,72 @@ def _aggregate_one(labels: list[str], series: list[dict[str, Any]]
     days = [_parse_iso_day(lbl) for lbl in labels]
     if all(d is not None for d in days):
         day_map = dict(zip(labels, days))
+        when = day_map.__getitem__
         sorted_unique = sorted(set(days))
         steps = {(b - a).days for a, b in zip(sorted_unique, sorted_unique[1:])}
         is_weekly = len(sorted_unique) >= 2 and min(steps) == 7 and all(s % 7 == 0 for s in steps)
-
+        monthly = lambda lbl: f"{day_map[lbl].year:04d}-{day_map[lbl].month:02d}"  # noqa: E731
         if not is_weekly:
-            # Try weekly buckets first (Monday start of ISO week, matching date_trunc('week', ...))
+            # weekly buckets first (Monday start of ISO week, matching date_trunc('week', ...))
             wk_labels, wk_series = _bucket_series(
                 labels, series,
                 lambda lbl: (day_map[lbl] - timedelta(days=day_map[lbl].weekday())).isoformat(),
-            )
+                when, how)
             if len(wk_labels) <= MAX_TIME_POINTS:
-                return wk_labels, wk_series, f"{n} daily points shown as {len(wk_labels)} weekly totals"
-            # Still over cap (> MAX_TIME_POINTS weeks): aggregate to monthly buckets
-            mo_labels, mo_series = _bucket_series(
-                labels, series,
-                lambda lbl: f"{day_map[lbl].year:04d}-{day_map[lbl].month:02d}",
-            )
-            return mo_labels, mo_series, f"{n} daily points shown as {len(mo_labels)} monthly totals"
+                return wk_labels, wk_series, (n, "day", len(wk_labels), "week")
+            mo_labels, mo_series = _bucket_series(labels, series, monthly, when, how)
+            return mo_labels, mo_series, (n, "day", len(mo_labels), "month")
+        mo_labels, mo_series = _bucket_series(labels, series, monthly, when, how)
+        return mo_labels, mo_series, (n, "week", len(mo_labels), "month")
 
-        # Already weekly and > MAX_TIME_POINTS weeks -> aggregate to monthly totals
-        mo_labels, mo_series = _bucket_series(
-            labels, series,
-            lambda lbl: f"{day_map[lbl].year:04d}-{day_map[lbl].month:02d}",
-        )
-        return mo_labels, mo_series, f"{n} weekly points shown as {len(mo_labels)} monthly totals"
-
-    # Case 2: ISO month labels (YYYY-MM) with > MAX_TIME_POINTS months -> yearly totals
+    # Case 2: ISO month labels (YYYY-MM) with > MAX_TIME_POINTS months -> years
     months = [_parse_iso_month(lbl) for lbl in labels]
     if all(m is not None for m in months):
-        yr_labels, yr_series = _bucket_series(labels, series, lambda lbl: str(lbl).strip()[:4])
-        return yr_labels, yr_series, f"{n} monthly points shown as {len(yr_labels)} yearly totals"
+        month_of = dict(zip(labels, months))
+        yr_labels, yr_series = _bucket_series(labels, series, lambda lbl: str(lbl).strip()[:4],
+                                              month_of.__getitem__, how)
+        return yr_labels, yr_series, (n, "month", len(yr_labels), "year")
 
     return labels, series, None
 
 
-def _aggregate_time_series(out: dict[str, Any]) -> None:
-    """In-place explicit time-series aggregation for high-point charts (GG1c):
-    aggregates daily -> weekly (or monthly if > 60 weeks) and attaches a plain-English
-    disclosure in ``out['aggregation']`` with zero silent truncation."""
-    if out.get("panels"):
-        disclosures: list[str] = []
-        for panel in out["panels"]:
-            new_labels, new_series, note = _aggregate_one(panel["labels"], panel["series"])
-            if note:
-                panel["labels"] = new_labels
-                panel["series"] = new_series
-                disclosures.append(note)
-        if disclosures:
-            # If all panels share the same disclosure, show it once; else keep the first
-            unique = list(dict.fromkeys(disclosures))
-            out["aggregation"] = unique[0] if len(unique) == 1 else (
-                f"High-point series aggregated per panel ({unique[0]})"
-            )
+def _said(spec: Mapping[str, Any], series: Sequence[Mapping[str, Any]], how: Sequence[str],
+          done: tuple[int, str, int, str]) -> str:
+    """The disclosure of a compressed series: how many points became how many buckets,
+    and per value which it did, added up (a flow, with the requester's reason) or each
+    bucket's last value (a level, or unstated: never added up)."""
+    n, unit, m, to = done
+    base = f"{n} {_UNIT[unit]} points shown as {m} {_UNIT[to]}"
+    why = spec.get("over_time_why")
+    if all(w == "sum" for w in how):
+        return f"{base} totals (added up: {why})"
+    level = (f"not added up: {why}" if spec.get("over_time") and why else
+             "not added up: the chart does not say its values add up over time")
+    if all(w == "last" for w in how):
+        return f"{base} values, each the {to}'s last ({level})"
+    names = lambda w: ", ".join(dict.fromkeys(str(s.get("name")) for s, h in zip(series, how)  # noqa: E731
+                                              if h == w))
+    return (f"{base} values: {names('sum')} added up per {to} ({why}); "
+            f"{names('last')} the {to}'s last value (not added up)")
+
+
+def _aggregate_time_series(out: dict[str, Any], spec: Mapping[str, Any]) -> None:
+    """A time series of more than ``MAX_TIME_POINTS`` points compressed in place (daily to
+    weekly, or monthly past that, monthly to yearly), each value column by what ``spec``
+    says it is over time (``OVER_TIME``: a flow added up, a level or unstated by each
+    bucket's last value), with a plain disclosure in ``out['aggregation']``; nothing cut."""
+    notes: list[str] = []
+    for part in out.get("panels") or [out]:
+        how = _how(spec, part["series"])
+        new_labels, new_series, done = _aggregate_one(part["labels"], part["series"], how)
+        if done:
+            part["labels"], part["series"] = new_labels, new_series
+            notes.append(_said(spec, part["series"], how, done))
+    if not notes:
         return
-    new_labels, new_series, note = _aggregate_one(out["labels"], out["series"])
-    if note:
-        out["labels"] = new_labels
-        out["series"] = new_series
-        out["aggregation"] = note
+    unique = list(dict.fromkeys(notes))
+    out["aggregation"] = unique[0] if len(unique) == 1 else (
+        f"High-point series aggregated per panel ({unique[0]})")
 
 
 # a statement's last clause keeping only its first rows (a top-level LIMIT)
@@ -1005,10 +1075,11 @@ def _each(text: str, events: Sequence[Mapping[str, Any]], raw: bool = False) -> 
                                    "(\"result\": \"sql://...\").")
                 rows = [r.get("cells", []) for r in got.get("rows") or ()
                         if isinstance(r, Mapping)]
-                additive = _additive(got.get("measure"))
+                additive, never_sums = _additive(got.get("measure"))
                 chart = build(spec, got["columns"], rows, title=str(spec_raw.get("title") or ""),
                               as_of=got.get("as_of"), sql=sql,
-                              truncated=bool(got.get("truncated")), additive=additive)
+                              truncated=bool(got.get("truncated")), additive=additive,
+                              never_sums=never_sums)
                 said = _measure_said(got.get("measure"))
                 if said:
                     chart["measure"] = said
@@ -1041,18 +1112,33 @@ def _measure_of(args: Any) -> Optional[dict[str, Any]]:
         return None
 
 
-def _additive(entry: Any) -> bool:
-    """True when a measure result's value is a sum or a count (its catalogue definition),
-    so a period with no rows is 0; an average, a rate or anything unnamed is not."""
+def _additive(entry: Any) -> tuple[bool, Optional[str]]:
+    """``(additive, never_sums)`` of a measure result by its catalogue definition: additive
+    when its value is a sum or a count of rows that are not a point-in-time snapshot, so a
+    period with no rows is 0; else ``never_sums`` says why its values never add up across
+    periods (a snapshot, a rate, an average). Not a catalogue measure: (False, None), and
+    the chart's requester says what its values are (``OVER_TIME``)."""
     if not isinstance(entry, Mapping) or not isinstance(entry.get("id"), str):
-        return False
+        return False, None
     try:
         from operating import measures
         m = measures.measures().get(entry["id"])
-    except Exception:       # catalogue unreadable: say "no data", never invent a zero
-        return False
-    return bool(m) and not measures.is_rate(m) \
-        and bool(re.match(r"^(sum|count)\(", str(m.get("value") or "")))
+    except Exception as exc:     # catalogue unreadable: no zero is invented, nothing is added
+        import logging
+        logging.getLogger(__name__).warning("measure catalogue unreadable for %s: %s",
+                                            entry["id"], exc)
+        return False, "the measure's definition could not be read, so nothing is added up"
+    if not m:
+        return False, "the measure is not in the catalogue, so nothing is added up"
+    if m.get("point_in_time"):
+        return False, (f"{m.get('name') or entry['id']} is a point-in-time snapshot: its "
+                       "values never add up across days")
+    if measures.is_rate(m):
+        return False, f"{m.get('name') or entry['id']} is a rate: rates never add up"
+    if not re.match(r"^(sum|count)\(", str(m.get("value") or "")):
+        return False, (f"{m.get('name') or entry['id']} is {m.get('value')}, not a sum or "
+                       "a count: it never adds up across periods")
+    return True, None
 
 
 def _measure_said(entry: Any) -> Optional[dict[str, str]]:
@@ -1074,4 +1160,8 @@ PROMPT_LINE = (
     '"y":["<num_col>"]} ``` (kinds: bar [stacked/horizontal], line, area, pie, donut, scatter '
     '[trend], histogram [bins], heatmap, waterfall, funnel, combo [y2], kpi, table; optional '
     '"split"/"facet", one currency per axis, moving periods via now()/"this_month"/'
-    '"year_to_date").')
+    '"year_to_date"). A time series of over 180 points is drawn by week, month or year: '
+    'say what each value is over time, "over_time":"flow" (orders placed, money paid: '
+    'added up per period) or "level" (a balance, stock, price, rate or average: each '
+    'period\'s last value), or {"<col>":"flow"|"level"}, with "over_time_why":"<reason>"; '
+    'unsaid is a level, never added up.')

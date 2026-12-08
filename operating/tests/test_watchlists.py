@@ -529,7 +529,11 @@ class SignalRules(unittest.TestCase):
     def setUp(self):
         from operating import proactive_cash as pc
         from operating.tests.test_proactive_cash import ap_invoice
+        from operating.tests import cash_world
         self.pc, self.ap_invoice = pc, ap_invoice
+        # the cash book is the business views' (Postgres) since 12-06: over this fixture store
+        # it is stood in by what the records hold, as the cash checks' own tests do
+        cash_world.patch(self)
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.store = self.tmp / "store.sqlite"
@@ -546,6 +550,19 @@ class SignalRules(unittest.TestCase):
         w.build(self.store)
         pe.run(self.store, self.inbox, AS_OF, only=[self.pc.DUPLICATE_RULE], clock=lambda: at)
         return w
+
+    def why(self) -> str:
+        """The duplicate check's own state in the inbox: a failure says why it found nothing."""
+        got = pe.read_inbox(self.inbox, self.store, reader="plx:ops", may_read=everyone,
+                            held=frozenset({"finance"}), decide=no_refusals,
+                            kinds=["duplicate_supplier_invoice"], limit=5,
+                            enabled=["duplicate_supplier_invoice"])
+        rule = self.pc.DUPLICATE_RULE
+        return json.dumps({"status": got.get("status"),
+                           "detector": (got.get("detectors") or {}).get(rule),
+                           "reasons": (got.get("detector_reasons") or {}).get(rule),
+                           "not_run": (got.get("not_run") or {}).get(rule),
+                           "gaps": len(got.get("gaps") or ())}, default=str)
 
     def reader(self, may_read=everyone, held=("finance",), decide=no_refusals):
         def read(kinds, since=None):
@@ -603,7 +620,7 @@ class SignalRules(unittest.TestCase):
                 started = time.monotonic()
                 got = wl.signal_alerts([rule], self.reader())
                 self.assertLess(time.monotonic() - started, 60)
-                self.assertEqual(len(got), n)
+                self.assertEqual(len(got), n, self.why())
                 self.assertEqual(len({a["alert_id"] for a in got}), n)
                 self.assertTrue(all(a["finding"]["kind"] == "duplicate_supplier_invoice"
                                     for a in got))
@@ -680,7 +697,7 @@ class SignalRules(unittest.TestCase):
             kept = watch.create_rule(ctx, draft.text, draft.spec, draft.digest)
         self.assertEqual(kept.watching_since, kept.at)
         shown = watch.state(ctx)
-        self.assertEqual(len(shown.alerts), 2)
+        self.assertEqual(len(shown.alerts), 2, self.why())
         self.assertEqual(shown.unread, 2)
         self.assertTrue(shown.alerts[0].sentence.startswith("Supplier SYNTHV"))
         watch.mark_read(ctx, [a.alert_id for a in shown.alerts])

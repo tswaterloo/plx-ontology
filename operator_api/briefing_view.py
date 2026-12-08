@@ -246,7 +246,7 @@ def briefing_item(item: Mapping[str, Any], labels: Mapping[str, str],
         sources=[m.Source(system=system_of(h), handle=h, label=record_words(h),
                           open_url=open_url(h))
                  for h in (item.get("citations") or ()) if isinstance(h, str)],
-        trail=trail, yours=bool(item.get("yours")),
+        trail=trail, yours=bool(item.get("yours")), for_you=item.get("for_you"),
         why_yours=yours_words(item.get("involvement") or ()))
 
 
@@ -381,7 +381,6 @@ def briefing_model(found: Mapping[str, Any], top: list[m.BriefingItem], *, diges
         hidden_by_type=dict(found.get("hidden_by_type") or {}),
         rank_basis=str(found.get("rank_basis") or bf.RANK_BASIS),
         routing_basis=str(routing.get("basis") or "unknown"),
-        departments=list(routing.get("departments") or ()),
         last_visit=found.get("last_visit"), as_of=found.get("as_of"),
         complete=bool(found.get("complete")), more=bool(found.get("more")), items=top,
         refreshing=bool(found.get("refreshing")),

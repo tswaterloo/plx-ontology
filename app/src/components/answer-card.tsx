@@ -97,6 +97,8 @@ export interface Turn {
   retryLabel?: string;
   /** A reopened answer whose query results were read again under the reader's access now: the quiet note. */
   rechecked?: string;
+  /** What the session is checking the answer shown against, while it checks (the answer's ``checked`` says how it ended). */
+  checking?: string;
   /** The request this turn was sent with, so Retry resends it whole. */
   request?: TurnRequest;
   /** The answer streams whole (the simple Ask): shown as the answer and its Sources line alone. */
@@ -943,6 +945,7 @@ export function AnswerCard(props: CardProps) {
         busy={busy}
         thinking={turn.phase === "thinking"}
         status={turn.status}
+        checking={busy ? turn.checking : undefined}
         progress={busy ? <Progress turn={turn} /> : turn.phase === "done" ? <ThoughtProcess turn={turn} /> : undefined}
         onAsk={props.onAsk}
         onDeeper={canDeeper ? onDeeper : undefined}

@@ -14,7 +14,13 @@ them doing:
   (``biz.emails.excluded`` false; undecided is left out and counted);
 * **readings** of messages (``assist.card_readings``: who is asked to act, what, who is waited
   on), where they are the one asked or the one asking;
-* **Teams messages** they sent and **meetings** on their calendar.
+* **Teams messages** they sent and **meetings** on their calendar (who organised each);
+* **who decides and who reports to whom** (``_authority``), never the org chart alone: Mission
+  Control approvals by who asked and who decided, Planner and Mission Control tasks by who
+  made them and who they went to, and the message readings that ask someone to decide, by
+  who asked whom. Each is counted per counterpart ("decided by Vince: 35 of 38") so the
+  model can say who someone's decisions go to and what they decide for others; the
+  directory's manager is shown to the model only as what the directory says.
 
 Every group of evidence carries one cited handle per distinct access (the record's access
 class; the message's audiences and markings), so a note citing it is readable exactly by the
@@ -199,6 +205,32 @@ SELECT m.handle, m.subject, m.organizer, m.attendees, m.start_at AS at, m.is_org
        m.audience_keys, m.excluded
 FROM biz.meetings m
 WHERE m.mailbox = %(oid)s AND m.start_at >= %(since_ts)s
+"""
+
+APPROVALS_SQL = """
+SELECT i.handle, i.access_class, ac.rec_marks, cc.marks AS col_marks, i.updated_at AS at,
+       lower(i.fields ->> 'requested_by') AS asked_by, lower(i.fields ->> 'decided_by') AS decided_by,
+       i.fields ->> 'status' AS status, i.title
+FROM biz.mission_control_items i
+LEFT JOIN biz.access_classes ac ON ac.id = i.access_class
+LEFT JOIN biz.col_classes cc ON cc.id = i.col_class
+WHERE i.item_kind = 'approval' AND i.updated_at >= %(since_ts)s
+  AND (lower(i.fields ->> 'requested_by') = ANY(%(keys)s)
+       OR lower(i.fields ->> 'decided_by') = ANY(%(keys)s))
+"""
+
+TASKS_SQL = """
+SELECT i.handle, i.access_class, ac.rec_marks, cc.marks AS col_marks, i.updated_at AS at,
+       lower(i.owner) AS made_by,
+       string_to_array(lower(replace(coalesce(i.assigned_to, ''), ' ', '')), ',') AS sent_to,
+       i.item_kind, i.title
+FROM biz.mission_control_items i
+LEFT JOIN biz.access_classes ac ON ac.id = i.access_class
+LEFT JOIN biz.col_classes cc ON cc.id = i.col_class
+WHERE i.item_kind IN ('planner_task', 'task') AND coalesce(i.assigned_to, '') <> ''
+  AND i.updated_at >= %(since_ts)s
+  AND (lower(i.owner) = ANY(%(keys)s)
+       OR string_to_array(lower(replace(i.assigned_to, ' ', '')), ',') && %(keys)s::text[])
 """
 
 PARTY_SQL = """
@@ -408,6 +440,7 @@ def gather(conn: Any, people: Sequence[Person], *, now: Optional[datetime] = Non
 
     names = _party_names(conn, people, since_ts)
     staff_names = {p.email: p.name for p in people if p.email}
+    _authority(conn, people, groups, withheld, today, since_ts, ok_handle, group)
     for p in people:
         _mail(conn, p, groups[p.oid], withheld[p.oid], today, since_ts, names, staff_names,
               ok_handle, group)
@@ -519,6 +552,18 @@ def _readings(conn: Any, p: Person, by_oid: Mapping[str, Person], withheld: Coun
         day = row["said_at"].date().isoformat() if row["said_at"] else None
         asked_of = row["actor_person"] == p.oid and row["needs_act"]
         asking = row["sender_person"] == p.oid
+        if row["act_class"] == "decide":
+            # who asks whom to decide: one input to who decides what, and for whom
+            if asked_of:
+                _tally(group(p.oid, "decide_asked_of", "decide_asked_of",
+                             "messages asking them to decide something, by who asked"),
+                       row, day, today, handle, _marks(row["rec_marks"], row["col_marks"]),
+                       _who(by_oid.get(str(row["sender_person"] or ""))))
+            if asking and row["actor_person"] and row["actor_person"] != p.oid:
+                _tally(group(p.oid, "decide_asking", "decide_asking",
+                             "messages they sent asking someone to decide, by whom"),
+                       row, day, today, handle, _marks(row["rec_marks"], row["col_marks"]),
+                       _who(by_oid.get(str(row["actor_person"] or ""))))
         other = by_oid.get(str(row["sender_person"] if asked_of else row["actor_person"] or ""))
         bits = [b for b in (row["act"] and f"act: {row['act']}",
                             row["waiting_on"] and f"waiting on: {row['waiting_on']}",
@@ -536,6 +581,87 @@ def _readings(conn: Any, p: Person, by_oid: Mapping[str, Person], withheld: Coun
                       "messages they sent, as read (what they ask, chase or promise)")
             g.add(row, day, _band(day, today), handle, _marks(row["rec_marks"], row["col_marks"]),
                   line=line or None, about=about)
+
+
+def _who(p: Optional[Person]) -> str:
+    return p.name if p is not None else "someone not among the staff studied"
+
+
+def _tally(g: Group, row: Mapping[str, Any], day: Optional[str], today: date,
+           handle: Optional[str], marks: Optional[set[str]], *counterparts: str) -> None:
+    """Count one item in ``g`` and against each counterpart; the group's lines say, per
+    counterpart, how many of its items name them ("Vince Hunt: 35 of 38")."""
+    band = _band(day, today)
+    if band is None:
+        return
+    g.add(row, day, band, handle, marks)
+    tally = g.__dict__.setdefault("tally", Counter())
+    for c in dict.fromkeys(counterparts or ("nobody named",)):
+        tally[c] += 1   # once per item: "n of total" never passes the total
+    g.lines = [((n, c), f"{c}: {n} of {g.total}") for c, n in tally.items()]
+
+
+def _authority(conn: Any, people: Sequence[Person], groups: Mapping[str, dict[str, Group]],
+               withheld: Mapping[str, Counter], today: date, since_ts: datetime,
+               ok_handle: Any, group: Any) -> None:
+    """Who decides and who gives whom work, from approvals and tasks (module doc). A person
+    is matched by object id or address; a bare mailbox name only when one studied person
+    has it (else it names nobody studied, and says so)."""
+    by_key: dict[str, Optional[Person]] = {}
+    for p in people:
+        by_key[p.oid] = p
+        if p.email:
+            by_key[p.email] = p
+            local = p.email.split("@", 1)[0]
+            by_key[local] = None if local in by_key and by_key[local] is not p else p
+    keys = [k for k, v in by_key.items() if v is not None]
+
+    def person(key: Any) -> Optional[Person]:
+        return by_key.get(str(key or "").strip().lower()) or None
+    with conn.cursor() as cur:
+        cur.execute(APPROVALS_SQL, {"keys": keys, "since_ts": since_ts})
+        cols = [d[0] for d in cur.description]
+        approvals = [dict(zip(cols, r)) for r in cur.fetchall()]
+        cur.execute(TASKS_SQL, {"keys": keys, "since_ts": since_ts})
+        cols = [d[0] for d in cur.description]
+        tasks = [dict(zip(cols, r)) for r in cur.fetchall()]
+    for row in approvals:
+        day = row["at"].date().isoformat() if row["at"] else None
+        marks = _marks(row["rec_marks"], row["col_marks"])
+        asked, decided = person(row["asked_by"]), person(row["decided_by"])
+        if asked is not None:
+            handle = ok_handle(row["handle"], asked.oid, "approval_names_excluded_person")
+            if handle is not None:
+                said = ("themselves" if decided is asked else _who(decided)
+                        if row["decided_by"] else "not decided yet")
+                _tally(group(asked.oid, "approvals_asked", "approvals_asked",
+                             "Mission Control approvals they asked for, by who decided"),
+                       row, day, today, handle, marks, said)
+        if decided is not None and decided is not asked:
+            handle = ok_handle(row["handle"], decided.oid, "approval_names_excluded_person")
+            if handle is not None:
+                _tally(group(decided.oid, "approvals_decided", "approvals_decided",
+                             "Mission Control approvals they decided, by who asked"),
+                       row, day, today, handle, marks, _who(asked))
+    for row in tasks:
+        day = row["at"].date().isoformat() if row["at"] else None
+        marks = _marks(row["rec_marks"], row["col_marks"])
+        maker = person(row["made_by"])
+        to = [x for x in (row["sent_to"] or ()) if x]
+        others = [person(x) for x in to]
+        if maker is not None and any(o is not maker for o in others):
+            handle = ok_handle(row["handle"], maker.oid, "task_names_excluded_person")
+            if handle is not None:
+                _tally(group(maker.oid, "tasks_given", "tasks_given",
+                             "tasks they made for others (Planner, Mission Control), by whom"),
+                       row, day, today, handle, marks,
+                       *[_who(o) for o in others if o is not maker])
+        for o in {id(o): o for o in others if o is not None and o is not maker}.values():
+            handle = ok_handle(row["handle"], o.oid, "task_names_excluded_person")
+            if handle is not None:
+                _tally(group(o.oid, "tasks_received", "tasks_received",
+                             "tasks others made for them (Planner, Mission Control), by whom"),
+                       row, day, today, handle, marks, _who(maker))
 
 
 def _teams(conn: Any, p: Person, withheld: Counter, today: date, since_ts: datetime,
@@ -587,6 +713,16 @@ def _meetings(conn: Any, p: Person, withheld: Counter, today: date, since_ts: da
         g = group(p.oid, "meetings", "meetings", "meetings on their calendar")
         g.add(row, day, _band(day, today), handle, _marks(),
               line=str(row["subject"] or "").strip() or None, about=others)
+        if row.get("is_organizer"):
+            _tally(group(p.oid, "meetings_organised", "meetings_organised",
+                         "meetings they organised, by who attended"),
+                   row, day, today, handle, _marks(), *others)
+        elif row.get("organizer"):
+            org = str(row["organizer"]).lower()
+            _tally(group(p.oid, "meetings_organised_by", "meetings_organised_by",
+                         "meetings others organised that they were in, by organiser"),
+                   row, day, today, handle, _marks(),
+                   staff_names.get(org) or org.split("@", 1)[-1])
 
 
 COUNTS_SQL = """

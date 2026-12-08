@@ -345,7 +345,7 @@ export function BriefingCounts({ briefing, compact: _compact = false }: { briefi
   const unchecked = (briefing.checks ?? []).filter((c) => c.status !== "complete");
   const lines = unchecked.map((c) => <p key={c.check}>{c.words[0].toUpperCase() + c.words.slice(1)}.</p>);
   const hidden = Object.entries(briefing.hidden_by_type ?? {});
-  if (!unchecked.length && !briefing.other_teams && !hidden.length && briefing.routing_basis !== "no_department_on_record") return null;
+  if (!unchecked.length && !briefing.other_teams && !hidden.length && briefing.routing_basis !== "nothing_chosen") return null;
   return (
     <div className="space-y-1.5 text-[12px] leading-[18px] text-muted" data-testid="briefing-counts">
       {unchecked.length > 1 ? (
@@ -361,8 +361,8 @@ export function BriefingCounts({ briefing, compact: _compact = false }: { briefi
       )}
       {briefing.other_teams > 0 && (
         <p>
-          {plural(briefing.other_teams, "more item")} you may see {briefing.other_teams === 1 ? "is" : "are"} routed to
-          other teams.
+          {plural(briefing.other_teams, "more item")} you may see {briefing.other_teams === 1 ? "is" : "are"} of alert types
+          not chosen for you.
         </p>
       )}
       {hidden.map(([type, n]) => (
@@ -371,7 +371,7 @@ export function BriefingCounts({ briefing, compact: _compact = false }: { briefi
           {n} more for your team {n === 1 ? "is" : "are"} in places you can&apos;t open.
         </p>
       ))}
-      {briefing.routing_basis === "no_department_on_record" && <p>No department on record for {w.you}, so nothing is routed to {w.you}.</p>}
+      {briefing.routing_basis === "nothing_chosen" && <p>No alert types are chosen for {w.you} yet: choose them in Alerts. Items about {w.you === "you" ? "your" : "their"} own records still arrive.</p>}
     </div>
   );
 }

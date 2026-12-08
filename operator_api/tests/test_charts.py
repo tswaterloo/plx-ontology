@@ -469,6 +469,9 @@ class OpenPeriodTest(unittest.TestCase):
 
 class CardinalityTest(unittest.TestCase):
     def test_no_row_lost_or_duplicated_and_fast(self):
+        # the first draw of a process imports what drawing reads once (over 0.5 s cold on a
+        # loaded host, on main too): the budget is per draw, so it is timed warm
+        drawn({"type": "bar", "x": "p", "y": ["a"]}, ("p", "a"), [["p0", "1"]])
         for n in (1, 10, 60, 200, 1200):
             rows = [[f"p{i}", str(i), str(Decimal(i) / 3)] for i in range(n)]
             started = time.monotonic()

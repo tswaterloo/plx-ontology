@@ -143,6 +143,8 @@ READ_ONLY_TOOLS = frozenset({
     "plx.read_document",
     "plx.read_web_link",
     "plx.legs",
+    # quick, then checked (``ask_checking``): reads nothing, writes nothing
+    "plx.checking",
 })
 
 SEARCH_SOURCE_VIEWS: dict[str, tuple[str, ...]] = {
@@ -630,6 +632,10 @@ def extract_sources(ran: Any) -> tuple[Optional[frozenset[str]], str]:
     check = getattr(ran, "check", None)
     if isinstance(check, Mapping) and check.get("status") not in (None, "checked", "repaired"):
         return None, "check_not_clean"
+    checked = getattr(ran, "checked", None)
+    if isinstance(checked, Mapping) and checked.get("state") not in ("checked", "corrected"):
+        # the session's own check did not end with an answer that holds: never kept
+        return None, "check_not_finished"
 
     events = list(getattr(ran, "events", None) or ())
     from . import assistant_tools, simple_ask
@@ -650,7 +656,7 @@ def extract_sources(ran: Any) -> tuple[Optional[frozenset[str]], str]:
         result = _parsed(event.get("result"))
         if not isinstance(result, Mapping) or "error" in result:
             return None, "tool_error"
-        if name == "plx.legs":
+        if name in ("plx.legs", "plx.checking"):
             continue
         args = event.get("arguments") or event.get("input") or {}
         if not isinstance(args, Mapping):
@@ -1834,6 +1840,7 @@ class AnswerCache:
             "coverage": copy.deepcopy(list(ran.coverage)),
             "blocks": copy.deepcopy(list(getattr(ran, "blocks", None) or ())),
             "raw": copy.deepcopy(getattr(ran, "raw", None)),
+            "checked": copy.deepcopy(getattr(ran, "checked", None)),
         }
         entry = CachedEntry(
             key=key,
@@ -1892,6 +1899,7 @@ def to_simple_run(entry: CachedEntry, *, seconds: float) -> Any:
         coverage=copy.deepcopy(d["coverage"]),
         blocks=copy.deepcopy(d.get("blocks") or []),
         raw=copy.deepcopy(d.get("raw")),
+        checked=copy.deepcopy(d.get("checked")),
         cached=True,
     )
 

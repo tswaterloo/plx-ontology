@@ -51,7 +51,6 @@ from .routes import page as page_routes
 from . import ask_runs as ar
 from . import work_log as wl
 from . import memory as mem
-from .ask_drafts import cited_handles
 from .stream_encoding import stream_encoding
 from operating.card_text import mask_served, mask_served_in
 from operating.crypto import identity
@@ -2903,6 +2902,26 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         from operating import alert_kinds
         return m.AlertKinds(**alert_kinds.public())
 
+    @app.get("/api/alerts/audience", response_model=m.AlertAudience, tags=["briefing"],
+             responses={401: {"model": m.ErrorResponse}})
+    def alert_audience(who: Reader = Depends(reader)) -> m.AlertAudience:
+        """Which alert types are yours: each with what you chose, what the model suggested
+        from the notes about your work (with why) and whether its alerts reach you. No
+        department or job title decides it."""
+        return backend.alert_audience(who)
+
+    @app.put("/api/alerts/audience/{event_type}", response_model=m.AlertAudience,
+             tags=["briefing"], responses={401: {"model": m.ErrorResponse},
+                                           403: {"model": m.ErrorResponse},
+                                           422: {"model": m.ErrorResponse}})
+    def alert_audience_choose(body: m.AlertAudienceChoice,
+                              event_type: str = PathParam(pattern=r"^[a-z_]{1,60}$"),
+                              who: Reader = Depends(reader)) -> m.AlertAudience:
+        """Say whether one alert type is yours (``mine``), not yours (``not_mine``), or let
+        the suggestion from your work decide (null). Remembered; your word outranks the
+        suggestion."""
+        return backend.alert_audience_choose(who, event_type, body.choice)
+
     @app.get("/api/replies", response_model=m.ReplyTriage, tags=["actions"],
              responses={401: {"model": m.ErrorResponse}})
     def reply_triage(who: Reader = Depends(reader)) -> m.ReplyTriage:
@@ -5231,31 +5250,10 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         for turn in resumed.get("turns") or ():
             turn_seq = turn.pop("_seq", None)
             rechecked: list[str] = []
-            try:
-                ans = turn["answer"] or {}
-                handles = cited_handles(ans)
-                if shared_owner_key is not None:
-                    try:
-                        held = backend.ask_withheld(
-                            who, handles, answer=ans, rechecked=rechecked,
-                            budget=budget, shared_owner_key=shared_owner_key,
-                        )
-                    except TypeError:
-                        # Test doubles with narrower ask_withheld signatures
-                        held = backend.ask_withheld(
-                            who, handles, answer=ans, rechecked=rechecked, budget=budget,
-                        )
-                else:
-                    held = backend.ask_withheld(who, handles, answer=ans,
-                                                rechecked=rechecked, budget=budget)
-                again = getattr(backend, "instruction_withheld", None)
-                held = held or (again(who, ans) if again else None)
-                # a data notebook note the answer used is a source too (``notebook.closed``)
-                held = held or (ask_reopen.SOURCE_CLOSED
-                                if notebook.closed(backend, who, ans) else None)
-            except Exception as error:  # noqa: BLE001 - undecidable: withheld, said so
-                log.warning("kept turn not decided: %s", type(error).__name__)
-                held = ask_reopen.UNDECIDED
+            # the one decision for a kept answer shown again (``ask_reopen.withheld_now``)
+            held = ask_reopen.withheld_now(backend, who, turn["answer"] or {}, budget=budget,
+                                           rechecked=rechecked,
+                                           shared_owner_key=shared_owner_key)
             if held:
                 turn["answer"] = None
                 turn["withheld"] = ask_reopen.reason(held)

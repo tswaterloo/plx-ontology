@@ -1418,6 +1418,12 @@
    ],
    [
     "table",
+    "audience",
+    "audience",
+    "CREATE TABLE audience (reader TEXT NOT NULL, event_type TEXT NOT NULL,\n  choice TEXT NOT NULL CHECK (choice IN ('mine', 'not_mine')), at TEXT NOT NULL,\n  PRIMARY KEY (reader, event_type))"
+   ],
+   [
+    "table",
     "events",
     "events",
     "CREATE TABLE events (rule_id TEXT NOT NULL, grp TEXT NOT NULL,\n  subject TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (rule_id, grp, subject, at))"
@@ -1542,6 +1548,12 @@
   "notebook": [
    [
     "index",
+    "note_about",
+    "note",
+    "CREATE INDEX note_about ON note (about)"
+   ],
+   [
+    "index",
     "note_at",
     "note",
     "CREATE INDEX note_at ON note (at)"
@@ -1553,16 +1565,40 @@
     "CREATE INDEX note_check_note ON note_check (note_id, at)"
    ],
    [
+    "index",
+    "person_question_about",
+    "person_question",
+    "CREATE INDEX person_question_about ON person_question (about)"
+   ],
+   [
     "table",
     "note",
     "note",
-    "CREATE TABLE note (\n  id TEXT PRIMARY KEY, at TEXT NOT NULL, text TEXT NOT NULL,\n  status TEXT NOT NULL DEFAULT 'candidate'\n    CHECK (status IN ('candidate','confirmed','unconfirmed','disputed')),\n  source TEXT NOT NULL CHECK (source IN ('ask','correction','seed','person')),\n  author TEXT NOT NULL, author_name TEXT, run TEXT,\n  evidence TEXT NOT NULL DEFAULT '[]', handles TEXT NOT NULL DEFAULT '[]',\n  markings TEXT, seed_key TEXT UNIQUE, feedback_id TEXT,\n  confirmed_by TEXT, confirmed_at TEXT, updated_at TEXT NOT NULL)"
+    "CREATE TABLE \"note\" (\n  id TEXT PRIMARY KEY, at TEXT NOT NULL, text TEXT NOT NULL,\n  status TEXT NOT NULL DEFAULT 'candidate'\n    CHECK (status IN ('candidate','confirmed','unconfirmed','disputed')),\n  source TEXT NOT NULL CHECK (source IN ('ask','correction','seed','person','activity')),\n  author TEXT NOT NULL, author_name TEXT, run TEXT,\n  evidence TEXT NOT NULL DEFAULT '[]', handles TEXT NOT NULL DEFAULT '[]',\n  markings TEXT, seed_key TEXT UNIQUE, feedback_id TEXT,\n  confirmed_by TEXT, confirmed_at TEXT, updated_at TEXT NOT NULL,\n  about TEXT, supported_at TEXT, faded_at TEXT, outranked_by TEXT)"
    ],
    [
     "table",
     "note_check",
     "note_check",
     "CREATE TABLE note_check (\n  note_id TEXT NOT NULL REFERENCES note (id), at TEXT NOT NULL,\n  kind TEXT NOT NULL CHECK (kind IN ('person','run')),\n  holds INTEGER NOT NULL CHECK (holds IN (0, 1)),\n  by TEXT NOT NULL, by_name TEXT, run TEXT, evidence TEXT NOT NULL DEFAULT '[]', said TEXT)"
+   ],
+   [
+    "table",
+    "person",
+    "person",
+    "CREATE TABLE person (\n  about TEXT PRIMARY KEY, name TEXT, manager TEXT, read_through TEXT, updated_at TEXT NOT NULL)"
+   ],
+   [
+    "table",
+    "person_alert",
+    "person_alert",
+    "CREATE TABLE person_alert (\n  about TEXT NOT NULL, event_type TEXT NOT NULL, why TEXT,\n  notes TEXT NOT NULL DEFAULT '[]', handles TEXT NOT NULL DEFAULT '[]', markings TEXT,\n  at TEXT NOT NULL, PRIMARY KEY (about, event_type))"
+   ],
+   [
+    "table",
+    "person_question",
+    "person_question",
+    "CREATE TABLE person_question (\n  id TEXT PRIMARY KEY, about TEXT NOT NULL, question TEXT NOT NULL, why TEXT,\n  notes TEXT NOT NULL DEFAULT '[]', handles TEXT NOT NULL DEFAULT '[]', markings TEXT,\n  at TEXT NOT NULL)"
    ]
   ]
  }

@@ -1684,5 +1684,33 @@ class SearchFollowRunnerTest(unittest.TestCase):
                 text = (out / unit_name).read_text()
                 self.assertIn(f"Environment=PLX_BC_GO_LIVE_DATE={go_live}", text, unit_name)
 
+class UnitConfigChangedTest(unittest.TestCase):
+    """A drop-in or unit file newer than the unit's start counts as a change."""
+
+    def _run(self, touch_after: bool, reload_needed: str = "no") -> int:
+        src = (DEPLOY / "release" / "plx-release").read_text()
+        fn = src[src.index("unit_config_changed() {"):]
+        fn = fn[:fn.index("\n}\n") + 3]
+        with tempfile.TemporaryDirectory() as d:
+            dp = Path(d) / "x.conf"
+            dp.write_text("[Service]\n")
+            os.utime(dp, (2_100_000_000, 2_100_000_000) if touch_after else (1_000_000_000, 1_000_000_000))
+            bindir = Path(d) / "bin"
+            bindir.mkdir()
+            fake = bindir / "systemctl"
+            fake.write_text(
+                "#!/bin/sh\ncase \"$*\" in\n"
+                f"*NeedDaemonReload*) echo {reload_needed};;\n"
+                "*ActiveEnterTimestamp*) echo 'Fri 2033-05-18 03:33:20 UTC';;\n"
+                f"*DropInPaths*) echo {dp};;\n*) echo;;\nesac\n")
+            fake.chmod(0o755)
+            env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}")
+            return subprocess.run(["bash", "-c", fn + "\nunit_config_changed plx-api"], env=env).returncode
+
+    def test_dropin_newer_than_start_is_a_change(self) -> None:
+        self.assertEqual(self._run(touch_after=True), 0)
+        self.assertEqual(self._run(touch_after=False), 1)
+        self.assertEqual(self._run(touch_after=False, reload_needed="yes"), 0)
+
 if __name__ == "__main__":
     unittest.main()

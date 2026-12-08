@@ -144,56 +144,23 @@ class P01HomePricingAndDemandTests(unittest.TestCase):
 
 
 class P02RoleVisibilityAndRoutingTests(unittest.TestCase):
-    def test_routing_departments_map_real_org_departments_and_titles(self) -> None:
-        diane = ep._routing_departments_for((), "Customer Service", "Sourcing and Procurement Coordinator")
-        self.assertIn("PROC", diane)
-        self.assertIn("ACCTMGMT", diane)
-        ali = ep._routing_departments_for((), "QA/QC", "QA/QC Manager")
-        self.assertTrue({"QUALITY", "QA", "QC"} <= ali)
-        connie = ep._routing_departments_for((), "Accounting", None)
-        self.assertIn("FIN", connie)
-        vince = ep._routing_departments_for((), "IT", None, full_read=object())
-        self.assertIn("EXEC", vince)
+    def test_insights_are_never_hidden_or_reordered_by_role(self) -> None:
+        """Owner 12-08: every built-in a reader's scope admits is listed for them in the
+        catalogue's order; their door (read as them) decides what each shows."""
+        self.assertFalse(hasattr(ins, "_dept_filtered_specs"))
+        self.assertFalse(hasattr(ins, "_ROLE_INSIGHT_PRIORITY"))
 
-    def test_enrich_routing_from_staff_recovers_empty_view_as_departments(self) -> None:
-        empty = bf.Routing(departments=frozenset(), basis="no_department")
-        for email, role_key, expected in (
-            ("connie@petrasoap.com", "finance", "FIN"),
-            ("keenan@petrasoap.com", "warehouse", "WH"),
-            ("ali@petrasoap.com", "quality", "QUALITY"),
-            ("diane@petrasoap.com", "purchasing", "PROC"),
-            ("vince@petrasoap.com", "executive", "EXEC"),
-        ):
-            reader = SimpleNamespace(key=email, display_name=email, mode="view_as")
-            with mock.patch("operator_api.home_needs.reader_primary_role", return_value=role_key):
-                enriched = page_sql._enrich_routing_from_staff(SimpleNamespace(), reader, empty)
-            self.assertIn(expected, enriched.departments, email)
-            self.assertEqual(enriched.basis, "employee", email)
-
-    def test_executive_and_owner_keep_all_insights_not_filtered_to_it(self) -> None:
-        specs = [
-            ins.Spec("revenue", "Revenue", "Finance", "sales_invoice_lines", "SELECT 1", "table"),
-            ins.Spec("late_pos", "Late POs", "Purchasing", "purchase_orders", "SELECT 1", "table"),
-        ]
-        reader = SimpleNamespace(key="vince@petrasoap.com", display_name="Vince Alton", mode="view_as")
-        for role in ("executive", "owner"):
-            with mock.patch("operator_api.home_needs.reader_primary_role", return_value=role):
-                kept = ins._dept_filtered_specs(SimpleNamespace(), reader, specs, everyone=False)
-            self.assertEqual([s.id for s in kept], ["revenue", "late_pos"], role)
-
-    def test_my_roles_falls_back_to_staff_primary_role_when_team_activity_has_no_roles(self) -> None:
+    def test_my_roles_never_guesses_a_role_from_the_org_chart(self) -> None:
         class FakeBackend(team_view.TeamViewMixin):
-            def _team_reader(self, _reader):
-                return False
-            def _team_me(self, _reader):
-                return "vince@petrasoap.com"
-            def _team_read(self):
-                return {"people": {"vince@petrasoap.com": {"name": "Vince Alton", "roles": []}}}
+            def _team_file(self):
+                return None
+            def _my_oids(self, _reader):
+                return ["vince@petrasoap.com"]
 
         reader = SimpleNamespace(key="vince@petrasoap.com", display_name="Vince Alton")
-        with mock.patch("operator_api.home_needs.reader_primary_role", return_value="executive"):
-            got = FakeBackend().my_roles(reader)
-        self.assertEqual(got, ["finance"])
+        with mock.patch.object(team_view, "snapshot",
+                               return_value={"people": {"vince@petrasoap.com": {"roles": []}}}):
+            self.assertEqual(FakeBackend().my_roles(reader), [])
 
     def test_home_needs_alerts_falls_back_when_briefing_is_cold_reading_stub(self) -> None:
         stub_briefing = m.Briefing(
@@ -217,7 +184,9 @@ class P02RoleVisibilityAndRoutingTests(unittest.TestCase):
         )
         backend = SimpleNamespace(doors=object(), briefing=lambda _r, **_k: stub_briefing)
         with mock.patch("operator_api.page_sql.alerts_on", return_value=True), \
-             mock.patch("operator_api.page_sql.alert_briefing", return_value=live_briefing):
+             mock.patch("operator_api.page_sql.alert_briefing", return_value=live_briefing), \
+             mock.patch.object(hn, "reader_routing",
+                               return_value=bf.Routing().choosing(chosen=("customer_demand_drop",))):
             items, part = hn._alerts(backend, SimpleNamespace(key="connie"))
         self.assertEqual(part.status, "ok")
         self.assertEqual(len(items), 1)
@@ -421,7 +390,7 @@ class P1WeeklyReviewAssistTrustOpsTests(unittest.TestCase):
 
         scope = page_sql.ReaderScope(
             visit="2026-11-29T00:00:00Z",
-            routing=bf.Routing(departments=frozenset({"FIN"})),
+            routing=bf.Routing().choosing(chosen=("overdue_receivable",)),
             enabled=(),
         )
         with mock.patch("operator_api.page_sql.reader_scope", return_value=scope):

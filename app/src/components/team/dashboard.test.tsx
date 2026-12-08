@@ -328,26 +328,29 @@ describe("shared mailboxes and accounts are listed apart from the people", () =>
     expect(mailHeader.className).toContain("text-right");
   });
 
-  it("ranks most output and needs support inside each role by contribution, each row saying why, and opens the person", async () => {
+  it("orders each list by the one figure it names, never a role group or a place in one, each row saying why, and opens the person", async () => {
     vi.mocked(getTeamPerson).mockClear();
-    const st = (output_rank: number, need_rank: number, why: string) => ({ role: "Purchasing", compared_with: "Purchasing", of: 2, output_rank, need_rank, closed: 0, replies: 0, handled: 0, reply_minutes: null, waiting: 0, why });
+    const st = (handled: number, waiting: number, why: string) => ({ closed: 0, replies: 0, handled, reply_minutes: null, waiting, why });
     const ranked: TeamView = {
       ...view,
       people: [
-        person("k1", "Avery Lindqvist", { team: "Purchasing", roles: ["Purchasing"], d28: { mail_sent: 400 }, awaiting_reply: 9, standing: st(2, 1, "Closed 3 asks, 9 waiting on them now") }),
-        person("k2", "Bea Okafor", { team: "Purchasing", roles: ["Purchasing"], d28: { mail_sent: 2 }, standing: st(1, 2, "Closed 23 asks, median reply 2.1 h") }),
+        person("k1", "Avery Lindqvist", { team: "Purchasing", roles: ["Purchasing"], d28: { mail_sent: 400 }, awaiting_reply: 9, standing: st(3, 9, "Closed 3 asks, 9 waiting on them now.") }),
+        person("k2", "Bea Okafor", { team: "Quality", roles: ["Quality"], d28: { mail_sent: 2 }, standing: st(23, 0, "Closed 23 asks, median reply 2.1 h.") }),
       ],
     };
     render(<TeamDashboard data={ranked} />);
+    fireEvent.click(screen.getByRole("radio", { name: "28 days" }));
     const panel = screen.getByTestId("team-monitoring-panel");
     const output = within(panel).getByTestId("team-top-output");
-    // Bea sent far fewer messages but closed more: she leads output; message volume never ranks
+    // records handled, most first, across everyone: message volume never orders it, no role groups it
     expect(within(output).getAllByRole("button").map((b) => b.textContent?.split(" ")[0])).toEqual(["Bea", "Avery"]);
-    expect(output).toHaveTextContent("1 of 2 in Purchasing");
-    expect(output).toHaveTextContent("Closed 23 asks, median reply 2.1 h");
+    expect(output).toHaveTextContent("23 handled");
+    expect(output).not.toHaveTextContent(/\d+ of \d+ in /);
+    expect(output).toHaveTextContent("Closed 23 asks, median reply 2.1 h.");
     const need = within(panel).getByTestId("team-watchlist");
-    expect(within(need).getAllByRole("button")[0]).toHaveTextContent("Avery Lindqvist");
-    expect(need).toHaveTextContent("9 waiting on them now");
+    // only people with something waiting on them, most first
+    expect(within(need).getAllByRole("button").map((b) => b.textContent?.split(" ")[0])).toEqual(["Avery"]);
+    expect(need).toHaveTextContent("9 waiting");
     fireEvent.click(within(need).getByRole("button", { name: /Avery Lindqvist/ }));
     await waitFor(() => expect(getTeamPerson).toHaveBeenCalledWith("k1", expect.anything()));
   });
@@ -375,46 +378,12 @@ describe("shared mailboxes and accounts are listed apart from the people", () =>
     await waitFor(() => expect(sheet).not.toHaveTextContent("Reading open items..."));
   });
 
-  it("never ranks 0-activity staff #1 in Needs support above active colleagues with open work", () => {
-    const st = (role: string, of: number, output_rank: number, need_rank: number, closed: number, waiting: number, why: string) => ({
-      role,
-      compared_with: role,
-      of,
-      output_rank,
-      need_rank,
-      closed,
-      replies: 0,
-      handled: 0,
-      reply_minutes: null,
-      waiting,
-      why,
-    });
-    const zeroActivity = person("k-zero", "Casey Idle", {
-      d28: {},
-      awaiting_reply: 1,
-      standing: st("No role", 12, 4, 1, 0, 1, "Closed 0 asks, 1 currently waiting"),
-    });
-    const activeBusy = person("k-busy", "Morgan Active", {
-      d28: { mail_sent: 40, teams: 20 },
-      awaiting_reply: 14,
-      standing: st("Operations", 6, 2, 1, 9, 14, "Closed 9 asks, 14 currently waiting"),
-    });
-    const rankedList = rankNeedsSupport([zeroActivity, activeBusy]);
-    expect(rankedList[0].key).toBe("k-busy");
-    expect(rankedList[1].key).toBe("k-zero");
-
-    render(<TeamDashboard data={{ ...view, people: [zeroActivity, activeBusy] }} />);
-    const watchlist = screen.getByTestId("team-watchlist");
-    const firstRow = within(watchlist).getAllByRole("button")[0];
-    expect(firstRow).toHaveTextContent("Morgan Active");
-    expect(firstRow).not.toHaveTextContent("Casey Idle");
-    // "No role" renders cleanly as "Unassigned", orphan channel legend is hidden, and subtitles reflect active period
-    expect(watchlist).toHaveTextContent("Unassigned");
-    expect(watchlist).not.toHaveTextContent("in No role");
-    expect(screen.queryByTestId("team-channel-legend")).toBeNull();
-    expect(screen.getByTestId("team-monitoring-panel")).toHaveTextContent("last 7 days");
-    fireEvent.click(screen.getByRole("radio", { name: "28 days" }));
-    expect(screen.getByTestId("team-monitoring-panel")).toHaveTextContent("last 28 days");
+  it("Most waiting on them: most waiting first; nobody with nothing waiting is listed", () => {
+    const st = (waiting: number, why: string) => ({ closed: 0, replies: 0, handled: 0, reply_minutes: null, waiting, why });
+    const one = person("k-one", "Casey One", { d28: {}, awaiting_reply: 1, standing: st(1, "1 waiting") });
+    const busy = person("k-busy", "Morgan Busy", { d28: { mail_sent: 40 }, awaiting_reply: 14, standing: st(14, "14 waiting") });
+    const none = person("k-none", "Riley None", { d28: { mail_sent: 5 }, standing: st(0, "nothing waiting") });
+    expect(rankNeedsSupport([one, none, busy]).map((p) => p.key)).toEqual(["k-busy", "k-one"]);
   });
 
   it("replaces MC steps jargon with Tasks in the person drilldown drawer and pads Busiest hours", async () => {
@@ -442,71 +411,20 @@ describe("shared mailboxes and accounts are listed apart from the people", () =>
     expect(sheet).not.toHaveTextContent("MC steps");
   });
 
-  it("switches per-person standing prose between 7 days and 28 days and never prints among No role", () => {
-    const mkSt = (compared: string, of: number, outRank: number, needRank: number, why: string) => ({
-      role: compared,
-      compared_with: compared,
-      of,
-      output_rank: outRank,
-      need_rank: needRank,
-      closed: 4,
-      replies: 6,
-      handled: 5,
-      reply_minutes: 45,
-      waiting: 2,
-      why,
-    });
+  it("switches per-person figures between 7 days and 28 days; a payload with only 28 days stays truthful", () => {
+    const mkSt = (why: string) => ({ closed: 4, replies: 6, handled: 5, reply_minutes: 45, waiting: 2, why });
     const p1 = person("k1", "Avery Lindqvist", {
-      d7: { mail_sent: 12 },
-      d28: { mail_sent: 40 },
-      awaiting_reply: 2,
-      standing: mkSt(
-        "No role",
-        2,
-        1,
-        1,
-        "Closed 18 asks in 28 days, replied to 25, median reply 3.0 h, 2 currently waiting (1 of 2 for output and 1 of 2 for support among No role).",
-      ),
-      standing_7: mkSt(
-        "Unassigned",
-        2,
-        1,
-        1,
-        "Closed 4 asks in 7 days, replied to 6, median reply 45 min, 2 currently waiting (1 of 2 for output and 1 of 2 for support among unassigned staff).",
-      ),
+      d7: { mail_sent: 12 }, d28: { mail_sent: 40 }, awaiting_reply: 2,
+      standing: mkSt("Closed 18 asks and replied to 25 in 28 days, handled 5 records in the systems."),
+      standing_7: mkSt("Closed 4 asks and replied to 6 in 7 days, handled 5 records in the systems."),
     });
-
     render(<TeamDashboard data={{ ...view, people: [p1] }} />);
     const panel = screen.getByTestId("team-monitoring-panel");
-
-    // Default 7-day toggle shows 7-day standing prose and never "in 28 days" or "No role"
-    expect(panel).toHaveTextContent("Closed 4 asks in 7 days");
+    expect(panel).toHaveTextContent("Closed 4 asks and replied to 6 in 7 days");
     expect(panel).not.toHaveTextContent("in 28 days");
-    expect(panel).not.toHaveTextContent("No role");
-    expect(panel).toHaveTextContent("among unassigned staff");
-
-    // Switching to 28 days displays 28-day standing prose and still sanitizes any legacy "among No role"
     fireEvent.click(screen.getByRole("radio", { name: "28 days" }));
-    expect(panel).toHaveTextContent("Closed 18 asks in 28 days");
-    expect(panel).not.toHaveTextContent("among No role");
-    expect(panel).toHaveTextContent("among unassigned staff");
-
-    // When standing_7 is absent on a legacy payload, fallback stays truthful about 28 days (never fabricates "in 7 days")
-    const legacyOnly = person("k2", "Jordan Legacy", {
-      d7: { mail_sent: 5 },
-      d28: { mail_sent: 20 },
-      standing: mkSt(
-        "No role",
-        2,
-        2,
-        2,
-        "Closed 12 asks in 28 days, replied to 10, median reply 1.5 h, none currently waiting (2 of 2 for output and 2 of 2 for support among No role).",
-      ),
-    });
-    const fallback7 = standingFor(legacyOnly, 7);
-    expect(fallback7?.why).toContain("in 28 days");
-    expect(fallback7?.why).not.toContain("in 7 days");
-    expect(fallback7?.why).toContain("among unassigned staff");
-    expect(fallback7?.why).not.toContain("No role");
+    expect(panel).toHaveTextContent("Closed 18 asks and replied to 25 in 28 days");
+    const legacyOnly = person("k2", "Jordan Legacy", { standing: mkSt("Closed 12 asks and replied to 10 in 28 days.") });
+    expect(standingFor(legacyOnly, 7)?.why).toContain("in 28 days");
   });
 });

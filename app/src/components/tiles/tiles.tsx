@@ -12,6 +12,7 @@ import { addTile, askTileAgain, getTiles, openTile, removeTile, shareTile, tiles
 import { plainError } from "@/lib/errors";
 import { formatDateTime } from "@/lib/format";
 import { cn } from "@/lib/cn";
+import { checkedLine } from "@/lib/checked";
 
 // ---- one board per page, shared by every tile on it ---------------------------------------------
 
@@ -160,6 +161,7 @@ export function TileCard({ tile, compact = false, onRemoved }: { tile: TileFace;
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-muted">
         {when ? <span data-testid="tile-as-of">{when}</span> : null}
         {changed ? <span data-testid="tile-changed">{changed}</span> : null}
+        {tile.text && checkedLine(tile.checked) ? <span data-testid="tile-checked">{checkedLine(tile.checked)}</span> : null}
         {tile.text ? (
           <button type="button" className="underline-offset-2 hover:text-fg hover:underline" aria-expanded={open} onClick={() => { if (!open) markSeen(tile.id); setOpen((o) => !o); }} data-testid="tile-how">
             How this was worked out

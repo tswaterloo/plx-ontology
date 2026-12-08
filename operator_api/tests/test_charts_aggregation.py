@@ -17,6 +17,10 @@ from operator_api import models as m
 from operator_api import simple_ask
 
 
+WHY = "orders placed each day add up to the week's orders"
+FLOW = {"over_time": "flow", "over_time_why": WHY}
+
+
 def _daily_rows(n: int, start: dt.date = dt.date(2026, 1, 5), value: str = "10.25"):
     return [[(start + dt.timedelta(days=i)).isoformat(), value] for i in range(n)]
 
@@ -34,9 +38,10 @@ class ChartTimeSeriesAggregationTest(unittest.TestCase):
     def test_240_daily_points_aggregate_to_weekly_totals_with_disclosure(self):
         # 2026-01-05 is a Monday -> 240 days (> 180 cap) spans 35 ISO weeks (34 full weeks + 2 days)
         rows = _daily_rows(240, start=dt.date(2026, 1, 5), value="10.25")
-        out = ch.build({"kind": "line", "x": "day", "y": ["revenue"]}, ("day", "revenue"), rows)
+        out = ch.build({"kind": "line", "x": "day", "y": ["revenue"], **FLOW}, ("day", "revenue"), rows)
         self.assertEqual(len(out["labels"]), 35)
-        self.assertEqual(out["aggregation"], "240 daily points shown as 35 weekly totals")
+        self.assertEqual(out["aggregation"],
+                         "240 daily points shown as 35 weekly totals (added up: " + WHY + ")")
         # Zero silent truncation: exact sum matches all 240 rows
         expected_total = float(Decimal("10.25") * 240)
         self.assertAlmostEqual(sum(out["series"][0]["values"]), expected_total, places=4)
@@ -51,25 +56,21 @@ class ChartTimeSeriesAggregationTest(unittest.TestCase):
     def test_over_cap_weeks_of_daily_points_aggregate_to_monthly_totals(self):
         # 1300 daily points (~186 weeks > MAX_TIME_POINTS weeks) -> monthly totals
         rows = _daily_rows(1300, start=dt.date(2023, 1, 1), value="5")
-        out = ch.build({"kind": "area", "x": "day", "y": ["orders"]}, ("day", "orders"), rows)
+        out = ch.build({"kind": "area", "x": "day", "y": ["orders"], **FLOW}, ("day", "orders"), rows)
         self.assertLessEqual(len(out["labels"]), ch.MAX_TIME_POINTS)
         self.assertRegex(out["labels"][0], r"^\d{4}-\d{2}$")
-        self.assertEqual(
-            out["aggregation"],
-            f"1300 daily points shown as {len(out['labels'])} monthly totals",
-        )
+        self.assertTrue(out["aggregation"].startswith(
+            f"1300 daily points shown as {len(out['labels'])} monthly totals"))
         self.assertAlmostEqual(sum(out["series"][0]["values"]), 6500.0, places=4)
         m.AskChart(**out)
 
     def test_over_cap_weekly_points_aggregate_to_monthly_totals(self):
         start = dt.date(2023, 1, 2)  # Monday
         rows = [[(start + dt.timedelta(days=7 * i)).isoformat(), "100"] for i in range(190)]
-        out = ch.build({"kind": "bar", "x": "week", "y": ["spend"]}, ("week", "spend"), rows)
+        out = ch.build({"kind": "bar", "x": "week", "y": ["spend"], **FLOW}, ("week", "spend"), rows)
         self.assertLessEqual(len(out["labels"]), ch.MAX_TIME_POINTS)
-        self.assertEqual(
-            out["aggregation"],
-            f"190 weekly points shown as {len(out['labels'])} monthly totals",
-        )
+        self.assertTrue(out["aggregation"].startswith(
+            f"190 weekly points shown as {len(out['labels'])} monthly totals"))
         self.assertAlmostEqual(sum(out["series"][0]["values"]), 19000.0, places=4)
         m.AskChart(**out)
 
@@ -86,7 +87,7 @@ class ChartTimeSeriesAggregationTest(unittest.TestCase):
             for i in range(200):
                 rows.append([(start + dt.timedelta(days=i)).isoformat(), ccy, "2"])
         out = ch.build(
-            {"kind": "line", "x": "day", "y": ["revenue"], "facet": "currency"},
+            {"kind": "line", "x": "day", "y": ["revenue"], "facet": "currency", **FLOW},
             ("day", "currency", "revenue"),
             rows,
         )
@@ -94,7 +95,7 @@ class ChartTimeSeriesAggregationTest(unittest.TestCase):
         for panel in out["panels"]:
             self.assertEqual(len(panel["labels"]), 29)
             self.assertAlmostEqual(sum(panel["series"][0]["values"]), 400.0, places=4)
-        self.assertEqual(out["aggregation"], "200 daily points shown as 29 weekly totals")
+        self.assertTrue(out["aggregation"].startswith("200 daily points shown as 29 weekly totals"))
         m.AskChart(**out)
 
     def test_null_values_in_bucket_stay_null_when_all_missing(self):
@@ -103,9 +104,92 @@ class ChartTimeSeriesAggregationTest(unittest.TestCase):
         for i in range(190):
             val = None if i < 7 else "1"
             rows.append([(start + dt.timedelta(days=i)).isoformat(), val])
-        out = ch.build({"kind": "line", "x": "day", "y": ["v"]}, ("day", "v"), rows)
+        out = ch.build({"kind": "line", "x": "day", "y": ["v"], **FLOW}, ("day", "v"), rows)
         self.assertIsNone(out["series"][0]["values"][0])
         self.assertEqual(out["series"][0]["values"][1], 7.0)
+        # a level's empty bucket stays empty too, never 0
+        out = ch.build({"kind": "line", "x": "day", "y": ["v"]}, ("day", "v"), rows)
+        self.assertIsNone(out["series"][0]["values"][0])
+        self.assertEqual(out["series"][0]["values"][1], 1.0)
+
+
+class LevelsAreNeverAddedUpTest(unittest.TestCase):
+    """F6: a balance, stock, price or rate compressed by week is each week's last value;
+    only a value the chart's requester states is a flow is added up, and the chart says
+    which it did."""
+
+    def test_unstated_flat_balance_stays_flat(self):
+        rows = _daily_rows(336, value="1000")
+        out = ch.build({"kind": "line", "x": "day", "y": ["balance"]}, ("day", "balance"), rows)
+        self.assertEqual(len(out["labels"]), 48)
+        self.assertEqual(set(out["series"][0]["values"]), {1000.0})
+        self.assertEqual(out["aggregation"],
+                         "336 daily points shown as 48 weekly values, each the week's last "
+                         "(not added up: the chart does not say its values add up over time)")
+        m.AskChart(**out)
+
+    def test_level_keeps_the_latest_day_of_each_bucket_in_time_order(self):
+        start = dt.date(2026, 1, 5)
+        rows = [[(start + dt.timedelta(days=i)).isoformat(), str(i)] for i in range(200)]
+        rows.reverse()                       # rows newest first: last is by date, not row order
+        rows[0][1] = None                    # the newest day has no value: the one before is last
+        out = ch.build({"kind": "line", "x": "day", "y": ["stock"], "over_time": "level",
+                        "over_time_why": "units on hand at the end of each day"},
+                       ("day", "stock"), rows)
+        self.assertEqual(out["series"][0]["values"][:2], [6.0, 13.0])
+        self.assertEqual(out["series"][0]["values"][-1], 198.0)
+        self.assertIn("each the week's last (not added up: units on hand", out["aggregation"])
+        self.assertEqual(out["spec"]["over_time"], {"stock": "level"})
+
+    def test_monthly_level_over_years_is_the_years_last_month(self):
+        rows = [[f"{2000 + i // 12:04d}-{i % 12 + 1:02d}", str(i)] for i in range(200)]
+        out = ch.build({"kind": "line", "x": "month", "y": ["price"]}, ("month", "price"), rows)
+        self.assertEqual(out["labels"][0], "2000")
+        self.assertEqual(out["series"][0]["values"][0], 11.0)
+        self.assertIn("monthly points shown as 17 yearly values", out["aggregation"])
+
+    def test_combo_adds_the_flow_and_keeps_the_level(self):
+        rows = [[r[0], "5", "1000"] for r in _daily_rows(336)]
+        out = ch.build({"kind": "combo", "x": "day", "y": ["orders"], "y2": ["balance"],
+                        "over_time": {"orders": "flow"}, "over_time_why": WHY},
+                       ("day", "orders", "balance"), rows)
+        by = {s["name"]: s["values"] for s in out["series"]}
+        self.assertEqual(set(by["orders"]), {35.0})
+        self.assertEqual(set(by["balance"]), {1000.0})
+        self.assertIn("orders added up per week", out["aggregation"])
+        self.assertIn("balance the week's last value (not added up)", out["aggregation"])
+        m.AskChart(**out)
+
+    def test_a_statement_that_cannot_be_read_draws_nothing(self):
+        for bad in ({"over_time": "stock", "over_time_why": "x"},       # unknown word
+                    {"over_time": "flow"},                              # no reason
+                    {"over_time": {"other": "flow"}, "over_time_why": "x"},
+                    {"over_time": ["flow"], "over_time_why": "x"},
+                    {"over_time_why": 3}):
+            with self.subTest(bad=bad), self.assertRaises(ch.NotDrawn):
+                ch.build({"kind": "line", "x": "day", "y": ["v"], **bad}, ("day", "v"),
+                         _daily_rows(3))
+            self.assertIsNone(ch.parse({"kind": "line", "x": "day", "y": ["v"], **bad}))
+
+    def test_a_snapshot_measure_is_never_added_up_whatever_the_chart_says(self):
+        rows = _daily_rows(336, value="1000")
+        events = [{"type": "tool_call", "name": "plx.sql", "is_error": False,
+                   "arguments": {"measure": "ar_trend", "by": "day"},
+                   "result": {"result": "sql://ar1", "columns": ["day", "open_ar"],
+                              "rows": [{"cells": r} for r in rows]}}]
+        text = ('```chart {"type": "line", "result": "sql://ar1", "x": "day", '
+                '"y": ["open_ar"], "over_time": "flow", "over_time_why": "it is money"}\n```')
+        _, drawn = ch.blocks(text, events)
+        self.assertEqual(len(drawn), 1)
+        out = drawn[0]
+        self.assertEqual(set(out["series"][0]["values"]), {1000.0})
+        self.assertIn("point-in-time snapshot", out["aggregation"])
+        # the drawn spec carries the correction, so a pinned tile keeps it
+        self.assertEqual(out["spec"]["over_time"], {"open_ar": "level"})
+        self.assertIsNone(ch.build(out["spec"], ("day", "open_ar"), rows).get("measure"))
+        self.assertEqual(set(ch.build(out["spec"], ("day", "open_ar"), rows)
+                             ["series"][0]["values"]), {1000.0})
+        m.AskChart(**out)
 
 
 class CitedProfileMetadataTest(unittest.TestCase):

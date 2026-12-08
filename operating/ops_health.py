@@ -1059,6 +1059,8 @@ def change_feed_check(now: datetime, t: Mapping[str, float], dsn: Optional[str])
     late = []
     for name in sorted(change_feed.CONSUMERS):
         if name not in cursors:
+            if name in change_feed.OPT_IN:
+                continue   # switched on by a setting; watched from its first read
             age = _minutes(now, oldest) if isinstance(oldest, datetime) else None
             if age is not None and age > bound * 60:
                 late.append(f"{name} (never read it)")

@@ -206,9 +206,38 @@ def brief(h: Host, reader: str, gaps: list[dict], routing: bf.Routing, **kw) -> 
                     involved=lambda ids: inv.derive(h, reader, SCHEMA, who, ids, **kw))
 
 
-PROC = bf.Routing(frozenset({"PROC"}))
-SALES = bf.Routing(frozenset({"SALES"}))
-OWNER_ROUTING = bf.Routing(frozenset({"EXEC"}))
+# the alert types two synthetic readers chose (people, not boxes: their own picks, never a
+# department code), and the owner, routed every type
+BUYER_CHOSE = (
+    "po_late", "po_due", "po_undated", "eta_slipped", "vendor_no_reply",
+    "vendor_terms_unapplied", "quantity_mismatch", "customer_order_at_risk",
+    "stock_out_risk", "unit_cost_jump", "mc_approval_pending", "portal_approval_pending",
+    "planner_task_overdue", "aged_payable_worsening", "assembly_damage_spike",
+    "teams_unanswered_ask", "margin_erosion", "supplier_reliability",
+    "recurring_component_damage", "expedite_unanswered", "supplier_shortage_open_orders",
+    "supplier_chasing_payment", "approval_waiting", "chase_escalating",
+    "internal_order_chase", "party_chase_unanswered", "reject_trend",
+    "early_pay_discount_missed", "duplicate_supplier_invoice", "duplicate_supplier_payment",
+    "slow_moving_stock", "assembly_blocked_by_component", "certificate_expiring",
+    "duplicate_party_candidate", "key_field_missing", "twins_disagree",
+    "blocked_account_activity", "statement_difference", "sync_missing", "sync_mismatch",
+    "reorder_soon")
+SALES_CHOSE = (
+    "negative_margin", "quote_accepted_no_order", "customer_order_at_risk",
+    "customer_order_late", "stock_out_risk", "planner_task_overdue", "teams_unanswered_ask",
+    "customer_demand_drop", "promise_date_slip", "margin_erosion",
+    "duplicate_customer_order", "customer_chasing_order", "expedite_unanswered",
+    "supplier_shortage_open_orders", "return_unanswered", "tell_before_they_ask",
+    "commitment_due", "commitment_missed", "label_change", "label_revision_superseded",
+    "rd_project", "approval_waiting", "chase_escalating", "internal_order_chase",
+    "party_chase_unanswered", "customer_paying_slower", "customer_credits_rising",
+    "price_below_typical", "customer_price_drop", "price_below_cost",
+    "priority_order_unfilled", "stale_quote", "duplicate_party_candidate",
+    "key_field_missing", "twins_disagree", "blocked_account_activity", "short_payment",
+    "sync_missing", "sync_mismatch")
+PROC = bf.Routing().choosing(chosen=BUYER_CHOSE)
+SALES = bf.Routing().choosing(chosen=SALES_CHOSE)
+OWNER_ROUTING = bf.Routing(is_owner=True)
 
 
 class MyBriefingTest(unittest.TestCase):

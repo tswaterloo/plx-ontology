@@ -1,53 +1,35 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { clean, DATA_CHECK, FORMULA_MODS, HEAD_TITLE_CLASS, shownOfTotal, FILLING_MAX_RETRIES, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiCompareText, kpiCompareTone, kpiDeltas, latePoBadgeState, totalsPerCurrency, monthFigure, NEEDS_ORDER, needsOrder, SECTIONS, orderInsightListRows, replyUnknownNote, pickInsightListColumns, pickKpiFallbackId, presetFor, presetLayout, viewAsHomeMods } from "./home-modules";
+import { clean, DATA_CHECK, FORMULA_MODS, HEAD_TITLE_CLASS, shownOfTotal, FILLING_MAX_RETRIES, fillingRetryDelay, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiCompareText, kpiCompareTone, kpiDeltas, latePoBadgeState, totalsPerCurrency, monthFigure, MODULES, needsOrder, SECTIONS, orderInsightListRows, replyUnknownNote, pickInsightListColumns, pickKpiFallbackId, startLayout, viewAsHomeMods } from "./home-modules";
 import { isPercentageMetric } from "@/components/insights/bento-layout";
 import { leftOutLines } from "@/lib/left-out";
 import { isDecision, isPricingAlert } from "../_core/data";
 import type { HomeNeedItem, InsightInfo } from "@/lib/types";
 
-describe("home-modules presets and department defaults", () => {
-  it("excludes customers ordering less from non-sales defaults (exec, finance, purchasing, quality, production)", () => {
-    expect(NEEDS_ORDER.purchasing).not.toContain("customers");
-    expect(NEEDS_ORDER.quality).not.toContain("customers");
-    expect(NEEDS_ORDER.production).not.toContain("customers");
-    expect(NEEDS_ORDER.exec).not.toContain("customers");
-    expect(NEEDS_ORDER.finance).not.toContain("customers");
-    expect(NEEDS_ORDER.sales).toContain("customers");
+describe("Home start: people, not boxes (owner 12-08)", () => {
+  it("everyone starts from the same Home: no department, role or title picks it, and no start holds a formula", () => {
+    const mods = startLayout().mods;
+    expect(mods.map((m) => m.type)).toEqual(["ask", "tiles", "needs", "today", "assist"]);
+    expect(mods.some((m) => FORMULA_MODS.has(m.type))).toBe(false);
+    // Needs you lists every section: what is in each is the reader's own, never a department's set
+    expect(needsOrder(mods.find((m) => m.type === "needs")?.sections)).toEqual(SECTIONS);
+    expect(startLayout()).not.toHaveProperty("preset");
   });
 
-  it("maps accounting/finance roles to finance before sales and never defaults unknown non-owners to exec", () => {
-    expect(presetFor(["Accounting"], false)).toBe("finance");
-    expect(presetFor(["Accounts Payable Clerk"], false)).toBe("finance");
-    expect(presetFor(["Inside Account Manager"], false)).toBe("sales");
-    expect(presetFor(["QA/QC Technician"], false)).toBe("quality");
-    expect(presetFor(["Junior Formulations Chemist"], false)).toBe("quality");
-    expect(presetFor(["Warehouse Associate"], false)).toBe("production");
-    expect(presetFor(["Maintenance Technician"], false)).toBe("production");
-    expect(presetFor(["Sourcing and Procurement Coordinator"], false)).toBe("purchasing");
-    expect(presetFor([], false)).toBe("production");
-    expect(presetFor([], true)).toBe("exec");
+  it("a layout saved under an old department preset keeps what the person arranged and drops the preset", () => {
+    const saved = { v: 2, preset: "production", density: "compact", tilesReasoned: true,
+      mods: [{ key: "ask", type: "ask", size: "xl" }, { key: "n", type: "needs", size: "l", sections: ["holds", "waiting"] }, { key: "s", type: "schedule", size: "xl" }] };
+    const got = clean(saved, startLayout());
+    expect(got).not.toHaveProperty("preset");
+    expect(got.mods.map((m) => m.type)).toEqual(["ask", "needs", "schedule"]);
+    expect(got.mods[1].sections).toEqual(["holds", "waiting"]);
+    expect(got.density).toBe("compact");
   });
 
-  it("grants exec preset with finance/sales KPIs to executive, full-read, and finance-access leaders even when not owner", () => {
-    expect(presetFor(["CEO"], false)).toBe("exec");
-    expect(presetFor(["Executive"], false)).toBe("exec");
-    expect(presetFor(["IT"], false, { accessLabel: "Viewing with full-read access" })).toBe("exec");
-    expect(presetFor([], false, { canReadFinance: true })).toBe("exec");
-    expect(presetFor([], false, { fullRead: true })).toBe("exec");
-    expect(presetFor([], false, { teamLeader: true })).toBe("exec");
-    // Operational non-leader roles keep their operational preset
-    expect(presetFor(["Sourcing and Procurement Coordinator"], false, { canReadFinance: false })).toBe("purchasing");
-  });
-
-
-  it("owner 12-08: no department starts with a formula: every start is Ask, its tiles (saved questions), Needs you, Today and Assist", () => {
-    for (const p of ["exec", "sales", "finance", "purchasing", "quality", "production"] as const) {
-      const mods = presetLayout(p).mods;
-      expect(mods.map((m) => m.type)).toEqual(["ask", "tiles", "needs", "today", "assist"]);
-      expect(mods.some((m) => FORMULA_MODS.has(m.type))).toBe(false);
-    }
+  it("the production schedule is a module the person adds, never shown by a title word", () => {
+    expect(MODULES.some((m) => m.type === "schedule")).toBe(true);
+    expect(startLayout().mods.some((m) => m.type === "schedule")).toBe(false);
   });
 
   it("a saved layout's measure cards, Pulse, late POs and lists come off; the tiles module takes the first one's place once, and taking it off sticks", () => {
@@ -63,18 +45,18 @@ describe("home-modules presets and department defaults", () => {
         { key: "today", type: "today", size: "s" },
       ],
     };
-    const once = clean(saved, presetLayout("exec"));
+    const once = clean(saved, startLayout());
     expect(once.mods.map((m) => m.type)).toEqual(["ask", "tiles", "needs", "today"]);
     expect(once.tilesReasoned).toBe(true);
     const off = { ...once, mods: once.mods.filter((m) => m.type !== "tiles") };
-    expect(clean(off, presetLayout("exec")).mods.map((m) => m.type)).toEqual(["ask", "needs", "today"]);
+    expect(clean(off, startLayout()).mods.map((m) => m.type)).toEqual(["ask", "needs", "today"]);
     // a formula module pinned later (an old pin) never shows
     const pinned = { ...off, mods: [...off.mods, { key: "pin", type: "kpi" as const, size: "s" as const, insight: "measure_revenue" }] };
-    expect(clean(pinned, presetLayout("exec")).mods.some((m) => FORMULA_MODS.has(m.type))).toBe(false);
+    expect(clean(pinned, startLayout()).mods.some((m) => FORMULA_MODS.has(m.type))).toBe(false);
   });
 
   it("viewing as someone never lays out a formula module", () => {
-    const mods = viewAsHomeMods([{ id: "measure_revenue" }, { id: "receivables_to_chase" }], presetLayout("production").mods);
+    const mods = viewAsHomeMods([...startLayout().mods, { key: "k", type: "kpi", size: "s", insight: "measure_revenue" }]);
     expect(mods.some((m) => FORMULA_MODS.has(m.type))).toBe(false);
     expect(mods.some((m) => m.type === "tiles")).toBe(true);
   });
@@ -95,9 +77,9 @@ describe("Needs you: decisions are people's asks; pricing alerts are not (walk 1
   });
 
   it("owner 12-02: pricing alerts are not asks: no desk lists a Pricing section, and a layout saved with one loses it", () => {
-    for (const p of ["exec", "sales", "finance", "purchasing", "quality", "production"] as const) expect(NEEDS_ORDER[p] as string[]).not.toContain("pricing");
+    expect(SECTIONS as string[]).not.toContain("pricing");
     const saved = { v: 2, preset: "exec", density: "comfortable", pricingSplit: true, asksOnly: true, pricingBack: true, mods: [{ key: "n", type: "needs", size: "l", sections: ["decisions", "waiting", "pricing"] }] };
-    expect(clean(saved, presetLayout("exec")).mods[0].sections).toEqual(["decisions", "waiting"]);
+    expect(clean(saved, startLayout()).mods[0].sections).toEqual(["decisions", "waiting"]);
   });
 
 });
@@ -144,16 +126,6 @@ describe("a by-month card shows ONE month for every currency (12-02 walk: CA$821
     const f = monthFigure([{ currency: "", month: "2026-12-01", value: 9 }], "2026-12-01")!;
     expect([f.running, f.value, f.prev, f.sofar]).toEqual([true, 9, null, null]);
   });
-});
-
-describe("fitLayout: Home's start learned from the person's work", () => {
-  it("keeps the company view for the company basis; measured work no longer lays out measure cards (owner 12-08)", () => {
-    expect(fitLayout({ basis: "company" }, "production")?.mods).toEqual(presetLayout("exec").mods);
-    expect(fitLayout({ basis: "work", measures: ["measure_late_purchase_orders", "measure_payables_open"] }, "purchasing")).toBeNull();
-    expect(fitLayout({ basis: "none", measures: [] }, "sales")).toBeNull();
-    expect(fitLayout(null, "sales")).toBeNull();
-  });
-
 });
 
 describe("leftOutLines: what a measure leaves out, said the same on every page", () => {
@@ -400,7 +372,7 @@ describe("a Home list in more than one currency shows a total per currency (12-0
 
 describe("needs-you sections never hide a current item", () => {
   it("lists the chosen sections first, then every other section", () => {
-    expect(needsOrder(NEEDS_ORDER.exec)).toEqual(["decisions", "waiting", "holds", "customers", "other"]);
+    expect(needsOrder(["decisions", "waiting"])).toEqual(["decisions", "waiting", "holds", "customers", "other"]);
     expect(needsOrder(undefined)).toEqual(SECTIONS);
   });
   it("lists only its own section for a card made for one section", () => {

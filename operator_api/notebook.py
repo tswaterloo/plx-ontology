@@ -342,6 +342,35 @@ class NotebookStore:
             out.append(q)
         return out
 
+    def set_alerts(self, about: str, picks: Sequence[Mapping[str, Any]]) -> None:
+        """The alert types a person's notes say are theirs (``event_type``, ``why``, the
+        notes, handles and markings they rest on), replacing the ones before."""
+        now = _now()
+        with self._lock:
+            self._conn.execute("DELETE FROM person_alert WHERE about = ?", (about.lower(),))
+            for a in picks:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO person_alert (about, event_type, why, notes, "
+                    "handles, markings, at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (about.lower(), str(a["event_type"]), a.get("why"),
+                     json.dumps(list(a.get("notes") or [])),
+                     json.dumps(sorted(set(a.get("handles") or []))),
+                     None if a.get("markings") is None
+                     else json.dumps(sorted(set(a["markings"]))), now))
+
+    def alerts(self, about: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM person_alert WHERE about = ? ORDER BY "
+                                      "rowid", (about.lower(),)).fetchall()
+        out = []
+        for r in rows:
+            a = dict(r)
+            a["notes"] = json.loads(a["notes"] or "[]")
+            a["handles"] = json.loads(a["handles"] or "[]")
+            a["markings"] = None if a["markings"] is None else json.loads(a["markings"])
+            out.append(a)
+        return out
+
     def seed(self, entries: Sequence[Mapping[str, Any]], author: str) -> dict[str, int]:
         """Seeded notes (``main`` seed), one per ``key``: a key already held is updated in
         place (its text, evidence, markings and status as the seed states them now)."""
@@ -574,8 +603,9 @@ def about_person(backend: Any, reader: Any, about: str) -> dict[str, Any]:
     about = about.strip().lower()
     notes = store.about(about)
     questions = store.questions(about)
+    picks = store.alerts(about)
     reading = Reading(backend, reader, notes + [
-        {"handles": q["handles"]} for q in questions])
+        {"handles": q["handles"]} for q in [*questions, *picks]])
     seen = [n for n in notes if reading.may_read(n)]
     seen.sort(key=lambda n: (n.get("supported_at") or "", n["at"]), reverse=True)
     seen.sort(key=_rank)
@@ -584,11 +614,18 @@ def about_person(backend: Any, reader: Any, about: str) -> dict[str, Any]:
             for q in questions
             if all(i in seen_ids for i in q["notes"])
             and reading.may_read({"markings": q["markings"], "handles": q["handles"]})]
+    # the alert types picked from these notes, read as the questions are: a reason is as
+    # readable as every note it rests on, and a faded or disputed note supports none
+    live = {n["id"] for n in seen if not n.get("faded_at") and not n.get("outranked_by")
+            and n["status"] != "disputed"}
+    alerts = [{"event_type": a["event_type"], "why": a.get("why")} for a in picks
+              if a["notes"] and all(i in live for i in a["notes"])
+              and reading.may_read({"markings": a["markings"], "handles": a["handles"]})]
     person = store.person(about) or {}
     return {"about": about, "name": person.get("name"),
             "read_through": person.get("read_through"),
             "notes": [reading.shown(n, read_only(reader), store) for n in seen],
-            "hidden": len(notes) - len(seen), "questions": asks}
+            "hidden": len(notes) - len(seen), "questions": asks, "alerts": alerts}
 
 
 # ---- writing -------------------------------------------------------------------------------

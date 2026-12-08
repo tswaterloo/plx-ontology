@@ -128,6 +128,50 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/alerts/audience": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Alert Audience
+         * @description Which alert types are yours: each with what you chose, what the model suggested
+         *     from the notes about your work (with why) and whether its alerts reach you. No
+         *     department or job title decides it.
+         */
+        get: operations["alert_audience_api_alerts_audience_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/alerts/audience/{event_type}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Alert Audience Choose
+         * @description Say whether one alert type is yours (``mine``), not yours (``not_mine``), or let
+         *     the suggestion from your work decide (null). Remembered; your word outranks the
+         *     suggestion.
+         */
+        put: operations["alert_audience_choose_api_alerts_audience__event_type__put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/alerts/{alert_id}/playbook": {
         parameters: {
             query?: never;
@@ -5571,6 +5615,56 @@ export type components = {
              */
             summary: string;
         };
+        /**
+         * AlertAudience
+         * @description Which alert types are yours: never decided by a department or a job title.
+         */
+        AlertAudience: {
+            /**
+             * Basis
+             * @description employee, nothing_chosen, suggestions_unread, not_an_employee or rights_unresolved.
+             */
+            basis: string;
+            /**
+             * Suggestions Read
+             * @description False: the suggestions from your work could not be read just now (your own choices still hold).
+             * @default true
+             */
+            suggestions_read: boolean;
+            /** Types */
+            types: components["schemas"]["AlertAudienceType"][];
+        };
+        /**
+         * AlertAudienceChoice
+         * @description Your word on one alert type: ``mine``, ``not_mine`` or null (let the suggestion decide).
+         */
+        AlertAudienceChoice: {
+            /** Choice */
+            choice?: ("mine" | "not_mine") | null;
+        };
+        /**
+         * AlertAudienceType
+         * @description One alert type and whether it is for you: what you chose (``choice``), what the
+         *     model suggested from what you handle (``suggested``: its reason), and the result.
+         */
+        AlertAudienceType: {
+            /** Choice */
+            choice?: ("mine" | "not_mine") | null;
+            /** Event Type */
+            event_type: string;
+            /** Label */
+            label: string;
+            /**
+             * Routed
+             * @description Its alerts reach you (your choice outranks the suggestion; the owner gets every type not declined).
+             */
+            routed: boolean;
+            /**
+             * Suggested
+             * @description Why the model suggested it from the notes about your work; null when it did not.
+             */
+            suggested?: string | null;
+        };
         /** AlertKind */
         AlertKind: {
             /** Kind */
@@ -5782,6 +5876,37 @@ export type components = {
             why: string | null;
         };
         /**
+         * AnswerChecked
+         * @description The answer the session showed early and then checked itself in the same session
+         *     (``ask_checking``): ``checked`` (it held; anything written after is under the answer),
+         *     ``corrected`` (it did not hold; the answer is the corrected one, ``before`` the one shown
+         *     first), ``doubted`` (it did not hold and was not rewritten: the answer is the one shown,
+         *     ``why`` says what the check found) or ``unfinished`` (the session ended before the check's
+         *     result: never presented as checked).
+         */
+        AnswerChecked: {
+            /**
+             * Against
+             * @description What the answer was checked against, in the session's words.
+             */
+            against: string;
+            /**
+             * Before
+             * @description The answer shown first, which the correction replaced.
+             */
+            before?: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "checked" | "corrected" | "doubted" | "unfinished";
+            /**
+             * Why
+             * @description What the check found (said when it did not hold).
+             */
+            why?: string | null;
+        };
+        /**
          * AnswerExtras
          * @description What the host prints under an answer from its own ledger (``ask_extras``), no model
          *     call: the basis and options of a decision-shaped question, and facts found but not
@@ -5976,6 +6101,8 @@ export type components = {
             charts?: components["schemas"]["AskChart"][];
             /** @description The second check of the answer against the database (Ask plan A4). */
             check?: components["schemas"]["AnswerCheck"] | null;
+            /** @description The session's own check of the answer it showed early: checked against what, and whether it held or was corrected (``ask_checking``). */
+            checked?: components["schemas"]["AnswerChecked"] | null;
             /**
              * Cited
              * @description The simple Ask's sources: every result its session read. Present (maybe empty) only on that path, whose answer page is the answer and one collapsed 'Sources (n records)' line opening to these rows.
@@ -9967,8 +10094,6 @@ export type components = {
              * @description What the checks could not judge, per check and reason, as counts only: e.g. '64 purchase orders: no due date is recorded on the order or any copy of it'.
              */
             data_notes?: string[];
-            /** Departments */
-            departments?: string[];
             /**
              * Digest Preview
              * @description The daily digest text this reader would get. Preview only: never sent.
@@ -10291,6 +10416,11 @@ export type components = {
             /** First Seen */
             first_seen?: string | null;
             /**
+             * For You
+             * @description Why alerts of this type reach you: you chose them, or the reason they were suggested from your work.
+             */
+            for_you?: string | null;
+            /**
              * Home
              * @description Shown on My work.
              */
@@ -10582,6 +10712,18 @@ export type components = {
              * @description A scatter's point names.
              */
             label?: string | null;
+            /**
+             * Over Time
+             * @description Per value column, what it is over time as the requester said: flow (added up when a long series is drawn by week, month or year) or level (each period's last value). A column not named is a level, never added up.
+             */
+            over_time?: {
+                [key: string]: "flow" | "level";
+            };
+            /**
+             * Over Time Why
+             * @description The requester's reason for over_time.
+             */
+            over_time_why?: string | null;
             /**
              * Split
              * @description Long rows (x, group, value): one series (a heatmap's row) per value of this column.
@@ -16351,6 +16493,16 @@ export type components = {
             sources?: components["schemas"]["Source"][];
         };
         /**
+         * PersonAlertPick
+         * @description An alert type the model picked from a person's notes as theirs, with its reason.
+         */
+        PersonAlertPick: {
+            /** Event Type */
+            event_type: string;
+            /** Why */
+            why?: string | null;
+        };
+        /**
          * PersonCorrectionRequest
          * @description A person's correction of what was noted about them, in their words, and the notes of
          *     theirs it replaces.
@@ -16396,6 +16548,11 @@ export type components = {
         PersonNotes: {
             /** About */
             about: string;
+            /**
+             * Alerts
+             * @description The alert types the model picked from these notes as this person's, each with its reason (only those whose every note this reader may read).
+             */
+            alerts?: components["schemas"]["PersonAlertPick"][];
             /**
              * Hidden
              * @default 0
@@ -20661,37 +20818,21 @@ export type components = {
         };
         /**
          * TeamStanding
-         * @description Where a person stands among the people of their role (``operator_api.team_rank``), last
-         *     28 days, by contribution and by need, never by message counts; ``why`` says it in words.
+         * @description A person's own figures (``operator_api.team_rank``) over the window, never a score, a
+         *     rank or a role group; ``why`` says them in words.
          */
         TeamStanding: {
             /** Closed */
             closed: number;
-            /** Compared With */
-            compared_with: string;
             /**
              * Handled
              * @description Records created or changed in BC, Portal, Sage, FileMaker, SharePoint, Planner and Mission Control.
              */
             handled: number;
-            /**
-             * Need Rank
-             * @description 1 = most waiting on them and slowest to reply in the role.
-             */
-            need_rank: number;
-            /** Of */
-            of: number;
-            /**
-             * Output Rank
-             * @description 1 = most closed and handled in the role.
-             */
-            output_rank: number;
             /** Replies */
             replies: number;
             /** Reply Minutes */
             reply_minutes?: number | null;
-            /** Role */
-            role: string;
             /** Waiting */
             waiting: number;
             /** Why */
@@ -21186,6 +21327,11 @@ export type components = {
         };
         /** TokenEvent */
         TokenEvent: {
+            /**
+             * Checking
+             * @description Set when ``text`` is the answer the session has and is now checking: what it checks it against (``ask_checking``); the answer's ``checked`` says how the check ended.
+             */
+            checking?: string | null;
             /** Text */
             text: string;
             /**
@@ -22029,6 +22175,11 @@ export type components = {
          * @description Items grouped by what the person must do (Decide, Reply, Follow up, Heads up).
          */
         WorkGroup: {
+            /**
+             * At
+             * @description Which ``[[items]]`` mark of the answer's text the group stands at (0: the first); none: printed under the answer.
+             */
+            at?: number | null;
             /** Items */
             items?: components["schemas"]["WorkItem"][];
             /**
@@ -22862,6 +23013,88 @@ export interface operations {
             };
             /** @description Unauthorized */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    alert_audience_api_alerts_audience_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AlertAudience"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    alert_audience_choose_api_alerts_audience__event_type__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                event_type: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AlertAudienceChoice"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AlertAudience"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

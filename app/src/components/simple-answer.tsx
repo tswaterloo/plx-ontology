@@ -40,6 +40,7 @@ import type { ArtifactBadgeType, GalleryArtifact } from "./artifacts/artifacts-s
 import { ErrorNotice } from "./ui/notice";
 import { useViewingAs } from "./view-as";
 import { useAuth } from "@/components/auth";
+import { checkedLine } from "@/lib/checked";
 import { isOpsReader } from "@/components/shell-access";
 import { cn } from "@/lib/cn";
 import { inlines, splitTables, type Segment } from "@/lib/markdown";
@@ -763,6 +764,12 @@ function sameLabel(a: unknown, b: unknown): boolean {
   return mx != null && mx === my;
 }
 
+/** Where the answer's items blocks stood: the text split at each ``[[items]]`` line. */
+export const ITEMS_MARK = /\n*^[ \t]*\[\[items\]\][ \t]*$\n*/m;
+export function splitItemMarks(text: string): string[] {
+  return text.split(new RegExp(ITEMS_MARK.source, "gm"));
+}
+
 export function AnswerText({
   text,
   muted = false,
@@ -1425,6 +1432,7 @@ export function SimpleAnswer({
   busy,
   thinking = false,
   status,
+  checking,
   progress,
   onAsk,
   onDeeper,
@@ -1447,6 +1455,8 @@ export function SimpleAnswer({
   busy: boolean;
   thinking?: boolean;
   status?: string;
+  /** What the session is checking the answer shown against, while it checks it. */
+  checking?: string;
   progress?: ReactNode;
   onAsk?: (q: string) => void;
   onDeeper?: () => void;
@@ -1469,6 +1479,8 @@ export function SimpleAnswer({
       ? ""
       : withoutChartBlocks(streamed);
   const text = useReveal(visibleSourceText, busy);
+  // the session's own check of the answer shown: live while it checks, then how it ended
+  const selfCheck = checkedLine(answer?.checked, answer ? null : checking);
   const [activeView, setActiveView] = useState<AskDisplayFormatId>(displayFormat ?? "brief");
   useEffect(() => {
     setActiveView(displayFormat ?? "brief");
@@ -1678,6 +1690,11 @@ export function SimpleAnswer({
   const sourceGroups = useMemo(() => summarizeEvidenceGroups(orderedSources), [orderedSources]);
   const citeScope = answer?.answer_id ?? "";
   const markedText = useMemo(() => (text && !busy ? citationMarks(text, orderedSources) : text), [text, busy, orderedSources]);
+  // the answer's items blocks print where each stood in its text (``[[items]]``); a group with
+  // no place (an answer kept before) prints under the answer
+  const textParts = useMemo(() => splitItemMarks(markedText ?? ""), [markedText]);
+  const placedItems = (at: number) => (answer?.work_items ?? []).filter((g) => g.at === at);
+  const unplacedItems = (answer?.work_items ?? []).filter((g) => typeof g.at !== "number" || g.at >= textParts.length - 1);
   useEffect(() => {
     // a number in the answer was clicked: open this answer's sources
     const on = (e: Event) => {
@@ -1774,15 +1791,22 @@ export function SimpleAnswer({
     <>
       {text ? (
         <CiteScope.Provider value={citeScope}>
-        <AnswerText
-          text={markedText}
-          charts={activeCharts}
-          chartQuestion={chartQuestion}
-          onOpenChartPanel={openChartPanel}
-          chartPanelActive={chartPanelActive}
-          onChooseOption={onAsk}
-          knownRecords={knownRecords}
-        />
+        {textParts.map((part, k) => (
+          <Fragment key={k}>
+            {k > 0 ? <WorkItems groups={placedItems(k - 1)} /> : null}
+            {part.trim() ? (
+              <AnswerText
+                text={part}
+                charts={k === 0 ? activeCharts : []}
+                chartQuestion={chartQuestion}
+                onOpenChartPanel={openChartPanel}
+                chartPanelActive={chartPanelActive}
+                onChooseOption={onAsk}
+                knownRecords={knownRecords}
+              />
+            ) : null}
+          </Fragment>
+        ))}
         </CiteScope.Provider>
       ) : (
         <>
@@ -1814,7 +1838,7 @@ export function SimpleAnswer({
           <AnswerExtras extras={answer.extras} mark={(t) => citationMarks(t, orderedSources)} />
         </CiteScope.Provider>
       )}
-      {answer && (answer.work_items ?? []).length > 0 && <WorkItems groups={answer.work_items ?? []} />}
+      {answer && unplacedItems.length > 0 && <WorkItems groups={unplacedItems} />}
       {busy && !progress && text && status && <p className="text-[12px] text-muted">{status}</p>}
       {answer && (answer.attachments ?? []).length > 0 && <AttachmentNotes items={answer.attachments ?? []} />}
       {answer && (answer.not_found ?? []).length > 0 && (
@@ -2070,6 +2094,17 @@ export function SimpleAnswer({
       ) : (
         briefBody
       )}
+      {selfCheck ? (
+        <div className="text-[12.5px] leading-5 text-muted" data-testid="answer-checked" data-state={answer?.checked?.state ?? "checking"}>
+          <p>{selfCheck}</p>
+          {answer?.checked?.state === "corrected" && answer.checked.before ? (
+            <details className="mt-1">
+              <summary className="cursor-pointer hover:text-fg">The answer shown first</summary>
+              <p className="mt-1 whitespace-pre-wrap">{answer.checked.before}</p>
+            </details>
+          ) : null}
+        </div>
+      ) : null}
       {answer && !answer.assistant_unavailable && (
         <footer className="ask-footer-bar flex flex-wrap items-center gap-1 border-t border-border/60 pt-2.5" data-testid="simple-answer-footer">
           {!answer.clarify && (

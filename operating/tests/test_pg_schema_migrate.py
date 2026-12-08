@@ -409,6 +409,43 @@ class SchemaMigrationTests(unittest.TestCase):
             self.assertEqual(got["graph_mail"],
                              sorted(("kept@x.test", f"m{i}") for i in range(n)))
             self.assertEqual((counts["resolved"], counts["records"]), (2 * n, n))
+    def test_a_never_served_mirror_record_opens_by_its_capture_key(self):
+        """12-08 live: FileMaker's PO items 11509-11510 (captured 12-07) were never projected,
+        so no version names their record. Queued by ``operating.pg.record_gaps``, such an
+        object of a binding that reads the source mirror opens by the mirror key its id
+        names (the binding's relation and the canonical key JSON); an id of any other
+        binding, or one that does not parse, still opens nothing. Once per record at 1, 10
+        and 60 objects."""
+        from types import SimpleNamespace
+        from ontology import delta
+        import psycopg
+        rel = "public.generated_purchase_order_item"
+
+        def opened(ids, tag):
+            with psycopg.connect(self.dsn, autocommit=True) as pg:
+                pg.execute("DELETE FROM ontology.reproject")
+                pg.execute("DELETE FROM ontology.object_versions")
+                for oid in ids:
+                    pg.execute("INSERT INTO ontology.reproject (object_id, migration) "
+                               "VALUES (%s, 't')", (oid,))
+            state = delta.State(self.fixture.root / f"never-{tag}" / "state.sqlite")
+            self.addCleanup(state.close)
+            report: dict = {}
+            delta.reproject_requests(state, SimpleNamespace(postgres=True),
+                                     {"PLX_PG_DSN": self.dsn}, report)
+            got = {s: sorted(state.changed(s, open_only=True)) for s in delta.SOURCES}
+            return {s: k for s, k in got.items() if k}, report["reproject"]
+
+        line = 'PurchaseOrderLine:portal.fm_generated_purchase_order_item:{"id":%d}'
+        odd = ["Task:1", "Gone:x:{not json", 'Email:graph_mail.messages:{"id":"m"}']
+        for n in (1, 10, 60):
+            ids = [line % (11509 + i) for i in range(n)]
+            got, counts = opened(ids + odd, n)
+            self.assertEqual(got, {"portal_api": sorted(
+                (rel, '{"id":%d}' % (11509 + i)) for i in range(n))}, counts)
+            self.assertEqual((counts["resolved"], counts["no_record"], counts["records"]),
+                             (n, len(odd), n))
+
     def test_a_queued_object_with_nothing_left_leaves_the_queue_counted(self):
         """12-01 live: 482 entries (removed people, deleted list items) had no version and
         no object row and were asked again every cycle since 11-11; nothing could ever

@@ -108,30 +108,6 @@ SALES_BROADCAST_EVENTS = frozenset({
     "customer_demand_drop", "customer_price_drop", "negative_margin",
 })
 RECENT_OVERDUE_DAYS = 30
-_QC_ROLE_RE = re.compile(r"\b(?:qa\s*/\s*qc|qa|qc|quality|lab(?:oratory)?|regulatory)\b", re.I)  # guard-ok: org-chart QA/QC/lab/regulatory department/title check for QC hold routing
-_PURCHASING_ROLE_RE = re.compile(  # guard-ok: org-chart purchasing/supply-chain/operations department/title check for purchasing broadcast alerts
-    r"\b(?:purchasing|procurement|supply\s+chain|sourcing|buyer|operations|ops|"
-    r"warehouse|inventory|materials?|logistics|receiving|planning|scheduler)\b",
-    re.I,
-)
-_SALES_FINANCE_ROLE_RE = re.compile(  # guard-ok: org-chart sales/finance/customer-service department/title check for sales/margin broadcast alerts
-    r"\b(?:sales|account\s+manag(?:er|ement)|customer\s+service|client\s+service|csr|"
-    r"finance|accounting|accountant|controller|billing|accounts?\s+receivable|"
-    r"revenue|pricing|commercial|marketing)\b",
-    re.I,
-)
-_AP_TITLE_RE = re.compile(  # guard-ok: org-chart accounts-payable job title check so AP clerks get supplier/PO scope rather than sales demand drops
-    r"\b(?:accounts?\s+payable|ap\s+(?:clerk|specialist|coordinator|analyst|manager)|payables?)\b",
-    re.I,
-)
-_AR_TITLE_RE = re.compile(  # guard-ok: org-chart accounts-receivable job title check
-    r"\b(?:accounts?\s+receivable|ar\s+(?:clerk|specialist|coordinator|analyst|manager)|receivables?|collections?|billing)\b",
-    re.I,
-)
-_PURCHASING_MANAGER_DEPT_RE = re.compile(  # guard-ok: operations/production/supply-chain departments where managers oversee POs
-    r"\b(?:production|operations|ops|warehouse|manufacturing|supply\s+chain|purchasing|procurement|logistics|receiving|planning)\b",
-    re.I,
-)
 _PLANNER_NOTICE_RE = re.compile(
     r"(?:^planner\s+notice\s+assign(?:s|ing)\b|\bplannertaskassigned-[^@\s]+@odspnotify\b|"
     r"\bdetails\s+withheld\s+as\s+hr-related\b|^automated\s+escalation\s*:)",
@@ -1745,24 +1721,6 @@ def _load_staff_rows(backend: Any) -> list[dict[str, Any]]:
     return result
 
 
-ALL_BROADCAST_SCOPES = frozenset({"qc", "purchasing", "sales"})
-
-
-def _is_company_wide_leader(dept: str, title: str, reports_count: int, manager: str = "") -> bool:
-    """True for executives (``EXEC``/``Executive``) or top-level company/operations leaders
-    (``reports_count >= 15`` such as the GM/CEO, or ``reports_count >= 5`` with no manager
-    and no single-specialty department like QA/QC, Finance, Sales, or Marketing)."""
-    if dept.lower() in ("exec", "executive"):
-        return True
-    if reports_count >= 15:
-        return True
-    if reports_count >= 5 and not manager.strip():
-        combined = f"{dept} {title}".strip()
-        if not (_QC_ROLE_RE.search(combined) or _SALES_FINANCE_ROLE_RE.search(combined)):
-            return True
-    return False
-
-
 def _matched_staff_rows(backend: Any, reader: Any) -> list[dict[str, Any]]:
     idents = _reader_identities(reader)
     if not idents:
@@ -1775,193 +1733,40 @@ def _matched_staff_rows(backend: Any, reader: Any) -> list[dict[str, Any]]:
     ]
 
 
-def _snapshot_primary_role(backend: Any, reader: Any) -> Optional[str]:
-    """Primary functional role from the team-activity snapshot's learned work roles (e.g. a
-    Purchasing buyer listed under legacy AD dept Customer Service with no job title)."""
-    team_file_fn = getattr(backend, "_team_file", None)
-    my_oids_fn = getattr(backend, "_my_oids", None)
-    if not callable(team_file_fn) or not callable(my_oids_fn):
-        return None
+# The alert types each broadcast group holds: a group reaches the reader when any of its
+# types is routed to them (``briefing.Routing``), never by department or title.
+_SCOPE_EVENTS = {"qc": QC_HOLD_EVENTS, "purchasing": PURCHASING_BROADCAST_EVENTS,
+                 "sales": SALES_BROADCAST_EVENTS | PRICING_EVENTS}
+
+
+def reader_routing(backend: Any, reader: Any) -> Any:
+    """The reader's ``briefing.Routing`` (``page_sql.reader_scope``: what they chose, what
+    the model suggested from their work, the owner every type); None when it cannot be read
+    (logged; the caller fails closed)."""
+    from . import page_sql
+    own = getattr(backend, "alert_routing", None)
+    if callable(own):   # a backend that states its own routing (the demo: a fixture)
+        return own(reader)
     try:
-        from . import team_view as tv
-        people = (tv.snapshot(team_file_fn()) or {}).get("people") or {}
-        mine = my_oids_fn(reader)
-        roles = {str(r).strip().lower() for oid in mine for r in ((people.get(oid) or {}).get("roles") or ())}
-    except Exception:  # noqa: BLE001  # guard-ok: best-effort role lookup from optional team snapshot
+        return page_sql.reader_scope(backend, reader).routing
+    except Exception as error:  # noqa: BLE001 - logged; callers route nothing
+        LOG.warning("home needs: routing not read: %s", type(error).__name__)
         return None
-    if not roles:
-        return None
-    if "purchasing" in roles and "customer_service" not in roles:
-        return "purchasing"
-    if "quality" in roles:
-        return "quality"
-    if "payables" in roles and "receivables" not in roles and "finance" not in roles:
-        return "finance_ap"
-    if "finance" in roles or "receivables" in roles:
-        return "finance"
-    if "purchasing" in roles:
-        return "purchasing"
-    if "customer_service" in roles:
-        return "customer_service"
-    if "production" in roles or "production_planning" in roles:
-        return "production"
-    return None
-
-
-def reader_primary_role(backend: Any, reader: Any) -> Optional[str]:
-    """Primary department/functional role for tailoring default Insights tiles and Assist
-    workflow templates: one of ``owner``, ``executive``, ``purchasing``, ``customer_service``,
-    ``finance_ap``, ``finance``, ``quality``, ``production``, ``engineering``, or ``None``
-    when the reader has no matching staff row."""
-    from operating import autopilot_roster as roster
-    from . import feedback as fb
-    if fb.owner_open(getattr(reader, "session", None)):
-        return "owner"
-    if fb.has_full_read_access(getattr(reader, "session", None)):
-        return "executive"
-    matched = _matched_staff_rows(backend, reader)
-    if not matched:
-        return _snapshot_primary_role(backend, reader)
-    for r in matched:
-        dept = str(r.get("department") or "").strip()
-        title = str(r.get("title") or "").strip()
-        reports_count = int(r.get("reports_count") or 0)
-        manager = str(r.get("manager") or "").strip()
-        if _is_company_wide_leader(dept, title, reports_count, manager):
-            return "executive"
-        if roster.is_non_operational_staff(department=dept, title=title):
-            return "engineering"
-        # Explicit job title overrides legacy AD department groupings (e.g. Diane Matriz:
-        # title="Sourcing and Procurement Coordinator" under AD dept="Customer Service",
-        # or Urmela Ramkissoon: title="Accounts Payable Clerk" under dept="Finance").
-        if title:
-            if _QC_ROLE_RE.search(title):
-                return "quality"
-            if _PURCHASING_ROLE_RE.search(title) and not _SALES_FINANCE_ROLE_RE.search(title):
-                return "purchasing"
-            if _AP_TITLE_RE.search(title) and not _AR_TITLE_RE.search(title):
-                return "finance_ap"
-            if _AR_TITLE_RE.search(title):
-                return "finance"
-            if roster.staff_matches_role("customer_service", department="", title=title):
-                return "customer_service"
-            if roster.staff_matches_role("finance", department="", title=title):
-                return "finance"
-            if roster.staff_matches_role("production_planning", department="", title=title):
-                return "production"
-        # Learned work role from actual system activity overrides broad legacy AD department
-        # when no explicit title narrowed it (e.g. Purchasing buyer under AD Customer Service).
-        snap_role = _snapshot_primary_role(backend, reader)
-        if snap_role:
-            return snap_role
-        if roster.staff_matches_role("quality", department=dept, title=title) or _QC_ROLE_RE.search(dept):
-            return "quality"
-        if roster.staff_matches_role("purchasing", department=dept, title=title):
-            return "purchasing"
-        if roster.staff_matches_role("finance", department=dept, title=title):
-            return "finance"
-        if roster.staff_matches_role("customer_service", department=dept, title=title):
-            return "customer_service"
-        if _PURCHASING_MANAGER_DEPT_RE.search(dept):
-            return "production"
-        if _SALES_FINANCE_ROLE_RE.search(dept):
-            return "customer_service"
-    return None
 
 
 def _reader_broadcast_scopes(backend: Any, reader: Any) -> frozenset[str]:
-    """Which company-wide broadcast alert scopes (``qc``, ``purchasing``, ``sales``) this
-    reader should receive when an alert is not explicitly addressed to their own mailbox:
-    - Company owner (``owner_open``), Executives (``EXEC``), or top-level org leaders
-      (``reports_count >= 15``, or ``reports_count >= 5`` without a manager/single-specialty dept)
-      receive all broadcast scopes.
-    - Explicit specialist job titles take precedence over legacy AD department groupings
-      (e.g. a Sourcing & Procurement Coordinator under AD dept Customer Service gets
-      ``purchasing`` only; an Accounts Payable Clerk under Finance gets ``purchasing`` only;
-      a QA/QC Manager with 8 direct reports gets ``qc`` only).
-    - Purchasing / Supply Chain / Operations / Warehouse staff (and Production/Ops managers
-      with direct reports) receive ``purchasing`` broadcasts; individual-contributor
-      Software/IT/Production engineers do not.
-    - Sales / Account Management / Customer Service / AR & general Finance staff receive
-      ``sales`` broadcasts.
-    - Quality / QA / QC / Lab / Regulatory staff receive ``qc`` broadcasts.
-    - Unmatched fixture readers (no staff row) keep all scopes so isolated tests stay intact."""
-    from operating import autopilot_roster as roster
-    from . import feedback as fb
-    if fb.owner_open(getattr(reader, "session", None)) or fb.has_full_read_access(getattr(reader, "session", None)):
-        return ALL_BROADCAST_SCOPES
-    idents = _reader_identities(reader)
-    if not idents:
-        return ALL_BROADCAST_SCOPES
-    matched = _matched_staff_rows(backend, reader)
-    if not matched:
-        return ALL_BROADCAST_SCOPES
-    scopes: set[str] = set()
-    for r in matched:
-        dept = str(r.get("department") or "").strip()
-        title = str(r.get("title") or "").strip()
-        reports_count = int(r.get("reports_count") or 0)
-        manager = str(r.get("manager") or "").strip()
-        if _is_company_wide_leader(dept, title, reports_count, manager):
-            return ALL_BROADCAST_SCOPES
-        if roster.is_non_operational_staff(department=dept, title=title):
-            continue
-        # Title-first specialist routing prevents legacy AD department labels from bleeding
-        # wrong-department broadcasts (e.g. Sourcing Coordinator in Customer Service dept,
-        # Accounts Payable Clerk in Finance dept, or QA/QC Manager with 8 QA reports).
-        if title:
-            if _QC_ROLE_RE.search(title):
-                scopes.add("qc")
-                continue
-            if _PURCHASING_ROLE_RE.search(title) and not _SALES_FINANCE_ROLE_RE.search(title):
-                scopes.add("purchasing")
-                continue
-            if _AP_TITLE_RE.search(title) and not _AR_TITLE_RE.search(title):
-                scopes.add("purchasing")
-                continue
-        combined = f"{dept} {title}".strip()
-        if roster.staff_matches_role("quality", department=dept, title=title) or _QC_ROLE_RE.search(combined):
-            scopes.add("qc")
-        if (
-            (reports_count > 0 and _PURCHASING_MANAGER_DEPT_RE.search(combined))
-            or roster.staff_matches_role("purchasing", department=dept, title=title)
-            or roster.staff_matches_role("production_planning", department=dept, title=title)
-            or _PURCHASING_ROLE_RE.search(combined)
-        ):
-            scopes.add("purchasing")
-        if (
-            roster.staff_matches_role("customer_service", department=dept, title=title)
-            or roster.staff_matches_role("finance", department=dept, title=title)
-            or roster.staff_matches_role("receivables", department=dept, title=title)
-            or _SALES_FINANCE_ROLE_RE.search(combined)
-        ):
-            scopes.add("sales")
-    return frozenset(scopes)
+    """Which company-wide broadcast groups (``qc``, ``purchasing``, ``sales``) reach this
+    reader when an item is not addressed to them: a group whose alert types are routed to
+    them (``reader_routing``). No department, title or org-chart size decides it; routing
+    that cannot be read reaches none."""
+    routing = reader_routing(backend, reader)
+    routes = getattr(routing, "routes", None)
+    if not callable(routes):
+        return frozenset()
+    return frozenset(scope for scope, events in _SCOPE_EVENTS.items()
+                     if any(routes(e) for e in events))
 
 
-def _reader_receives_qc_holds(backend: Any, reader: Any) -> bool:
-    """True when ``reader`` is the company owner/executive (``owner_open``, ``EXEC`` dept,
-    or ``reports_count >= 5``) or explicit Quality/QA/QC/Lab/Regulatory staff. Non-owner
-    IT/Production/Engineering/Admin/Sales/Finance staff never receive broadcast QC holds."""
-    return "qc" in _reader_broadcast_scopes(backend, reader)
-
-
-_STRICT_PURCHASING_DRAFT_RE = re.compile(  # guard-ok: org-chart purchasing/procurement/buyer department/title check for personal PO chase drafts
-    r"\b(?:purchasing|procurement|supply\s+chain|sourcing|buyer)\b",
-    re.I,
-)
-_FINANCE_MARGIN_ROLE_RE = re.compile(  # guard-ok: org-chart finance/accounting/pricing department/title check for margin review drafts
-    r"\b(?:finance|accounting|accountant|controller|pricing|revenue|commercial|billing|accounts?\s+receivable)\b",
-    re.I,
-)
-_SALES_ACCOUNT_ROLE_RE = re.compile(  # guard-ok: org-chart sales/account-management department/title check for margin/customer drafts
-    r"\b(?:sales|account\s+manag(?:er|ement)|account\s+executive|commercial|business\s+development)\b",
-    re.I,
-)
-_CS_ROLE_RE = re.compile(  # guard-ok: org-chart customer-service/sales department/title check for customer order update drafts
-    r"\b(?:customer\s+service|client\s+service|csr|support|account\s+manag(?:er|ement)|account\s+executive|sales)\b",
-    re.I,
-)
 _SUGGESTION_PO_RULES = frozenset({
     "po_late", "po_due", "eta_slipped", "vendor_no_reply", "po_undated",
 })
@@ -2048,127 +1853,39 @@ def reader_suggestion_ownership(
     *,
     is_fixture: bool = False,
 ) -> Optional[dict[str, Any]]:
-    """Personal operational draft ownership for ``/api/suggestions`` (Assist Ready drafts).
-    Returns ``None`` ONLY for fixture readers (``is_fixture=True``) so isolated fixture
-    tests stay intact. For any real non-fixture reader whose staff directory row cannot be
-    matched (or when the directory is empty), fails closed by returning an empty-ownership
-    dict so no unrelated company-wide drafts leak into their personal ``Needs you``.
-
-    Crucially, read-access privileges (``owner_open``, ``has_full_read_access``, Portal
-    ``ADMIN``/``SUPER_ADMIN``, or executive ``reports_count >= 15``) NEVER turn an admin,
-    IT/Production engineer, or executive into the operational owner of Purchasing vendor
-    chases or Sales/Finance margin reviews. Ownership comes strictly from the employee's
-    functional role (department, job title, learned team role) and record-level owner
-    assignment (``purchaser`` on POs, ``salesperson`` on SOs)."""
-    from operating import autopilot_roster as roster
+    """Personal draft ownership for ``/api/suggestions`` (Assist Ready drafts). ``None``
+    ONLY for fixture readers (``is_fixture=True``). Otherwise: a record whose owner field
+    (``purchaser`` on POs, ``salesperson`` on SOs) names the reader is theirs (their own
+    names and addresses, never initials for POs); a record naming nobody, or someone else,
+    is theirs only when its alert type is routed to them (``reader_routing``: chosen by
+    them or suggested from their work). No department or job title decides it; routing
+    that cannot be read owns nothing beyond their named records."""
     if is_fixture:
         return None
-    idents = _reader_identities(reader)
-    if not idents:
-        return _empty_suggestion_ownership()
-    staff = _load_staff_rows(backend)
-    if not staff:
-        return _empty_suggestion_ownership()
-    matched = [
-        r for r in staff
-        if (r.get("person_id") and str(r["person_id"]).strip().lower() in idents)
-        or (r.get("email") and str(r["email"]).strip().lower() in idents)
-    ]
-    if not matched:
-        return _empty_suggestion_ownership()
+    routing = reader_routing(backend, reader)
+    routes = getattr(routing, "routes", None)
 
-    purchasing = False
-    finance_margin = False
-    finance_all = False
-    customer_sales = False
-    sales_rep = False
-    any_operational_row = False
-    snap_role = _snapshot_primary_role(backend, reader)
-
-    for r in matched:
-        dept = str(r.get("department") or "").strip()
-        title = str(r.get("title") or "").strip()
-        if roster.is_non_operational_staff(department=dept, title=title):
-            continue
-        if title:
-            if _QC_ROLE_RE.search(title):
-                continue
-            if _STRICT_PURCHASING_DRAFT_RE.search(title) and not _SALES_ACCOUNT_ROLE_RE.search(title):
-                purchasing = True
-                any_operational_row = True
-                continue
-            if _AP_TITLE_RE.search(title) and not _AR_TITLE_RE.search(title):
-                continue
-            if _FINANCE_MARGIN_ROLE_RE.search(title):
-                finance_margin = True
-                finance_all = True
-                any_operational_row = True
-                continue
-            if _SALES_ACCOUNT_ROLE_RE.search(title):
-                finance_margin = True
-                customer_sales = True
-                sales_rep = True
-                any_operational_row = True
-                continue
-            if _CS_ROLE_RE.search(title):
-                customer_sales = True
-                any_operational_row = True
-                continue
-        if _STRICT_PURCHASING_DRAFT_RE.search(dept) or snap_role == "purchasing":
-            purchasing = True
-            any_operational_row = True
-        if _FINANCE_MARGIN_ROLE_RE.search(dept) or snap_role == "finance":
-            finance_margin = True
-            finance_all = True
-            any_operational_row = True
-        if _SALES_ACCOUNT_ROLE_RE.search(dept):
-            finance_margin = True
-            customer_sales = True
-            sales_rep = True
-            any_operational_row = True
-        elif _CS_ROLE_RE.search(dept) or snap_role == "customer_service":
-            customer_sales = True
-            any_operational_row = True
-
-    # Populate identity tokens ONLY for operational staff (never for IT/Tech/QA/Production ICs
-    # or executives without an operational title/dept) and NEVER allow 2-letter initials to match
-    # ERP PO ``purchaser`` codes, preventing false-positive buyer collisions.
-    my_tokens: set[str] = set()
-    my_po_tokens: set[str] = set()
-    if any_operational_row:
-        for r in matched:
-            r_name = str(r.get("name") or "")
-            r_email = str(r.get("email") or "")
-            my_tokens.update(_staff_identity_tokens(r_name, r_email, include_initials=True))
-            my_po_tokens.update(_staff_identity_tokens(r_name, r_email, include_initials=False))
-        d_name = str(getattr(reader, "display_name", "") or "")
-        d_email = str(getattr(reader, "email", "") or "")
-        my_tokens.update(_staff_identity_tokens(d_name, d_email, include_initials=True))
-        my_po_tokens.update(_staff_identity_tokens(d_name, d_email, include_initials=False))
-
-    my_ids = {str(r.get("person_id") or "").strip().lower() for r in matched if r.get("person_id")}
-    my_emails = {str(r.get("email") or "").strip().lower() for r in matched if r.get("email")}
-    other_sales_tokens: set[str] = set()
-    for r in staff:
-        pid = str(r.get("person_id") or "").strip().lower()
-        em = str(r.get("email") or "").strip().lower()
-        if (pid and pid in my_ids) or (em and em in my_emails):
-            continue
-        r_title = str(r.get("title") or "").strip()
-        r_dept = str(r.get("department") or "").strip()
-        if _SALES_ACCOUNT_ROLE_RE.search(r_title) or _SALES_ACCOUNT_ROLE_RE.search(r_dept):
-            other_sales_tokens.update(_staff_identity_tokens(str(r.get("name") or ""), em, include_initials=True))
-    other_sales_tokens -= my_tokens
-
+    def routed(rules: frozenset[str]) -> bool:
+        return callable(routes) and any(routes(r) for r in rules)
+    names: list[tuple[str, str]] = [(str(r.get("name") or ""), str(r.get("email") or ""))
+                                    for r in _matched_staff_rows(backend, reader)]
+    names.append((str(getattr(reader, "display_name", "") or ""),
+                  str(getattr(reader, "email", "") or "")))
+    tokens: set[str] = set()
+    po_tokens: set[str] = set()
+    for name, email in names:
+        tokens.update(_staff_identity_tokens(name, email, include_initials=True))
+        po_tokens.update(_staff_identity_tokens(name, email, include_initials=False))
+    margin = routed(_SUGGESTION_MARGIN_RULES)
     return {
-        "purchasing": purchasing,
-        "finance_margin": finance_margin,
-        "finance_all": finance_all,
-        "customer_sales": customer_sales,
-        "sales_rep": sales_rep,
-        "tokens": frozenset(my_tokens),
-        "po_tokens": frozenset(my_po_tokens),
-        "other_sales_tokens": frozenset(other_sales_tokens),
+        "purchasing": routed(_SUGGESTION_PO_RULES),
+        "finance_margin": margin,
+        "finance_all": margin,
+        "customer_sales": routed(_SUGGESTION_CUSTOMER_RULES),
+        "sales_rep": False,
+        "tokens": frozenset(tokens),
+        "po_tokens": frozenset(po_tokens),
+        "other_sales_tokens": frozenset(),
     }
 
 
@@ -2188,6 +1905,9 @@ def suggestion_row_owned_by_reader(
         if owner_norm:
             return owner_norm in po_tokens
         return bool(ownership.get("purchasing"))
+    if owner_norm and owner_norm in tokens and ev in (_SUGGESTION_MARGIN_RULES
+                                                      | _SUGGESTION_CUSTOMER_RULES):
+        return True   # the record names the reader as its owner
     if ev in _SUGGESTION_MARGIN_RULES:
         if not ownership.get("finance_margin"):
             return False
@@ -2199,13 +1919,9 @@ def suggestion_row_owned_by_reader(
             return True
         return False
     if ev in _SUGGESTION_CUSTOMER_RULES:
-        if not ownership.get("customer_sales"):
-            return False
-        if ownership.get("sales_rep"):
-            return (not owner_norm) or (owner_norm in tokens)
-        if owner_norm and owner_norm in (ownership.get("other_sales_tokens") or frozenset()):
-            return False
-        return True
+        # an order naming its salesperson is theirs (above when it is the reader); one naming
+        # nobody reaches whoever chose (or was suggested) the type, as POs do
+        return bool(ownership.get("customer_sales")) and not owner_norm
     return False
 
 

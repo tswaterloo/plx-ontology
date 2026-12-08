@@ -1071,44 +1071,46 @@ class Build(unittest.TestCase):
         self.assertFalse(hn._filtered_reply_matter(old_wait, now=NOW))
         self.assertTrue(hn._filtered_reply_matter(agent_msg, now=NOW))
 
-    def test_qc_holds_never_route_to_production_non_qa_staff_and_route_to_qa(self):
+    def test_qc_holds_reach_whoever_chose_or_was_suggested_them_never_by_title(self):
+        """Owner 12-08 (people, not boxes): a QC hold reaches a reader whose routing holds it
+        (their choice, or the suggestion from their work, with its reason), whatever the
+        directory says their department or title is; a Portal admin role decides nothing."""
         from operating import briefing as bf
         from operator_api import page_sql as ps
 
-        self.assertFalse(ps.routed("lot_on_hold", bf.Routing(frozenset({"PROD"}))))
-        self.assertTrue(ps.routed("lot_on_hold", bf.Routing(frozenset({"QUALITY"}))))
-        self.assertTrue(ps.routed("lot_on_hold", bf.Routing(frozenset({"EXEC"}))))
+        self.assertFalse(ps.routed("lot_on_hold", bf.Routing().choosing(chosen=("po_late",))))
+        self.assertTrue(ps.routed("lot_on_hold", bf.Routing().choosing(chosen=("lot_on_hold",))))
+        self.assertTrue(ps.routed("lot_on_hold", bf.Routing().choosing(
+            suggested={"lot_on_hold": "you release held batches"})))
+        self.assertTrue(ps.routed("lot_on_hold", bf.Routing(is_owner=True)))
+        self.assertFalse(ps.routed("lot_on_hold", bf.Routing(is_owner=True).choosing(
+            declined=("lot_on_hold",))))
+        self.assertFalse(ps.routed("no_such_type", bf.Routing(is_owner=True)))
 
         staff = [
             {"person_id": "oid-theo", "email": "theo@petrasoap.com", "department": "Production", "title": ""},
-            {"person_id": "oid-ricardo", "email": "ricardo@petrasoap.com", "department": "Production", "title": "Software Engineer"},
             {"person_id": "oid-qa", "email": "qa@petrasoap.com", "department": "Quality Assurance", "title": "QA Specialist"},
-            {"person_id": "oid-lab", "email": "lab@petrasoap.com", "department": "Laboratory", "title": "Lab Technician"},
         ]
         theo = SimpleNamespace(key="theo", email="theo@petrasoap.com", session=SimpleNamespace(access=None, view_as=False, subject_oid="oid-theo", identities=()))
-        ricardo = SimpleNamespace(key="ricardo", email="ricardo@petrasoap.com", session=SimpleNamespace(access=None, view_as=False, subject_oid="oid-ricardo", identities=()))
         qa = SimpleNamespace(key="qa", email="qa@petrasoap.com", session=SimpleNamespace(access=None, view_as=False, subject_oid="oid-qa", identities=()))
-        lab = SimpleNamespace(key="lab", email="lab@petrasoap.com", session=SimpleNamespace(access=None, view_as=False, subject_oid="oid-lab", identities=()))
-
-        with patch.object(hn, "_load_staff_rows", return_value=staff):
-            self.assertFalse(hn._reader_receives_qc_holds(None, theo))
-            self.assertFalse(hn._reader_receives_qc_holds(None, ricardo))
-            self.assertTrue(hn._reader_receives_qc_holds(None, qa))
-            self.assertTrue(hn._reader_receives_qc_holds(None, lab))
-
-            qc_alert = m.BriefingItem(
-                id="qc-26280B", rank=1, new_since_visit=False, new_this_generation=False,
-                event_type="lot_on_hold", alert_kind="quality_hold", label="Batch on quality hold",
-                subject_label="Batch BC-26280B", summary="Batch BC-26280B is on quality hold.",
-                object_id="Batch:bc:BC-26280B", object_type="Batch", open_url="/object/Batch/BC-26280B",
-                next_action=m.NextAction(rule="lot_on_hold", text="Review hold."),
-            )
-            fake_brief = SimpleNamespace(status="read", items=[qc_alert], groups=[], refreshing=False, reading=False, as_of=NOW, checked_on=None)
-            fake_backend = SimpleNamespace(briefing=lambda r, since_visit=False: fake_brief)
-            rows_t, _ = hn._alerts(fake_backend, theo)
-            rows_q, _ = hn._alerts(fake_backend, qa)
-            self.assertEqual(rows_t, [])
-            self.assertEqual(len(rows_q), 1)
+        qc_alert = m.BriefingItem(
+            id="qc-26280B", rank=1, new_since_visit=False, new_this_generation=False,
+            event_type="lot_on_hold", alert_kind="quality_hold", label="Batch on quality hold",
+            subject_label="Batch BC-26280B", summary="Batch BC-26280B is on quality hold.",
+            object_id="Batch:bc:BC-26280B", object_type="Batch", open_url="/object/Batch/BC-26280B",
+            next_action=m.NextAction(rule="lot_on_hold", text="Review hold."),
+        )
+        fake_brief = SimpleNamespace(status="read", items=[qc_alert], groups=[], refreshing=False, reading=False, as_of=NOW, checked_on=None)
+        fake_backend = SimpleNamespace(briefing=lambda r, since_visit=False: fake_brief)
+        # theo (Production) chose holds; the QA specialist chose only POs: the choice decides
+        chose = {"theo": bf.Routing().choosing(chosen=("lot_on_hold",)),
+                 "qa": bf.Routing().choosing(chosen=("po_late",))}
+        with patch.object(hn, "_load_staff_rows", return_value=staff), \
+                patch.object(hn, "reader_routing", side_effect=lambda _b, r: chose[r.key]):
+            self.assertEqual(hn._reader_broadcast_scopes(None, theo), frozenset({"qc"}))
+            self.assertEqual(hn._reader_broadcast_scopes(None, qa), frozenset({"purchasing"}))
+            self.assertEqual(len(hn._alerts(fake_backend, theo)[0]), 1)
+            self.assertEqual(hn._alerts(fake_backend, qa)[0], [])
 
     def test_stale_extracted_due_noreply_senders_and_stale_alerts_mc_tasks(self):
         # Forwarded conversation from Nov 24 with stale extracted due=Nov 11 (>7d earlier) drops bogus due_at
@@ -1316,38 +1318,6 @@ class Build(unittest.TestCase):
             self.assertTrue(res_apo.propagated)
             self.assertEqual(ap_reopens, [("ap_123", "undo")])
 
-    def test_qc_hold_routing_both_directions_owner_exec_vs_super_admin_non_qa(self):
-        from operating import briefing as bf
-        from operator_api import page_sql as ps
-
-        staff = [
-            {"person_id": "oid-vince", "email": "vince@petrasoap.com", "department": "IT", "title": "", "reports_count": 27},
-            {"person_id": "oid-theo", "email": "theo@petrasoap.com", "department": "Production", "title": "", "reports_count": 0},
-            {"person_id": "oid-ricardo", "email": "ricardo@petrasoap.com", "department": "Production", "title": "", "reports_count": 0},
-            {"person_id": "oid-qa", "email": "qa@petrasoap.com", "department": "QA/QC", "title": "QA/QC Manager", "reports_count": 8},
-        ]
-        vince = SimpleNamespace(key="vince", email="vince@petrasoap.com", session=SimpleNamespace(access=None, view_as=False, subject_oid="oid-vince", identities=()))
-        theo = SimpleNamespace(key="theo", email="theo@petrasoap.com", session=SimpleNamespace(access=None, view_as=False, subject_oid="oid-theo", identities=()))
-        ricardo = SimpleNamespace(key="ricardo", email="ricardo@petrasoap.com", session=SimpleNamespace(access=None, view_as=False, subject_oid="oid-ricardo", identities=()))
-
-        with patch.object(hn, "_load_staff_rows", return_value=staff):
-            # Even without owner_open, reports_count >= 5 routes QC holds to Vince (CEO)
-            self.assertTrue(hn._reader_receives_qc_holds(None, vince))
-            self.assertFalse(hn._reader_receives_qc_holds(None, theo))
-            self.assertFalse(hn._reader_receives_qc_holds(None, ricardo))
-            # With owner_open=True, AD's legacy department="IT" NEVER blocks owner
-            with patch("operator_api.feedback.owner_open", return_value=True):
-                vince_0 = SimpleNamespace(key="vince", email="vince@petrasoap.com", session=SimpleNamespace(access="full", view_as=False, subject_oid="oid-vince", identities=()))
-                with patch.object(hn, "_load_staff_rows", return_value=[{"person_id": "oid-vince", "email": "vince@petrasoap.com", "department": "IT", "title": "", "reports_count": 0}]):
-                    self.assertTrue(hn._reader_receives_qc_holds(None, vince_0))
-
-        # page_sql.routed: SUPER_ADMIN on Production/IT does NOT bypass QC hold routing; owner/EXEC/QUALITY do
-        self.assertFalse(ps.routed("lot_on_hold", bf.Routing(frozenset({"PROD"}), role="SUPER_ADMIN", is_owner=False)))
-        self.assertFalse(ps.routed("quality_hold_aging", bf.Routing(frozenset({"IT"}), role="SUPER_ADMIN", is_owner=False)))
-        self.assertTrue(ps.routed("lot_on_hold", bf.Routing(frozenset({"IT"}), role="SUPER_ADMIN", is_owner=True)))
-        self.assertTrue(ps.routed("lot_on_hold", bf.Routing(frozenset({"EXEC"}), role="USER")))
-        self.assertTrue(ps.routed("lot_on_hold", bf.Routing(frozenset({"QUALITY"}), role="USER")))
-
     def test_stale_alerts_over_30d_fold_with_recent_first_seen_and_conversation_due_before_basis_cleared(self):
         # Alert with recent first_seen (8d ago) but days_late=45 folds into older
         stale_with_recent_seen = m.HomeNeedItem(
@@ -1412,31 +1382,15 @@ class Route(unittest.TestCase):
 
 
 class BroadcastPersonalizationAndNoiseTests(unittest.TestCase):
-    def test_role_scoped_broadcast_alerts_exclude_software_it_and_route_by_department(self):
-        staff = [
-            {"person_id": "alex-id", "email": "alex@synth.example", "department": "IT",
-             "title": "Software Engineer", "reports_count": 0},
-            {"person_id": "jordan-id", "email": "jordan@synth.example", "department": "Purchasing",
-             "title": "Buyer", "reports_count": 0},
-            {"person_id": "morgan-id", "email": "morgan@synth.example", "department": "Sales",
-             "title": "Account Manager", "reports_count": 0},
-            {"person_id": "claire-id", "email": "claire@synth.example", "department": "EXEC",
-             "title": "VP Operations", "reports_count": 8},
-        ]
-
+    def test_a_directly_addressed_alert_reaches_its_reader_whatever_they_chose(self):
         def mk_reader(pid, email):
             return SimpleNamespace(
                 key=pid, email=email,
                 session=SimpleNamespace(access=None, view_as=False, subject_oid=pid, identities=[email]),
             )
 
-        with patch("operator_api.home_needs._load_staff_rows", return_value=staff), \
-                patch("operator_api.feedback.owner_open", return_value=False):
+        with patch.object(hn, "reader_routing", return_value=None):
             self.assertEqual(hn._reader_broadcast_scopes(None, mk_reader("alex-id", "alex@synth.example")), frozenset())
-            self.assertEqual(hn._reader_broadcast_scopes(None, mk_reader("jordan-id", "jordan@synth.example")), frozenset({"purchasing"}))
-            self.assertEqual(hn._reader_broadcast_scopes(None, mk_reader("morgan-id", "morgan@synth.example")), frozenset({"sales"}))
-            self.assertEqual(hn._reader_broadcast_scopes(None, mk_reader("claire-id", "claire@synth.example")), hn.ALL_BROADCAST_SCOPES)
-
             # Directly addressed alert still reaches alex even though IT gets no broadcast alerts
             direct_alert = SimpleNamespace(
                 id="a-direct", event_type="customer_order_at_risk", alert_kind="",

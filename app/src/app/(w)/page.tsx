@@ -1,9 +1,8 @@
 "use client";
 
-// Home, a desk each person arranges. It opens on their department's preset (Purchasing, Quality,
-// Sales and service, Production, Finance, or company-wide for the owner) and every module can be
-// added, removed, resized and moved, by dragging or with the arrow buttons; "Reset" goes back to
-// the department's default. Modules pack into a 12-column grid by their measured height, so a
+// Home, a desk each person arranges. Everyone opens on the same start (no department, role or
+// title picks it; what fills it is theirs) and every module can be added, removed, resized and
+// moved, by dragging or with the arrow buttons; "Reset" goes back to that start. Modules pack into a 12-column grid by their measured height, so a
 // short module never leaves a hole beside a tall one. The data is the same as before: what needs
 // you (worked in place), today's meetings, metrics from the Insights list the server scopes to the
 // reader, late purchase orders, Assist, and any Insights list. Full alerts and late views stay at
@@ -52,7 +51,7 @@ import { nextStep, useItem, useNeedActions } from "../_core/run";
 import { startJob } from "../_core/search";
 import { useUrlState } from "../_core/url";
 import { bucketParts } from "@/lib/late";
-import { FILLING_MAX_RETRIES, HEAD_TITLE_CLASS, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiCompareText, kpiCompareTone, kpiDeltas, latePoBadgeState, MONEY_COL, shownOfTotal, totalsPerCurrency, monthFigure, orderInsightListRows, replyUnknownNote, pickInsightListColumns, pickKpiFallbackId, viewAsHomeMods, MODULES, NEEDS_ORDER, needsOrder, PRESET_LABEL, PRESETS, presetFor, SECTION_LABEL, SECTIONS, SIZE_LABEL, SPAN, useHomeLayout, type Mod, type ModType, type Preset, type KpiDelta, type Section, type Size } from "./home-modules";
+import { FILLING_MAX_RETRIES, HEAD_TITLE_CLASS, fillingRetryDelay, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiCompareText, kpiCompareTone, kpiDeltas, latePoBadgeState, MONEY_COL, shownOfTotal, totalsPerCurrency, monthFigure, orderInsightListRows, replyUnknownNote, pickInsightListColumns, pickKpiFallbackId, viewAsHomeMods, MODULES, needsOrder, SECTION_LABEL, SECTIONS, SIZE_LABEL, SPAN, useHomeLayout, type Mod, type ModType, type KpiDelta, type Section, type Size } from "./home-modules";
 import { cleanLeadingHandle, decodeEscapes, fieldLabel, fieldValue, formatPersonName, isInternalField, isUnsetDate, safeHref, typeLabel } from "@/lib/format";
 import { externalOpenLabel, Inline, messageHeading, Rich, smooth } from "./parts-text";
 import { Avatar, publishHomeDecisions, useW, Who } from "./shell";
@@ -253,20 +252,10 @@ function Desk() {
       publishHomeDecisions(va?.key ?? "", homeDecisionsCount);
     }
   }, [h.needs.loading, h.needs.error, h.needs.data, va?.key, homeDecisionsCount]);
-  const start = presetFor(me.roles, me.owner, {
-    accessLabel: me.accessLabel,
-    teamLeader: me.teamLeader,
-    canReadFinance: me.canReadFinance,
-    fullRead: me.fullRead,
-  });
   const insights = useLoad((s) => getInsights(s), [va?.key]);
   const catalog = useMemo(() => insights.data?.items ?? [], [insights.data]);
   const measures = useMemo(() => insights.data?.measures ?? [], [insights.data]);
-  // the start learned from what the person (or the one viewed as) works on; their own saved
-  // arrangement still wins (useHomeLayout)
-  const homeFit = insights.data?.home ?? null;
-  const fitted = useMemo(() => fitLayout(homeFit, start, measures), [homeFit, start, measures]);
-  const lay = useHomeLayout(me.who, start, va ? null : fitted);
+  const lay = useHomeLayout(me.who);
   const [editing, setEditing] = useState(false);
   const [gallery, setGallery] = useState(false);
   const [making, setMaking] = useState<{ mode: "measure" | "custom"; prompt: string; chartKind?: CreateInsightChartChoice } | null>(null);
@@ -299,7 +288,7 @@ function Desk() {
   }, []);
   const { tell } = useW();
   const visibleMods = useMemo(() => {
-    const rawBase = va ? (fitted ? fitted.mods : viewAsHomeMods(catalog, lay.l.mods)) : lay.l.mods;
+    const rawBase = va ? viewAsHomeMods(lay.l.mods) : lay.l.mods;
     if (editing) return rawBase;
     const base = hiddenKpiKeys.length > 0 ? rawBase.filter((m) => !(m.type === "kpi" && hiddenKpiKeys.includes(m.key))) : rawBase;
     // Balance compact View-As / small-card layouts (1-4 non-Ask cards, e.g. Connie's desk) so
@@ -381,7 +370,7 @@ function Desk() {
       out[pulseIdx] = { ...out[pulseIdx], size: "m", cols: 6 };
     }
     return out;
-  }, [va, fitted, catalog, lay.l.mods, editing, hiddenKpiKeys, h.needs.loading, h.needs.error, h.groups.you, h.groups.quality, h.groups.customers, h.groups.waiting, h.groups.other]);
+  }, [va, lay.l.mods, editing, hiddenKpiKeys, h.needs.loading, h.needs.error, h.groups.you, h.groups.quality, h.groups.customers, h.groups.waiting, h.groups.other]);
   const kpiSiblingsByKey = useMemo(() => {
     const kpiMods = visibleMods.filter((m) => m.type === "kpi");
     const map = new Map<string, string[]>();
@@ -428,14 +417,14 @@ function Desk() {
   }, [lay, tell]);
   return (
     <div className="wn home-keep mx-auto max-w-[1360px] px-4 pt-2 pb-28 sm:px-6 md:px-8">
-      <PageBar title={va ? `Home, ${va.name}` : `Home, ${PRESET_LABEL[lay.l.preset]} view`}>
+      <PageBar title={va ? `Home, ${va.name}` : "Home"}>
         {editing
           ? <button type="button" className="btn btn-primary" onClick={() => setEditing(false)}>Done</button>
           : null}
       </PageBar>
       <header className="mt-1 flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-[14px] font-medium text-[var(--w-ink-3)]">{new Intl.DateTimeFormat("en-CA", { weekday: "long", month: "long", day: "numeric", timeZone: "America/Toronto" }).format(new Date())}<span className="mx-1.5 text-muted">/</span>{va ? `Viewing ${va.name}'s desk` : `${PRESET_LABEL[lay.l.preset]} view`}</p>
+          <p className="text-[14px] font-medium text-[var(--w-ink-3)]">{new Intl.DateTimeFormat("en-CA", { weekday: "long", month: "long", day: "numeric", timeZone: "America/Toronto" }).format(new Date())}{va ? <><span className="mx-1.5 text-muted">/</span>{`Viewing ${va.name}'s desk`}</> : null}</p>
           <h1 className="hello mt-0.5 text-[30px] leading-[36px] font-semibold tracking-[-0.025em]">{hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening"}{displayFirst ? `, ${displayFirst}` : ""}</h1>
         </div>
         {!editing && (
@@ -466,15 +455,6 @@ function Desk() {
         </div>
       )}
 
-      {((!va && (lay.l.preset === "production" || me.roles.some((r) => /prod|sched|mfg|plant|warehouse/i.test(r)))) ||
-        (Boolean(va) &&
-          !visibleMods.some((m) => m.type === "kpi" && m.insight === "measure_revenue") &&
-          visibleMods.some((m) => m.type === "kpi" && m.insight === "measure_batches_produced"))) && (
-        <SafeBoundary label="Production schedule summary">
-          <HomeScheduleBanner vaKey={va?.key ?? ""} />
-        </SafeBoundary>
-      )}
-
       {!editing && (hiddenKpiKeys.length > 0 || Object.keys(kpiFallbacks).length > 0) && (() => {
         // a card with nothing to show is replaced or hidden, and said so here, never silently
         const titleOf = (k: string) => { const id = lay.l.mods.find((x) => x.key === k)?.insight; const it = catalog.find((c) => c.id === id); return it ? short(it.title) : id ?? k; };
@@ -502,7 +482,7 @@ function Desk() {
       </div>
       {lay.ready && lay.l.mods.length === 0 && !editing && <p className="t-read mt-6 text-[var(--w-ink-2)]">Home is empty. <button type="button" className="font-semibold text-[var(--w-accent)] hover:underline" onClick={() => setEditing(true)}>Add modules</button> or <button type="button" className="font-semibold text-[var(--w-accent)] hover:underline" onClick={lay.reset}>go back to your starting Home</button>.</p>}
 
-      {editing && <EditBar lay={lay} start={start} learned={learnedWhy(homeFit)} onAdd={() => setGallery(true)} onDone={() => setEditing(false)} />}
+      {editing && <EditBar lay={lay} onAdd={() => setGallery(true)} onDone={() => setEditing(false)} />}
       {gallery && (
         <Gallery
           open={gallery}
@@ -841,6 +821,7 @@ function Module({ m, h, lay, editing, catalog, measures, onSetAlert, va, sibling
     case "assist-view": return <Card><AssistViewMod m={m} /></Card>;
     case "workflow": return <Card><WorkflowMod m={m} /></Card>;
     case "tiles": return <Card><HomeTiles title={m.title} /></Card>;
+    case "schedule": return <SafeBoundary label="Production schedule summary"><HomeScheduleBanner vaKey={va?.key ?? ""} /></SafeBoundary>;
   }
 }
 /** The tiles on Home: the questions suggested for the reader from what they do (the server's, from
@@ -2793,26 +2774,11 @@ function WorkflowMod({ m }: { m: Mod }) {
 
 /* ---------- customize: the bar and the gallery ---------- */
 /** Why the starting cards are these: the kinds of record the person worked on, with counts. */
-function learnedWhy(fit: { basis: string; work?: { name: string; records: number }[]; window_days: number } | null): string | null {
-  if (!fit || fit.basis !== "work" || !fit.work?.length) return null;
-  const weeks = Math.round(fit.window_days / 7);
-  return `Your starting cards come from the records you worked on in the last ${weeks} weeks: ${fit.work.map((w) => `${w.name} ${w.records}`).join(", ")}.`;
-}
-function EditBar({ lay, start, learned, onAdd, onDone }: { lay: LayoutApi; start: Preset; learned: string | null; onAdd: () => void; onDone: () => void }) {
+function EditBar({ lay, onAdd, onDone }: { lay: LayoutApi; onAdd: () => void; onDone: () => void }) {
   const glass = useGlass<HTMLDivElement>({ bezel: 14, depth: 28, blur: 8, dispersion: 0.12 });
   const bar = (
     <div ref={glass} className="edit-bar glass" role="toolbar" aria-label="Customize Home">
-      <span className="pl-2 text-[15px] font-semibold" title={learned ?? undefined}>Customizing</span>
-      <div className="flex items-center gap-2 text-[14px] text-[var(--w-ink-2)]">
-        <span>Start from</span>
-        <GlassSelect
-          label="Start from"
-          dropUp
-          value={lay.l.preset}
-          onChange={(v) => lay.usePreset(v as Preset)}
-          options={PRESETS.map((p) => [p, `${PRESET_LABEL[p]}${!learned && p === start ? " (your role)" : ""}`] as const)}
-        />
-      </div>
+      <span className="pl-2 text-[15px] font-semibold">Customizing</span>
       <button type="button" className="btn btn-sm" onClick={onAdd}><Plus className="size-4" />Add</button>
       <button type="button" className="btn btn-quiet btn-sm" onClick={lay.reset} title="Go back to your starting Home"><RotateCcw className="size-4" />Reset</button>
       <button type="button" className="btn btn-primary btn-sm" onClick={onDone}>Done</button>
@@ -2940,7 +2906,7 @@ function Gallery({
                           </div>
                           <p className="mt-1 text-[12.5px] leading-[17px] text-[var(--w-ink-2)]">{d.about}</p>
                         </div>
-                        <button type="button" className="btn btn-sm self-start" onClick={() => add({ type: d.type, size: d.size, ...(d.type === "needs" ? { sections: NEEDS_ORDER[lay.l.preset] } : {}) }, d.title)}>{already ? "Add another" : "Add"}</button>
+                        <button type="button" className="btn btn-sm self-start" onClick={() => add({ type: d.type, size: d.size }, d.title)}>{already ? "Add another" : "Add"}</button>
                       </div>
                     );
                   })}

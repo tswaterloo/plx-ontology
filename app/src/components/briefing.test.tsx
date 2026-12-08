@@ -40,7 +40,6 @@ const briefing: Briefing = {
   hidden: 2,
   rank_basis: "Ranked by dollars at risk.",
   routing_basis: "employee",
-  departments: ["PROC"],
   complete: true,
   more: false,
   items: [
@@ -80,7 +79,7 @@ describe("BriefingCard", () => {
     expect(screen.getByTestId("briefing-counts").textContent).toContain(
       "Late purchase order: 2 more for your team are in places you can't open.",
     );
-    expect(screen.getByTestId("briefing-counts").textContent).toContain("3 more items you may see are routed to other teams.");
+    expect(screen.getByTestId("briefing-counts").textContent).toContain("3 more items you may see are of alert types not chosen for you.");
   });
 
   it("says 'Chase {supplier}' only when there is someone on record to chase", () => {

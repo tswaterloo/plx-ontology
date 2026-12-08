@@ -123,8 +123,18 @@ class ItemsBlock(unittest.TestCase):
             {"title": "Reply", "items": [{"source": "Mail", "who": "Dana", "when": "9:12 AM",
                                           "ref": "x://y", "text": "Asks for the ship date."}]},
             {"title": "Decide", "items": [{"text": "Approve the quote."}]}]))
-        self.assertEqual(text, "Two things need you.\nBye.")
+        # the block's place stays in the text, so its items print there (live 12-08: "These
+        # need you first:" and nothing under it, the items under the whole answer)
+        self.assertEqual(text, "Two things need you.\n\n" + ab.ITEMS_MARK + "\n\nBye.")
         self.assertEqual([g["title"] for g in groups], ["Reply", "Decide"])
+        self.assertEqual([g["at"] for g in groups], [0, 0])
+        # two blocks: each group stands at its own mark, and keeps it once linked
+        two, groups2 = ab.take_items(self.block([{"title": "Reply", "items": [{"text": "a"}]}])
+                                     + "\n" + self.block([{"title": "Decide",
+                                                           "items": [{"text": "b"}]}]))
+        self.assertEqual(two.count(ab.ITEMS_MARK), 2)
+        self.assertEqual([g["at"] for g in groups2], [0, 1])
+        self.assertEqual([g["at"] for g in ab.link_items(groups2, [])], [0, 1])
         self.assertEqual(groups[1]["items"][0]["text"], "Approve the quote.")
 
     def test_a_block_that_is_not_the_shape_stays_in_the_text_nothing_lost(self):
