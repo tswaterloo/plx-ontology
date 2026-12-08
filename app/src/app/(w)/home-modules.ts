@@ -10,13 +10,17 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { takeHomePins } from "@/lib/home-pins";
 
 export type Section = "decisions" | "holds" | "customers" | "waiting" | "other";
-export type ModType = "ask" | "needs" | "today" | "pulse" | "kpi" | "late" | "assist" | "insight" | "assist-view" | "workflow";
+// "pulse", "kpi", "late" and "insight" showed a formula's result; they are no longer laid out
+// (owner 12-08: no formulas as truth) and a saved layout holding them gets the "tiles" module.
+export type ModType = "ask" | "needs" | "today" | "pulse" | "kpi" | "late" | "assist" | "insight" | "assist-view" | "workflow" | "tiles";
+/** The module types whose content is a formula's result: never laid out on Home any more. */
+export const FORMULA_MODS: ReadonlySet<ModType> = new Set<ModType>(["pulse", "kpi", "late", "insight"]);
 export type Size = "s" | "m" | "l" | "xl";
 export type Mod = { key: string; type: ModType; size: Size; sections?: Section[]; metrics?: string[]; insight?: string; cols?: number; h?: number; view?: Record<string, unknown>; workflow?: string; title?: string };
 /** Columns each width preset spans on the 12-column grid; a dragged width overrides it. */
 export const SPAN: Record<Size, number> = { s: 4, m: 6, l: 8, xl: 12 };
 export type Preset = "exec" | "purchasing" | "quality" | "sales" | "production" | "finance";
-export type Layout = { v: 2; preset: Preset; mods: Mod[]; density: "comfortable" | "compact"; holdsDecluttered?: boolean; customersDecluttered?: boolean; execCustomersDecluttered?: boolean; pricingSplit?: boolean; asksOnly?: boolean; pricingBack?: boolean; waitingBack?: boolean; quietBuyerCleaned?: boolean; execGridBalanced?: boolean; execListsPaired?: boolean };
+export type Layout = { v: 2; preset: Preset; mods: Mod[]; density: "comfortable" | "compact"; tilesReasoned?: boolean; holdsDecluttered?: boolean; customersDecluttered?: boolean; execCustomersDecluttered?: boolean; pricingSplit?: boolean; asksOnly?: boolean; pricingBack?: boolean; waitingBack?: boolean; quietBuyerCleaned?: boolean; execGridBalanced?: boolean; execListsPaired?: boolean };
 
 // 12-01 walk: "Decisions" held 72 pricing alerts under 5 people asks; pricing alerts are their own section
 export const SECTIONS: Section[] = ["decisions", "holds", "customers", "waiting", "other"];
@@ -32,8 +36,7 @@ export const MODULES: { type: ModType; title: string; about: string; sizes: Size
   { type: "ask", title: "Ask or hand off", about: "One line to ask a question or give Assist a job.", sizes: ["l", "xl"], size: "xl" },
   { type: "needs", title: "Needs you", about: "Decisions, customer shifts and waiting threads, worked in place.", sizes: ["m", "l", "xl"], size: "l" },
   { type: "today", title: "Today", about: "Your next meeting with its prep, and the rest of the day.", sizes: ["s", "m"], size: "s" },
-  { type: "pulse", title: "Pulse", about: "The measures you watch, with their trend.", sizes: ["s", "m", "l", "xl"], size: "s" },
-  { type: "late", title: "Late purchase orders", about: "Open POs past their date, latest first.", sizes: ["s", "m", "l"], size: "s" },
+  { type: "tiles", title: "Tiles", about: "Your questions, each answered from the data with how it was worked out.", sizes: ["m", "l", "xl"], size: "xl" },
   { type: "assist", title: "Assist", about: "Work ready for your approval and what is running.", sizes: ["s", "m"], size: "s" },
 ];
 
@@ -55,49 +58,30 @@ export const NEEDS_ORDER: Record<Preset, Section[]> = {
   finance: ["decisions", "waiting"],
 };
 
-/** Preset metrics and lists by Insights id; any the reader may not see are dropped when shown. */
-const PRESET_PULSE: Record<Preset, string[]> = {
-  exec: ["measure_revenue", "measure_gross_margin", "measure_orders_booked", "measure_receivables_overdue_net"],
-  purchasing: ["@late", "measure_purchases_ordered", "measure_purchase_orders_placed", "measure_payables_open"],
-  quality: ["measure_batches_on_hold", "measure_batches_rejected", "measure_batch_reject_rate", "measure_complaints_count"],
-  sales: ["measure_orders_booked", "measure_order_value_booked", "measure_late_orders", "measure_customers_invoiced"],
-  production: ["measure_batches_produced", "measure_stock_on_hand", "measure_open_orders", "measure_late_orders"],
-  finance: ["measure_revenue", "measure_gross_margin", "measure_receivables_overdue_net", "measure_payables_open"],
-};
-const PRESET_LIST: Record<Preset, string | null> = {
-  // the company-wide desk lists what is overdue, and beside it who waits on us
-  // ("Customers waiting on us", read from each message's model reading: an ask, not "no reply")
-  exec: "receivables_to_chase",
-  purchasing: "supplier_lead_time",
-  quality: "complaints_latest",
-  sales: "customers_lost",
-  production: "stock_vs_open_orders",
-  finance: "receivables_to_chase",
-};
-
 let seq = 0;
 const k = (t: ModType) => `${t}-${Date.now().toString(36)}-${(seq++).toString(36)}`;
 
-/** A department's starting Home. */
+/** A department's starting Home: Ask, the department's tiles (saved questions answered from the
+ *  data; which ones is the server's, operator_api/tile_questions.json), Needs you, Today and Assist. */
 export function presetLayout(p: Preset): Layout {
-  const pulse = PRESET_PULSE[p];
-  const list = PRESET_LIST[p];
   const mods: Mod[] = [
     { key: "ask", type: "ask", size: "xl" },
-    { key: "kpi-1", type: "kpi", size: "s", insight: pulse[0] },
-    { key: "kpi-2", type: "kpi", size: "s", insight: pulse[1] },
-    { key: "kpi-3", type: "kpi", size: "s", insight: pulse[2] },
+    { key: "tiles", type: "tiles", size: "xl" },
     { key: "needs", type: "needs", size: "l", sections: NEEDS_ORDER[p] },
     { key: "today", type: "today", size: "s" },
-    ...(p === "purchasing" || p === "exec" || p === "production" ? [{ key: "late", type: "late", size: "s" } as Mod] : []),
     { key: "assist", type: "assist", size: "s" },
-    ...(p === "exec" ? [{ key: "pulse", type: "pulse", size: "s", metrics: pulse.slice(3) } as Mod] : []),
-    ...(list ? [{ key: "list", type: "insight", size: p === "exec" ? "m" : "l", insight: list } as Mod] : []),
-    // owner 12-02: the company-wide Home shows who waits on us beside what is overdue (6 + 6 = 12 cols, zero blank chasm)
-    ...(p === "exec" ? [{ key: "list-waiting", type: "insight", size: "m", insight: "customers_waiting" } as Mod] : []),
-    ...(p !== "exec" ? [{ key: "pulse", type: "pulse", size: "s", metrics: pulse.slice(3) } as Mod] : []),
   ];
-  return { v: 2, preset: p, mods, density: "comfortable", holdsDecluttered: true, customersDecluttered: true, execCustomersDecluttered: true, pricingSplit: true, asksOnly: true, pricingBack: true, waitingBack: true, quietBuyerCleaned: true, execGridBalanced: true, execListsPaired: true };
+  return { v: 2, preset: p, mods, density: "comfortable", holdsDecluttered: true, customersDecluttered: true, execCustomersDecluttered: true, pricingSplit: true, asksOnly: true, pricingBack: true, waitingBack: true, quietBuyerCleaned: true, execGridBalanced: true, execListsPaired: true, tilesReasoned: true };
+}
+
+/** A saved layout's formula modules (measure cards, Pulse, late POs, Insights lists) come off; the
+ *  tiles module takes the place of the first of them, once (taking it off afterwards sticks). */
+export function withoutFormulas(mods: Mod[], reasoned: boolean): Mod[] {
+  const first = mods.findIndex((m) => FORMULA_MODS.has(m.type));
+  const kept = mods.filter((m) => !FORMULA_MODS.has(m.type));
+  if (reasoned || kept.some((m) => m.type === "tiles")) return kept;
+  const at = first < 0 ? Math.min(1, kept.length) : mods.slice(0, first).filter((m) => !FORMULA_MODS.has(m.type)).length;
+  return [...kept.slice(0, at), { key: "tiles", type: "tiles", size: "xl" }, ...kept.slice(at)];
 }
 
 /** Whether a measure tile id represents a multi-row breakdown table rather than a single scalar
@@ -202,29 +186,17 @@ export function formatHomeMetric(
 }
 
 /** The start of a person's Home from what they work on (the server's ``home`` on the Insights
- * list, operator_api/home_fit.py): the company view for the company basis; for the work basis
- * the cards are the measures their work is over, in the server's order (three cards, the rest in
- * the pulse), with Needs you holding what people ask of them. Null when the server has no such
- * start (no measured work, or it could not be read): the org-chart start stands, as before. */
+ * list, operator_api/home_fit.py): the company view for the company basis. Null otherwise: the
+ * org-chart department's start stands. */
 export function fitLayout(
   fit: { basis: string; measures?: string[] | null } | null | undefined,
-  fallback: Preset,
-  measures?: readonly { id: string; sql?: string | null }[],
+  _fallback: Preset,
+  _measures?: readonly { id: string; sql?: string | null }[],
 ): Layout | null {
+  // the work basis used to lay out measure cards (formulas); a reader's tiles are now their
+  // department's questions plus their own, so only the company basis picks a start here
   if (!fit) return null;
-  if (fit.basis === "company") return presetLayout("exec");
-  const cards = (fit.basis === "work" ? (fit.measures ?? []) : []).filter((id) => !isNonScalarMeasure(id, measures));
-  if (cards.length === 0) return null;
-  const base = presetLayout(fallback);
-  const mods: Mod[] = [
-    { key: "ask", type: "ask", size: "xl" },
-    ...cards.slice(0, 3).map((id, i): Mod => ({ key: `kpi-${i + 1}`, type: "kpi", size: "s", insight: id })),
-    { key: "needs", type: "needs", size: "l", sections: ["decisions", "waiting"] },
-    { key: "today", type: "today", size: "s" },
-    { key: "assist", type: "assist", size: "s" },
-    ...(cards.length > 3 ? [{ key: "pulse", type: "pulse", size: "s", metrics: cards.slice(3) } as Mod] : []),
-  ];
-  return { ...base, mods };
+  return fit.basis === "company" ? presetLayout("exec") : null;
 }
 
 export interface PresetReaderAccess {
@@ -300,11 +272,11 @@ export function viewAsHomeMods(catalog: readonly { id: string }[], fallbackMods:
     }
     out.push(m);
   }
-  return out;
+  return out.filter((m) => !FORMULA_MODS.has(m.type));
 }
 
 const SIZE_OK = new Set<string>(SIZES);
-const TYPE_OK = new Set<string>(["ask", "needs", "today", "pulse", "kpi", "late", "assist", "insight", "assist-view", "workflow"]);
+const TYPE_OK = new Set<string>(["ask", "needs", "today", "pulse", "kpi", "late", "assist", "insight", "assist-view", "workflow", "tiles"]);
 const ID = /^@?[\w-]{1,80}$/;
 
 export function clean(raw: unknown, fallback: Layout): Layout {
@@ -411,7 +383,8 @@ export function clean(raw: unknown, fallback: Layout): Layout {
       );
     }
   }
-  return { v: 2, preset, mods: migratedMods, density: o.density === "compact" ? "compact" : "comfortable", holdsDecluttered: true, customersDecluttered: true, execCustomersDecluttered: true, pricingSplit: true, asksOnly: true, pricingBack: true, waitingBack: true, quietBuyerCleaned: true, execGridBalanced: true, execListsPaired: true };
+  migratedMods = withoutFormulas(migratedMods, o.tilesReasoned === true);
+  return { v: 2, preset, mods: migratedMods, density: o.density === "compact" ? "compact" : "comfortable", holdsDecluttered: true, customersDecluttered: true, execCustomersDecluttered: true, pricingSplit: true, asksOnly: true, pricingBack: true, waitingBack: true, quietBuyerCleaned: true, execGridBalanced: true, execListsPaired: true, tilesReasoned: true };
 }
 
 export function useHomeLayout(who: string, start: Preset, fitted?: Layout | null) {

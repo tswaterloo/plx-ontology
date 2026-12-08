@@ -31,9 +31,8 @@ do not read them (``sql_views.RAW_INTERNAL_ONLY``).
   does not (``sql_views.RAW_INTERNAL_ONLY``, migration 0116): the pages' own fixed statements
   read them as ``sql_views.PAGE_INTERNAL_ROLE``.
 
-A read of ``records``/``record_links`` is costed by ``plx.sql`` before it runs (``guard``): a
-plan reading more than ``MAX_RECORDS`` rows of the tables (a whole-table scan) is refused
-with what to filter on instead.
+No read of ``records``/``record_links`` is refused for its size (owner 12-08): a whole-table
+scan runs like any statement, under the one safety ceiling (``operating.runaway``).
 
   python3 -m operating.pg.generic_views catalog [--dsn D]   (build record_types)
   python3 -m operating.pg.generic_views install [--dsn D]   (the guarded views)
@@ -59,9 +58,6 @@ IDENTITY_TIERS = bv.IDENTITY_TIERS
 LINK_TIERS = ("verified", "reviewed", "corroborated", "stored_by_text_join", "lead")
 NUMERIC_KINDS = ("money", "decimal", "integer", "quantity")
 DATE_KINDS = ("date", "timestamp")
-# a plan reading more records or links than this is refused (``guard``): the largest
-# types (Sage GL lines, ~1.5M) stay readable by type, a whole-table scan (~10M) does not
-MAX_RECORDS = 2_000_000
 # Which system a source binding belongs to: declared once, read by the catalog and the
 # views alike. First matching prefix wins; anything else is its binding's first part.
 SYSTEMS = (("gen.bc.", "bc"), ("bc.", "bc"),
@@ -610,23 +606,6 @@ def table_sizes(pg: Any, biz: str | None = None) -> dict[str, float]:
     return {r: float(n or 0) for r, n in pg.execute(
         "SELECT c.relname, c.reltuples FROM pg_class c JOIN pg_namespace n ON n.oid = "
         "c.relnamespace WHERE n.nspname = %s AND c.relname = ANY(%s)", (s, list(TABLES)))}
-
-
-def guard(plan: Any, sql: str, sizes: Mapping[str, float] | None = None) -> None:
-    """Refuse a statement over ``records``/``record_links`` that would read past
-    ``MAX_RECORDS``."""
-    from operating.ontology_tools_identity import ToolError
-    if not re.search(r"\b(other_)?(records|record_links)\b|\bother_record_links\b", sql, re.I):
-        return
-    n = plan_reads(plan, sizes)
-    if n > MAX_RECORDS:
-        raise ToolError(
-            "too_broad", f"this would read about {n:,} records or links (more than "
-            f"{MAX_RECORDS:,} per statement)",
-            "name one type (WHERE type = '...'; record_types lists the types and their "
-            "fields) and narrow it by record_date, handle, record_id, label or source; a "
-            "link by from_id/to_id or link_type; for mail, Teams, meetings and documents "
-            "use their own tables or plx.search")
 
 
 # --------------------------------------------------------------------------- CLI

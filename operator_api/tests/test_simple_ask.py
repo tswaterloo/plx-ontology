@@ -43,13 +43,17 @@ class PromptStructureTest(unittest.TestCase):
         # limit on what the Ask reads or writes: ~26k at the 12-05 reset
         self.assertLess(len(sa.system_prompt()), 40_000)
 
-    def test_the_prompt_carries_the_generated_glossary_and_the_safety_rules(self):
+    def test_the_prompt_carries_the_data_account_and_the_safety_rules(self):
+        """Owner 12-08: the prompt says what data exists and where, never how to think: no
+        definitions, measures list or method (``test_ask_uncapped`` checks the wording)."""
         from operating import mcp_server_catalog
         prompt = sa.system_prompt()
-        # the definitions are made from conventions.json and the measures, once each
-        for line in sa.definition_lines():
-            self.assertEqual(prompt.count(line), 1, line)
-        self.assertIn(sa.METHOD, prompt)
+        self.assertIn(sa.INTRO, prompt)
+        self.assertIn(sa.DATA, prompt)
+        self.assertIn(sa.TOOLS_LINE, prompt)
+        self.assertIn(sa.FACTS, prompt)
+        self.assertFalse(hasattr(sa, "definition_lines"))
+        self.assertFalse(hasattr(sa, "METHOD"))
         # untrusted text is data; writes are only prepared for the person's confirm
         self.assertIn(sa.UNTRUSTED_RULE, prompt)
         self.assertIn(sa.WRITE_RULE, prompt)
@@ -64,7 +68,8 @@ class PromptStructureTest(unittest.TestCase):
         from operating import agent_definitions
         from operator_api.assistant_tools import AssistantToolsMixin
         mcp = set(agent_definitions.load().get("plx.agent.ask").tools)
-        self.assertEqual(mcp, {"plx.sql", "plx.search", "plx.open"})
+        # plx.shell: the sandboxed workspace (operating.ask_shell), listed only where it can run
+        self.assertEqual(mcp, {"plx.sql", "plx.search", "plx.open", "plx.shell"})
 
         class Backend(AssistantToolsMixin):
             work_log = object()          # had plx.my_work
@@ -87,7 +92,7 @@ class PromptStructureTest(unittest.TestCase):
 
         reader = SimpleNamespace(key="r", session=SimpleNamespace(view_as=False, canary=False))
         bound = {t.spec["name"] for t in sa.write_tools(Backend(), reader)}
-        self.assertEqual(bound, {"plx.prepare_write", "plx.edit_document", "plx.remember",
+        self.assertEqual(bound, {"plx.prepare_write", "plx.edit_document", "plx.notes", "plx.remember",
                                  "plx.template", "plx.make_document", "plx.read_document",
                                  "plx.read_web_link", "plx.quote", "plx.watch_measure",
                                  "plx.hand_off"})
@@ -303,8 +308,10 @@ class SessionTest(unittest.TestCase):
                 self.assertIn(column, system, (view, column))
         self.assertEqual(system.count("    handle: "), 1)
         self.assertNotIn("    customer_code: ", system)   # column meanings: describe
+        # no measure is listed (owner 12-08: saved measures are one reading, found by
+        # {"measure": true}, never offered as the way to count)
         for m_id in __import__("operating.measures", fromlist=["x"]).measures():
-            self.assertEqual(system.count(f"- {m_id} ("), 1, m_id)
+            self.assertNotIn(f"- {m_id} (", system, m_id)
 
     def test_the_prompt_lists_only_the_views_the_served_schema_holds(self):
         """A view not served now (the mail and Teams tables, records before their build)
@@ -320,7 +327,8 @@ class SessionTest(unittest.TestCase):
         for view in views:
             self.assertEqual(f"- {view}: " in system, view in some, view)
         self.assertNotIn("- bc: X (y)", system)
-        self.assertIn(sql.RULES_BASE + sql.RULES_TAIL, system)
+        self.assertNotIn(sql.RULES_BASE, system)   # its recipes are no part of the Ask's prompt
+        self.assertIn(sa.FACTS, system)
         # a raw relation is never listed, even while the served schema holds it (C9)
         from operating.pg import sql_views
         with mock.patch.object(sql, "served_views", return_value=some | set(sql_views.RAW)), \
@@ -360,49 +368,11 @@ class SessionTest(unittest.TestCase):
                          [("Croda memo.docx", "pdf", "bbb"), ("Croda memo.docx", "docx", "ccc"),
                           ("Other.docx", "docx", "ddd")])
 
-    def test_the_prompt_names_every_measure_and_no_report(self):
-        """The one prompt every reader gets lists the agreed measures with their
-        definitions; the saved reports (some for full readers only) are listed by plx.sql
-        {"measure": true}, to the reader who may run them, never in the shared prompt."""
-        import re
-        from operating import measures
-        system = sa.system_prompt()
-        named = set(re.findall(r"^- ([a-z_]+) \(", system, re.M))
-        self.assertTrue(set(measures.measures()) <= named)
-        everyone = {r for r, e in measures.reports().items() if e.get("scope") == "everyone"}
-        full_only = set(measures.reports()) - everyone
-        self.assertTrue(full_only, "no full-reader report to keep out")
-        self.assertFalse((everyone | full_only) & named)
-        for m in measures.measures().values():
-            self.assertIn(m["name"], system)
-        self.assertNotIn("readers who see everyone", system)
-        self.assertTrue(full_only <= {line.split(" ")[1] for line in measures.lines(full=True)})
-        self.assertIn('plx.sql {"measure": "<id>"}', system)
-
-    def test_the_prompt_offers_record_search_only_where_plx_search_serves_it(self):
-        """The method's plx.search line follows plx.search's contract: the records leg
-        (``records`` among its sources) is offered only where the search serves it, and the
-        prompt never carries the line's placeholder."""
-        import copy
-        from operating.ontology_tools_policy import load_contracts
-        contracts = load_contracts()
-        served = contracts["tools"]["plx.search"]["input"]["properties"]["sources"]["items"]
-        line = sa.search_line(contracts)
-        self.assertIn("Mail, Teams, meetings and documents: plx.search", line)
-        self.assertEqual("record hit" in line, "records" in served["enum"])
-        self.assertIn(sa.search_line(), sa.system_prompt())
-        self.assertNotIn("{search}", sa.system_prompt())
-        both = copy.deepcopy(contracts)
-        both["tools"]["plx.search"]["input"]["properties"]["sources"]["items"]["enum"] = [
-            "graph_mail", "records"]
-        self.assertIn("record hit", sa.search_line(both))
-        for broken in ({}, {"tools": {"plx.search": {}}}, {"tools": None}):
-            self.assertNotIn("record", sa.search_line(broken).split("plx.open")[1])
-
     def test_session_is_the_two_tool_agent_on_the_default_model_with_the_dictionary(self):
         unset = {name: "" for name in (sa.EFFORT_ENV, sa.MODEL_ENV)}
         with mock.patch.dict("os.environ", unset):
-            agent = sa.agent_for(SimpleNamespace(claude_bin="claude"), lambda line: None)
+            agent = sa.agent_for(SimpleNamespace(claude_bin="claude"), lambda line: None,
+                               web_search=True)
         argv = agent.argv("task", "/x/mcp.json", ["plx.sql", "plx.search"])
         self.assertEqual(argv[argv.index("--model") + 1], "claude-opus-5-5")
         # its whole system prompt is the dictionary and method (not a coding agent's), the

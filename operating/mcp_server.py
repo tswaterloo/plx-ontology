@@ -47,7 +47,7 @@ from . import meeting_agenda, ontology_query, ontology_tools_changes, ontology_t
 from . import ontology_tools_investigate_follow_ups
 from . import ontology_tools_traverse
 from . import action_tools, agent_definitions, answer_gate, call_limits, call_phases
-from . import ontology_tools_search, tool_results
+from . import ask_shell, ontology_tools_search, tool_results
 from .agent_definitions import AgentDefinition, AgentRun
 from . import case_tools_host
 from .case_tools_host import PagedRead
@@ -83,7 +83,7 @@ from .mcp_server_catalog import (
     ASK_AGENT, ASK_ONLY_INSTRUCTIONS, CASE_ONLY_INSTRUCTIONS, CASE_RUNTIME_TOOLS,
     CASE_TOOL_RETIREMENTS, HOME_LIMIT, HOST_READS,
     LATE_PO_KINDS, MAX_ASKED_QUESTION_CHARS, NARROWED_READ, PLAYBOOK_TOOL_SPECS, PLAYBOOK_TOOLS,
-    RETURNING_TOOLS, TOOLS)
+    RETURNING_TOOLS, SHELL_TOOLS, TOOLS)
 # callers (operating/record_reads.py and others) import these through this module
 from .mcp_server_catalog import home_kinds  # re-export
 from .mcp_server_home import (
@@ -1034,9 +1034,13 @@ class MCPServer(CallsMixin, CaseMixin):
         definition = (agent if isinstance(agent, AgentDefinition)
                       else agent_definitions.load().get(agent))
         self.agent_run = AgentRun(definition, served=CASE_RUNTIME_TOOLS | PLAYBOOK_TOOLS
-                                  | AGENDA_TOOLS,
+                                  | AGENDA_TOOLS | SHELL_TOOLS,
                                   plan_tools=agent_definitions.plan_tools())
-        self.tools = tuple(tool for tool in (*TOOLS, *PLAYBOOK_TOOL_SPECS, *AGENDA_TOOL_SPECS)
+        # plx.shell only where its sandbox can be made here (else not offered; logged)
+        shell = [ask_shell.tool()] if SHELL_TOOLS & set(definition.tools) \
+            and ask_shell.available()[0] else []
+        self.tools = tuple(tool for tool in (*TOOLS, *PLAYBOOK_TOOL_SPECS, *AGENDA_TOOL_SPECS,
+                                             *shell)
                            if tool["name"] in definition.tools)
         # plx.investigate writes case follow-ups exactly when this session records them (its
         # ontology host's recorder, else this session's action path, as ``_generic_call``
@@ -1148,6 +1152,7 @@ class MCPServer(CallsMixin, CaseMixin):
                 return _error(request_id, -32602, "Invalid tool call")
             if name not in CASE_RUNTIME_TOOLS and name not in PLAYBOOK_TOOLS \
                     and name not in AGENDA_TOOLS \
+                    and not (name in SHELL_TOOLS and name in self.tool_names) \
                     and not (host_code and name in HOST_READS):
                 retired = CASE_TOOL_RETIREMENTS.get(name)
                 if retired is not None:

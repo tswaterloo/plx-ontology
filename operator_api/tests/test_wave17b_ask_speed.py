@@ -74,7 +74,8 @@ class SearchAndNarrowTests(unittest.TestCase):
         self.assertLess(ots.SP_TEXT_MAX_MS, search.SOURCE_TIMEOUT_DEFAULT_SECONDS * 1000)
         # the attachment wait is shorter with a full page of hits than with few, and both
         # leave the files leg room for its own text pass
-        self.assertLess(ots.ATTACH_WAIT_FULL_SECONDS, ots.ATTACH_WAIT_FEW_SECONDS)
+        # owner 12-08: every wait is the one safety ceiling; both fit the files leg
+        self.assertLessEqual(ots.ATTACH_WAIT_FULL_SECONDS, ots.ATTACH_WAIT_FEW_SECONDS)
         self.assertLess(ots.ATTACH_WAIT_FEW_SECONDS + ots.SP_TEXT_MAX_MS / 1000,
                         search.SOURCE_TIMEOUT_DEFAULT_SECONDS)
 

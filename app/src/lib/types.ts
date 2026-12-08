@@ -31,6 +31,10 @@ export type SourcesEvent = S["SourcesEvent"];
 export type TokenEvent = S["TokenEvent"];
 export type VerdictEvent = S["VerdictEvent"];
 export type ChartsEvent = S["ChartsEvent"];
+/** A question the running Ask asked the person (plx.ask_person); the run waits on the answer. */
+export type AskPersonEvent = S["AskPersonEvent"];
+export type AskPersonReply = S["AskPersonReply"];
+export type AskPersonAnswered = S["AskPersonAnswered"];
 export type Answer = S["AnswerPayload"];
 export type EvidenceItem = S["EvidenceItem"];
 export type CardEvidence = S["CardEvidence"];
@@ -135,6 +139,8 @@ export type BriefingCheck = S["BriefingCheck"];
 export type BriefingView = "all" | "since_visit";
 export type FeedbackRequest = S["FeedbackRequest"];
 export type FeedbackResponse = S["FeedbackResponse"];
+export type NotebookNote = S["NotebookNote"];
+export type NotebookCheckRequest = S["NotebookCheckRequest"];
 export type ItemFeedbackRequest = S["ItemFeedbackRequest"];
 export type NoteFeedbackRequest = S["NoteFeedbackRequest"];
 export type FeedbackEntry = S["FeedbackEntry"];
@@ -150,6 +156,7 @@ export type AskEvent =
   | { event: "verdict"; data: VerdictEvent }
   | { event: "charts"; data: ChartsEvent }
   | { event: "token"; data: TokenEvent }
+  | { event: "ask_person"; data: AskPersonEvent }
   | { event: "answer"; data: Answer }
   | { event: "error"; data: ApiErrorBody };
 

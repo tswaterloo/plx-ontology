@@ -28,9 +28,11 @@ statement keyword (DDL, DML, COPY, SET, transaction control, locking ``FOR UPDAT
 no ``pg_*`` or ``information_schema`` name and no schema but the views'; every function
 called is one of ``FUNCTIONS`` (plain SQL arithmetic, text, date, aggregate, window and
 full-text functions: no ``set_config``, ``current_setting``, ``query_to_xml``, ``dblink``,
-file or large-object function). The plan's cost is checked with EXPLAIN first
-(``MAX_COST``); ``statement_timeout`` is none; one answer shows ``MAX_BYTES`` of text (the
-rest is read with ``page``; ``truncated`` says so).
+file or large-object function). No statement is refused or cut for its size or speed
+(owner 12-08): a plan costlier than ``MAX_COST`` only waits for one of the box's few slots
+for such reads (Postgres protection, never a refusal); the one ceiling is
+``operating.runaway`` (a runaway statement); every row is kept and one answer shows a page
+of ``MAX_BYTES`` (the rest is read with ``page``, or queried further with ``over``).
 
 The answer names each row ``sql://<result id>#row=<n>`` and the result ``sql://<result
 id>``: the query, the reader and the views it read are kept (``RESULTS``) so the answer
@@ -70,15 +72,18 @@ from operating.ontology_tools_sql_check import (  # noqa: F401  (re-exported)
     FUNCTIONS, STATEMENT_WORDS, SYNTAX, _LOCKING, _WORD, _bad, _column_list,
     _tokens, check)
 from operating import ontology_tools_sql_limits as sql_limits
+from operating import runaway
+from operating.runaway import RUNAWAY_MS
 from operating.ontology_tools_sql_limits import (  # noqa: F401  (re-exported)
     ATTACH_WAIT_FULL_SECONDS, ATTACH_WAIT_FEW_SECONDS, ATTACH_FIRST_MS, ATTACH_PAGE_SECONDS,
     WIDEN_MS, SP_NAMES_MS, MEANING_WAIT_SECONDS, MEANING_WAIT_FLOOR, LEG_RESERVE_SECONDS,
-    ANY_WORD_RESERVE_SECONDS, RECORDS_MS, RECORDS_SUBLEG_MS, COUNT_SECONDS, SP_TEXT_MAX_MS,
+    ANY_WORD_RESERVE_SECONDS, COUNT_RESERVE_SECONDS, RECORDS_MS, RECORDS_SUBLEG_MS, COUNT_SECONDS, SP_TEXT_MAX_MS,
     SP_ANY_TEXT_MAX_MS, SP_MIN_MS, SP_ANY_FILES, SQL_READ_TIMEOUT_ENV,
     SQL_READ_TIMEOUT_MS_DEFAULT, COMMS_MAIL_TIMEOUT_MS_DEFAULT, COMMS_SOURCE_TIMEOUT_MS_DEFAULT,
     _parse_timeout_ms, _sql_read_timeout_ms, _comms_pg_timeout_ms, _leg_wait, _step_ms,
     _limit_records, _limit)
 
+_LOG = logging.getLogger("operating.ontology_tools_sql")
 TOOL_NAME = "plx.sql"
 TOOL_NAMES = (TOOL_NAME,)
 # internal (never in the MCP catalog): plx.search / plx.open's mail and Teams path
@@ -282,6 +287,7 @@ class _lent:
                     self._cm = _pool(target).connection()
                     got = self._cm.__enter__()
                     _ROUTE.last = ("standby", None)
+                    runaway.read_on("standby")
                     _ROUTE.lag = standby_route.lag_of(target)
                     return got
                 except Exception as exc:  # noqa: BLE001 - the primary reads, and says so
@@ -289,9 +295,11 @@ class _lent:
                     standby_route.failed(target, type(exc).__name__)
                     why = f"the standby could not be reached ({type(exc).__name__})"
             _ROUTE.last, _ROUTE.lag = ("primary", why), None
+            runaway.read_on("primary", why)
             self._cm = _pool(dsn).connection()
             return self._cm.__enter__()
         _ROUTE.last = ("primary", "no database address for this store")
+        runaway.read_on("primary", _ROUTE.last[1])
         self.conn._lock.acquire()
         return self.conn._pg
 
@@ -336,6 +344,78 @@ def measure_statement(args: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
                               args.get("against"), args.get("filter"),
                               args.get("unusual", False), parameters=args.get("parameters"),
                               why=args.get("why", False))
+
+
+OVER_TABLE = "result"
+
+
+def over_statement(result: Any, sql: Any, actor: Any) -> str:
+    """``{"sql": ..., "over": "sql://<id>"}``: the model's statement over an earlier result
+    of this reader's, as the table ``result``: that result's statement (as the model wrote
+    it) becomes the CTE ``result`` in front of the new one, so the whole goes through the
+    same check, door and grants as any statement (nothing is read outside them, money
+    stays exact) and is read again now. A result of another reader, one this host no longer
+    holds, or one no single statement made (a chain or card) is refused, said."""
+    rid = str(result or "").split("//", 1)[-1]
+    kept = RESULTS.get(rid)
+    if kept is None or kept.get("actor") != _actor_key(actor):
+        raise ToolError("not_found", f"{result} is not held here", "run its statement again")
+    base = kept.get("said")
+    if not isinstance(base, str) or not base.strip():
+        raise ToolError("invalid_request", f"{result} was not made by one statement",
+                        "query the records with a statement of your own")
+    if not isinstance(sql, str) or not sql.strip():
+        raise ToolError("invalid_sql", "sql is one SELECT statement as text")
+    base = base.strip().rstrip(";").rstrip()
+    text = sql.strip()
+    head = re.match(r"(?is)^with\s+(recursive\s+)?", text)
+    cte = f"{OVER_TABLE} AS (\n{base}\n)"
+    if head is None:
+        return f"WITH {cte}\n{text}"
+    return f"WITH {head.group(1) or ''}{cte},\n{text[head.end():]}"
+
+
+def cut_short(seconds: float = 0.0) -> ToolError:
+    """What a statement stopped by its ceiling says (owner 12-08: said plainly, never
+    "nothing found"): on the live primary, that the standby was not available, so the read
+    ran on the live database, where a statement is held to ``runaway.PRIMARY_SECONDS`` to
+    protect it; on the standby, the safety ceiling."""
+    primary, why = runaway.on_primary()
+    if primary:
+        return ToolError(
+            "query_timeout",
+            "this read was cut short: the standby copy was not available"
+            + (f" ({why})" if why else "") + ", so it ran on the live database, where one "
+            f"statement may run {int(runaway.PRIMARY_SECONDS // 60)} minutes to protect it; "
+            "the rows it would have read are not in this answer",
+            "say so in the answer; it can be read in full once the standby is back")
+    label = (f"{seconds / 60:.0f} minutes" if seconds >= 60 else f"{seconds:.0f} s") \
+        if seconds else f"{int(runaway.RUNAWAY_SECONDS // 60)} minutes"
+    return ToolError("query_timeout", f"this read was stopped at the safety ceiling ({label}): "
+                     "the rows it would have read are not in this answer",
+                     "say so in the answer")
+
+
+class Reach:
+    """What the model's statements may qualify a name with beside the guarded schema."""
+
+    def __init__(self, schemas: Sequence[str] = ()) -> None:
+        self.schemas = tuple(str(x).lower() for x in schemas)
+
+
+REACH_HOOK = "model_reach"
+
+
+def reach() -> Reach:
+    """``Sql_views.model_reach()`` may return ``{"schemas": [...]}``,
+    further schemas a statement may qualify a name with. Not defined: the guarded schema
+    only (where 0118 already serves every record, link and catalog relation). This is only
+    the statement check's list: Postgres's grants on the reader role decide every read, so a
+    schema named here that the role holds no grant on is still refused by Postgres."""
+    hook = getattr(sql_views, REACH_HOOK, None)
+    if hook is None:
+        return Reach()
+    return Reach((hook() or {}).get("schemas") or ())
 
 
 class SqlTool:
@@ -449,11 +529,14 @@ class SqlTool:
                              "unusual", "forecast", "parameters", "why") if k in args]
         chained = [k for k in ("hops", "party", "type") if k in args]
         if unknown or len(modes) != 1 or (loose and modes != ["measure"]) \
+                or ("over" in args and modes != ["sql"]) \
                 or (chained and modes not in (["chain"], ["record"])) \
                 or ("hops" in args and modes != ["chain"]) \
                 or (("offset" in args or "column" in args or "from" in args)
                     and modes != ["page"]) or ("from" in args and "column" not in args):
-            raise ToolError("invalid_request", "send {\"sql\": \"SELECT ...\"}, "
+            raise ToolError("invalid_request", "send {\"sql\": \"SELECT ...\"} (with "
+                            "\"over\": \"sql://<result>\" to query an earlier result as the "
+                            "table result), "
                             "{\"describe\": true | \"<view>\"}, {\"names\": \"<words>\"} or {\"measure\": true | "
                             "\"<id>\"} or {\"page\": \"sql://<result>\", \"offset\": N} "
                             "(with \"column\": C, \"from\": K for the rest of one long cell) or "
@@ -486,7 +569,13 @@ class SqlTool:
                 return self._described_only(args["describe"])
             return self._describe(args["describe"], actor)
         conn, scope = self._reader(actor)
-        return self._query(conn, scope, self._statement(conn, args["sql"]), actor)
+        said = args["sql"] if "over" not in args else over_statement(args["over"], args["sql"],
+                                                                     actor)
+        out = self._query(conn, scope, self._statement(conn, said), actor, said=said)
+        if "over" in args:
+            out["over"] = {"result": args["over"], "read_again": True,
+                           "note": "`result` is that earlier statement, read again now"}
+        return out
 
     def _statement(self, conn: Any, sql: Any) -> str:
         """``sql`` as it will run: checked (fail closed) and, under a replay's ceiling,
@@ -494,7 +583,7 @@ class SqlTool:
         moment = _ceiling()
         guarded = sql_views.guarded_schema()
         sql = check(sql, schemas=self._schema_names(conn),
-                    allowed_schema="" if moment is not None else guarded)
+                    allowed_schema="" if moment is not None else (guarded, *reach().schemas))
         if moment is not None and narrowing.calls_mentions(sql):
             # the whole-text match reads today's text: never inside an answer as of then
             raise ToolError("not_ready", "mentions is not read as of a past moment",
@@ -618,7 +707,7 @@ class SqlTool:
         missing: set[str] = set()
         while True:
             try:
-                out = self._query(conn, scope, sql, actor)
+                out = self._query(conn, scope, sql, actor, said=made)
                 break
             except ToolError as exc:
                 # the scan of every measure: a view not served here (not built, being
@@ -744,6 +833,9 @@ class SqlTool:
             limit_s = self._seconds(full) if seconds is None else float(seconds)
             try:
                 with _lent(conn) as pg:
+                    # on the live primary every statement is held to runaway.PRIMARY_SECONDS
+                    if runaway.on_primary()[0]:
+                        limit_s = runaway.cap_ms(limit_s * 1000) / 1000
                     return scoped_read(pg, door, work, limit_s, as_role=role, extra=extra,
                                        after=after, raw=raw)
             except Busy:
@@ -910,7 +1002,7 @@ class SqlTool:
                 b_rows: list[Any] = []
                 outer_timeout_ms = _comms_pg_timeout_ms("graph_mail" in wanted)
                 restore_sql = (
-                    f"SET LOCAL statement_timeout = '{outer_timeout_ms}ms'"
+                    f"SET LOCAL statement_timeout = '{runaway.cap_ms(outer_timeout_ms)}ms'"
                     if outer_timeout_ms > 0
                     else "RESET statement_timeout"
                 )
@@ -962,7 +1054,7 @@ class SqlTool:
             # below the leg's own deadline (mail, or SharePoint/Teams-only)
             pg_timeout_ms = _comms_pg_timeout_ms("graph_mail" in wanted)
             if pg_timeout_ms > 0:
-                pg.execute(f"SET LOCAL statement_timeout = '{pg_timeout_ms}ms'")
+                pg.execute(f"SET LOCAL statement_timeout = '{runaway.cap_ms(pg_timeout_ms)}ms'")
             got = search_rows(pg, q, cur)
             # where this very read ran and as of when: asked on the same connection, in the
             # same snapshot and route as the rows (never by a statement of its own after)
@@ -1046,7 +1138,7 @@ class SqlTool:
             few = len(rows) < min(limit, WIDEN_BELOW)
         # what the leg still reads after the widening: the count of a full page
         counted = more and cur is None and (bool(words) or who is not None)
-        after_widening = COUNT_SECONDS if counted else 0.0
+        after_widening = COUNT_RESERVE_SECONDS if counted else 0.0
         room = max(0, min(max(limit - len(rows) if few else 0,
                               MEANING_EXTRA if ranking is not None else 0),
                           HITS_MAX - len(rows)))
@@ -1310,7 +1402,7 @@ class SqlTool:
             # Bound optional first-page attachment lookup (explicit a1: pagination keeps
             # its full budget)
             if after is None:
-                pg.execute(f"SET LOCAL statement_timeout = '{ATTACH_FIRST_MS}ms'")
+                pg.execute(f"SET LOCAL statement_timeout = '{runaway.cap_ms(ATTACH_FIRST_MS)}ms'")
             common = cs.walk_rows(pg, q, cs.ATTACH_COMMON_CHUNKS) > 1
             depth["common"] = common
             want = 2 * room + len(seen) + spare
@@ -1500,7 +1592,7 @@ class SqlTool:
             return raw, [], {}
 
         def work(pg: Any) -> tuple[list[Any], dict[str, str]]:
-            pg.execute(f"SET LOCAL statement_timeout = '{WIDEN_MS}ms'")
+            pg.execute(f"SET LOCAL statement_timeout = '{runaway.cap_ms(WIDEN_MS)}ms'")
             served, _, tm = cs.served(pg, guarded, words=False)
             views = [v for v in served if cs.VIEWS[v][2] in wanted
                      and (files or v not in cs.SEARCH_ONLY)]
@@ -2031,13 +2123,13 @@ class SqlTool:
                                teams_members=tm)
             if not sql:
                 return None
-            # Optional total count when more pages follow: capped at COUNT_SECONDS and the
-            # search leg's time left, so a broad query never stalls a search (no time left
-            # or past it: matched=None, said in the coverage)
+            # the total count when more pages follow: up to the safety ceiling
+            # (COUNT_SECONDS) inside the search leg (no time left or past it:
+            # matched=None, said in the coverage)
             ms = _step_ms(int(COUNT_SECONDS * 1000))
             if ms is None:
                 return None
-            pg.execute(f"SELECT set_config('statement_timeout', '{int(ms)}', true)")
+            pg.execute(f"SELECT set_config('statement_timeout', '{runaway.cap_ms(ms)}', true)")
             return pg.execute(sql, {"q": q, "party": who.value if who is not None else None,
                                     "since": since, "until": until,
                                     **{n: v for one in side.values() for n, v in one.items()}}
@@ -2107,14 +2199,12 @@ class SqlTool:
 
         def read(sql: str, bound: dict[str, Any]) -> Any:
             def work(pg: Any) -> Any:
-                pg.execute(f"SET LOCAL statement_timeout = '{_step_ms(RECORDS_MS) or SP_MIN_MS}ms'")
+                pg.execute("SET LOCAL statement_timeout = "
+                           f"'{runaway.cap_ms(_step_ms(RECORDS_MS) or SP_MIN_MS)}ms'")
                 if pg.execute("SELECT to_regclass('records')").fetchone()[0] is None:
                     raise ToolError("not_served", "records are not served as a table here")
                 if "records" in door.decided["refused"]:
                     raise ToolError("not_ready", "records is being rebuilt")
-                (plan,) = pg.execute("EXPLAIN (FORMAT JSON) " + sql, bound).fetchone()
-                plan = plan if isinstance(plan, list) else json.loads(plan)
-                generic_views.guard(plan, sql, generic_views.table_sizes(pg))
                 return pg.execute(sql, bound).fetchall()
             return self._scoped(conn, door, work, full=True, raw=True)
 
@@ -2264,7 +2354,7 @@ class SqlTool:
                     pg.read_only = True
                     with pg.transaction():
                         pg.execute("SELECT set_config('statement_timeout', %s, true), "
-                                   "set_config('search_path', 'pg_catalog', true)", (str(ms),))
+                                   "set_config('search_path', 'pg_catalog', true)", (str(runaway.cap_ms(ms)),))
                         return [r[0] for r in pg.execute(
                             sql, {**bound, "types": list(types), "cap": cap})]
                 finally:
@@ -2299,7 +2389,7 @@ class SqlTool:
                     pg.read_only = True
                     with pg.transaction():
                         pg.execute("SELECT set_config('statement_timeout', %s, true), "
-                                   "set_config('search_path', 'pg_catalog', true)", (str(ms),))
+                                   "set_config('search_path', 'pg_catalog', true)", (str(runaway.cap_ms(ms)),))
                         if pg.execute("SELECT to_regclass('search.chunks')").fetchone()[0] is None:
                             return []
                         raw = pg.execute(
@@ -2538,7 +2628,7 @@ class SqlTool:
                     pg.read_only = True
                     with pg.transaction():
                         pg.execute("SELECT set_config('statement_timeout', %s, true), "
-                                   "set_config('search_path', 'pg_catalog', true)", (str(ms),))
+                                   "set_config('search_path', 'pg_catalog', true)", (str(runaway.cap_ms(ms)),))
                         stq = pg.execute("SELECT plainto_tsquery('english'::regconfig, %s)"
                                          "::text", (query,)).fetchone()[0]
                         pats = rs.stems(stq)
@@ -2582,7 +2672,7 @@ class SqlTool:
                     pg.read_only = True
                     with pg.transaction():
                         pg.execute("SELECT set_config('statement_timeout', %s, true), "
-                                   "set_config('search_path', 'pg_catalog', true)", (str(ms),))
+                                   "set_config('search_path', 'pg_catalog', true)", (str(runaway.cap_ms(ms)),))
                         word_stems = {w: rs.lexemes(t) for w, t in pg.execute(
                             "SELECT w, plainto_tsquery('english'::regconfig, w)::text "
                             "FROM unnest(%s::text[]) w", (list(dict.fromkeys(words)),))}
@@ -2679,7 +2769,7 @@ class SqlTool:
                     pg.read_only = True
                     with pg.transaction():
                         pg.execute("SELECT set_config('statement_timeout', %s, true), "
-                                   "set_config('search_path', 'pg_catalog', true)", (str(ms),))
+                                   "set_config('search_path', 'pg_catalog', true)", (str(runaway.cap_ms(ms)),))
                         return [r[0] for r in pg.execute(sql, {**bound, "cap": cap})]
                 finally:
                     if not pg.closed and pg.info.transaction_status == 0:
@@ -2717,7 +2807,8 @@ class SqlTool:
                 try:
                     pg.read_only = True
                     with pg.transaction():
-                        pg.execute("SELECT set_config('statement_timeout', '0', true), "
+                        pg.execute(f"SELECT set_config('statement_timeout', "
+                                   f"'{runaway.cap_ms(0)}', true), "
                                    "set_config('search_path', 'pg_catalog', true)")
                         # no parameters: the statement is sent as written (psycopg reads
                         # every % of a statement given parameters as a placeholder, so a
@@ -2744,13 +2835,8 @@ class SqlTool:
         known = set(bv.VIEWS) | set(GENERIC) | set(COMMS_DERIVED) | set(_SNAPSHOT_VIEWS) \
             | set(sql_views.RAW)
         referenced = _referenced_views(sql, known)
-        # the raw relations are no model view: only a repository-fixed statement reads them
-        # (``raw``, the internal role); the grants refuse them too (``sql_views.RAW``)
-        named_raw = sorted(set(referenced) & set(sql_views.RAW))
-        if named_raw and not raw:
-            raise ToolError("not_readable", f"{', '.join(named_raw)} is not a view you can "
-                            "read", "read the curated views (plx.sql {\"describe\": true}); "
-                            "a record no view holds: plx.search, then plx.open")
+        # the raw relations (records, links, the type catalog, the build stamps) are read
+        # like any view (migration 0118: the reader's grant and the door decide, owner 12-08)
         base_views = [v for v in referenced if v in bv.VIEWS]
         derived = [v for v in referenced if v in COMMS_DERIVED]
         # the communications views read their own settings beside the door's: only when
@@ -2829,12 +2915,14 @@ class SqlTool:
                 "profile": profile, "sources": sources, "read_at": read_at, "views": views,
                 "withheld": withheld, "sp_sql_gated": sp_sql_gated}
 
-    def _query(self, conn: Any, scope: Any, sql: str, actor: Any) -> dict[str, Any]:
+    def _query(self, conn: Any, scope: Any, sql: str, actor: Any,
+               said: Optional[str] = None) -> dict[str, Any]:
         started = time.monotonic()
-        return self._present(sql, self._read(conn, scope, sql, actor), actor, started)
+        return self._present(sql, self._read(conn, scope, sql, actor), actor, started,
+                             said=said)
 
-    def _present(self, sql: str, got: dict[str, Any], actor: Any, started: float
-                 ) -> dict[str, Any]:
+    def _present(self, sql: str, got: dict[str, Any], actor: Any, started: float,
+                 said: Optional[str] = None) -> dict[str, Any]:
         """A read (``_read``) as the answer: every row held under a new result id, the
         first page shown, the profile, what was withheld and the note on a cut."""
         cols, rows, stopped, built, profile, sources, read_at = (
@@ -2856,7 +2944,7 @@ class SqlTool:
             # a cell the reader may not read is NULL in every row: its nulls count it too
             # (held with the result, so every page of it says so)
             profile = {**profile, "nulls_include_withheld": True}
-        RESULTS.put(rid, {"actor": _actor_key(actor), "sql": sql, "columns": cols,
+        RESULTS.put(rid, {"actor": _actor_key(actor), "sql": sql, "said": said, "columns": cols,
                           "rows": rows, "withheld": withheld,
                           "complete": not truncated and not withheld, "views": views,
                           "built": built, "sources": sources, "profile": profile})
@@ -3002,18 +3090,23 @@ class SqlTool:
         conn, scope = self._reader(actor)
         v = bv.VIEWS[what]
         extra = self._comms_settings(scope, actor) if v.fill else None
+        # what describe could not read is said, never left out silently (guardrail 3)
+        unread: list[dict[str, str]] = []
 
         def work(pg: Any) -> Any:
-            pg.execute("SELECT set_config('statement_timeout', '2500', true)")
+            pg.execute(f"SELECT set_config('statement_timeout', '{runaway.cap_ms(RUNAWAY_MS)}', true)")
             try:
                 rows: list[dict[str, Any]] = []
                 try:
                     with pg.transaction():
+                        # a peek at three rows: the model reads every row with a statement
                         sample = pg.execute(f"SELECT * FROM {what} LIMIT 3")
                         cols = [d.name for d in sample.description]
                         rows = [dict(zip(cols, (_cell(x)[0] for x in r)))
                                 for r in sample.fetchall()]
-                except Exception:  # noqa: BLE001 - heavy view sample timed out; keep schema & health
+                except Exception as exc:  # noqa: BLE001 - said in the answer (unread)
+                    _LOG.warning("describe %s: sample rows not read (%s)", what, type(exc).__name__)
+                    unread.append({"part": "sample rows", "why": type(exc).__name__})
                     rows = []
                 health = self._health(pg, what)
                 if what in COPIES and health.get("columns"):
@@ -3033,9 +3126,8 @@ class SqlTool:
                     if isinstance(c, Mapping) and c.get("column")
                 }
                 common: dict[str, Any] = {}
-                ends = time.monotonic() + 1.5
                 for c in v.cols:
-                    if c.kind not in ("text", "currency", "boolean") or time.monotonic() > ends:
+                    if c.kind not in ("text", "currency", "boolean"):
                         continue
                     if _describe_skip_col(c.name, distinct_by_col.get(c.name)):
                         continue
@@ -3045,16 +3137,21 @@ class SqlTool:
                                 f'SELECT "{c.name}", count(*) FROM {what} WHERE "{c.name}" IS NOT NULL '
                                 f"GROUP BY 1 ORDER BY 2 DESC LIMIT {SAMPLE_VALUES}").fetchall()
                         common[c.name] = [[_cell(val)[0], n] for val, n in got]
-                    except Exception:  # noqa: BLE001 - heavy view sample timed out; keep schema & health
-                        break
+                    except Exception as exc:  # noqa: BLE001 - said in the answer (unread)
+                        _LOG.warning("describe %s.%s: common values not read (%s)", what,
+                                     c.name, type(exc).__name__)
+                        unread.append({"part": f"commonest values of {c.name}",
+                                       "why": type(exc).__name__})
                 total: Optional[int] = None
                 try:
                     with pg.transaction():
                         (total,) = pg.execute(f"SELECT count(*) FROM {what}").fetchone()
-                except Exception:  # noqa: BLE001 - heavy view count timed out; describe stays fast
+                except Exception as exc:  # noqa: BLE001 - said in the answer (unread)
+                    _LOG.warning("describe %s: row count not read (%s)", what, type(exc).__name__)
+                    unread.append({"part": "row count", "why": type(exc).__name__})
                     total = None
             finally:
-                pg.execute("SELECT set_config('statement_timeout', '0', true)")
+                pg.execute(f"SELECT set_config('statement_timeout', '{runaway.cap_ms(0)}', true)")
             return rows, common, total, health
 
         rows, common, total, health = self._scoped(conn, Door(reader_grant(
@@ -3063,8 +3160,10 @@ class SqlTool:
         if common is None:
             return {**doc, "views": {what: doc["views"][what]},
                     "sample": {"rows": rows, "column_health": health["columns"],
-                               "column_health_note": health["note"]}}
-        sample_out: dict[str, Any] = {"rows": rows, "commonest_values": common}
+                               "column_health_note": health["note"],
+                               **({"unread": unread} if unread else {})}}
+        sample_out: dict[str, Any] = {"rows": rows, "commonest_values": common,
+                                      **({"unread": unread} if unread else {})}
         if total is not None:
             sample_out["rows_you_can_read"] = total
         if health.get("columns"):
@@ -3171,16 +3270,18 @@ class SqlTool:
             return []
 
         def work(pg: Any) -> list[dict[str, Any]]:
-            pg.execute("SELECT set_config('statement_timeout', '2500', true)")
+            pg.execute(f"SELECT set_config('statement_timeout', '{runaway.cap_ms(RUNAWAY_MS)}', true)")
             try:
                 return _sharepoint_lists_in(pg, query_words=query_words, limit=limit)
             finally:
-                pg.execute("SELECT set_config('statement_timeout', '0', true)")
+                pg.execute(f"SELECT set_config('statement_timeout', '{runaway.cap_ms(0)}', true)")
 
         try:   # a fixed statement over the raw records (the internal role, ``raw``)
             return self._scoped(conn, Door(reader_grant(scope, full=self._full(actor))), work,
                                 raw=True)
-        except Exception:  # noqa: BLE001 - never break describe/names on transient timeout
+        except Exception as exc:  # noqa: BLE001 - an extra beside describe/names: logged
+            _LOG.warning("sharepoint lists beside describe/names not read (%s)",
+                         type(exc).__name__)
             return []
 
     def _mission_control_summary_for_actor(
@@ -3197,18 +3298,20 @@ class SqlTool:
             return None
 
         def work(pg: Any) -> Optional[dict[str, Any]]:
-            pg.execute("SELECT set_config('statement_timeout', '2500', true)")
+            pg.execute(f"SELECT set_config('statement_timeout', '{runaway.cap_ms(RUNAWAY_MS)}', true)")
             try:
                 return _mission_control_summary_in(pg, limit=limit)
             finally:
-                pg.execute("SELECT set_config('statement_timeout', '0', true)")
+                pg.execute(f"SELECT set_config('statement_timeout', '{runaway.cap_ms(0)}', true)")
 
         try:
             extra = self._comms_settings(scope, actor)
             return self._scoped(
                 conn, Door(reader_grant(scope, full=self._full(actor))), work, extra=extra
             )
-        except Exception:  # noqa: BLE001 - never break describe on transient timeout
+        except Exception as exc:  # noqa: BLE001 - an extra beside describe: logged
+            _LOG.warning("mission control summary beside describe not read (%s)",
+                         type(exc).__name__)
             return None
 
 
@@ -3790,7 +3893,7 @@ def _costly_slot(pg: Any) -> None:
     """Hold one of FULL_COSTLY_SLOTS box-wide slots for the rest of ``pg``'s transaction
     (``pg_try_advisory_xact_lock``: released at its end, whatever happens); none free:
     ``_NoSlot`` (the wait is ``_query``'s, holding no connection)."""
-    for slot in range(FULL_COSTLY_SLOTS):
+    for slot in range(runaway.costly_slots(FULL_COSTLY_SLOTS)):
         if pg.execute("SELECT pg_try_advisory_xact_lock(%s, %s)",
                       (FULL_COSTLY_LOCK, slot)).fetchone()[0]:
             return
@@ -3905,13 +4008,7 @@ def scoped_read(pg: Any, door: Door | None, work: Any, seconds: float, *,
                 pg.execute("SET LOCAL ROLE NONE")
             return got, after(pg, got)
     except psycopg.errors.QueryCanceled:
-        secs_label = (f"{seconds:.0f} s" if seconds >= 1
-                      else f"{int(round(seconds * 1000))} ms") if seconds else ""
-        raise ToolError(
-            "timeout",
-            f"the query ran past {secs_label}" if secs_label else "the query was cancelled",
-            "narrow by date, sender, or handle, aggregate, or use plx.search",
-        ) from None
+        raise cut_short(seconds) from None
     except psycopg.errors.InsufficientPrivilege:
         raise ToolError("not_readable", "the statement reads something outside "
                         "the business views", "plx.sql {\"describe\": true} "

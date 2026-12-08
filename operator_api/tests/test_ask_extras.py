@@ -50,8 +50,7 @@ class DecisionParseTest(unittest.TestCase):
 
     def test_the_prompt_asks_for_a_decision_only_on_a_choice_and_stays_one_line(self):
         self.assertIn('"decision"', al.PROMPT_LINE)
-        self.assertIn("what to do or choose", al.PROMPT_LINE)
-        self.assertIn("each option is named as the answer will name it", al.PROMPT_LINE)
+        self.assertIn("options when a choice was asked for", al.PROMPT_LINE)
         self.assertNotIn("\n", al.PROMPT_LINE)
 
 

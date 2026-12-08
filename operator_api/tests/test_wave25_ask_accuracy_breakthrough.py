@@ -53,12 +53,13 @@ class PilotPolicyAndPromptDisciplineTests(unittest.TestCase):
             actor,
         )
         pilot = next(n for n in pilot_notes if n.get("leaves_out") == pilot_cond)
-        self.assertIn("leave them out the same way", pilot["note"])
+        self.assertIn("rows of this kind are in this read", pilot["note"])
+        self.assertNotIn("leave them out the same way", pilot["note"])   # a fact, never a rule (owner 12-08)
         self.assertIn(f"NOT ({pilot_cond})", pilot["note"])
         self.assertNotIn("to_jsonb", pilot["note"])
         self.assertNotIn("include them in totals, rankings, and lists by default", pilot["note"])
 
-        # 2. Non-pilot exclusions (sales_orders of_record / copy_of_record, emails is_bulk) MUST keep exclusion guidance!
+        # 2. Non-pilot exclusions (sales_orders of_record / copy_of_record, emails is_bulk) are said as facts too
         so_notes = sql_gov.governed(
             tool,
             "SELECT COUNT(*) FROM sales_orders",
@@ -68,7 +69,8 @@ class PilotPolicyAndPromptDisciplineTests(unittest.TestCase):
         non_pilot_so = [n for n in so_notes if n.get("leaves_out")]
         self.assertTrue(non_pilot_so, "expected non-pilot governed exclusions on sales_orders")
         for n in non_pilot_so:
-            self.assertIn("leave them out the same way", n["note"], n)
+            self.assertIn("rows of this kind are in this read", n["note"], n)
+            self.assertNotIn("the same way", n["note"], n)
             self.assertNotIn("include them in totals, rankings, and lists by default", n["note"], n)
 
         mail_notes = sql_gov.governed(
@@ -80,7 +82,8 @@ class PilotPolicyAndPromptDisciplineTests(unittest.TestCase):
         bulk_notes = [n for n in mail_notes if "is_bulk" in str(n.get("leaves_out") or "")]
         self.assertTrue(bulk_notes, "expected is_bulk governed exclusion on emails")
         for n in bulk_notes:
-            self.assertIn("leave them out the same way", n["note"], n)
+            self.assertIn("rows of this kind are in this read", n["note"], n)
+            self.assertNotIn("the same way", n["note"], n)
             self.assertNotIn("include them in totals, rankings, and lists by default", n["note"], n)
 
 

@@ -1772,5 +1772,7 @@ def rendering(tool: Any) -> Any:
             return {"ok": False, "error": REF_REFUSED, "references": bad,
                     "message": "these references do not resolve: write each from a result "
                                "of this session (run plx.sql first) and call again"}
-        return tool.call(printed)
+        # a tool that reads the session's results itself (``notebook``: its evidence) gets them
+        return tool.call(printed, seen) if getattr(tool, "sees_results", False) \
+            else tool.call(printed)
     return LocalTool(spec=tool.spec, call=call, sees_results=True)

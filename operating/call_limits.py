@@ -75,7 +75,8 @@ LIMITS = {
 # plx.search call plx.read / plx.documents in process and the host's internal comms and
 # records reads under them: those internal names are exempt too (plx.read, plx.documents and
 # plx.find, which other agents call themselves, keep their limits).
-EXEMPT = frozenset({"plx.case_get", "plx.sql", "plx.search", "plx.open",
+# plx.shell (the Ask's workspace) too: its one ceiling is the Ask session's runaway clock
+EXEMPT = frozenset({"plx.case_get", "plx.sql", "plx.search", "plx.open", "plx.shell",
                     "plx.sql_comms_search", "plx.sql_comms_open", "plx.sql_records_search"})
 # plx.investigate's own budget stops between primitives: room left for its last one.
 INVESTIGATE_MARGIN = 8.0

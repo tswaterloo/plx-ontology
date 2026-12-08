@@ -9,6 +9,7 @@ uvicorn==0.54.0           # operator_api/server.py
 anyio==4.15.1             # operator_api/app.py (the route thread cap; starlette runs on it)
 psycopg[binary]==3.3.6    # Postgres store, migrations, search
 numpy==2.5.4              # embeddings and near-duplicate detection
+pandas==3.1.0             # the Ask workspace's python (operating/ask_shell_client/lib/plx.py: plx.sql returns a DataFrame; without it, rows)
 onnxruntime==1.31.1       # operating/search/models.py (local reranker/embedder)
 pypdf==6.21.4             # PDF text and fields
 reportlab==5.1.0          # PDF output (PO drafts, packs)

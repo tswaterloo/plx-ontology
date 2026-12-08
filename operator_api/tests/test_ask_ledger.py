@@ -487,7 +487,9 @@ class LimitsTest(unittest.TestCase):
 
     def test_the_prompt_asks_for_limits_and_stays_one_line(self):
         self.assertIn('"limits"', al.PROMPT_LINE)
-        self.assertIn("state each limit", al.PROMPT_LINE)
+        self.assertIn("what the data could not tell", al.PROMPT_LINE)
+        # a format, never a method (owner 12-08)
+        self.assertNotIn("Then write the answer", al.PROMPT_LINE)
         self.assertNotIn("\n", al.PROMPT_LINE)
 
     def test_the_empty_cells_line_never_reaches_cited_kept_or_printed_output(self):

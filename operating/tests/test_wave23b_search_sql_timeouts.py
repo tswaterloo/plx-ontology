@@ -16,8 +16,10 @@ from operating.ontology_tools_identity import ToolError
 
 class PerSourceSearchTimeoutTests(unittest.TestCase):
     def test_default_budgets_give_mail_the_longer_leg_and_both_fit_the_outer_deadline(self) -> None:
+        # owner 12-08: one safety ceiling (operating.runaway): every leg the same, inside
+        # the outer deadline
         source, mail = ots.SOURCE_TIMEOUT_SECONDS, ots.MAIL_SOURCE_TIMEOUT_SECONDS
-        self.assertLess(source, mail)
+        self.assertLessEqual(source, mail)
         self.assertLess(mail, ots.OUTER_TIMEOUT_SECONDS)
         self.assertLessEqual(ots.OUTER_TIMEOUT_SECONDS, ots.OUTER_TIMEOUT_MAX_SECONDS)
         self.assertLessEqual(mail, ots.SOURCE_TIMEOUT_MAX_SECONDS)
@@ -124,7 +126,7 @@ class PerSourceSearchTimeoutTests(unittest.TestCase):
 
     def test_comms_pg_timeout_sits_inside_its_leg_and_mail_is_the_longer(self) -> None:
         mail_ms, source_ms = sqlt._comms_pg_timeout_ms(True, {}), sqlt._comms_pg_timeout_ms(False, {})
-        self.assertLess(source_ms, mail_ms)
+        self.assertLessEqual(source_ms, mail_ms)
         self.assertLess(mail_ms, ots.MAIL_SOURCE_TIMEOUT_SECONDS * 1000)
         self.assertLess(source_ms, ots.SOURCE_TIMEOUT_SECONDS * 1000)
         self.assertEqual(sqlt._comms_pg_timeout_ms(True, {"PLX_SEARCH_MAIL_PG_TIMEOUT_MS": "18000"}), 18000)
@@ -133,12 +135,16 @@ class PerSourceSearchTimeoutTests(unittest.TestCase):
 
 class InteractiveSqlReadTimeoutTests(unittest.TestCase):
     def test_sql_read_timeout_ms_default_override_and_bounds(self) -> None:
-        self.assertEqual(sqlt._sql_read_timeout_ms({}), 25000)
+        # owner 12-08: the default is the one safety ceiling (operating.runaway)
+        self.assertEqual(sqlt._sql_read_timeout_ms({}), sqlt.SQL_READ_TIMEOUT_MS_DEFAULT)
+        self.assertGreaterEqual(sqlt.SQL_READ_TIMEOUT_MS_DEFAULT, 600_000)
         self.assertEqual(sqlt._sql_read_timeout_ms({"PLX_SQL_READ_TIMEOUT_MS": "12000"}), 12000)
         self.assertEqual(sqlt._sql_read_timeout_ms({"PLX_SQL_READ_TIMEOUT_MS": "0"}), 0)
-        self.assertEqual(sqlt._sql_read_timeout_ms({"PLX_SQL_READ_TIMEOUT_MS": "-500"}), 25000)
+        self.assertEqual(sqlt._sql_read_timeout_ms({"PLX_SQL_READ_TIMEOUT_MS": "-500"}),
+                         sqlt.SQL_READ_TIMEOUT_MS_DEFAULT)
         self.assertEqual(sqlt._sql_read_timeout_ms({"PLX_SQL_READ_TIMEOUT_MS": "20"}), 100)
-        self.assertEqual(sqlt._sql_read_timeout_ms({"PLX_SQL_READ_TIMEOUT_MS": "bad"}), 25000)
+        self.assertEqual(sqlt._sql_read_timeout_ms({"PLX_SQL_READ_TIMEOUT_MS": "bad"}),
+                         sqlt.SQL_READ_TIMEOUT_MS_DEFAULT)
         # Existing _seconds() contract stays 0.0 for non-interactive callers/tests
         tool = sqlt.SqlTool(None)
         self.assertEqual((tool._seconds(True), tool._seconds()), (0.0, 0.0))

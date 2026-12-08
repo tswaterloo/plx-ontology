@@ -104,24 +104,17 @@ class PackageWiringAndContractsTests(unittest.TestCase):
         self.assertEqual(refs.resolve(payload["attachments"][0]["email_ref"]), mail_h)
 
 
-class DynamicHandleLikeGuardrailTests(unittest.TestCase):
-    def test_rejects_dynamic_handle_like_join_and_allows_indexed_equality(self):
-        bad_sqls = [
+class DynamicHandleLikeIsNotRefusedTests(unittest.TestCase):
+    def test_a_slow_shape_is_read_not_refused(self):
+        """Owner 12-08: no statement is refused for how slow it may be (the safety ceiling
+        stops a runaway, ``operating.runaway``)."""
+        for sql in [
             "SELECT a.name FROM attachments a JOIN emails e ON e.handle LIKE '%' || a.message_ref || '%'",
             "SELECT * FROM emails e JOIN attachments a ON e.handle ILIKE concat('%', a.message_ref, '%')",
-            "SELECT * FROM emails e JOIN attachments a ON e.handle LIKE a.message_ref || '%'",
-        ]
-        for sql in bad_sqls:
-            with self.assertRaises(ToolError) as ctx:
-                sql_check.check(sql)
-            self.assertEqual(ctx.exception.code, "invalid_sql")
-            self.assertIn("split_part", ctx.exception.hint or "")
-
-        # Exact indexed equality and plain prefix literal remain allowed
-        good1 = "SELECT a.name FROM attachments a JOIN emails e ON e.handle = split_part(a.handle, '#attachment=', 1)"
-        good2 = "SELECT handle FROM emails WHERE handle LIKE 'graph-mail://%'"
-        self.assertEqual(sql_check.check(good1), good1)
-        self.assertEqual(sql_check.check(good2), good2)
+            "SELECT a.name FROM attachments a JOIN emails e ON e.handle = split_part(a.handle, '#attachment=', 1)",
+            "SELECT handle FROM emails WHERE handle LIKE 'graph-mail://%'",
+        ]:
+            self.assertEqual(sql_check.check(sql), sql)
 
 
 class PackageToolsExecutionTests(unittest.TestCase):

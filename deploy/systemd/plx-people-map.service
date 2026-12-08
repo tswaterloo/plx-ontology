@@ -1,0 +1,34 @@
+# The people map's nightly pass (operator_api/people_map.py): per person, the activity since
+# their last read (records naming them, their mailbox, message readings, Teams, meetings),
+# read on the Ask's standby (PLX_ASK_STANDBY_DSN from the API's environment; no standby named
+# is a failure, never a read of the primary); the model (claude -p on the job's login) only
+# for people with new activity; notes with no support in 60 days faded. Writes only the API's
+# notebook under its state directory. Every person passes the people exclusion first: an
+# exclusion that cannot be read studies nobody (exit 2, alarmed). Not enabled by the build:
+# load the seed file first, then systemctl enable --now plx-people-map.timer.
+[Unit]
+Description=PLX people map nightly (notes about each person's work, from what they do)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@PLX_USER@
+Group=@PLX_GROUP@
+WorkingDirectory=@PLX_CURRENT@
+EnvironmentFile=/etc/plx/workbench-api.env
+# Reads no business system: only the standby's business views (SEC-S-05).
+UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY PLX_WORKBENCH_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET
+Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PGAPPNAME=%N
+ExecStart=/data/venv/bin/python3 -m operator_api.people_map nightly --state-dir /var/lib/plx-workbench/state
+Slice=plx-bg.slice
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=20
+IOWeight=20
+MemoryHigh=2G
+MemoryMax=3G
+MemorySwapMax=256M
+TimeoutStartSec=3h
+UMask=0077

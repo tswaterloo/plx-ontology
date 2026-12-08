@@ -622,6 +622,9 @@ def extract_sources(ran: Any) -> tuple[Optional[frozenset[str]], str]:
         return None, "unverified"
     if getattr(ran, "clarify", None) is not None:
         return None, "clarify"
+    if getattr(ran, "asked", None):
+        # it rests on what the person answered mid-answer (``ask_person``), not the data alone
+        return None, "asked_person"
     if getattr(ran, "gaps", None):
         return None, "gaps"
     check = getattr(ran, "check", None)

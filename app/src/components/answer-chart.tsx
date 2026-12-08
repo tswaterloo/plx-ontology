@@ -320,6 +320,12 @@ function ChartWork({ chart }: { chart: AskChart }) {
     <details onToggle={(e) => { if ((e.currentTarget as HTMLDetailsElement).open) void open(); }}>
       <summary className="cursor-pointer underline-offset-2 hover:underline">How this was worked out</summary>
       {chart.measure?.period && <p className="mt-1">Period: {chart.measure.period}</p>}
+      {(chart.assumptions ?? []).length > 0 && (
+        <div className="mt-1" data-testid="chart-assumptions">
+          <p className="font-medium">Assumptions</p>
+          <ul className="list-disc pl-5">{(chart.assumptions ?? []).map((a, i) => <li key={i}>{a}</li>)}</ul>
+        </div>
+      )}
       {busy && <p className="mt-1">Reading the statement</p>}
       {problem && <p className="mt-1" role="alert">{problem}</p>}
       {first?.work && (

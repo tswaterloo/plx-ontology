@@ -1070,8 +1070,8 @@ def _measure_said(entry: Any) -> Optional[dict[str, str]]:
 
 # the line the Ask's prompt carries about charts (simple_ask)
 PROMPT_LINE = (
-    '- Charts (when asked, or for trends/rankings/shares): add ```chart {"type":"<kind>",'
-    '"title":"...","result":"<sql://id>","x":"<col>","y":["<num_col>"]} ``` (kinds: bar '
-    '[stacked/horizontal], line, area, pie, donut, scatter [trend], histogram [bins], heatmap, '
-    'waterfall, funnel, combo [y2], kpi, table; optional "split"/"facet", one currency per axis, '
-    'moving periods via now()/"this_month"/"year_to_date").')
+    '- Chart: ```chart {"type":"<kind>","title":"...","result":"<sql://id>","x":"<col>",'
+    '"y":["<num_col>"]} ``` (kinds: bar [stacked/horizontal], line, area, pie, donut, scatter '
+    '[trend], histogram [bins], heatmap, waterfall, funnel, combo [y2], kpi, table; optional '
+    '"split"/"facet", one currency per axis, moving periods via now()/"this_month"/'
+    '"year_to_date").')

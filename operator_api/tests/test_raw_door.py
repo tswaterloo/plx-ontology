@@ -74,14 +74,15 @@ class RawRelationsStayInternal(unittest.TestCase):
         self.assertEqual(offered & set(sql_views.RAW), set())
         self.assertEqual(set(cat._dictionary()) & set(sql_views.RAW), set())
         for rules in (cat.RULES, cat.RULES_GENERIC):
-            self.assertFalse(sql_views.reads_raw(rules))
-            for name in sql_views.RAW:
-                # named only to say what is read instead ("other_records, not records");
-                # ``records`` is also a curated array column
-                if name != "records":
-                    self.assertNotRegex(rules.replace(f"not {name}", ""), rf"\b{name}\b")
-        self.assertIn("other_records, not records", cat.RULES_GENERIC)
-        self.assertIn("other_record_links, not record_links", cat.RULES_GENERIC)
+            self.assertFalse(sql_views.reads_raw(rules))   # no statement in them
+        # owner 12-08: the catalog says where every record is (records, record_links, as
+        # captured) beside other_records; it never routes the model away from them
+        self.assertNotIn("other_records, not records", cat.RULES_GENERIC)
+        self.assertNotIn("other_record_links, not record_links", cat.RULES_GENERIC)
+        self.assertNotIn("Prefer a curated view", cat.RULES_GENERIC)
+        self.assertNotIn("FIRST", cat.RULES)
+        for name in ("records", "record_links", "record_types"):
+            self.assertRegex(cat.RULES_GENERIC, rf"\b{name}\b")
         # the contracted views over the generic tables are offered: they are no raw relation
         for name in ("other_records", "other_record_links"):
             self.assertIn(name, offered)
@@ -90,16 +91,15 @@ class RawRelationsStayInternal(unittest.TestCase):
                              sql_views.ROLE)
             self.assertFalse(sql_views.reads_raw(f"SELECT 1 FROM {name}"))
             self.assertFalse(_refused(f"SELECT count(*) FROM {name}"))
-        # what the model is told instead: the curated views, then search and open
-        self.assertIn("plx.search", cat.RULES_GENERIC)
-        self.assertIn("plx.open", cat.RULES_GENERIC)
+        self.assertIn("plx.search", cat.RULES)
 
-    def test_the_model_path_refuses_each_raw_relation(self):
+    def test_the_model_path_names_each_raw_relation_freely(self):
+        # owner 12-08 (migration 0118): the reader's grant and the door decide; plx.sql
+        # refuses no relation by its name (test_raw_door_store: the grants as held)
         for name in sql_views.RAW:
             for sql in (f"SELECT count(*) FROM {name}",
-                        f"SELECT * FROM {sql_views.guarded_schema()}.{name}",
                         f"SELECT 1 FROM {name} r JOIN {name} o ON true"):
-                self.assertTrue(_refused(sql), sql)
+                self.assertFalse(_refused(sql), sql)
 
     def test_no_grant_path_hands_the_page_reader_a_raw_relation(self):
         # owner 12-08 (migration 0118): the AI's reader reads every guarded relation itself;

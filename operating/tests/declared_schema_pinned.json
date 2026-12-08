@@ -1317,6 +1317,32 @@
     "CREATE TABLE recurring (id TEXT PRIMARY KEY, owner TEXT NOT NULL, text TEXT NOT NULL, label TEXT NOT NULL, kind TEXT NOT NULL, params TEXT NOT NULL, words TEXT NOT NULL, hour INTEGER NOT NULL, state TEXT NOT NULL, created REAL NOT NULL, last_run REAL, next_run REAL, last_result TEXT)"
    ]
   ],
+  "saved_tiles": [
+   [
+    "table",
+    "answers",
+    "answers",
+    "CREATE TABLE answers (tile_id TEXT NOT NULL, reader TEXT NOT NULL, oid TEXT NOT NULL, question TEXT NOT NULL, status TEXT NOT NULL, answer TEXT, marks TEXT, door_mark TEXT, as_of TEXT, asked_at REAL, seen_at REAL, checked_at REAL, wanted_at REAL, claimed_at REAL, reason TEXT, before TEXT, note TEXT, PRIMARY KEY (tile_id, reader))"
+   ],
+   [
+    "table",
+    "hidden",
+    "hidden",
+    "CREATE TABLE hidden (reader TEXT NOT NULL, tile_id TEXT NOT NULL, PRIMARY KEY (reader, tile_id))"
+   ],
+   [
+    "table",
+    "shares",
+    "shares",
+    "CREATE TABLE shares (tile_id TEXT NOT NULL, recipient_key TEXT NOT NULL, recipient_email TEXT NOT NULL, recipient_name TEXT NOT NULL, recipient_oid TEXT NOT NULL, owner_name TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY (tile_id, recipient_key))"
+   ],
+   [
+    "table",
+    "tiles",
+    "tiles",
+    "CREATE TABLE tiles (id TEXT PRIMARY KEY, owner TEXT NOT NULL, question TEXT NOT NULL, place TEXT NOT NULL, created REAL NOT NULL)"
+   ]
+  ],
   "session_journal": [
    [
     "table",
@@ -1511,6 +1537,32 @@
     "event_no_update",
     "event",
     "CREATE TRIGGER event_no_update BEFORE UPDATE ON event\nBEGIN SELECT RAISE(ABORT, 'work_log_is_append_only'); END"
+   ]
+  ],
+  "notebook": [
+   [
+    "index",
+    "note_at",
+    "note",
+    "CREATE INDEX note_at ON note (at)"
+   ],
+   [
+    "index",
+    "note_check_note",
+    "note_check",
+    "CREATE INDEX note_check_note ON note_check (note_id, at)"
+   ],
+   [
+    "table",
+    "note",
+    "note",
+    "CREATE TABLE note (\n  id TEXT PRIMARY KEY, at TEXT NOT NULL, text TEXT NOT NULL,\n  status TEXT NOT NULL DEFAULT 'candidate'\n    CHECK (status IN ('candidate','confirmed','unconfirmed','disputed')),\n  source TEXT NOT NULL CHECK (source IN ('ask','correction','seed','person')),\n  author TEXT NOT NULL, author_name TEXT, run TEXT,\n  evidence TEXT NOT NULL DEFAULT '[]', handles TEXT NOT NULL DEFAULT '[]',\n  markings TEXT, seed_key TEXT UNIQUE, feedback_id TEXT,\n  confirmed_by TEXT, confirmed_at TEXT, updated_at TEXT NOT NULL)"
+   ],
+   [
+    "table",
+    "note_check",
+    "note_check",
+    "CREATE TABLE note_check (\n  note_id TEXT NOT NULL REFERENCES note (id), at TEXT NOT NULL,\n  kind TEXT NOT NULL CHECK (kind IN ('person','run')),\n  holds INTEGER NOT NULL CHECK (holds IN (0, 1)),\n  by TEXT NOT NULL, by_name TEXT, run TEXT, evidence TEXT NOT NULL DEFAULT '[]', said TEXT)"
    ]
   ]
  }

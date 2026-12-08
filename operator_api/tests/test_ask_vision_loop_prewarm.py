@@ -357,9 +357,16 @@ class RunawayReadLoopGuardTests(unittest.TestCase):
                 "jsonrpc": "2.0", "id": i, "method": "tools/call",
                 "params": {"name": "plx.sql", "arguments": {"sql": f"SELECT * FROM t{i}"}},
             }) for i in range(1, 5)) + "\n"
+            # on only when asked (owner 12-08: no steering notes by default)
+            plain = io.StringIO()
+            ags.serve_gate(
+                ["plx.sql"], [sys.executable, str(host)], Path(tmp) / "refused0.jsonl",
+                stdin=io.StringIO(reqs), stdout=plain,
+            )
+            self.assertNotIn("_nudge", plain.getvalue())
             ags.serve_gate(
                 ["plx.sql"], [sys.executable, str(host)], Path(tmp) / "refused.jsonl",
-                stdin=io.StringIO(reqs), stdout=out,
+                stdin=io.StringIO(reqs), stdout=out, loop_guard=True,
             )
         replies = sorted(
             (json.loads(ln) for ln in out.getvalue().splitlines() if ln.strip()),

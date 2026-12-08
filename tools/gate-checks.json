@@ -164,6 +164,7 @@
       "operator_api.tests.test_app_api",
       "operator_api.tests.test_backend_fixture",
       "operator_api.tests.test_feedback",
+      "operator_api.tests.test_notebook",
       "operator_api.tests.test_work_log",
       "operator_api.tests.test_memory",
       "operator_api.tests.test_instruct",

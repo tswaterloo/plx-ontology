@@ -1,0 +1,10 @@
+[Unit]
+Description=PLX people map nightly (03:47 ET): new activity per person, notes updated, stale ones faded
+
+[Timer]
+OnCalendar=*-*-* 03:47:00 America/New_York
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

@@ -124,6 +124,12 @@ def _feedback(d: Path) -> Path:
     return d / "fb" / "feedback.sqlite"
 
 
+def _notebook(d: Path) -> Path:
+    from operator_api.notebook import NotebookStore
+    NotebookStore(d / "nb").close()
+    return d / "nb" / "notebook.sqlite"
+
+
 def _ask_queries(d: Path) -> Path:
     from operator_api.ask_queries import QueryStore
     s = QueryStore(d / "aq")
@@ -266,6 +272,13 @@ def _recurring(d: Path) -> Path:
     return store.path
 
 
+def _saved_tiles(d: Path) -> Path:
+    from operating.saved_tiles import TileStore
+    store = TileStore(d / "st")
+    store.owned("owner")
+    return store.path
+
+
 def _recurring_fires(d: Path) -> Path:
     from operating import recurring_events
     fires = recurring_events.Fires(d / "rf")
@@ -286,7 +299,7 @@ OPENERS: dict[str, Callable[[Path], Path]] = {
     "action_path": _action_path, "ai_watcher": _ai_watcher, "case_originals": _originals,
     "goal2_exec_owner": _owner, "ingestion": _ingest, "labour_hours": _labour,
     "proactive_inbox": _inbox, "proactive_incremental": _inbox_changes,
-    "watchlists": _watchlists, "feedback": _feedback, "work_log": _work_log, "ask_queries": _ask_queries, "page_store": _page_store,
+    "watchlists": _watchlists, "feedback": _feedback, "notebook": _notebook, "work_log": _work_log, "ask_queries": _ask_queries, "page_store": _page_store,
     "page_counts": _page_counts, "captured_text": _captured_text,
     "kept_members": _kept_members, "document_fields": _kept_fields,
     "mention_memo": _memo, "mention_cache": _mention_cache, "learning": _learning, "briefs": _briefs, "autopilot_replay": _replay_progress,
@@ -294,6 +307,7 @@ OPENERS: dict[str, Callable[[Path], Path]] = {
     "session_replay": _replay_guard, "session_journal": _journal,
     "confirmation_forms": _confirmation_forms, "kind_confirmation": _kind_confirmation,
     "recurring_instructions": _recurring, "recurring_fires": _recurring_fires,
+    "saved_tiles": _saved_tiles,
     "digest_reports": _digest_reports,
 }
 

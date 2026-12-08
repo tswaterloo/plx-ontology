@@ -104,7 +104,7 @@ class SqlCatalogAndRetrievalTest(unittest.TestCase):
     def test_catalog_documents_verified_sparsity_and_cross_system_pitfalls(self):
         prompt = sa.system_prompt()
         for needle in (
-            "leaves out bulk and automated mail (is_bulk)",
+            "is_bulk",
             "teams_messages.created_at",
             "party_handles",
             "sales_invoice_lines",

@@ -1,0 +1,3 @@
+#!/bin/sh
+# psql inside the Ask workspace: sql through the broker, as the person (operating/ask_shell.py)
+exec python3 -m plx sql "$@"

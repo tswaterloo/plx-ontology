@@ -1,4 +1,4 @@
-"""``plx.sql``'s search legs: their time and scan ceilings, each statement's budget inside
+"""``plx.sql``'s search legs: their safety ceilings (``operating.runaway``), each statement's budget inside
 its ``plx.search`` leg, and the gaps that say what a limit cut or a failure left unread.
 
 Every bound here is a ceiling that only stops a stalled read; what it cuts is said (a gap:
@@ -13,76 +13,56 @@ import time
 from typing import Any, Mapping, Optional, Sequence
 
 from operating.ontology_tools_identity import ToolError
+from operating.runaway import RUNAWAY_MS, RUNAWAY_SECONDS
 
-# Every bound below is a
-# ceiling that only stops a stalled read (a healthy read returns when done), set five times
-# its 12-04 value so a search under load finishes instead of returning partial, each inside
-# its leg's deadline (``ontology_tools_search``: 90 s mail, 75 s the other sources, 100 s
-# outer); whatever is still cut is said (a gap), and found hits are never dropped.
-# Waits for the optional first-page attachment pass (already started in parallel with
-# comms.words): shorter when exact lexical hits already exist (not few); explicit a1:
-# pagination reads to ATTACH_PAGE_SECONDS.
-ATTACH_WAIT_FULL_SECONDS = 7.5
-ATTACH_WAIT_FEW_SECONDS = 15.0
-# the first-page attachment pass's own statement limit and wall-clock walk, and an a1: page's
-ATTACH_FIRST_MS = 12500
-ATTACH_PAGE_SECONDS = 50.0
-# one widening read's budget (``_comms_widened``: mail and Teams any-word and meaning rows;
-# the meaning rows read beside the word passes, ``_meaning_rows``), and the files' names-only
-# any-word read after their text read ran past its own
-WIDEN_MS = 25000
-SP_NAMES_MS = 7500
-# The meaning ranking (``_meaning_started``, one per search call) is waited for at most
-# MEANING_WAIT_SECONDS (12-04: the ranking took median 5.0 s, p90 5.6 s; the 0.5 s / 2.5 s
-# waits it replaces dropped it on nearly every search, 0 of 640 hits came from meaning),
-# and never past the search leg's own deadline (``plug.leg_remaining``: 90 s mail, 75 s
-# files) less what the leg still reads after it: LEG_RESERVE_SECONDS (the meaning rows, the
-# merge), ANY_WORD_RESERVE_SECONDS when few rows held every word (the any-word read that
-# answers when the ranking does not) and COUNT_SECONDS when a full page is counted. Less
-# than MEANING_WAIT_FLOOR left: not waited for. Not had: an informational gap (its rows are
-# optional, ``WIDENED_REASONS``), never "incomplete".
-MEANING_WAIT_SECONDS = 25.0
+# Owner 12-08 ("no caps on anything except permissions"): every bound below is the one
+# safety ceiling ``operating.runaway`` (30 min a statement or wait), far above any healthy
+# read, so a read runs to its end and only a runaway or a hung socket is stopped; what that
+# stops is said (a gap), and found hits are never dropped. The reserves are no ceilings:
+# they keep room inside a leg for the steps after a wait.
+# Waits for the first-page attachment pass (started beside comms.words) and an a1: page
+ATTACH_WAIT_FULL_SECONDS = RUNAWAY_SECONDS
+ATTACH_WAIT_FEW_SECONDS = RUNAWAY_SECONDS
+# the first-page attachment pass's own statement limit and wall-clock walk
+ATTACH_FIRST_MS = RUNAWAY_MS
+ATTACH_PAGE_SECONDS = RUNAWAY_SECONDS
+# one widening read (``_comms_widened``) and the files' names-only any-word read
+WIDEN_MS = RUNAWAY_MS
+SP_NAMES_MS = RUNAWAY_MS
+# The meaning ranking (``_meaning_started``) is waited for until it answers (never past the
+# leg's own deadline less what the leg still reads after it: LEG_RESERVE_SECONDS, the
+# any-word read ANY_WORD_RESERVE_SECONDS, a count's COUNT_RESERVE_SECONDS). Less than
+# MEANING_WAIT_FLOOR left: not waited for, said as an informational gap.
+MEANING_WAIT_SECONDS = RUNAWAY_SECONDS
 MEANING_WAIT_FLOOR = 0.25
 LEG_RESERVE_SECONDS = 1.5
 ANY_WORD_RESERVE_SECONDS = 15.0
-# the records leg's statements (``records_search``): its label read, and each of its
-# sub-legs (stems, typed, close, chunks, meetings), each never past the records leg's
-# deadline (``_step_ms``; past it a sub-leg ends at once and is said, ``query_timeout``)
-RECORDS_MS = 40000
-RECORDS_SUBLEG_MS = 20000
-# the total count of a full page (``_comms_count``): its statement's own limit
-COUNT_SECONDS = 20.0
-# SharePoint's file-text pass (the second pass of a files-only search, after the <20 ms
-# name and folder pass): 12-04 its statement took 1.8 s warm, 8.6 s cold for a one-word
-# query (373,804 files, 1.22M chunks). Inside the 75 s files leg it gets up to
-# SP_TEXT_MAX_MS (over three times the cold cost), never past the leg's deadline less
-# LEG_RESERVE_SECONDS; the any-word pass over file text that follows when no file holds
-# every word gets up to SP_ANY_TEXT_MAX_MS of what is left, as ONE budget for all its
-# statements (each gets what is left of it). Past either: a gap, said. A statement with less
-# than SP_MIN_MS left is not started (``_step_ms``): its step is skipped, said.
-SP_TEXT_MAX_MS = 30000
-SP_ANY_TEXT_MAX_MS = 15000
+COUNT_RESERVE_SECONDS = 20.0
+# the records leg's statements and each of its sub-legs
+RECORDS_MS = RUNAWAY_MS
+RECORDS_SUBLEG_MS = RUNAWAY_MS
+# the total count of a full page (``_comms_count``)
+COUNT_SECONDS = RUNAWAY_SECONDS
+# SharePoint's file-text pass and its any-word pass; a statement with less than SP_MIN_MS
+# left in its leg is not started (its step is said skipped)
+SP_TEXT_MAX_MS = RUNAWAY_MS
+SP_ANY_TEXT_MAX_MS = RUNAWAY_MS
 SP_MIN_MS = 300
 # the files-only any-word read (``_comms_widened``): the newest this many files holding
-# any query word, ranked by how many of the words each holds (name, folder and text); one
-# fixed read, so a continuation page ranks the same rows in the same order. Kept (12-04):
+# any query word, ranked by how many of the words each holds. KEPT, said in the result:
 # a fallback only when no file holds every word; ranking every file holding any word reads
-# their chunks' text (200 files: 22-262 ms; a common word's ~10^5 of 373,357 files would
-# not finish inside the leg), so its depth stays until that ranking is done in SQL
+# their chunks' text and needs a ranking in SQL first (residual, KNOWN-GAPS A18)
 SP_ANY_FILES = 200
 
-# Hard interactive statement timeout for ``SqlTool._read`` (Wave 23B): prevents unindexed
-# ``attachments`` / ``emails`` ILIKE scans from hanging 12+ minutes while giving normal
-# interactive SQL reads plenty of headroom (default 25 s, overridable via
-# ``PLX_SQL_READ_TIMEOUT_MS``; explicit ``0`` disables).
+# ``SqlTool._read``'s statement ceiling (``PLX_SQL_READ_TIMEOUT_MS`` overrides; 0: none)
 SQL_READ_TIMEOUT_ENV = "PLX_SQL_READ_TIMEOUT_MS"
-SQL_READ_TIMEOUT_MS_DEFAULT = 25000
-# the word pass's own statement limit, inside its leg (90 s mail, 75 s the other sources)
-COMMS_MAIL_TIMEOUT_MS_DEFAULT = 80000
-COMMS_SOURCE_TIMEOUT_MS_DEFAULT = 65000
+SQL_READ_TIMEOUT_MS_DEFAULT = RUNAWAY_MS
+# the word pass's own statement limit, inside its leg
+COMMS_MAIL_TIMEOUT_MS_DEFAULT = RUNAWAY_MS
+COMMS_SOURCE_TIMEOUT_MS_DEFAULT = RUNAWAY_MS
 
 
-def _parse_timeout_ms(raw: Any, default: int, *, min_ms: int = 100, max_ms: int = 300_000) -> int:
+def _parse_timeout_ms(raw: Any, default: int, *, min_ms: int = 100, max_ms: int = RUNAWAY_MS) -> int:
     if raw is None or str(raw).strip() == "":
         return default
     try:
@@ -97,7 +77,7 @@ def _parse_timeout_ms(raw: Any, default: int, *, min_ms: int = 100, max_ms: int 
 
 
 def _sql_read_timeout_ms(environ: Mapping[str, str] = os.environ) -> int:
-    """Interactive ``SqlTool._read()`` statement timeout in milliseconds (default 25000 ms)."""
+    """``SqlTool._read()``'s statement ceiling in milliseconds (default ``RUNAWAY_MS``)."""
     return _parse_timeout_ms(environ.get(SQL_READ_TIMEOUT_ENV), SQL_READ_TIMEOUT_MS_DEFAULT)
 
 
@@ -144,7 +124,8 @@ def _step_ms(most_ms: int, until: Optional[float] = None) -> Optional[int]:
 def _limit_records(pg: Any) -> None:
     """A records sub-leg statement's limit: ``RECORDS_SUBLEG_MS`` inside the records leg's
     deadline; no time left: SP_MIN_MS, so it ends at once and is said a timeout."""
-    pg.execute(f"SET LOCAL statement_timeout = '{_step_ms(RECORDS_SUBLEG_MS) or SP_MIN_MS}ms'")
+    from operating.runaway import cap_ms
+    pg.execute(f"SET LOCAL statement_timeout = '{cap_ms(_step_ms(RECORDS_SUBLEG_MS) or SP_MIN_MS)}ms'")
 
 
 def _limit(pg: Any, most_ms: int, until: Optional[float] = None) -> None:
@@ -153,7 +134,8 @@ def _limit(pg: Any, most_ms: int, until: Optional[float] = None) -> None:
     ms = _step_ms(most_ms, until)
     if ms is None:
         raise ToolError("timeout", "no time was left in the search leg for this step")
-    pg.execute(f"SET LOCAL statement_timeout = '{ms}ms'")
+    from operating.runaway import cap_ms
+    pg.execute(f"SET LOCAL statement_timeout = '{cap_ms(ms)}ms'")
 
 
 def classify_subleg_error(exc: BaseException, leg: str,
@@ -188,6 +170,17 @@ def classify_subleg_error(exc: BaseException, leg: str,
             failures.append(leg)
 
 
+def _where_cut() -> str:
+    """Why a cut happened on the live primary (``runaway``): said beside the gap."""
+    from operating import runaway
+    primary, why = runaway.on_primary()
+    if not primary:
+        return ""
+    return ("; the standby copy was not available" + (f" ({why})" if why else "")
+            + ", so this ran on the live database, where one statement may run "
+            f"{int(runaway.PRIMARY_SECONDS // 60)} minutes")
+
+
 def apply_subleg_gaps(out: dict[str, Any], subject: str,
                       timeouts: Sequence[str], failures: Sequence[str]) -> dict[str, Any]:
     gaps = list(out.get("gaps") or [])
@@ -199,7 +192,7 @@ def apply_subleg_gaps(out: dict[str, Any], subject: str,
             "subject": subject,
             "detail": (
                 f"{subject} search sub-leg(s) timed out ({', '.join(legs)}); "
-                "results may be incomplete"
+                "results may be incomplete" + _where_cut()
             ),
         })
         out["timed_out_sources"] = list(dict.fromkeys([*(out.get("timed_out_sources") or ()), subject]))

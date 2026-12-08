@@ -16,7 +16,8 @@ no per-question rules); the app only reads the two fenced blocks it was told to 
 block that is not one JSON object of that shape (unknown keys, wrong types, too long, fewer
 than 2 or more than 4 options) is removed and nothing is taken from it (fail closed: no
 question asked back, no gap claimed on words the app could not read). Only the first
-clarify block is used (one question at a time); at most ``MAX_GAPS`` gaps.
+clarify block is used (one question at a time); every distinct gap is kept (no count of
+its own, owner 12-08).
 
 A third block lists what the person has to act on (or any list of messages and records found),
 grouped by what is asked of them, each item with where it comes from and a link:
@@ -45,20 +46,16 @@ from typing import Any, Optional
 MAX_QUESTION = 300
 MAX_OPTION = 120
 MAX_GAP = 300
-MAX_GAPS = 3
 
 _ITEMS = re.compile(r"```[ \t]*items[ \t]*\n(.*?)\n[ \t]*```[ \t]*\n?", re.S | re.I)
 _BLOCK = re.compile(r"```[ \t]*(clarify|gap)[ \t]*\n(.*?)\n[ \t]*```[ \t]*\n?", re.S | re.I)
 
+# the prompt offers the gap block only: a question back to the person is the tool
+# ``plx.ask_person`` (``ask_person``: the run pauses and goes on from the answer); a clarify
+# block a model still writes is read as before (``take``), never lost
 PROMPT_LINE = (
-    "- Asking back: when the question has two readings that give different answers and nothing "
-    "in the conversation settles which, or when only the person can supply a missing input, "
-    "answer whatever does not depend on it and ask with a ```clarify block: "
-    "{\"question\":\"...\",\"options\":[\"...\",\"...\"]} (2-4 options). When the records lack "
-    "something the answer needs (a blank field, a source that is not captured, a missing "
-    "link), say so in the answer and end with one ```gap block per missing piece (at most 3): "
-    "{\"missing\":\"what is missing and how many records lack it\","
-    "\"would_live\":\"where it belongs or who can fill it in\"}.")
+    "- Something the records lack: one ```gap block per missing piece, ```gap "
+    "{\"missing\":\"...\",\"would_live\":\"where it belongs or who can fill it in\"} ```.")
 
 
 def _text(value: Any, most: int) -> Optional[str]:
@@ -92,6 +89,42 @@ def _gap(raw: Any) -> Optional[dict[str, str]]:
     return {"what": missing, "where_it_would_live": where}
 
 
+# the choices an answer rests on (owner 12-08: with no fixed definitions the model makes its
+# own, and the person needs to see them): one ```assumptions block, a JSON list of plain
+# sentences, shown under the answer and with each chart's working
+ASSUMPTIONS_LINE = (
+    "- Assumptions: with no fixed definitions, the person needs to see the choices your "
+    "answer rests on, in plain words: what a term was taken to mean and why, the period and "
+    "time zone, what was included or left out, how currencies were handled, which source "
+    "was trusted where sources disagreed, and what could not be verified. Write them as one "
+    "```assumptions [\"...\", \"...\"] ``` block; the host shows them under the answer.")
+_ASSUMPTIONS = re.compile(r"```[ \t]*assumptions[ \t]*\n(.*?)\n?[ \t]*```[ \t]*\n?",
+                          re.S | re.I)
+
+
+def take_assumptions(text: str) -> tuple[str, list[str]]:
+    """(``text`` without its readable assumptions blocks, the assumptions they list, in
+    order, each once). A block that is not a JSON list of text (or {"assumptions": [...]})
+    stays in the text as written: never lost, never guessed at."""
+    found: list[str] = []
+
+    def one(match: "re.Match[str]") -> str:
+        try:
+            raw = json.loads(match.group(1))
+        except ValueError:
+            return match.group(0)
+        if isinstance(raw, dict) and set(raw) == {"assumptions"}:
+            raw = raw["assumptions"]
+        if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+            return match.group(0)
+        for x in raw:
+            x = " ".join(x.split())
+            if x and x not in found:
+                found.append(x)
+        return ""
+    return _ASSUMPTIONS.sub(one, text or "").strip(), found
+
+
 def take(text: str) -> tuple[str, Optional[dict[str, Any]], list[dict[str, str]]]:
     """(``text`` without its clarify and gap blocks, the question asked back or None, the
     gaps declared)."""
@@ -106,7 +139,7 @@ def take(text: str) -> tuple[str, Optional[dict[str, Any]], list[dict[str, str]]
             asked = asked or _clarify(raw)
         else:
             got = _gap(raw)
-            if got and got not in gaps and len(gaps) < MAX_GAPS:
+            if got and got not in gaps:
                 gaps.append(got)
     return _BLOCK.sub("", text or "").strip(), asked, gaps
 
@@ -114,10 +147,9 @@ def take(text: str) -> tuple[str, Optional[dict[str, Any]], list[dict[str, str]]
 # ---------------------------------------------------------------- the items block
 
 ITEMS_LINE = (
-    "- Only for live action/inbox lists (what to do/decide/reply/follow up on now), emit "
-    "one ```items block: {\"groups\":[{\"title\":\"Decide\",\"items\":[{\"source\":\"Mail\","
-    "\"who\":\"name\",\"when\":\"24 Nov, 9:12 AM\",\"ref\":\"<ref/handle>\",\"text\":\"...\"}]}]} "
-    "(titles: Decide, Reply, Follow up, Heads up). Use prose/tables for factual questions.")
+    "- A list of things to act on: ```items {\"groups\":[{\"title\":\"...\",\"items\":"
+    "[{\"source\":\"Mail\",\"who\":\"name\",\"when\":\"24 Nov, 9:12 AM\",\"ref\":\"<ref/handle>\","
+    "\"text\":\"...\"}]}]} ``` (titles Decide, Reply, Follow up, Heads up).")
 
 SOURCE_LABELS = {"graph-mail": "Mail", "teams-chat": "Teams", "teams-channel": "Teams",
                  "calendar-event": "Calendar", "meeting-transcript": "Meeting",

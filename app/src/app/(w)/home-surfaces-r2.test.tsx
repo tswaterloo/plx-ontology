@@ -26,7 +26,10 @@ vi.mock("@/components/home/late-view", () => ({ LateView: () => <div>Late</div> 
 
 const tile = (id: string, title: string) => ({ id, title, group: "Measures: Quality", measure: { id: id.replace(/^measure_/, "") } });
 const measure = (id: string, unit: string, value = "count(DISTINCT handle)") => ({ id, name: id, unit, value, definition: "", owner: "Quality", version: "v1", defined_on: "2026-12-01" });
+const face = (id: string, question: string, o: Record<string, unknown> = {}) => ({ id, kind: "default", question, group: "Quality", place: "both", status: "new", text: null, charts: [], as_of: null, asked_at: null, note: null, changed: null, ...o });
 const api = vi.hoisted(() => ({
+  board: { tiles: [] as ReturnType<typeof face>[], groups: [] as string[], note: null, suggested_note: null as string | null, shared_decided: true },
+  seen: [] as string[][],
   results: {} as Record<string, unknown>,
   rejectedAvg: false,
   jobs: [] as unknown[],
@@ -48,6 +51,9 @@ vi.mock("@/lib/api", async (orig) => {
     }),
     getInsight: (id: string) => (id in api.results ? Promise.resolve(api.results[id]) : Promise.reject(new Error(`no ${id}`))),
     getLateList: () => Promise.resolve({ items: [], total: 0 }),
+    getTiles: () => Promise.resolve(api.board),
+    tilesSeen: (ids: string[]) => { api.seen.push(ids); return Promise.resolve({ wanted: 0 }); },
+    openTile: () => Promise.resolve({ ...api.board.tiles[0], working: { queries: [{ about: "batches", query: "SELECT handle FROM batches WHERE status = 'On-Hold'", records: 1 }], queries_more: 0, figures: [], reasoning: [], untraced: [], sources: [{ source: "view:batches", label: "batches", version: "v2" }], definitions: [] } }),
     getUpcomingMeetings: () => Promise.resolve({ meetings: [], calendar_status: "connected", calendar_note: null }),
     readPath: () => Promise.reject(new Error("not in this test")),
     prefetchRouteData: () => undefined,
@@ -58,6 +64,7 @@ vi.mock("@/lib/api", async (orig) => {
 });
 
 import WHome from "./page";
+import { reloadTiles } from "@/components/tiles/tiles";
 import { setSavedUser } from "@/lib/saved";
 
 const asOf = "2026-12-05T05:23:40+00:00";
@@ -68,6 +75,16 @@ beforeEach(() => {
   setSavedUser("employee:r2");
   who.roles = ["quality"]; who.owner = false;
   api.jobs = [];
+  api.seen = [];
+  api.board = {
+    tiles: [
+      face("d-p_0123456789ab", "Which batches are on hold right now, and why?", { kind: "suggested", group: null, status: "ready", text: "One batch is on hold: BC-1 waits on a retest.", as_of: asOf, asked_at: 1764946000, changed: { why: "data", moved: ["batches"], before_text: "Two batches were on hold.", before_as_of: asOf } }),
+      face("d-p_ba9876543210", "What have customers and suppliers complained about recently, and is anything getting worse?", { kind: "suggested", group: null, status: "asking" }),
+      face("d-revenue", "What was our revenue last month, and how does it compare to the month before?"),
+      face("t0123456789abcdef", "Which of my lots ship this week?", { kind: "mine", group: null, place: "home" }),
+    ],
+    groups: ["Quality"], note: null, suggested_note: null, shared_decided: true,
+  };
   api.rejectedAvg = false;
   api.results = {
     // the live reads of 12-05: one hold, 15 old holds left out; no rejected batch in the window
@@ -80,56 +97,41 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
-const card = async (title: string) => {
-  const t = await screen.findByText(title, { selector: ".kpi-title" });
-  return t.closest(".kpi") as HTMLElement;
-};
-
-describe("Home KPI cards, round 2", () => {
-  it("a by-month count with nothing in its window reads 0 for November and 0 so far in December", async () => {
+describe("Home tiles are saved questions answered from the data (owner 12-08: no formulas as truth)", () => {
+  it("shows the questions suggested from the reader's own work (never a department's set) with their pinned answers and as-of, and no measure card", async () => {
     render(<WHome />);
-    const c = await card("Batches rejected by QC");
-    await waitFor(() => expect(c.querySelector(".kpi-num")?.textContent).toBe("0"));
-    expect(c).toHaveTextContent("November");
-    expect(within(c).getByTestId("kpi-parts")).toHaveTextContent("December so far 0");
+    const tiles = await screen.findAllByTestId("tile");
+    // the catalogue's default (revenue) is not on Home: only the reader's suggested and own questions
+    expect(tiles.map((t) => t.getAttribute("data-tile"))).toEqual(["d-p_0123456789ab", "d-p_ba9876543210", "t0123456789abcdef"]);
+    const held = tiles[0];
+    expect(held).toHaveTextContent("Which batches are on hold right now, and why?");
+    expect(within(held).getByTestId("tile-answer")).toHaveTextContent("One batch is on hold");
+    expect(within(held).getByTestId("tile-as-of")).toHaveTextContent(/^Data as of /);
+    expect(within(held).getByTestId("tile-changed")).toHaveTextContent("Updated because batches changed");
+    expect(within(tiles[1]).getByTestId("tile-working")).toHaveTextContent("Being worked out");
+    expect(document.querySelector(".kpi")).toBeNull();
+    await waitFor(() => expect(api.seen.flat()).toContain("d-p_0123456789ab"));
   });
 
-  it("what a figure leaves out is one quiet line, its words on hover", async () => {
+  it("opens how an answer was worked out: what it read and the data it depends on", async () => {
     render(<WHome />);
-    const c = await card("Batches on quality hold");
-    const note = await within(c).findByTestId("kpi-note");
-    expect(note).toHaveTextContent(/^15 not counted$/);
-    expect(note.getAttribute("title")).toBe("Not counted here: 15 batches made over a year ago and still marked On-Hold (holds the old systems never cleared)");
+    const tiles = await screen.findAllByTestId("tile");
+    within(tiles[0]).getByTestId("tile-how").click();
+    const how = await screen.findByTestId("tile-working-detail");
+    expect(how).toHaveTextContent("SELECT handle FROM batches WHERE status = 'On-Hold'");
+    expect(how).toHaveTextContent("It is worked out again when any of these change: batches.");
+    expect(how).toHaveTextContent("Two batches were on hold");
   });
 
-  it("a card whose read says nothing is not shown as an empty card; another metric takes its place", async () => {
-    // a by-month money measure read with no row has no currency to say 0 in: it reads nothing
-    api.results.measure_batches_rejected = { columns: ["month", "revenue_currency", "value"], rows: [], as_of: asOf };
+  it("says why nothing is suggested for a reader whose work is not noted yet, whatever their role", async () => {
+    who.roles = ["purchasing"];
+    api.board = { ...api.board, tiles: api.board.tiles.filter((t) => t.kind !== "suggested"),
+      suggested_note: "No questions are suggested for you yet: they come from what the Workbench has noted about your work, and nothing is noted yet." };
+    await reloadTiles();   // the board is kept per module: read this test's own
     render(<WHome />);
-    await screen.findByText("Batches on quality hold", { selector: ".kpi-title" });
-    await waitFor(() => expect(screen.queryByText("Batches rejected by QC", { selector: ".kpi-title" })).toBeNull());
-    for (const n of document.querySelectorAll(".kpi .kpi-num")) expect(n.textContent).not.toBe("–");
-  });
-});
-
-describe("an averaged measure read with no row (review of c0c6ad1f17)", () => {
-  it("never reads 0: the card is replaced or hidden, and a quiet line says a card has no data", async () => {
-    // e.g. receipt_lead_time (avg(lead_days)) when nothing was received: there is no average, not 0
-    api.rejectedAvg = true;
-    render(<WHome />);
-    await screen.findByText("Batches on quality hold", { selector: ".kpi-title" });
-    await waitFor(() => expect(screen.queryByText("Batches rejected by QC", { selector: ".kpi-title" })).toBeNull());
-    for (const n of document.querySelectorAll(".kpi .kpi-num")) expect(n.textContent).not.toBe("0");
-    const note = await screen.findByTestId("home-kpi-hidden-note");
-    expect(note).toHaveTextContent(/^1 card (hidden|replaced): no data to show$/);
-    expect(note.getAttribute("title")).toContain("Batches rejected by QC");
-  });
-
-  it("a count read with no row still reads 0, and nothing is said hidden", async () => {
-    render(<WHome />);
-    const t = await screen.findByText("Batches rejected by QC", { selector: ".kpi-title" });
-    await waitFor(() => expect(t.closest(".kpi")?.querySelector(".kpi-num")?.textContent).toBe("0"));
-    expect(screen.queryByTestId("home-kpi-hidden-note")).toBeNull();
+    expect(await screen.findByTestId("home-tiles-suggested-note")).toHaveTextContent("nothing is noted yet");
+    const tiles = await screen.findAllByTestId("tile");
+    expect(tiles.map((t) => t.getAttribute("data-tile"))).toEqual(["t0123456789abcdef"]);
   });
 });
 

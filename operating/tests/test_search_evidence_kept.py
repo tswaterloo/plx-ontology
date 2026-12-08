@@ -176,7 +176,9 @@ class OneSharedRanking(_Mail):
         self.assertEqual(set(by), {("graph_mail",), ("sharepoint",)})
         self.assertEqual(by[("graph_mail",)][0], by[("sharepoint",)][0])
         self.assertLessEqual(by[("sharepoint",)][1], search.SOURCE_TIMEOUT_SECONDS)
-        self.assertGreater(by[("graph_mail",)][1], search.SOURCE_TIMEOUT_SECONDS)
+        self.assertLessEqual(by[("graph_mail",)][1], search.MAIL_SOURCE_TIMEOUT_SECONDS)
+        # each leg has its own deadline (the safety ceiling, owner 12-08), never the outer's
+        self.assertGreater(by[("graph_mail",)][1], search.MAIL_SOURCE_TIMEOUT_SECONDS - 60)
 
 
 class _Pg:

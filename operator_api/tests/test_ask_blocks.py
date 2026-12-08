@@ -51,7 +51,7 @@ class Blocks(unittest.TestCase):
                 shown, asked, gaps = ab.take("Answer.\n" + raw)
                 self.assertEqual((shown, asked, gaps), ("Answer.", None, []))
         many = "".join(block("gap", {"missing": f"m{i}"}) for i in range(10))
-        self.assertEqual(len(ab.take(many)[2]), ab.MAX_GAPS)
+        self.assertEqual(len(ab.take(many)[2]), 10)   # every distinct gap (owner 12-08)
         self.assertEqual(ab.take(many)[2][0]["where_it_would_live"],
                          "a source the Workbench does not read")
 

@@ -200,7 +200,8 @@ class SqlDoor(unittest.TestCase):
         self.assertTrue({"revenue", "gross_margin"} <= set(pilot["measures"]), pilot)
         self.assertIn(f"NOT ({cond})", pilot["note"])
         self.assertNotIn("to_jsonb", pilot["note"])
-        self.assertIn("beside", pilot["note"])
+        self.assertIn("source_systems", pilot["note"])   # a fact, never a rule (owner 12-08)
+        self.assertNotIn("the same way", pilot["note"])
         # told once in the window; a statement that decides it is told nothing either way
         self.assertNotIn("governed", self.sql(sql))
         sqlt.SqlTool._told.clear()
@@ -1487,7 +1488,7 @@ class SqlDoor(unittest.TestCase):
         self.assertNotIn('"maxItems": 1000', text)
         self.assertNotIn('"maxLength": 20000', text)
         self.assertIn(f'"maxLength": {sqlt.CELL_PAGE}', text)
-        self.assertIn(f"cells >{sqlt.CELL_PAGE} chars", out["description"])
+        self.assertIn("reads a long cell in pieces", out["description"])
 
     def test_cte_and_from_alias_column_lists_are_accepted(self):
         out = self.sql("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r "

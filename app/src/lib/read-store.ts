@@ -63,7 +63,7 @@ onSessionReset(() => {
 
 /** Writes that change nothing a kept read shows (a question asked, a sign-in, a preview, a note
  * of feedback, a read mark): they leave the hot tier alone. Every other write empties it. */
-const WRITES_THAT_KEEP = ["/api/ask", "/api/auth/", "/api/feedback", "/api/actions/preview", "/api/briefing/seen", "/api/doc-fill", "/api/charts/", "/api/view-as/", "/api/watch/rules/compile", "/api/templates/propose", "/api/statement/read", "/api/instruct/", "/api/insight-news/"];
+const WRITES_THAT_KEEP = ["/api/ask", "/api/auth/", "/api/feedback", "/api/actions/preview", "/api/briefing/seen", "/api/doc-fill", "/api/charts/", "/api/view-as/", "/api/watch/rules/compile", "/api/templates/propose", "/api/statement/read", "/api/instruct/", "/api/insight-news/", "/api/tiles/seen"];
 export function writeKeepsReads(path: string): boolean {
   const p = path.split("?")[0];
   return WRITES_THAT_KEEP.some((x) => p === x || p.startsWith(x.endsWith("/") ? x : `${x}/`));

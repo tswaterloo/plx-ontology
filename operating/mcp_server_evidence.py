@@ -25,7 +25,7 @@ MAX_RESULT_BYTES = 48000   # the case tools' result bound: the frozen contract's
 # case tools' 48,000 bytes, ~24 KB of text once the host sends a value twice)
 ASK_RESULT_BYTES = 800000
 ASK_RESULT_TOOLS = frozenset({"plx.sql", "plx.search", "plx.open", "plx.read_document",
-                              "plx.read_web_link"})
+                              "plx.read_web_link", "plx.shell"})
 # ...but the client shows the model one MCP result only up to a threshold: Claude Code saves
 # a longer one to a file and shows a path, which the Ask's session has no tool to open, so
 # the whole result is lost (11-23 HARD20 on the live code: 8 of 151 read calls, in 7 of 20

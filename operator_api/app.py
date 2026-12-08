@@ -41,6 +41,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import cookie_parser
 
 from . import feedback as fb
+from . import notebook
 from . import view_as as va
 from .door_value import DOOR_HEADER, SESSION_HEADER, SESSION_REFUSED, door_value
 from .events import EventCenter
@@ -194,6 +195,7 @@ MESSAGES = {
     "origin_refused": "This request came from a page the Workbench does not trust.",
     "not_served": "That part of the Workbench isn't switched on here yet.",
     "forbidden": "Only the owner and the admins can do that.",
+    "notebook_read_only": "A session viewing as someone writes nothing in their name.",
     "team_leadership_only": "The Team page is open to the company's leadership only.",
     "files_unavailable": "Files can't be searched right now. Try again in a minute.",
     "original_not_held": "Only the text of this file was kept, not the file itself. Its text "
@@ -2261,8 +2263,9 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                              "status (StatusEvent: a plain-words progress step), sources "
                              "(SourcesEvent), verdict (VerdictEvent: the answer's first "
                              "line once the answer gate accepts it), token "
-                             "(TokenEvent), answer (AnswerPayload, last), error (ErrorBody, "
-                             "last).",
+                             "(TokenEvent), ask_person (AskPersonEvent: a question the "
+                             "session asks you and waits on, again once it is answered), "
+                             "answer (AnswerPayload, last), error (ErrorBody, last).",
               "content": {"text/event-stream": {"schema": {
                   "type": "string", "x-sse-events": {
                       name: {"$ref": f"#/components/schemas/{model.__name__}"}
@@ -2540,6 +2543,28 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         """Explicitly stop an in-flight Ask run for one of your conversations."""
         stopped = ask_runs.stop(who.key, conversation_id)
         return m.AskRunStop(stopped=stopped, conversation_id=conversation_id)
+
+    @app.post("/api/ask/runs/{conversation_id}/answer", response_model=m.AskPersonAnswered,
+              tags=["ask"], responses={401: {"model": m.ErrorResponse},
+                                       404: {"model": m.ErrorResponse},
+                                       409: {"model": m.AskPersonAnswered}})
+    def ask_run_answer(body: m.AskPersonReply,
+                       conversation_id: str = PathParam(..., pattern=r"^[A-Za-z0-9_-]{1,80}$"),
+                       who: Reader = Depends(reader)) -> Response:
+        """Answer the question your running Ask asked you (``plx.ask_person``): an option's
+        index or your own words. The run goes on from it in the same session. Only your own
+        run of this conversation hears it (404 otherwise); 409 when the question is not
+        waiting any more or the answer does not fit it (the outcome says which)."""
+        run = ask_runs.get(who.key, conversation_id)
+        if run is None:
+            return problem("not_found", 404)
+        outcome = run.answer_person(body.question_id, option=body.option, text=body.text)
+        if outcome in ("unknown", "no_person"):
+            return problem("not_found", 404)
+        got = m.AskPersonAnswered(question_id=body.question_id, outcome=outcome)
+        if outcome != "answered":
+            return JSONResponse(got.model_dump(), status_code=409)
+        return JSONResponse(got.model_dump())
 
     def ask_files() -> Any:
         """The store of streamed uploads: the backend's own (the Ask reads from it), else one
@@ -4460,14 +4485,107 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         except RecordNotFound:   # not an answer given to this reader; else a logged 500
             return problem("not_found", 404)
         notes.answer_rated(who, body, entry)
+        # a correction (rated down with the right answer or what was wrong) becomes a
+        # candidate note in the data notebook; a failure is logged and the response says
+        # where it was kept (``stored_in``), never a silent miss
+        note_id = None
+        try:
+            made = notebook.from_correction(backend, who, entry)
+            note_id = made["id"] if made else None
+        except Exception as error:  # noqa: BLE001 - the rating is kept; the note is said missing
+            log.warning("notebook: the correction %s was not kept as a note (%s)",
+                        entry.get("id"), type(error).__name__)
         if body.rating == 1:
             from . import measure_candidates_api as mc_api
             mc_api.capture_from_accepted_answer(
                 candidate_store, backend, who, body.answer_id,
                 (entry.get("context") or {}).get("markings"))
-        out = out.model_copy(update={"feedback_id": entry["id"],
-                                     "stored_in": [*out.stored_in, "feedback_store"]})
+        out = out.model_copy(update={
+            "feedback_id": entry["id"], "note_id": note_id,
+            "stored_in": [*out.stored_in, "feedback_store", *(["notebook"] if note_id else [])]})
         return JSONResponse(out.model_dump(mode="json"))
+
+    @app.get("/api/notebook", response_model=m.NotebookList, tags=["feedback"],
+             responses={401: {"model": m.ErrorResponse}})
+    def notebook_list(query: Optional[str] = Query(None, max_length=2000),
+                      who: Reader = Depends(reader)) -> Response:
+        """The company's data notebook as you may read it: every note whose words match
+        ``query`` (none: every note), with its evidence, status and checks."""
+        got = notebook.readable(backend, who, query)
+        return JSONResponse(m.NotebookList(notes=[m.NotebookNote(**n) for n in got],
+                                           total=len(got)).model_dump(mode="json"))
+
+    @app.post("/api/notebook/{note_id}/check", response_model=m.NotebookNote, tags=["feedback"],
+              responses={401: {"model": m.ErrorResponse}, 403: {"model": m.ErrorResponse},
+                         404: {"model": m.ErrorResponse}})
+    def notebook_check(note_id: str, body: m.NotebookCheckRequest,
+                       who: Reader = Depends(reader)) -> Response:
+        """Say whether a note holds: a person other than its writer agreeing confirms it;
+        saying it does not hold disputes it. A note you may not read is not found."""
+        if notebook.read_only(who):
+            return problem("notebook_read_only", 403)
+        try:
+            notebook.readable_note(backend, who, note_id)
+        except RecordNotFound:
+            return problem("not_found", 404)
+        guard = fb.exclusion()
+        by = fb._who(who, guard)
+        store = notebook.store_for(backend)
+        said = fb.clean(body.said, guard, notebook.MAX_TEXT)
+        oid = notebook.reader_oid(who)
+        checked = store.check(note_id, kind="person", holds=body.holds, by=who.key,
+                              by_name=by["reader_name"], said=said, by_oid=oid)
+        # a person saying a note about them does not hold, in their own words: their
+        # correction is kept as their word and outranks the note
+        if checked.get("about") and checked["about"] == oid and not body.holds and said:
+            store.correct(oid, text=said, by=who.key, by_name=by["reader_name"],
+                          replaces=[note_id])
+        return JSONResponse(m.NotebookNote(**notebook.readable_note(backend, who, note_id))
+                            .model_dump(mode="json"))
+
+    @app.get("/api/people/notes", response_model=m.PersonNotes, tags=["feedback"],
+             responses={401: {"model": m.ErrorResponse}, 422: {"model": m.ErrorResponse}})
+    def person_notes(about: str = Query("me", min_length=2, max_length=80),
+                     who: Reader = Depends(reader)) -> Response:
+        """What the Workbench has noted about a person from what they do (``me``: you), as
+        you may read it: the notebook's rules decide each note (the owner reads all), and
+        how many you may not read is said. Their suggested questions come with them."""
+        oid = notebook.reader_oid(who) if about == "me" else about.strip().lower()
+        if not oid:
+            return problem("invalid_request", 422)
+        return JSONResponse(m.PersonNotes(**notebook.about_person(backend, who, oid))
+                            .model_dump(mode="json"), headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/people/notes/correct", response_model=m.NotebookNote, tags=["feedback"],
+              responses={401: {"model": m.ErrorResponse}, 403: {"model": m.ErrorResponse},
+                         404: {"model": m.ErrorResponse}, 422: {"model": m.ErrorResponse}})
+    def person_correct(body: m.PersonCorrectionRequest,
+                       who: Reader = Depends(reader)) -> Response:
+        """Correct what the Workbench noted about you, in your own words: kept as your word,
+        it outranks every note it replaces (only notes about you)."""
+        if notebook.read_only(who):
+            return problem("notebook_read_only", 403)
+        oid = notebook.reader_oid(who)
+        if not oid:
+            return problem("invalid_request", 422)
+        guard = fb.exclusion()
+        store = notebook.store_for(backend)
+        for nid in body.replaces:
+            try:
+                note = store.get(nid)
+            except RecordNotFound:
+                return problem("not_found", 404)
+            if note.get("about") != oid:
+                return problem("not_found", 404)
+        try:
+            text = notebook._clean_text(body.text, guard)
+            note = store.correct(oid, text=text, by=who.key,
+                                 by_name=fb._who(who, guard)["reader_name"],
+                                 replaces=body.replaces)
+        except notebook.NoteRefused as refused:
+            return JSONResponse({"error": "refused", "message": str(refused)}, status_code=422)
+        return JSONResponse(m.NotebookNote(**notebook.readable_note(backend, who, note["id"]))
+                            .model_dump(mode="json"))
 
     @app.post("/api/feedback/item", response_model=m.FeedbackResponse, tags=["feedback"],
               responses={401: {"model": m.ErrorResponse}})
@@ -5132,6 +5250,9 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                                                 rechecked=rechecked, budget=budget)
                 again = getattr(backend, "instruction_withheld", None)
                 held = held or (again(who, ans) if again else None)
+                # a data notebook note the answer used is a source too (``notebook.closed``)
+                held = held or (ask_reopen.SOURCE_CLOSED
+                                if notebook.closed(backend, who, ans) else None)
             except Exception as error:  # noqa: BLE001 - undecidable: withheld, said so
                 log.warning("kept turn not decided: %s", type(error).__name__)
                 held = ask_reopen.UNDECIDED
@@ -5327,6 +5448,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
 
     from . import ask_share_routes   # ACL-safe Ask thread sharing + shared-with-me list
     ask_share_routes.install(app, backend, work, reader, on_change=_on_share_change)
+    from . import tiles   # Home and Insights tiles: saved questions, answered by Ask
+    tiles.install(app, backend, reader)
 
     @app.post("/api/work-log/saved", response_model=m.WorkLogPage, tags=["work-log"],
               responses={401: {"model": m.ErrorResponse}})

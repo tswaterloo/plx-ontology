@@ -10,6 +10,7 @@ import textwrap
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -243,9 +244,12 @@ class WarmPrereadTest(unittest.TestCase):
                 _agent_for=lambda on: SimpleNamespace(
                     open_session=lambda h, prestart=False: FakeSession()),
             )
-            ran = sa.run(asker, object(), "Status of PO100523 from Croda?",
-                         emit=lambda k, d: emitted.append((k, dict(d))),
-                         conversation="conv-1", tools=[])
+            # the mechanism stays for a caller that turns it on (off for the Ask since
+            # owner 12-08: test_ask_uncapped)
+            with mock.patch.object(sa, "PREREADS", True):
+                ran = sa.run(asker, object(), "Status of PO100523 from Croda?",
+                             emit=lambda k, d: emitted.append((k, dict(d))),
+                             conversation="conv-1", tools=[])
         finally:
             sa.WARM = old
             warm.close_all()
@@ -532,6 +536,7 @@ class EntityBundleAndSecurityTest(unittest.TestCase):
                             pass
                 gate.finish(None)
 
+    @mock.patch.object(sa, "PREREADS", True)   # off for the Ask (owner 12-08); the mechanism
     def test_non_entity_question_makes_zero_prefetch_calls(self):
         called = []
 
@@ -570,6 +575,7 @@ class EntityBundleAndSecurityTest(unittest.TestCase):
         self.assertEqual(ran.text, "There are no open issues.")
 
 
+    @mock.patch.object(sa, "PREREADS", True)   # off for the Ask (owner 12-08); the mechanism
     def test_entity_bundle_end_to_end_citations_and_restricted_reader_fail_closed(self):
         long_mail = "graph-mail://box-synthetic-02/" + ("z" * 60)
         mail_ref = open_refs.short(long_mail)

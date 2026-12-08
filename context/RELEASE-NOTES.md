@@ -381,6 +381,10 @@ Changed:
 Changed:
 - Tighten step wipe guardrails: refuse <50% partial drops on >=1000-row prefixes/link_types and refuse mentions on sparse blob state
 
+## Update 2026-12-08
+Changed:
+- Ask workspace: plx.shell, a sandboxed bash + python with the person's data
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

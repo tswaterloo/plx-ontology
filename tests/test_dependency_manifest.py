@@ -32,6 +32,7 @@ IMPORT_TO_DIST = {
     "orjson": "orjson",  # operator_api/app.py (fast JSON response serialization)
     "azure": "azure-eventhub",  # the only azure.* import: integrations/graph_notifications.py
     "weasyprint": "weasyprint",  # operating/report_pdf.py (requirements-optional.txt)
+    "pandas": "pandas",  # the Ask workspace's client (operating/ask_shell_client/lib/plx.py)
 }
 # A submodule import that needs another distribution at import time (the module raises
 # without it), declared beside the import: starlette's TestClient needs httpx2.

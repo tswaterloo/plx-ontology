@@ -46,11 +46,20 @@ INTERRUPTED_KEEP_SECONDS = 7 * 24 * 3600.0
 CURRENT_CANCEL: contextvars.ContextVar[Optional[threading.Event]] = contextvars.ContextVar(
     "plx_ask_cancel", default=None
 )
+CURRENT_RUN: contextvars.ContextVar[Optional["AskRun"]] = contextvars.ContextVar(
+    "plx_ask_run", default=None
+)
 
 
 def current_cancel() -> Optional[threading.Event]:
     """The explicit Stop cancel event for the Ask run executing on this thread, if any."""
     return CURRENT_CANCEL.get()
+
+
+def current_run() -> Optional["AskRun"]:
+    """The Ask run executing on this thread (its person can be asked back: ``ask_person``),
+    if any."""
+    return CURRENT_RUN.get()
 
 
 def _iso_now() -> str:
@@ -86,6 +95,12 @@ class AskRun:
         self._latest_status: Optional[str] = None
         self._streamed_text: str = ""
         self._simple: bool = False
+        # the questions the session asked the person (``ask_person``), each one's latest
+        # frame by id, in the order asked: a reattach shows them (pending or answered)
+        self._ask_frames: dict[str, str] = {}
+        # the run's line to its person (``ask_person.PersonLine``): set by the Ask when a
+        # person is there to answer (never on a machine run)
+        self.person: Any = None
 
     def publish(self, event: str, payload: Any, sse_chunk: str) -> None:
         """Record one formatted SSE frame and wake all attached subscribers."""
@@ -122,6 +137,10 @@ class AskRun:
                     self._streamed_text += text
                     # Keep latest combined text for snapshot replay.
                     self._token_frame = sse_chunk
+            elif event == "ask_person":
+                qid = str(getattr(payload, "question_id", "") or "")
+                if qid:
+                    self._ask_frames[qid] = sse_chunk
             elif event in ("answer", "error"):
                 self._terminal_frame = sse_chunk
             self._cond.notify_all()
@@ -140,6 +159,18 @@ class AskRun:
             self.cancel.set()
             self._cond.notify_all()
             return True
+
+    def answer_person(self, question_id: str, *, option: Optional[int] = None,
+                      text: Optional[str] = None) -> str:
+        """The person's answer to a question this run asked them (``PersonLine.answer``'s
+        outcome); ``no_person`` when the run has no line to its person, ``not_pending``
+        when the run has ended."""
+        line = self.person
+        if line is None:
+            return "no_person"
+        if self.done:
+            return "not_pending"
+        return line.answer(question_id, option=option, text=text)
 
     def active_summary(self) -> dict[str, Any]:
         """Plain summary of an in-progress run for ``WorkLogResume.active_run``."""
@@ -178,6 +209,7 @@ class AskRun:
                     initial.append(self._verdict_frame)
                 if self._charts_frame:
                     initial.append(self._charts_frame)
+                initial.extend(self._ask_frames.values())
                 if self._streamed_text and not self._terminal_frame:
                     if make_token_frame is not None:
                         initial.append(make_token_frame(self._streamed_text, True))
@@ -428,10 +460,14 @@ class AskRunRegistry:
 
         def entry() -> None:
             token = CURRENT_CANCEL.set(run.cancel)
+            run_token = CURRENT_RUN.set(run)
             try:
                 runner(run)
             finally:
+                CURRENT_RUN.reset(run_token)
                 CURRENT_CANCEL.reset(token)
+                if run.person is not None:
+                    run.person.close("ended")
                 run.finish()
                 if marks is not None:
                     marks.finished(run)

@@ -80,17 +80,18 @@
     },
     {
       "id": "plx.agent.ask",
-      "version": 2,
-      "role": "Answer a business question like an analyst at a SQL prompt: read the permission-scoped business views (plx.sql) and search mail, Teams and documents (plx.search); never acts.",
+      "version": 3,
+      "role": "Answer a business question like an analyst with full read access: read anything the session employee may read (plx.sql over the records, ledgers and captures; plx.search and plx.open over mail, Teams and documents), reason over it and show the working; never acts.",
       "responsibilities": [
-        "read the business views and the text sources as the session employee, citing every figure from a returned row",
-        "check its own totals with another query before it states them",
+        "read as the session employee, citing every figure from a returned row",
+        "show how it reached the answer",
         "say plainly what it could not find"
       ],
       "tools": [
         "plx.sql",
         "plx.search",
-        "plx.open"
+        "plx.open",
+        "plx.shell"
       ],
       "action_types": [],
       "data_scopes": [
@@ -101,14 +102,11 @@
         "bc"
       ],
       "limits": {
-        "max_tool_calls": 1000,
-        "max_consecutive_errors": 25
+        "max_tool_calls": null,
+        "max_consecutive_errors": null
       },
       "stop": {
-        "when": [
-          "max_tool_calls",
-          "max_consecutive_errors"
-        ],
+        "when": [],
         "escalate_to": "human"
       },
       "escalation": {

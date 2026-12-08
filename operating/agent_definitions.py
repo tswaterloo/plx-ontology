@@ -120,7 +120,8 @@ def _definition(entry: Mapping[str, Any]) -> AgentDefinition:
     unmapped = sorted(needed - set(entry["escalation"]))
     if unmapped:
         raise AgentDefinitionError(f"{where}: approval rules without escalation: {unmapped}")
-    if set(entry["stop"]["when"]) != set(entry["limits"]):
+    # a limit set to null is none (the Ask, owner 12-08: no caps except permissions)
+    if set(entry["stop"]["when"]) != {k for k, v in entry["limits"].items() if v is not None}:
         raise AgentDefinitionError(f"{where}: every limit is a stop condition and only those")
     forbidden = frozenset(entry["forbidden"])
     if NEVER - forbidden:
@@ -243,7 +244,8 @@ class AgentRun:
             self._failed()
         else:
             self.consecutive_errors = 0
-        if self.stop_reason is None and self.tool_calls >= self.definition.limits["max_tool_calls"]:
+        most = self.definition.limits["max_tool_calls"]
+        if self.stop_reason is None and most is not None and self.tool_calls >= most:
             self._stop("max_tool_calls")
         return raised
 
@@ -259,7 +261,8 @@ class AgentRun:
 
     def _failed(self) -> None:
         self.consecutive_errors += 1
-        if self.consecutive_errors >= self.definition.limits["max_consecutive_errors"]:
+        most = self.definition.limits["max_consecutive_errors"]
+        if most is not None and self.consecutive_errors >= most:
             self._stop("max_consecutive_errors")
 
     def _stop(self, reason: str) -> None:

@@ -11,7 +11,7 @@ import { DOOR_HEADER, forgetAnswer, isSettledAnswer, noteAnswerHeaders, noteOwnW
 import { onSessionReset } from "./session-cache";
 import { SseParser } from "./sse";
 import { ownPath, setViewingAs, VIEW_AS_HEADER, viewingAs } from "./view-as";
-import type { CardEvidence, AskActiveRun, AskChatUpdate, AskChats, AskRunStop, DataHealth, RecordList, DocList, RecordViews, Explore, LabourPage, LateList, PoClosure, RecordAsOf, RecordHistory,
+import type { CardEvidence, AskActiveRun, AskChatUpdate, AskChats, AskRunStop, AskPersonAnswered, AskPersonReply, DataHealth, RecordList, DocList, RecordViews, Explore, LabourPage, LateList, PoClosure, RecordAsOf, RecordHistory,
   AskObserved, EmailDraftPrepared, EmailDraftRequest, ExportXlsxRequest, FilterEdit, GapList, MeasureCandidate, MeasureCandidateApprove, MeasureCandidateDismiss, MeasureCandidateList, MeasureCandidatePropose, MeasureCandidateStatus, StatementRead, InsightInfo, InsightList, InsightNewsList, InsightResult, InsightSave, InsightSchedule, MemoryItem, MemoryItems, MemoryPeople, MemorySave, Template, TemplateDocType, TemplateFilled, TemplateList, TemplateProposal, TemplateSave, TemplateSuggestions,
   WriteApprove, WriteExecute, WriteIntentList, WriteIntentView, WritePreview,
   ActionConfirm,
@@ -82,6 +82,8 @@ import type { CardEvidence, AskActiveRun, AskChatUpdate, AskChats, AskRunStop, D
   FeedbackStatus,
   ItemFeedbackRequest,
   NoteFeedbackRequest,
+  NotebookCheckRequest,
+  NotebookNote,
   HomeResponse,
   HomeNeeds,
   SidebarResponse,
@@ -2677,6 +2679,46 @@ export async function sendFeedback(body: FeedbackRequest): Promise<FeedbackRespo
   return (await (await call("/api/feedback", { method: "POST", json })).json()) as FeedbackResponse;
 }
 
+/** Say whether a data notebook note holds (agreeing confirms it; not holding disputes it). */
+export async function checkNote(noteId: string, body: NotebookCheckRequest): Promise<NotebookNote> {
+  return (await (await call(`/api/notebook/${encodeURIComponent(noteId)}/check`, { method: "POST", json: body })).json()) as NotebookNote;
+}
+
+/** A note the Workbench keeps about a person's work (the people map), as the reader may read it. */
+export interface PersonNote {
+  id: string;
+  text: string;
+  status: "candidate" | "confirmed" | "unconfirmed" | "disputed";
+  source: string;
+  at: string;
+  by: string;
+  confirmed_by?: string | null;
+  evidence: Record<string, unknown>[];
+  can_check: boolean;
+  supported_at?: string | null;
+  faded?: boolean;
+  outranked?: boolean;
+}
+
+export interface PersonNotes {
+  about: string;
+  name?: string | null;
+  read_through?: string | null;
+  notes: PersonNote[];
+  hidden: number;
+  questions: { id: string; question: string; why?: string | null }[];
+}
+
+/** What the Workbench noted about a person's work (``me``: the reader), as they may read it. */
+export async function getPersonNotes(about = "me", signal?: AbortSignal): Promise<PersonNotes> {
+  return (await (await call(`/api/people/notes?about=${encodeURIComponent(about)}`, { signal })).json()) as PersonNotes;
+}
+
+/** Correct what was noted about your own work in your words; it outranks the notes it replaces. */
+export async function correctMyNotes(text: string, replaces: string[] = []): Promise<PersonNote> {
+  return (await (await call("/api/people/notes/correct", { method: "POST", json: { text, replaces } })).json()) as PersonNote;
+}
+
 /** A briefing or alert item: useful, not useful or wrong. */
 export async function sendItemFeedback(body: ItemFeedbackRequest): Promise<FeedbackResponse> {
   const json: ItemFeedbackRequest = { page: currentPage(), app_version: APP_VERSION, ...body };
@@ -2748,7 +2790,7 @@ export async function setFeedbackStatus(id: string, status: FeedbackStatus): Pro
   return (await (await call(`/api/feedback/${encodeURIComponent(id)}/status`, { method: "POST", json: { status } })).json()) as FeedbackEntry;
 }
 
-const ASK_EVENTS = new Set(["understanding", "status", "sources", "verdict", "charts", "token", "answer", "error"]);
+const ASK_EVENTS = new Set(["understanding", "status", "sources", "verdict", "charts", "token", "ask_person", "answer", "error"]);
 
 /** How long the Ask's stream may say nothing at all before it counts as cut off: the server
  * sends a keep-alive every 15 s while an answer is still being worked on (operator_api.app
@@ -2882,6 +2924,25 @@ export async function stopAskRun(conversationId: string): Promise<AskRunStop> {
   });
   if (!res.ok) throw await apiErrorFrom(res);
   return (await res.json()) as AskRunStop;
+}
+
+/**
+ * POST /api/ask/runs/{conversation_id}/answer: answer the question the running Ask asked
+ * (an option's index or the person's own words); the same run goes on from it. A question
+ * no longer waiting comes back as its outcome (409), never thrown.
+ */
+export async function answerAskPerson(conversationId: string, reply: AskPersonReply): Promise<AskPersonAnswered> {
+  const path = `/api/ask/runs/${encodeURIComponent(conversationId)}/answer`;
+  viewAsHeader(path, "POST");
+  const res = await fetch(path, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: await headers({ "Content-Type": "application/json", Accept: "application/json" }),
+    body: JSON.stringify(reply),
+  });
+  if (res.status === 409) return (await res.json()) as AskPersonAnswered;
+  if (!res.ok) throw await apiErrorFrom(res);
+  return (await res.json()) as AskPersonAnswered;
 }
 
 export type { AskActiveRun };
@@ -4206,4 +4267,95 @@ export async function getDisplayText(items: DisplayFacts[]): Promise<Record<stri
   if (!items.length) return {};
   const res = await call("/api/work/display", { method: "POST", json: { items } });
   return ((await res.json()) as { items: Record<string, DisplayText> }).items ?? {};
+}
+
+// ---- saved-question tiles (operator_api/tiles.py): a Home or Insights tile is a question; its
+// answer is the Ask model's, pinned with how it was worked out until the data it read changes.
+
+/** A chart the answer drew, as the Ask answer carries it (drawn by components/answer-chart). */
+export type TileChart = import("@/components/ask-answer-helpers").AskChart;
+
+export type TileStatus = "new" | "wanted" | "asking" | "ready" | "failed" | "withheld";
+
+export interface TileChanged {
+  why: "data" | "access" | "asked";
+  moved: string[];
+  before_text?: string | null;
+  before_as_of?: string | null;
+  before_asked_at?: number | null;
+}
+
+export interface TileFace {
+  id: string;
+  /** suggested: one of the questions the reader's own notes suggest (operator_api/people_map.py) */
+  kind: "default" | "mine" | "shared" | "suggested";
+  question: string;
+  group: string | null;
+  place: "home" | "insights" | "both";
+  shared_by?: string | null;
+  /** a suggested tile: what about the reader's work it comes from */
+  why?: string | null;
+  status: TileStatus;
+  text: string | null;
+  charts: TileChart[];
+  as_of: string | null;
+  asked_at: number | null;
+  note: string | null;
+  changed: TileChanged | null;
+}
+
+export interface TileWorking {
+  queries: { about?: string | null; query?: string | null; records?: number | null; as_of?: string | null }[];
+  queries_more: number;
+  figures: string[];
+  reasoning: string[];
+  untraced: string[];
+  sources: { source: string; label: string; version: string }[];
+  definitions: { name?: string; text?: string }[];
+}
+
+export interface TileOpened extends TileFace {
+  working?: TileWorking;
+}
+
+export interface TileBoard {
+  tiles: TileFace[];
+  groups: string[];
+  note: string | null;
+  /** why no question is suggested for the reader (null when some are) */
+  suggested_note?: string | null;
+  shared_decided: boolean;
+}
+
+export async function getTiles(signal?: AbortSignal): Promise<TileBoard> {
+  const res = await call("/api/tiles", { signal });
+  return (await res.json()) as TileBoard;
+}
+
+export async function openTile(id: string, signal?: AbortSignal): Promise<TileOpened> {
+  const res = await call(`/api/tiles/${encodeURIComponent(id)}`, { signal });
+  return (await res.json()) as TileOpened;
+}
+
+export async function tilesSeen(ids: string[]): Promise<{ wanted: number }> {
+  const res = await call("/api/tiles/seen", { method: "POST", json: { ids } });
+  return (await res.json()) as { wanted: number };
+}
+
+export async function addTile(question: string, place: "home" | "insights"): Promise<TileFace> {
+  const res = await call("/api/tiles", { method: "POST", json: { question, place } });
+  return (await res.json()) as TileFace;
+}
+
+export async function removeTile(id: string): Promise<void> {
+  await call(`/api/tiles/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+export async function askTileAgain(id: string): Promise<void> {
+  await call(`/api/tiles/${encodeURIComponent(id)}/again`, { method: "POST" });
+}
+
+export async function shareTile(id: string, to: string): Promise<{ shares: { recipient_key: string; recipient_name: string }[] }> {
+  const res = await call(`/api/tiles/${encodeURIComponent(id)}/share`, { method: "POST", json: { to } });
+  return (await res.json()) as { shares: { recipient_key: string; recipient_name: string }[] };
 }

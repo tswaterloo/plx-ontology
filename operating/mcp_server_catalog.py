@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 from . import (
-    action_tools, answer_gate, injection_guard, kind_confirmation, mcp_portfolio, meeting_agenda,
+    action_tools, answer_gate, ask_shell, injection_guard, kind_confirmation, mcp_portfolio, meeting_agenda,
     ontology_query, ontology_tools, ontology_tools_aggregate, ontology_tools_changes,
     ontology_tools_evidence, ontology_tools_investigate, ontology_tools_packages,
     ontology_tools_process, ontology_tools_business, ontology_tools_search, ontology_tools_sql,
@@ -250,6 +250,12 @@ AGENDA_TOOLS = frozenset(meeting_agenda.TOOL_NAMES) | frozenset(ontology_tools_c
 
 
 ACTION_TOOLS = frozenset({action_tools.TOOL_NAME})
+
+
+# plx.shell (operating/ask_shell.py): the Ask's sandboxed workspace, listed only to a session
+# whose agent definition names it and only where the sandbox can be made (``ask_shell.available``);
+# never a loop tool (``agent_loop.LOOP_TOOLS`` reads AGENDA_TOOLS only)
+SHELL_TOOLS = frozenset(ask_shell.TOOL_NAMES)
 
 
 # plx.schema / plx.find / plx.object (operating.ontology_tools), plx.around /

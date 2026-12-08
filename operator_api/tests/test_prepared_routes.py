@@ -820,7 +820,7 @@ class PreparedRoutes(unittest.TestCase):
         tools = {t.spec["name"]: t for t in simple_ask.write_tools(b, reader)}
         self.assertEqual(sorted(tools),
                          ["plx.edit_document", "plx.hand_off", "plx.make_document",
-                          "plx.prepare_write", "plx.quote",
+                          "plx.notes", "plx.prepare_write", "plx.quote",
                           "plx.read_document", "plx.read_web_link", "plx.remember",
                           "plx.template"])
         # the app gives the backend its work log (``create_app``): still no work-log tool

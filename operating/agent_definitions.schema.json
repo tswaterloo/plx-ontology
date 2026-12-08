@@ -34,13 +34,13 @@
         "limits": {
           "type": "object", "additionalProperties": false,
           "required": ["max_tool_calls", "max_consecutive_errors"],
-          "properties": {"max_tool_calls": {"$ref": "#/$defs/count"},
-                         "max_consecutive_errors": {"$ref": "#/$defs/count"}}
+          "properties": {"max_tool_calls": {"oneOf": [{"$ref": "#/$defs/count"}, {"type": "null"}]},
+                         "max_consecutive_errors": {"oneOf": [{"$ref": "#/$defs/count"}, {"type": "null"}]}}
         },
         "stop": {
           "type": "object", "additionalProperties": false, "required": ["when", "escalate_to"],
           "properties": {
-            "when": {"type": "array", "uniqueItems": true, "minItems": 1,
+            "when": {"type": "array", "uniqueItems": true, "minItems": 0,
                      "items": {"enum": ["max_tool_calls", "max_consecutive_errors"]}},
             "escalate_to": {"$ref": "#/$defs/target"}
           }

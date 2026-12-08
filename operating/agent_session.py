@@ -318,6 +318,10 @@ def allowed_tools(catalog: Sequence[Mapping[str, Any]], *, case_tools: bool = Fa
 
 
 GATE_REFUSAL = "tool_not_allowed"
+# The only built-in Claude Code tools a session may be given: the public web search. Never
+# WebFetch (a URL can carry data out; ``plx.read_web_link`` reads a link the person gives,
+# refusing private addresses), Bash, Read or any other.
+BUILTIN_TOOLS = ("WebSearch",)
 
 
 from operating.agent_session_hosts import (  # noqa: F401 - re-exported
@@ -739,9 +743,11 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
     tool_of: dict[str, str] = {}       # the client's tools/call -> its tool's name
     names: dict[str, str] = {}         # the client's forwarded call -> its tool's name
     call_args: dict[str, Any] = {}     # the client's forwarded call -> its arguments
+    # the read-loop notes ("change the read", "keep reading until...") told the model how
+    # to work (owner 12-08: nothing steers it): on only when a caller passes a guard or True
     guard_loop: ReadLoopGuard | None = (
-        None if loop_guard is False
-        else (loop_guard if isinstance(loop_guard, ReadLoopGuard) else ReadLoopGuard()))
+        loop_guard if isinstance(loop_guard, ReadLoopGuard)
+        else ReadLoopGuard() if loop_guard is True else None)
     seen: list[dict[str, Any]] = []    # their results, for a tool that ``sees_results``
 
     def note(entry: Mapping[str, Any]) -> None:
@@ -773,10 +779,14 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
             calls.discard(key)
             with lock:
                 name = names.pop(key, None)
-                call_args.pop(key, None)
+                args = call_args.pop(key, None)
                 if name is not None and isinstance(message.get("result"), Mapping):
+                    # with the call's arguments, as a local tool's own event carries them: a
+                    # plx.sql result's statement is its ``sql`` argument (the result does not
+                    # repeat it), which a tool citing it (``plx.notes`` evidence) reads
                     seen.append({"type": "tool_call", "name": name,
                                  "is_error": bool(message["result"].get("isError")),
+                                 "arguments": dict(args) if isinstance(args, Mapping) else {},
                                  "result": message["result"].get("content")})
             # where the call's time went, as the host said it (``call_phases``)
             phases = ((message.get("result") or {}).get("_meta") or {}).get("phases") \
@@ -922,7 +932,7 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
                 and isinstance(message.get("result"), Mapping):
             with lock:
                 tool_name = names.get(key)
-                tool_arguments = call_args.pop(key, None)
+                tool_arguments = call_args.get(key)   # ``emit`` pops it into ``seen``
             if tool_name:
                 nudge = guard_loop.observe(tool_name, tool_arguments, message["result"])
                 if nudge:
@@ -2923,6 +2933,9 @@ class ClaudeCodeAgent:
         # Tools the session's gate answers itself (``LocalTool``), by name: the app's
         # per-reader reads (the reader's memory); none for the scoreboard.
         self.local_tools: dict[str, LocalTool] = {}
+        # built-in Claude Code tools this session may use, by name (``BUILTIN_TOOLS``);
+        # none unless a caller names them (the Ask's ``WebSearch``)
+        self.builtin_tools: tuple[str, ...] = ()
 
     def for_question(self, question: str) -> "ClaudeCodeAgent":
         """This agent told ``question`` (its answer gate decides against it) with the reads
@@ -2942,6 +2955,15 @@ class ClaudeCodeAgent:
         told.follow_reads = session_prefetch.follow_reads if told.first_reads else None
         return told
 
+    def _builtin(self) -> list[str]:
+        """The built-in tools this session may use: only names in ``BUILTIN_TOOLS``, so
+        an unknown one (``WebFetch``, ``Bash``) fails closed."""
+        names = list(getattr(self, "builtin_tools", ()) or ())
+        bad = [n for n in names if n not in BUILTIN_TOOLS]
+        if bad:
+            raise ValueError(f"built-in tool not allowed: {', '.join(bad)}")
+        return names
+
     def argv(self, prompt: str, config: str, allowed: Sequence[str] = (),
              refused: Sequence[str] = ()) -> list[str]:
         """``--setting-sources ""`` ignores user/project settings (hooks, plugins, an
@@ -2949,12 +2971,13 @@ class ClaudeCodeAgent:
         built-in tools; only the named host tools are allowed, the others refused."""
         argv = [self.binary, "-p", prompt, "--output-format", "stream-json", "--verbose",
                 "--setting-sources", "", "--strict-mcp-config", "--mcp-config", config,
-                "--tools", "", "--no-session-persistence",
+                "--tools", ",".join(self._builtin()), "--no-session-persistence",
                 # the session's own working directory moves out of the system prompt, so
                 # every session's prompt prefix (tools, system prompt) is read from the
                 # prompt cache instead of being written to it again
                 "--exclude-dynamic-system-prompt-sections"]
-        argv += ["--allowedTools", ",".join(mcp_tool_name(name) for name in allowed)]
+        argv += ["--allowedTools", ",".join(
+            [*(mcp_tool_name(name) for name in allowed), *self._builtin()])]
         if refused:
             argv += ["--disallowedTools", ",".join(mcp_tool_name(name) for name in refused)]
         if self.model:
@@ -3380,7 +3403,8 @@ class ClaudeCodeAgent:
             if name in run.agent["timing"]:
                 run.usage[name] = run.agent["timing"][name]
         run.usage["refused_tool_calls"] = sum(1 for event in run.events
-                                              if event["name"] not in allowed)
+                                              if event["name"] not in allowed
+                                              and event["name"] not in self._builtin())
         run.agent["allowed_tools"] = allowed
         run.agent["gate_refused"] = len(refused_lines)
         run.agent["host_start"] = ("warm" if warmed is not None else "spare"

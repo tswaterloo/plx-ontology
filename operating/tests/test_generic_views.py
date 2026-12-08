@@ -427,12 +427,12 @@ class GenericViews(Fixture, unittest.TestCase):
         self.assertEqual(len({h[0] for h in handles}), 71)   # none lost, none twice
         self.assertEqual(self.rows("SELECT label FROM records WHERE handle = "
                                    "'mc://tasks/t60-5'"), [["Task 60-5"]])
-        with mock.patch.object(gv, "MAX_RECORDS", 5):   # 8 links, 78 records
-            # every reader reads as at a psql prompt (owner 11-22): no row-count refusal,
-            # the statement's own time limit (and the costly slots) bound it
-            for sql in ("SELECT count(*) FROM records", "SELECT * FROM record_links"):
-                self.assertNotIn("error", self.call({"sql": sql}, OPS), sql)
-            self.assertNotIn("error", self.call({"sql": "SELECT count(*) FROM records"}))
+        # every reader reads as at a psql prompt (owner 11-22, 12-08): no row-count guard
+        # exists; the safety ceiling (operating.runaway) and the costly slots bound a read
+        self.assertFalse(hasattr(gv, "MAX_RECORDS"))
+        for sql in ("SELECT count(*) FROM records", "SELECT * FROM record_links"):
+            self.assertNotIn("error", self.call({"sql": sql}, OPS), sql)
+        self.assertNotIn("error", self.call({"sql": "SELECT count(*) FROM records"}))
 
     def test_injection_and_unknown_input_fail_closed(self):
         odd = self.rows(f"SELECT fields->>{gv._lit(ODD)} FROM records WHERE handle = "
@@ -1035,11 +1035,10 @@ class RecordsSearch(Fixture, unittest.TestCase):
                      {"participant": "a@b.example", "sources": ["records"]},
                      {"query": "IN", "sources": ["records"], "bogus": 1}):
             self.assertEqual(self.search(args)["error"]["code"], "invalid_input", args)
-        with mock.patch.object(gv, "MAX_RECORDS", 0):   # too broad: a gap, not an error
-            out = self.search({"query": "Task", "sources": ["records"]})
-            self.assertEqual(out["documents"], [])
-            self.assertEqual(out["gaps"][0]["reason"], "too_broad")
-            self.assertFalse(out["completeness"]["complete"])
+        # no search of the records is refused as too broad (owner 12-08)
+        out = self.search({"query": "Task", "sources": ["records"]})
+        self.assertTrue(out["documents"])
+        self.assertNotIn("too_broad", [g.get("reason") for g in out.get("gaps") or ()])
 
 
     def test_label_candidates_give_every_reader_the_same_hits_as_reading_every_label(self):
@@ -1531,9 +1530,10 @@ class LinkIdIndexes(Fixture, unittest.TestCase):
         # the shape the catalog tells the model to use reads the links by that index
         # through the guarded view (a JOIN between the two security-barrier views cannot)
         from operating import ontology_tools_sql_catalog as cat
-        # the raw links are the internal readers' shape: the model is told other_record_links
-        self.assertNotRegex(cat.RULES_GENERIC.replace("not record_links", ""),
-                            r"\brecord_links\b")
+        # owner 12-08 (0118): the model reads the raw links too; the catalog says where
+        # they are, never routes it away from them
+        self.assertRegex(cat.RULES_GENERIC, r"\brecord_links\b")
+        self.assertNotIn("not record_links", cat.RULES_GENERIC)
         shape = ("SELECT link_type, count(*) FROM record_links WHERE from_id = ANY(ARRAY("
                  "SELECT record_id FROM records WHERE type = 'Customer')) GROUP BY 1")
         joined = ("SELECT l.link_type, count(*) FROM records r JOIN record_links l ON "

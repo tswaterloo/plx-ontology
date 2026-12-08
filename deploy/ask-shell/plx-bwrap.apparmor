@@ -1,0 +1,12 @@
+# The Ask workspace's sandbox (operating/ask_shell.py): bubblewrap may create the user namespace
+# it needs. Ubuntu 24.04 refuses unprivileged user namespaces to every program
+# (kernel.apparmor_restrict_unprivileged_userns=1); this grants it to /usr/bin/bwrap alone,
+# as Ubuntu 24.10+ ships for bwrap. Everything else stays refused.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile plx-bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+
+  include if exists <local/plx-bwrap>
+}

@@ -962,7 +962,8 @@ class Wiring(unittest.TestCase):
 
     def test_the_prompt_says_how_to_write_cells_tables_and_records(self):
         line = sa.REFERENCES_LINE
-        for part in ("never typed", "#row=N", "unique prefix", "with its unit"):
+        for part in ("printed by the host exactly", "#row=N", "unique prefix",
+                     "not traced to a read"):
             self.assertIn(part, line)
         for part in ("table(sql://<id>;", "record(sql://<id>["):
             self.assertIn(part, sa.BLOCKS_LINE)

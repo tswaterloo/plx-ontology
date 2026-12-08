@@ -8,6 +8,7 @@ const saveInsight = vi.fn();
 const saveMemory = vi.fn();
 const createAssistWorkflow = vi.fn();
 const getSource = vi.fn();
+const checkNote = vi.fn();
 vi.mock("@/lib/api", async (orig) => ({
   ...(await orig<typeof import("@/lib/api")>()),
   getSource: (...a: unknown[]) => getSource(...a),
@@ -16,6 +17,7 @@ vi.mock("@/lib/api", async (orig) => ({
   saveInsight: (...a: unknown[]) => saveInsight(...a),
   saveMemory: (...a: unknown[]) => saveMemory(...a),
   createAssistWorkflow: (...a: unknown[]) => createAssistWorkflow(...a),
+  checkNote: (...a: unknown[]) => checkNote(...a),
 }));
 import { peekAssistPort, peekInsightsPort, clearAssistPort, clearInsightsPort } from "@/lib/ask-port";
 import { applyEvent } from "@/lib/thread";
@@ -1350,6 +1352,39 @@ describe("coverage of what was asked (the answer's own ledger, server ask_ledger
     ]);
     expect(screen.getByTestId("extras-more")).toHaveTextContent("2 more facts are under Needs review.");
     expect(box.compareDocumentPosition(screen.getByTestId("extras-more")) & Node.DOCUMENT_POSITION_CONTAINED_BY).toBeTruthy();
+  });
+
+  it("shows the answer's assumptions under it, even with no ledger", () => {
+    const answer: Answer = {
+      ...base,
+      extras: { why: [], options: [], also_found: [], also_found_more: 0,
+        assumptions: ["Revenue is the GL sales accounts' net credits for November (New York time).", "Credit notes are netted, not left out."] },
+    };
+    render(<AnswerCard turn={{ id: "t-as", question: "q", phase: "done", streamed: "", answer }} />);
+    expect([...screen.getByTestId("extras-assumptions").querySelectorAll("li")].map((li) => li.textContent)).toEqual([
+      "Revenue is the GL sales accounts' net credits for November (New York time).",
+      "Credit notes are netted, not left out.",
+    ]);
+  });
+
+  it("shows the notebook notes the session used, and a reader may say one holds", async () => {
+    checkNote.mockResolvedValueOnce({ id: "nb-2", status: "confirmed" });
+    const answer: Answer = {
+      ...base,
+      extras: { why: [], options: [], also_found: [], also_found_more: 0, notes: [
+        { id: "nb-1", text: "Sage keeps only the outstanding amount on a PO header.", status: "confirmed", used: "read", can_check: false },
+        { id: "nb-2", text: "Credit notes keyed in AR have no GL posting.", status: "candidate", used: "added", can_check: true },
+      ] },
+    };
+    render(<AnswerCard turn={{ id: "t-nb", question: "q", phase: "done", streamed: "", answer }} />);
+    const lines = screen.getAllByTestId("extras-note");
+    expect(lines.map((li) => li.querySelector("span")?.textContent)).toEqual([
+      "Sage keeps only the outstanding amount on a PO header.", "Credit notes keyed in AR have no GL posting."]);
+    expect(lines[0].querySelector("button")).toBeNull();   // confirmed: nothing to say
+    await userEvent.click(screen.getByRole("button", { name: "Holds" }));
+    expect(checkNote).toHaveBeenCalledWith("nb-2", { holds: true });
+    await waitFor(() => expect(screen.getAllByTestId("extras-note-status")[1].textContent).toBe("(confirmed, added)"));
+    expect(screen.queryByRole("button", { name: "Holds" })).toBeNull();
   });
 
   it("shows nothing when the answer has no extras", () => {

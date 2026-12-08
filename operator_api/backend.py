@@ -752,13 +752,19 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
             return text[:MAX_OBJECTIVE]
         return question[:MAX_OBJECTIVE]
 
-    def ask(self, reader: Reader, request: m.AskRequest) -> Iterator[tuple[str, Any]]:
+    def ask(self, reader: Reader, request: m.AskRequest, *, cache: Any = None,
+            quiet: bool = False, run_settings: Optional[tuple[str, Optional[str]]] = None
+            ) -> Iterator[tuple[str, Any]]:
         """One question, streamed: a status first, then the path's progress, the cited
         sources, the answer's words and the answer. The path: a list of late purchase
         orders answers from the reader's gap inbox (the list Home shows); an employee's
         question runs the scoreboard's agent path (``agent_ask``) when the API serves it;
         any other (a fixture reader, no agent path configured) the console's objective
-        box."""
+        box. ``cache``: the answer cache the run reads and keeps to (default the shared
+        one; a saved-question tile passes one that also records the data version the
+        answer read, ``operator_api.tiles``). ``quiet``: a background ask (a tile asked
+        again off the request path) is not kept among the reader's recent questions.
+        ``run_settings``: the ``(model, effort)`` this run starts with instead of the Ask's."""
         if not self.ask_served:
             raise errors.ASK_OFF
         if self.ask_jobs.qsize() >= MAX_QUEUED_ASKS:
@@ -773,7 +779,7 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         phases: dict[str, int] = {}
         conversation = request.conversation_id or secrets.token_hex(8)
         # a service session is nobody's own: none of the per-reader writes below is made
-        nobodys = bool(getattr(reader.session, "canary", False))
+        nobodys = bool(getattr(reader.session, "canary", False)) or quiet
         yield "status", m.StatusEvent(step="understanding", message="Reading your question",
                                       elapsed_ms=ms())
         from . import simple_ask
@@ -789,7 +795,8 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         # task (a kept session's turn or one run)
         files = self._attached(request, reader)
         answer = yield from simple_ask.ask(self, reader, request, conversation, ms,
-                                           files=files)
+                                           files=files, cache=cache,
+                                           run_settings=run_settings)
         if answer.instruction is not None and answer.instruction.status == "route":
             # handed to the drafting desk (``plx.hand_off``): the app answers it there;
             # this answer is neither polished, streamed nor kept

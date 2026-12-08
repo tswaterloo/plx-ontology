@@ -40,6 +40,7 @@ const AnswerCard = dynamic(() => loadAnswerCard().then((m) => m.AnswerCard));
 const AskSidePanelContent = dynamic(() => import("@/components/ask-side-panel").then((m) => m.AskSidePanelContent));
 const AskNote = dynamic(() => import("@/components/ask-note").then((m) => m.AskNote));
 const ClarifyPart = dynamic(() => import("@/components/clarify-part").then((m) => m.ClarifyPart));
+const AskPersonCard = dynamic(() => import("@/components/ask-person-card").then((m) => m.AskPersonCard));
 const AskPortCard = dynamic(() => import("@/components/ask-port-card").then((m) => m.AskPortCard));
 const AskChatList = dynamic(() => import("@/components/ask-chats").then((m) => m.AskChatList), {
   loading: () => <div className="h-full w-full p-3" data-testid="ask-chats-skeleton" />,
@@ -913,6 +914,8 @@ function Ask() {
   // above the ONE unified composer so there are never two competing input boxes
   const latestTurn = turns[turns.length - 1];
   const activeClarify = !busy && latestTurn?.phase === "done" && latestTurn.answer?.clarify ? latestTurn.answer : null;
+  // the questions the running answer asked and waits on (plx.ask_person): answered here, the run goes on
+  const waitingAsks = busy && latestTurn ? (latestTurn.asks ?? []).filter((a) => a.state === "pending") : [];
 
   const dispatchAsk = (
     action: "submit" | "queue" | "steer",
@@ -1295,6 +1298,9 @@ function Ask() {
                       </div>
                     </div>
                   )}
+                  {waitingAsks.map((a) => (
+                    <AskPersonCard key={a.question_id} ask={a} conversationId={liveConversationId} />
+                  ))}
                   {activeClarify?.clarify && (
                     <div className="rounded-xl border border-border bg-surface/85 px-3.5 py-2.5 shadow-sm" data-testid="composer-clarify">
                       {activeClarify.clarify.question && (

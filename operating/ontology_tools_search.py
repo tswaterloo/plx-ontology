@@ -86,20 +86,18 @@ MANY_BYTES = 360000
 _NEAR_WORD = re.compile(r"[^\W_]+", re.UNICODE)
 DEFAULT_LIMIT = 20
 MAX_HITS = 50   # the contract's documents maxItems (and limit maximum)
-# Per-source wall-clock deadlines: ceilings, never waits (a healthy search returns when it is
-# done). A search finishes rather than returning partial, so the legs get 75 s
-# (SharePoint, original, Teams-only, records) and 90 s (mail), inside one 100 s outer
-# deadline; they only stop a leg that is truly stalled (HARD20 12-04 at load ~30: p90 19 s,
-# max 36 s, and 43 of 96 searches partial under the old 10 / 20 / 22 s).
-# Invariant: every inner statement limit < its leg's deadline < the outer deadline.
-SOURCE_TIMEOUT_DEFAULT_SECONDS = 75.0
-MAIL_SOURCE_TIMEOUT_DEFAULT_SECONDS = 90.0
-OUTER_TIMEOUT_DEFAULT_SECONDS = 100.0
+# Per-source wall-clock deadlines: safety ceilings only (``operating.runaway``, owner
+# 12-08: no caps except permissions), never waits: a healthy search returns when it is done
+# and a leg is stopped only when it is a runaway. Invariant: every inner statement ceiling
+# (RUNAWAY) < its leg's deadline (LEG) < the outer deadline (OUTER).
+from operating.runaway import LEG_SECONDS as _LEG, OUTER_SECONDS as _OUTER  # noqa: E402
+SOURCE_TIMEOUT_DEFAULT_SECONDS = _LEG
+MAIL_SOURCE_TIMEOUT_DEFAULT_SECONDS = _LEG
+OUTER_TIMEOUT_DEFAULT_SECONDS = _OUTER
 SOURCE_TIMEOUT_MIN_SECONDS = 0.05
 OUTER_TIMEOUT_MIN_SECONDS = 1.0
-SOURCE_TIMEOUT_MAX_SECONDS = 300.0
-OUTER_TIMEOUT_MAX_SECONDS = 300.0
-
+SOURCE_TIMEOUT_MAX_SECONDS = _LEG
+OUTER_TIMEOUT_MAX_SECONDS = _OUTER
 
 def _parse_timeout_seconds(
     raw: Any,

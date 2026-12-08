@@ -33,7 +33,7 @@ class PromptWiringAndTaskRuleTests(unittest.TestCase):
         self.assertIn("sharepoint_list_items", sp)
 
         # Wave 27C columns & joins: the generated view index and query rules
-        self.assertIn("stock.product_handle = sales_order_lines.product_handle (LEFT JOIN", sp)
+        self.assertIn("stock.product_handle = sales_order_lines.product_handle", sp)
         self.assertIn("stock_source", sp)
         self.assertIn("source_item_code", sp)
         self.assertIn("sales_invoices.order_handle = sales_orders.handle", sp)

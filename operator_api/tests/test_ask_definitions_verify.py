@@ -1,7 +1,8 @@
-"""The Ask's one set of definitions: the prompt's definition lines are made from the
-governed measures (``operating/conventions.json`` names the measure of each everyday term), so
-the prompt cannot hold a second rule for a term. Synthetic fixtures only: no real customer,
-supplier, order or item."""
+"""The Ask holds no definitions of its own (owner 12-08: "remove any hardcoded definition";
+the model reasons over the data at question time): its prompt carries no definition line,
+measure list or convention, and the saved measures stay reachable only as statements other
+people wrote ({"measure": true}). The clarify and gap blocks it may print are still offered
+and taken out. Synthetic fixtures only."""
 from __future__ import annotations
 
 import json
@@ -11,45 +12,37 @@ from operating import measures
 from operator_api import ask_blocks, simple_ask as sa
 
 
-class Definitions(unittest.TestCase):
-    def setUp(self) -> None:
-        self.spec = json.loads(sa.CONVENTIONS.read_text(encoding="utf-8"))
-        self.lines = sa.definition_lines()
-
-    def test_every_term_names_a_governed_measure(self) -> None:
-        held = measures.measures()
-        missing = [t["measure"] for t in self.spec["terms"] if t["measure"] not in held]
-        self.assertEqual(missing, [], "a term names a measure the catalogue does not hold")
-
-    def test_a_term_line_is_made_from_its_measure(self) -> None:
-        held = measures.measures()
-        text = "\n".join(self.lines)
-        for term in self.spec["terms"]:
-            m = held[term["measure"]]
-            line = next(ln for ln in self.lines if f"`{m['id']}`" in ln)
-            self.assertIn(term["term"], line)
-            self.assertIn(sa._first_sentence(m["definition"]), line)
-            for p in measures.parameters_of(m):
-                # what the measure leaves out, and what it counts in and flags, are both said
-                self.assertIn(str(p["says"]).split(" (")[0], line,
-                              f"{m['id']}: a stated exclusion is not said beside the term")
-        for c in self.spec["conventions"]:
-            self.assertIn(c["says"], text)
-
-    def test_the_prompt_says_each_definition_once(self) -> None:
+class NoDefinitions(unittest.TestCase):
+    def test_the_prompt_says_no_definition_or_convention(self) -> None:
         prompt = sa.system_prompt()
-        for line in self.lines:
-            self.assertEqual(prompt.count(line), 1, line[:60])
+        self.assertNotIn("Definitions:", prompt)
+        for m in measures.measures().values():
+            self.assertNotIn(f"`{m['id']}`", prompt)
+        spec = json.loads((sa.Path(sa.__file__).resolve().parent.parent / "operating"
+                           / "conventions.json").read_text(encoding="utf-8"))
+        for c in spec["conventions"]:
+            self.assertNotIn(c["says"], prompt)
+        self.assertIn('{"measure": true}', sa.DATA)   # said to exist, as one reading
 
-    def test_the_clarify_and_gap_blocks_are_offered_and_taken_out(self) -> None:
+    def test_the_gap_block_and_asking_the_person_are_offered_and_taken_out(self) -> None:
+        from operator_api import ask_person
         self.assertIn(ask_blocks.PROMPT_LINE, sa.system_prompt())
-        self.assertIn("```clarify", ask_blocks.PROMPT_LINE)
         self.assertIn("```gap", ask_blocks.PROMPT_LINE)
+        # a question back is the plx.ask_person tool (the run pauses), not a block that
+        # ends the turn; only the Ask, where a person waits, is told it
+        self.assertNotIn("```clarify", sa.system_prompt())
+        self.assertIn(ask_person.PROMPT_LINE, sa.system_prompt())
+        self.assertNotIn(ask_person.PROMPT_LINE, sa.system_prompt(blocks=False))
         text = "Half the orders have no date.\n```gap\n" + json.dumps(
             {"missing": "requested date on 87 of 100 open orders", "would_live": "the buyer"}) + "\n```"
         shown, asked, gaps = ask_blocks.take(text)
         self.assertEqual(shown, "Half the orders have no date.")
         self.assertEqual(len(gaps), 1)
+
+    def test_every_gap_is_kept(self) -> None:
+        text = "x\n" + "".join("```gap\n" + json.dumps({"missing": f"field {n}"}) + "\n```\n"
+                               for n in range(6))
+        self.assertEqual(len(ask_blocks.take(text)[2]), 6)
 
 
 if __name__ == "__main__":

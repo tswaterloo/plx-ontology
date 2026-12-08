@@ -688,7 +688,8 @@ class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMix
         if self.step_delay:
             time.sleep(self.step_delay)
 
-    def ask(self, reader: Reader, request: m.AskRequest) -> Iterator[tuple[str, Any]]:
+    def ask(self, reader: Reader, request: m.AskRequest, *, cache: Any = None,
+            quiet: bool = False, run_settings: Any = None) -> Iterator[tuple[str, Any]]:
         started = time.perf_counter()
 
         def ms() -> int:

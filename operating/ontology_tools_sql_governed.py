@@ -51,8 +51,7 @@ def governed(tool: Any, sql: str, views: Sequence[str], actor: Any) -> list[dict
             LOG.warning("measure exclusions unreadable", exc_info=True)
             out.append({"view": view, "status": "unknown",
                         "why": f"the measures' exclusions could not be read "
-                               f"({type(err).__name__}); check the measure before "
-                               "giving a count or total by hand"})
+                               f"({type(err).__name__})"})
             continue
         for e in found:
             decided = any(measures_mod.decides(e["leaves_out"], e["columns"], f)
@@ -64,13 +63,12 @@ def governed(tool: Any, sql: str, views: Sequence[str], actor: Any) -> list[dict
                 if now - tool._told.get(key, -1e9) <= tool.MEANING_WINDOW:
                     continue
                 tool._told[key] = now
-            note = ("these measures leave these rows out unless the question asks "
-                    "for them; this read keeps them. For a count, total, ranking or "
-                    "list, leave them out the same way (NOT (" + e["leaves_out"]
-                    + ")) and say them beside the figure: how many, their value, "
-                    "each record by number, where each is held from its "
-                    "source_systems, never from these words; a record the question "
-                    "names is reported in full")
+            # a fact about the rows, never a rule (owner 12-08: no definitions imposed):
+            # the measures' authors leave these rows out; whether this question should is
+            # the model's own judgement from the data
+            note = ("rows of this kind are in this read; the saved measures named here "
+                    "leave them out (NOT (" + e["leaves_out"] + ")): " + e["says"]
+                    + "; where each row is held: its source_systems")
             out.append({
                 "view": view, "leaves_out": e["leaves_out"], "says": e["says"],
                 "measures": e["measures"],

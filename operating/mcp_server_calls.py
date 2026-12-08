@@ -9,7 +9,7 @@ from typing import Any, Callable, Mapping
 from ontology.core import Actor
 
 from . import (
-    action_tools, agent_definitions, answer_gate, capability_guards, case_context_tools,
+    action_tools, agent_definitions, answer_gate, ask_shell, capability_guards, case_context_tools,
     host_peers, kind_confirmation, mcp_portfolio, ontology_tools, ontology_tools_packages,
     ontology_tools_search, open_refs, search_whole, session_identity, tool_results
 )
@@ -356,6 +356,11 @@ class CallsMixin:
                                for tool in self.tools if tool["name"] == name), {}))
 
     def _call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if name == ask_shell.TOOL_NAME:
+            unknown = set(arguments) - {"command"}
+            if unknown:
+                raise InputError("unknown_arguments:" + ",".join(sorted(unknown)))
+            return self._shell().run(arguments.get("command"))
         if name == ontology_tools_search.TOOL_NAME:
             # plx.documents itself, as this session's reader, its hits cut short; as many
             # as fit one response (``search_fits``); a long citation gets its short ref
@@ -456,6 +461,27 @@ class CallsMixin:
             name, arguments, actor, runtime=self.case_runtime, reads=self._evaluator_reads,
             evaluation_options=options, client_capabilities=self.client_capabilities,
             send_request=self.outbound.append, client_info=self.client_info)
+
+    def _shell(self) -> "ask_shell.Workspace":
+        """This session's workspace (``operating.ask_shell``), made at its first command:
+        the sandbox's reads are this host's own plx.sql / plx.search / plx.open calls, as
+        this session's person (``_shell_read``)."""
+        ws = getattr(self, "_shell_ws", None)
+        if ws is None:
+            ws = self._shell_ws = ask_shell.Workspace(self._shell_read)
+        return ws
+
+    def _shell_read(self, name: str, arguments: dict[str, Any]) -> Any:
+        """One read the workspace's broker asks for, while this host's plx.shell call waits
+        for its command: the host's own ``_call`` (the same gates and door as the model's
+        call); the call state the outer plx.shell call holds is put back after it."""
+        if name not in ask_shell.BROKERED:
+            raise InputError("unknown_tool")
+        saved = (getattr(self, "_unkept", None), getattr(self, "_text", None))
+        try:
+            return self._call(name, arguments)
+        finally:
+            self._unkept, self._text = saved
 
     def _refs(self) -> open_refs.Refs:
         """This session's short refs (``open_refs``)."""

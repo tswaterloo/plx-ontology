@@ -638,6 +638,54 @@ class ClarifyReply(_Model):
         return self
 
 
+class AskPersonOption(_Model):
+    """One option of a question the Ask asked the person mid-answer: a short label and,
+    when the model gave one, a one-line description."""
+    label: str
+    description: Optional[str] = Field(None, json_schema_extra=_optional)
+
+
+class AskPersonEvent(_Model):
+    """A question the Ask's session asked the person while it works (``plx.ask_person``):
+    the run waits for the answer (``POST /api/ask/runs/{conversation_id}/answer``) and goes
+    on from it. Sent when asked (``state`` pending) and again when it is answered, stopped
+    or the session ended (``ended``)."""
+    question_id: str
+    question: str
+    options: list[AskPersonOption] = Field(default_factory=list, max_length=4)
+    allow_other: bool = True
+    state: Literal["pending", "answered", "stopped", "ended"] = "pending"
+    answer: Optional[str] = Field(None, json_schema_extra=_optional,
+                                  description="The person's answer: the option's label or "
+                                              "their own words.")
+    option: Optional[str] = Field(None, json_schema_extra=_optional,
+                                  description="The option's label when they picked one.")
+
+
+class AskPersonReply(_Model):
+    """The person's answer to a question their running Ask asked them: an option's index or
+    their own words."""
+    question_id: str = Field(min_length=1, max_length=40)
+    option: Optional[int] = Field(None, ge=0, le=3)
+    text: Optional[str] = Field(None, min_length=1, max_length=400)
+
+    @model_validator(mode="after")
+    def _one(self) -> "AskPersonReply":
+        if (self.option is None) == (self.text is None):
+            raise ValueError("Pick one option or write an answer.")
+        return self
+
+
+class AskPersonAnswered(_Model):
+    """What became of the person's answer: ``answered`` (the run goes on from it), or why
+    not (``not_pending``: answered, stopped or ended already; ``unknown``: no such
+    question; ``bad_option``; ``no_other``: this question takes only its options;
+    ``empty``; ``no_person``: the run asks nobody)."""
+    question_id: str
+    outcome: Literal["answered", "not_pending", "unknown", "bad_option", "no_other", "empty",
+                     "no_person"]
+
+
 class MeasureCited(_Model):
     """A named measure of the catalogue (``operating/measures.json``) an answer's figures
     rest on: what it counts, the team that owns the definition and its version (changes
@@ -747,6 +795,15 @@ class CitedTable(_Model):
                                       description="The views the query reads and the filters it applies.")
     profile: Optional[CitedProfile] = Field(None, json_schema_extra=_optional,
                                             description="Structured result profile and coverage metadata for the Sources panel.")
+    read_from: Optional[Literal["standby", "primary"]] = Field(
+        None, json_schema_extra=_optional,
+        description="Where the rows were read: the standby replica or the primary (with why, "
+                    "in read_note).")
+    standby_lag_seconds: Optional[float] = Field(
+        None, json_schema_extra=_optional,
+        description="How far behind the primary the standby was when the rows were read.")
+    read_note: Optional[str] = Field(None, json_schema_extra=_optional,
+                                     description="Why the primary was read, when it was.")
 
 
 class EvidenceFact(_Model):
@@ -921,6 +978,20 @@ class AnswerOption(_Model):
                                "rests on, printed from the records.")
 
 
+NoteStatus = Literal["candidate", "confirmed", "unconfirmed", "disputed"]
+
+
+class AnswerNote(_Model):
+    """A data notebook note an answer's session read, added or checked (``notebook.shown``),
+    shown with the answer's working."""
+    id: str
+    text: str
+    status: NoteStatus
+    used: Literal["read", "added", "checked"]
+    can_check: bool = Field(False, description="The reader may say whether it holds "
+                            "(POST /api/notebook/{id}/check): not theirs, not yet confirmed.")
+
+
 class AnswerExtras(_Model):
     """What the host prints under an answer from its own ledger (``ask_extras``), no model
     call: the basis and options of a decision-shaped question, and facts found but not
@@ -932,6 +1003,14 @@ class AnswerExtras(_Model):
                                   "and the answer does not state, at most a few.")
     also_found_more: int = Field(0, ge=0, description="How many more such facts are in the "
                                  "answer's \"Needs review\" panel, not listed.")
+    assumptions: list[str] = Field(default_factory=list, json_schema_extra=_optional,
+                                   description="The choices the answer rests on, in plain "
+                                   "words (what a term was taken to mean, the period and time "
+                                   "zone, what was included or left out, currency handling, "
+                                   "which source was trusted, what could not be verified).")
+    notes: list[AnswerNote] = Field(default_factory=list, json_schema_extra=_optional,
+                                    description="The data notebook's notes the session read, "
+                                    "added or checked, as this reader may read them.")
 
 
 class AnswerStateCard(_Model):
@@ -1059,6 +1138,10 @@ class AnswerPayload(_Model):
         None, json_schema_extra=_optional,
         description="Why and Options (a decision-shaped question) and Also found, printed "
                     "from the answer's own ledger (``ask_extras``).")
+    asked: list[AskPersonEvent] = Field(
+        default_factory=list, json_schema_extra=_optional,
+        description="The questions the session asked the person while it worked and what "
+                    "they answered, in order (``plx.ask_person``).")
     clarify: Optional[Clarify] = Field(
         None, json_schema_extra=_optional,
         description="One question asked back because the answer turns on a choice the "
@@ -1293,7 +1376,7 @@ class ChartsEvent(_Model):
 ASK_EVENTS: dict[str, type[_Model]] = {
     "understanding": UnderstandingEvent, "status": StatusEvent, "sources": SourcesEvent,
     "verdict": VerdictEvent, "charts": ChartsEvent, "token": TokenEvent,
-    "answer": AnswerPayload, "error": ErrorBody}
+    "ask_person": AskPersonEvent, "answer": AnswerPayload, "error": ErrorBody}
 
 
 # ---- events ------------------------------------------------------------------------------
@@ -2951,7 +3034,77 @@ class FeedbackRequest(_Model):
 class FeedbackResponse(_Model):
     ok: bool
     feedback_id: str
-    stored_in: list[Literal["search.feedback", "feedback_log", "feedback_store"]]
+    stored_in: list[Literal["search.feedback", "feedback_log", "feedback_store", "notebook"]]
+    note_id: Optional[str] = Field(None, json_schema_extra=_optional,
+                                   description="The data notebook's candidate note the "
+                                   "correction became (``notebook.from_correction``).")
+
+
+class NoteCheck(_Model):
+    at: str
+    kind: Literal["person", "run"]
+    holds: bool
+    by: str
+    said: Optional[str] = None
+
+
+class NotebookNote(_Model):
+    """One note of the company's data notebook (``operator_api.notebook``) as this reader may
+    read it: the fact, its evidence, who wrote and who confirmed it, and every check."""
+    id: str
+    text: str
+    status: NoteStatus
+    source: Literal["ask", "correction", "seed", "person", "activity"]
+    at: str
+    by: str
+    confirmed_by: Optional[str] = None
+    confirmed_at: Optional[str] = None
+    evidence: list[dict[str, Any]] = Field(default_factory=list)
+    checks: list[NoteCheck] = Field(default_factory=list)
+    yours: bool = False
+    can_check: bool = False
+    # a note about a person (the people map): who, the newest activity that supports it,
+    # whether it faded (nothing supports it lately) or their own correction outranks it
+    about: Optional[str] = None
+    about_name: Optional[str] = None
+    supported_at: Optional[str] = None
+    faded: bool = False
+    outranked: bool = False
+
+
+class NotebookList(_Model):
+    notes: list[NotebookNote]
+    total: int
+
+
+class PersonQuestion(_Model):
+    id: str
+    question: str
+    why: Optional[str] = None
+
+
+class PersonNotes(_Model):
+    """What the Workbench noted about one person from what they do, as this reader may read
+    it; ``hidden``: notes about them this reader may not read (counted, not shown)."""
+    about: str
+    name: Optional[str] = None
+    read_through: Optional[str] = None
+    notes: list[NotebookNote]
+    hidden: int = 0
+    questions: list[PersonQuestion] = Field(default_factory=list)
+
+
+class PersonCorrectionRequest(_Model):
+    """A person's correction of what was noted about them, in their words, and the notes of
+    theirs it replaces."""
+    text: str = Field(min_length=1, max_length=4000)
+    replaces: list[str] = Field(default_factory=list, max_length=200)
+
+
+class NotebookCheckRequest(_Model):
+    """A person's word on a note: it holds (they agree) or it does not, and what they know."""
+    holds: bool
+    said: Optional[str] = Field(None, max_length=4000)
 
 
 FeedbackKind = Literal["answer", "alert", "page", "record", "list", "ui", "general"]
@@ -6746,6 +6899,9 @@ class AskChart(_Model):
     as_of: Optional[str] = None
     sql: Optional[str] = Field(None, description="The statement whose rows it draws: pinned "
                                "(POST /api/insights) it reads again as whoever opens it.")
+    assumptions: list[str] = Field(default_factory=list, json_schema_extra=_optional,
+                                   description="The choices the answer that drew it rests on "
+                                   "(``AnswerExtras.assumptions``), shown with its working.")
     spec: Optional[ChartSpec] = Field(None, json_schema_extra=_optional,
                                       description="What it was drawn as (pinning keeps it).")
     rows: Optional[int] = Field(None, json_schema_extra=_optional,

@@ -270,6 +270,8 @@ def main(argv: list[str] | None = None, *, ready: Any = None, fixtures: Any = No
             start = getattr(backend, "start_recurring", None)
             if callable(start):   # the standby never runs them: one process runs each
                 start()
+            from . import tiles   # saved-question tiles asked again when their data moved
+            tiles.start(backend)
         served = (f"unix:{args.unix_socket}" if args.unix_socket
                   else f"http://{args.bind}:{args.port}")
         print(f'{{"operator_api": "{served}", "mode": "{mode}"}}', file=sys.stderr, flush=True)

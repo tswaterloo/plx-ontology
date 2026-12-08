@@ -11,7 +11,8 @@ import { formatDate, internalType, objectHref, plural, proseMoney, readable, rec
 import { fieldPairs, parseMarkdown, splitTables, type Block } from "@/lib/markdown";
 import { lastPick, rememberPick } from "@/lib/picks";
 import { toggleSaved, useSaved } from "@/lib/saved";
-import type { Answer, Fact, ObjectRef, Source, Understanding } from "@/lib/types";
+import type { Answer, AskPersonEvent, Fact, ObjectRef, Source, Understanding } from "@/lib/types";
+import { AskedPerson } from "./ask-person-card";
 import { CheckedList, ConflictCard, conflictField, Disclosure, FactList, FreshnessLabel, HiddenNotice, isRealConflict, missingText, NotFoundSection, unconfirmed } from "./answer-parts";
 import { EvidenceTrailCard, trailNextAction, trailStepCount } from "./evidence-trail";
 import { deduplicateEvidence, EvidenceList } from "./evidence-list";
@@ -102,6 +103,8 @@ export interface Turn {
   simple?: boolean;
   /** Genie Space label if the question was asked inside a scoped department space. */
   spaceLabel?: string;
+  /** The questions the session asked the person while it worked (plx.ask_person), latest state each. */
+  asks?: AskPersonEvent[];
 }
 
 /** What the person picked to disambiguate: an object id plus its label. */
@@ -925,8 +928,11 @@ export function AnswerCard(props: CardProps) {
   if (!isSimple(turn)) return <FullAnswerCard {...props} />;
   const busy = turn.phase === "thinking" || turn.phase === "streaming";
   const canDeeper = turn.phase === "done" && !!onDeeper && !turn.request?.extra?.deep && !turn.answer?.assistant_unavailable;
+  // what the run asked the person on the way (the answer keeps it; live, the stream does)
+  const asked = turn.answer?.asked?.length ? turn.answer.asked : (turn.asks ?? []);
   return (
     <>
+      <AskedPerson asks={asked} />
       <SimpleAnswer
         turnId={turn.id}
         answer={turn.answer}

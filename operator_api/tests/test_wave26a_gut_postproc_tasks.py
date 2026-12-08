@@ -334,22 +334,14 @@ class Fix4FollowUpThreadStateAndMethodTests(unittest.TestCase):
             warm.turn(asker, object(), "conv-1", "Now break that down by SKU", history, lambda _l: None, None)
         warm.close_all()
 
-        # Turn 1 has no Active Thread State block; Turn 2 inherits exact scope (plx.legs removed)
-        self.assertNotIn("Active Thread State", sess.prompts[0])
-        p2 = sess.prompts[1]
-        self.assertIn("Active Thread State", p2)
-        self.assertNotIn("plx.legs", p2)
-        self.assertIn("Soapbox", p2)
-        self.assertIn("2026-10-01..2026-10-31", p2)
-        self.assertIn("CAD", p2)
-        self.assertIn("sales_invoices", p2)
-
-        # Cold-restarted Turn 2 also injects Active Thread State extracted from history
+        # owner 12-08: no host-made "thread state" on any turn; a kept session holds the
+        # conversation itself, and a cold turn is told the conversation as it was said
+        for p in sess.prompts:
+            self.assertNotIn("Active Thread State", p)
+            self.assertNotIn("plx.legs", p)
         cold_prompt = sa.task("Now break that down by SKU", history)
-        self.assertIn("Active Thread State", cold_prompt)
-        self.assertIn("PO-100873", cold_prompt)
-        self.assertIn("CAD", cold_prompt)
-        self.assertNotIn("plx.legs", cold_prompt)
+        self.assertNotIn("Active Thread State", cold_prompt)
+        self.assertIn("Soapbox CAD sales for Oct 2026 were 50,000 CAD (PO-100873).", cold_prompt)
 
 class NeonReviewRegressionTests(unittest.TestCase):
     """Focused regressions for all Neon Review findings (1 P0, 4 P1, 4 Nits)."""
@@ -567,8 +559,12 @@ class NeonReviewRegressionTests(unittest.TestCase):
             # Warm Turn 3 must still carry PO-100873 + CAD from Turn 1!
             warm.turn(asker, object(), "conv-cold", "Top 3 only", hist_turn3, lambda _l: None, None)
         warm.close_all()
-        self.assertIn("PO-100873", sess.prompts[1])
-        self.assertIn("CAD", sess.prompts[1])
+        # the cold turn is told the conversation as it was said; the kept session then holds
+        # it in its own context, so the warm turn is the question alone (owner 12-08: no
+        # host-made "thread state" guess on top of the conversation)
+        self.assertIn("PO-100873 totaled 50,000 CAD.", sess.prompts[0])
+        self.assertTrue(sess.prompts[1].rstrip().endswith("Question: Top 3 only"))
+        self.assertNotIn("Active Thread State", sess.prompts[1])
 
 
 

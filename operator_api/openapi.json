@@ -1584,6 +1584,22 @@
             "title": "Also Found More",
             "type": "integer"
           },
+          "assumptions": {
+            "description": "The choices the answer rests on, in plain words (what a term was taken to mean, the period and time zone, what was included or left out, currency handling, which source was trusted, what could not be verified).",
+            "items": {
+              "type": "string"
+            },
+            "title": "Assumptions",
+            "type": "array"
+          },
+          "notes": {
+            "description": "The data notebook's notes the session read, added or checked, as this reader may read them.",
+            "items": {
+              "$ref": "#/components/schemas/AnswerNote"
+            },
+            "title": "Notes",
+            "type": "array"
+          },
           "options": {
             "items": {
               "$ref": "#/components/schemas/AnswerOption"
@@ -1669,6 +1685,53 @@
           "plain"
         ],
         "title": "AnswerInspect",
+        "type": "object"
+      },
+      "AnswerNote": {
+        "additionalProperties": false,
+        "description": "A data notebook note an answer's session read, added or checked (``notebook.shown``),\nshown with the answer's working.",
+        "properties": {
+          "can_check": {
+            "default": false,
+            "description": "The reader may say whether it holds (POST /api/notebook/{id}/check): not theirs, not yet confirmed.",
+            "title": "Can Check",
+            "type": "boolean"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "candidate",
+              "confirmed",
+              "unconfirmed",
+              "disputed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "used": {
+            "enum": [
+              "read",
+              "added",
+              "checked"
+            ],
+            "title": "Used",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "status",
+          "used"
+        ],
+        "title": "AnswerNote",
         "type": "object"
       },
       "AnswerOption": {
@@ -1781,6 +1844,14 @@
           "answer_id": {
             "title": "Answer Id",
             "type": "string"
+          },
+          "asked": {
+            "description": "The questions the session asked the person while it worked and what they answered, in order (``plx.ask_person``).",
+            "items": {
+              "$ref": "#/components/schemas/AskPersonEvent"
+            },
+            "title": "Asked",
+            "type": "array"
           },
           "assistant_unavailable": {
             "anyOf": [
@@ -2727,6 +2798,14 @@
               }
             ],
             "title": "As Of"
+          },
+          "assumptions": {
+            "description": "The choices the answer that drew it rests on (``AnswerExtras.assumptions``), shown with its working.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Assumptions",
+            "type": "array"
           },
           "currency": {
             "anyOf": [
@@ -3864,6 +3943,172 @@
           }
         },
         "title": "AskOptionalityResolveRequest",
+        "type": "object"
+      },
+      "AskPersonAnswered": {
+        "additionalProperties": false,
+        "description": "What became of the person's answer: ``answered`` (the run goes on from it), or why\nnot (``not_pending``: answered, stopped or ended already; ``unknown``: no such\nquestion; ``bad_option``; ``no_other``: this question takes only its options;\n``empty``; ``no_person``: the run asks nobody).",
+        "properties": {
+          "outcome": {
+            "enum": [
+              "answered",
+              "not_pending",
+              "unknown",
+              "bad_option",
+              "no_other",
+              "empty",
+              "no_person"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          },
+          "question_id": {
+            "title": "Question Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "question_id",
+          "outcome"
+        ],
+        "title": "AskPersonAnswered",
+        "type": "object"
+      },
+      "AskPersonEvent": {
+        "additionalProperties": false,
+        "description": "A question the Ask's session asked the person while it works (``plx.ask_person``):\nthe run waits for the answer (``POST /api/ask/runs/{conversation_id}/answer``) and goes\non from it. Sent when asked (``state`` pending) and again when it is answered, stopped\nor the session ended (``ended``).",
+        "properties": {
+          "allow_other": {
+            "default": true,
+            "title": "Allow Other",
+            "type": "boolean"
+          },
+          "answer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The person's answer: the option's label or their own words.",
+            "title": "Answer"
+          },
+          "option": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The option's label when they picked one.",
+            "title": "Option"
+          },
+          "options": {
+            "items": {
+              "$ref": "#/components/schemas/AskPersonOption"
+            },
+            "maxItems": 4,
+            "title": "Options",
+            "type": "array"
+          },
+          "question": {
+            "title": "Question",
+            "type": "string"
+          },
+          "question_id": {
+            "title": "Question Id",
+            "type": "string"
+          },
+          "state": {
+            "default": "pending",
+            "enum": [
+              "pending",
+              "answered",
+              "stopped",
+              "ended"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "question_id",
+          "question"
+        ],
+        "title": "AskPersonEvent",
+        "type": "object"
+      },
+      "AskPersonOption": {
+        "additionalProperties": false,
+        "description": "One option of a question the Ask asked the person mid-answer: a short label and,\nwhen the model gave one, a one-line description.",
+        "properties": {
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "label"
+        ],
+        "title": "AskPersonOption",
+        "type": "object"
+      },
+      "AskPersonReply": {
+        "additionalProperties": false,
+        "description": "The person's answer to a question their running Ask asked them: an option's index or\ntheir own words.",
+        "properties": {
+          "option": {
+            "anyOf": [
+              {
+                "maximum": 3.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Option"
+          },
+          "question_id": {
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Question Id",
+            "type": "string"
+          },
+          "text": {
+            "anyOf": [
+              {
+                "maxLength": 400,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Text"
+          }
+        },
+        "required": [
+          "question_id"
+        ],
+        "title": "AskPersonReply",
         "type": "object"
       },
       "AskRequest": {
@@ -9758,6 +10003,53 @@
         "title": "BizTable",
         "type": "object"
       },
+      "Body_tile_add_api_tiles_post": {
+        "properties": {
+          "place": {
+            "default": "home",
+            "title": "Place",
+            "type": "string"
+          },
+          "question": {
+            "title": "Question",
+            "type": "string"
+          }
+        },
+        "required": [
+          "question"
+        ],
+        "title": "Body_tile_add_api_tiles_post",
+        "type": "object"
+      },
+      "Body_tile_share_api_tiles__tile_id__share_post": {
+        "properties": {
+          "to": {
+            "title": "To",
+            "type": "string"
+          }
+        },
+        "required": [
+          "to"
+        ],
+        "title": "Body_tile_share_api_tiles__tile_id__share_post",
+        "type": "object"
+      },
+      "Body_tiles_seen_api_tiles_seen_post": {
+        "properties": {
+          "ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "ids"
+        ],
+        "title": "Body_tiles_seen_api_tiles_seen_post",
+        "type": "object"
+      },
       "BrandKitPayload": {
         "properties": {
           "accent_color": {
@@ -12280,6 +12572,34 @@
             "description": "The statement the session ran for these rows (a named measure's: the one the catalogue made).",
             "title": "Query"
           },
+          "read_from": {
+            "anyOf": [
+              {
+                "enum": [
+                  "standby",
+                  "primary"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the rows were read: the standby replica or the primary (with why, in read_note).",
+            "title": "Read From"
+          },
+          "read_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the primary was read, when it was.",
+            "title": "Read Note"
+          },
           "records": {
             "description": "The rows or hits the result held (``rows`` may show fewer).",
             "minimum": 0,
@@ -12314,6 +12634,18 @@
             },
             "title": "Rows",
             "type": "array"
+          },
+          "standby_lag_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How far behind the primary the standby was when the rows were read.",
+            "title": "Standby Lag Seconds"
           },
           "work": {
             "anyOf": [
@@ -15973,6 +16305,18 @@
             "title": "Feedback Id",
             "type": "string"
           },
+          "note_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The data notebook's candidate note the correction became (``notebook.from_correction``).",
+            "title": "Note Id"
+          },
           "ok": {
             "title": "Ok",
             "type": "boolean"
@@ -15982,7 +16326,8 @@
               "enum": [
                 "search.feedback",
                 "feedback_log",
-                "feedback_store"
+                "feedback_store",
+                "notebook"
               ],
               "type": "string"
             },
@@ -24789,6 +25134,50 @@
         "title": "NotRun",
         "type": "object"
       },
+      "NoteCheck": {
+        "additionalProperties": false,
+        "properties": {
+          "at": {
+            "title": "At",
+            "type": "string"
+          },
+          "by": {
+            "title": "By",
+            "type": "string"
+          },
+          "holds": {
+            "title": "Holds",
+            "type": "boolean"
+          },
+          "kind": {
+            "enum": [
+              "person",
+              "run"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "said": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Said"
+          }
+        },
+        "required": [
+          "at",
+          "kind",
+          "holds",
+          "by"
+        ],
+        "title": "NoteCheck",
+        "type": "object"
+      },
       "NoteFeedbackRequest": {
         "additionalProperties": false,
         "description": "A free note on a page, a record, a list, the app itself or anything else.",
@@ -24879,6 +25268,198 @@
           "note"
         ],
         "title": "NoteFeedbackRequest",
+        "type": "object"
+      },
+      "NotebookCheckRequest": {
+        "additionalProperties": false,
+        "description": "A person's word on a note: it holds (they agree) or it does not, and what they know.",
+        "properties": {
+          "holds": {
+            "title": "Holds",
+            "type": "boolean"
+          },
+          "said": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Said"
+          }
+        },
+        "required": [
+          "holds"
+        ],
+        "title": "NotebookCheckRequest",
+        "type": "object"
+      },
+      "NotebookList": {
+        "additionalProperties": false,
+        "properties": {
+          "notes": {
+            "items": {
+              "$ref": "#/components/schemas/NotebookNote"
+            },
+            "title": "Notes",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "notes",
+          "total"
+        ],
+        "title": "NotebookList",
+        "type": "object"
+      },
+      "NotebookNote": {
+        "additionalProperties": false,
+        "description": "One note of the company's data notebook (``operator_api.notebook``) as this reader may\nread it: the fact, its evidence, who wrote and who confirmed it, and every check.",
+        "properties": {
+          "about": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "About"
+          },
+          "about_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "About Name"
+          },
+          "at": {
+            "title": "At",
+            "type": "string"
+          },
+          "by": {
+            "title": "By",
+            "type": "string"
+          },
+          "can_check": {
+            "default": false,
+            "title": "Can Check",
+            "type": "boolean"
+          },
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/NoteCheck"
+            },
+            "title": "Checks",
+            "type": "array"
+          },
+          "confirmed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmed At"
+          },
+          "confirmed_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmed By"
+          },
+          "evidence": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Evidence",
+            "type": "array"
+          },
+          "faded": {
+            "default": false,
+            "title": "Faded",
+            "type": "boolean"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "outranked": {
+            "default": false,
+            "title": "Outranked",
+            "type": "boolean"
+          },
+          "source": {
+            "enum": [
+              "ask",
+              "correction",
+              "seed",
+              "person",
+              "activity"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "candidate",
+              "confirmed",
+              "unconfirmed",
+              "disputed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "supported_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Supported At"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "yours": {
+            "default": false,
+            "title": "Yours",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "text",
+          "status",
+          "source",
+          "at",
+          "by"
+        ],
+        "title": "NotebookNote",
         "type": "object"
       },
       "ObjectPage": {
@@ -25662,6 +26243,31 @@
         "title": "Person",
         "type": "object"
       },
+      "PersonCorrectionRequest": {
+        "additionalProperties": false,
+        "description": "A person's correction of what was noted about them, in their words, and the notes of\ntheirs it replaces.",
+        "properties": {
+          "replaces": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 200,
+            "title": "Replaces",
+            "type": "array"
+          },
+          "text": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "title": "PersonCorrectionRequest",
+        "type": "object"
+      },
       "PersonKnows": {
         "additionalProperties": false,
         "description": "Who knows what (``plx.aggregate`` mode ``who_knows``): what one person of ours\ncorresponds about most, counted over the messages the reader may read, and the open\nthreads waiting on their reply. Counts only: never a message's text.",
@@ -25714,6 +26320,93 @@
           "messages"
         ],
         "title": "PersonKnows",
+        "type": "object"
+      },
+      "PersonNotes": {
+        "additionalProperties": false,
+        "description": "What the Workbench noted about one person from what they do, as this reader may read\nit; ``hidden``: notes about them this reader may not read (counted, not shown).",
+        "properties": {
+          "about": {
+            "title": "About",
+            "type": "string"
+          },
+          "hidden": {
+            "default": 0,
+            "title": "Hidden",
+            "type": "integer"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "notes": {
+            "items": {
+              "$ref": "#/components/schemas/NotebookNote"
+            },
+            "title": "Notes",
+            "type": "array"
+          },
+          "questions": {
+            "items": {
+              "$ref": "#/components/schemas/PersonQuestion"
+            },
+            "title": "Questions",
+            "type": "array"
+          },
+          "read_through": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Read Through"
+          }
+        },
+        "required": [
+          "about",
+          "notes"
+        ],
+        "title": "PersonNotes",
+        "type": "object"
+      },
+      "PersonQuestion": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "question": {
+            "title": "Question",
+            "type": "string"
+          },
+          "why": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Why"
+          }
+        },
+        "required": [
+          "id",
+          "question"
+        ],
+        "title": "PersonQuestion",
         "type": "object"
       },
       "PlaybookAddress": {
@@ -41422,6 +42115,9 @@
                     "answer": {
                       "$ref": "#/components/schemas/AnswerPayload"
                     },
+                    "ask_person": {
+                      "$ref": "#/components/schemas/AskPersonEvent"
+                    },
                     "charts": {
                       "$ref": "#/components/schemas/ChartsEvent"
                     },
@@ -41447,7 +42143,7 @@
                 }
               }
             },
-            "description": "Server-sent events. Each event's `event:` is its name and `data:` one JSON object: understanding (UnderstandingEvent), status (StatusEvent: a plain-words progress step), sources (SourcesEvent), verdict (VerdictEvent: the answer's first line once the answer gate accepts it), token (TokenEvent), answer (AnswerPayload, last), error (ErrorBody, last)."
+            "description": "Server-sent events. Each event's `event:` is its name and `data:` one JSON object: understanding (UnderstandingEvent), status (StatusEvent: a plain-words progress step), sources (SourcesEvent), verdict (VerdictEvent: the answer's first line once the answer gate accepts it), token (TokenEvent), ask_person (AskPersonEvent: a question the session asks you and waits on, again once it is answered), answer (AnswerPayload, last), error (ErrorBody, last)."
           },
           "401": {
             "content": {
@@ -42053,6 +42749,90 @@
         ]
       }
     },
+    "/api/ask/runs/{conversation_id}/answer": {
+      "post": {
+        "description": "Answer the question your running Ask asked you (``plx.ask_person``): an option's\nindex or your own words. The run goes on from it in the same session. Only your own\nrun of this conversation hears it (404 otherwise); 409 when the question is not\nwaiting any more or the answer does not fit it (the outcome says which).",
+        "operationId": "ask_run_answer_api_ask_runs__conversation_id__answer_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "conversation_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9_-]{1,80}$",
+              "title": "Conversation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AskPersonReply"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AskPersonAnswered"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AskPersonAnswered"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Ask Run Answer",
+        "tags": [
+          "ask"
+        ]
+      }
+    },
     "/api/ask/runs/{conversation_id}/stop": {
       "post": {
         "description": "Explicitly stop an in-flight Ask run for one of your conversations.",
@@ -42133,6 +42913,9 @@
                     "answer": {
                       "$ref": "#/components/schemas/AnswerPayload"
                     },
+                    "ask_person": {
+                      "$ref": "#/components/schemas/AskPersonEvent"
+                    },
                     "charts": {
                       "$ref": "#/components/schemas/ChartsEvent"
                     },
@@ -42158,7 +42941,7 @@
                 }
               }
             },
-            "description": "Server-sent events. Each event's `event:` is its name and `data:` one JSON object: understanding (UnderstandingEvent), status (StatusEvent: a plain-words progress step), sources (SourcesEvent), verdict (VerdictEvent: the answer's first line once the answer gate accepts it), token (TokenEvent), answer (AnswerPayload, last), error (ErrorBody, last)."
+            "description": "Server-sent events. Each event's `event:` is its name and `data:` one JSON object: understanding (UnderstandingEvent), status (StatusEvent: a plain-words progress step), sources (SourcesEvent), verdict (VerdictEvent: the answer's first line once the answer gate accepts it), token (TokenEvent), ask_person (AskPersonEvent: a question the session asks you and waits on, again once it is answered), answer (AnswerPayload, last), error (ErrorBody, last)."
           },
           "401": {
             "content": {
@@ -52179,6 +52962,150 @@
         ]
       }
     },
+    "/api/notebook": {
+      "get": {
+        "description": "The company's data notebook as you may read it: every note whose words match\n``query`` (none: every note), with its evidence, status and checks.",
+        "operationId": "notebook_list_api_notebook_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 2000,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Query"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotebookList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Notebook List",
+        "tags": [
+          "feedback"
+        ]
+      }
+    },
+    "/api/notebook/{note_id}/check": {
+      "post": {
+        "description": "Say whether a note holds: a person other than its writer agreeing confirms it;\nsaying it does not hold disputes it. A note you may not read is not found.",
+        "operationId": "notebook_check_api_notebook__note_id__check_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "note_id",
+            "required": true,
+            "schema": {
+              "title": "Note Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NotebookCheckRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotebookNote"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Notebook Check",
+        "tags": [
+          "feedback"
+        ]
+      }
+    },
     "/api/object-impact/{mode}/{object_type}/{object_id}": {
       "get": {
         "description": "A record's Impact panel, read on demand: what a change (a delay of N days, out\nof stock, a customer lost, a price change) puts at risk downstream, or why an order\nis late or unprofitable. Not found reads the same as a record the reader cannot\nsee; nothing is written.",
@@ -52669,6 +53596,134 @@
         "summary": "Page",
         "tags": [
           "object"
+        ]
+      }
+    },
+    "/api/people/notes": {
+      "get": {
+        "description": "What the Workbench has noted about a person from what they do (``me``: you), as\nyou may read it: the notebook's rules decide each note (the owner reads all), and\nhow many you may not read is said. Their suggested questions come with them.",
+        "operationId": "person_notes_api_people_notes_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "about",
+            "required": false,
+            "schema": {
+              "default": "me",
+              "maxLength": 80,
+              "minLength": 2,
+              "title": "About",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonNotes"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Person Notes",
+        "tags": [
+          "feedback"
+        ]
+      }
+    },
+    "/api/people/notes/correct": {
+      "post": {
+        "description": "Correct what the Workbench noted about you, in your own words: kept as your word,\nit outranks every note it replaces (only notes about you).",
+        "operationId": "person_correct_api_people_notes_correct_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PersonCorrectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotebookNote"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Person Correct",
+        "tags": [
+          "feedback"
         ]
       }
     },
@@ -56646,6 +57701,625 @@
         "summary": "Templates Fill",
         "tags": [
           "templates"
+        ]
+      }
+    },
+    "/api/tiles": {
+      "get": {
+        "description": "Your tiles (the default questions, your own and those shared with you), each with\nits pinned answer when it was answered under your current access.",
+        "operationId": "tiles_board_api_tiles_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Tiles Board",
+        "tags": [
+          "tiles"
+        ]
+      },
+      "post": {
+        "description": "Add a tile: a question of yours, answered in the background and pinned.",
+        "operationId": "tile_add_api_tiles_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_tile_add_api_tiles_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Tile Add",
+        "tags": [
+          "tiles"
+        ]
+      }
+    },
+    "/api/tiles/seen": {
+      "post": {
+        "description": "The tiles now on your screen: one never answered is asked in the background; one\nanswered is checked against the data it read.",
+        "operationId": "tiles_seen_api_tiles_seen_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_tiles_seen_api_tiles_seen_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Tiles Seen",
+        "tags": [
+          "tiles"
+        ]
+      }
+    },
+    "/api/tiles/{tile_id}": {
+      "delete": {
+        "description": "Take a tile off your boards: your own question is deleted with its shares; a\ndefault or shared one is hidden for you.",
+        "operationId": "tile_remove_api_tiles__tile_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tile_id",
+            "required": true,
+            "schema": {
+              "pattern": "^(d-[a-z0-9_]{1,60}|t[0-9a-f]{16})$",
+              "title": "Tile Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Tile Remove",
+        "tags": [
+          "tiles"
+        ]
+      },
+      "get": {
+        "description": "One tile with its whole answer and how it was worked out.",
+        "operationId": "tile_open_api_tiles__tile_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tile_id",
+            "required": true,
+            "schema": {
+              "pattern": "^(d-[a-z0-9_]{1,60}|t[0-9a-f]{16})$",
+              "title": "Tile Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Tile Open",
+        "tags": [
+          "tiles"
+        ]
+      }
+    },
+    "/api/tiles/{tile_id}/again": {
+      "post": {
+        "description": "Ask this tile again now (in the background), whether or not its data moved.",
+        "operationId": "tile_again_api_tiles__tile_id__again_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tile_id",
+            "required": true,
+            "schema": {
+              "pattern": "^(d-[a-z0-9_]{1,60}|t[0-9a-f]{16})$",
+              "title": "Tile Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Tile Again",
+        "tags": [
+          "tiles"
+        ]
+      }
+    },
+    "/api/tiles/{tile_id}/share": {
+      "post": {
+        "description": "Share one of your own tiles' question with a colleague: their answer is asked as\nthem, through their own access, never yours.",
+        "operationId": "tile_share_api_tiles__tile_id__share_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tile_id",
+            "required": true,
+            "schema": {
+              "pattern": "^(d-[a-z0-9_]{1,60}|t[0-9a-f]{16})$",
+              "title": "Tile Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_tile_share_api_tiles__tile_id__share_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Tile Share",
+        "tags": [
+          "tiles"
+        ]
+      }
+    },
+    "/api/tiles/{tile_id}/share/{recipient_key}": {
+      "delete": {
+        "description": "Stop sharing one of your tiles with a colleague.",
+        "operationId": "tile_unshare_api_tiles__tile_id__share__recipient_key__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "recipient_key",
+            "required": true,
+            "schema": {
+              "title": "Recipient Key",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "tile_id",
+            "required": true,
+            "schema": {
+              "pattern": "^(d-[a-z0-9_]{1,60}|t[0-9a-f]{16})$",
+              "title": "Tile Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Tile Unshare",
+        "tags": [
+          "tiles"
+        ]
+      }
+    },
+    "/api/tiles/{tile_id}/shares": {
+      "get": {
+        "description": "Who you shared one of your own tiles with.",
+        "operationId": "tile_shares_api_tiles__tile_id__shares_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tile_id",
+            "required": true,
+            "schema": {
+              "pattern": "^(d-[a-z0-9_]{1,60}|t[0-9a-f]{16})$",
+              "title": "Tile Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Tile Shares",
+        "tags": [
+          "tiles"
+        ]
+      }
+    },
+    "/api/tiles/{tile_id}/show": {
+      "post": {
+        "description": "Put back a default tile you took off.",
+        "operationId": "tile_show_api_tiles__tile_id__show_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tile_id",
+            "required": true,
+            "schema": {
+              "pattern": "^(d-[a-z0-9_]{1,60}|t[0-9a-f]{16})$",
+              "title": "Tile Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Tile Show",
+        "tags": [
+          "tiles"
         ]
       }
     },

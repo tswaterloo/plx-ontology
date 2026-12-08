@@ -62,6 +62,14 @@ export function applyEvent(turn: Turn, ev: AskEvent): Turn {
       // whole: the answer so far in full, as the server's gate passed it (replaces what was shown)
       return { ...turn, phase: "streaming", streamed: ev.data?.whole ? text : turn.streamed + text, simple: turn.simple || !!ev.data?.whole };
     }
+    case "ask_person": {
+      // a question the run waits on, then the same question answered: one entry per id
+      const q = ev.data;
+      if (!q || typeof q.question_id !== "string") return turn;
+      const asks = turn.asks ?? [];
+      const known = asks.some((a) => a.question_id === q.question_id);
+      return { ...turn, asks: known ? asks.map((a) => (a.question_id === q.question_id ? q : a)) : [...asks, q] };
+    }
     case "answer":
       return { ...turn, phase: "done", answer: ev.data, status: undefined };
     case "error":

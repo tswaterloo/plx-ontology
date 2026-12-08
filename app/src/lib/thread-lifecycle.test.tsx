@@ -213,6 +213,63 @@ describe("useThread persistent lifecycle", () => {
     expect(result.current.turns[0].answer?.direct_answer).toBe("Resumed answer after reload.");
   });
 
+  it("a question the run waits on is shown again after a reload, then answered and gone on from", async () => {
+    const asked = {
+      question_id: "q1",
+      question: "Which Croda account do you mean?",
+      options: [{ label: "Croda Inc (US)" }, { label: "Croda Canada" }],
+      allow_other: true,
+    };
+    const gate: { open?: () => void } = {};
+    attachOverride = (conversationId: string) =>
+      (async function* () {
+        // the run's snapshot holds the pending question (operator_api.ask_runs)
+        yield { event: "ask_person" as const, data: { ...asked, state: "pending" as const } };
+        await new Promise<void>((r) => {
+          gate.open = r;
+        });
+        yield { event: "ask_person" as const, data: { ...asked, state: "answered" as const, answer: "Croda Canada", option: "Croda Canada" } };
+        yield {
+          event: "answer" as const,
+          data: {
+            answer_id: "a_after_pick",
+            question: "Open orders for Croda?",
+            conversation_id: conversationId,
+            outcome: "answered",
+            latency_ms: 10,
+            direct_answer: "Croda Canada has two open orders.",
+            hidden: { count: 0 },
+            freshness: {},
+          },
+        } as AskEvent;
+      })();
+    const { result } = renderHook(() => useThread());
+    await act(async () => {
+      result.current.seed([], {
+        conversationId: "reload_ask1",
+        activeRun: {
+          run_id: "run_ask",
+          conversation_id: "reload_ask1",
+          question: "Open orders for Croda?",
+          started_at: new Date().toISOString(),
+          status: "Asking you",
+          steps: ["Asking you"],
+          streamed: "",
+          simple: true,
+        },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(result.current.busy).toBe(true);
+    expect(result.current.turns[0].asks?.map((a) => [a.question_id, a.state])).toEqual([["q1", "pending"]]);
+    await act(async () => {
+      gate.open?.();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(result.current.turns[0].asks?.map((a) => [a.state, a.answer])).toEqual([["answered", "Croda Canada"]]);
+    expect(result.current.turns[0].answer?.direct_answer).toBe("Croda Canada has two open orders.");
+  });
+
   it("queues follow-ups in the stream, supports removeQueued, and auto-dispatches the next queued follow-up when the current turn finishes", async () => {
     const { result } = renderHook(() => useThread());
 

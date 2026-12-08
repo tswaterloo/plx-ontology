@@ -446,6 +446,29 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/ask/runs/{conversation_id}/answer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask Run Answer
+         * @description Answer the question your running Ask asked you (``plx.ask_person``): an option's
+         *     index or your own words. The run goes on from it in the same session. Only your own
+         *     run of this conversation hears it (404 otherwise); 409 when the question is not
+         *     waiting any more or the answer does not fit it (the outcome says which).
+         */
+        post: operations["ask_run_answer_api_ask_runs__conversation_id__answer_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ask/runs/{conversation_id}/stop": {
         parameters: {
             query?: never;
@@ -3176,6 +3199,48 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/notebook": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Notebook List
+         * @description The company's data notebook as you may read it: every note whose words match
+         *     ``query`` (none: every note), with its evidence, status and checks.
+         */
+        get: operations["notebook_list_api_notebook_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/notebook/{note_id}/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Notebook Check
+         * @description Say whether a note holds: a person other than its writer agreeing confirms it;
+         *     saying it does not hold disputes it. A note you may not read is not found.
+         */
+        post: operations["notebook_check_api_notebook__note_id__check_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/object-impact/{mode}/{object_type}/{object_id}": {
         parameters: {
             query?: never;
@@ -3279,6 +3344,49 @@ export type paths = {
         get: operations["page_api_page__kind___key__get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/people/notes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Person Notes
+         * @description What the Workbench has noted about a person from what they do (``me``: you), as
+         *     you may read it: the notebook's rules decide each note (the owner reads all), and
+         *     how many you may not read is said. Their suggested questions come with them.
+         */
+        get: operations["person_notes_api_people_notes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/people/notes/correct": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Person Correct
+         * @description Correct what the Workbench noted about you, in your own words: kept as your word,
+         *     it outranks every note it replaces (only notes about you).
+         */
+        post: operations["person_correct_api_people_notes_correct_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4379,6 +4487,178 @@ export type paths = {
          *     the records agree on, with its source, else marked check. Nothing is sent.
          */
         post: operations["templates_fill_api_templates__template_id__fill_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Tiles Board
+         * @description Your tiles (the default questions, your own and those shared with you), each with
+         *     its pinned answer when it was answered under your current access.
+         */
+        get: operations["tiles_board_api_tiles_get"];
+        put?: never;
+        /**
+         * Tile Add
+         * @description Add a tile: a question of yours, answered in the background and pinned.
+         */
+        post: operations["tile_add_api_tiles_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tiles/seen": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Tiles Seen
+         * @description The tiles now on your screen: one never answered is asked in the background; one
+         *     answered is checked against the data it read.
+         */
+        post: operations["tiles_seen_api_tiles_seen_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tiles/{tile_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Tile Open
+         * @description One tile with its whole answer and how it was worked out.
+         */
+        get: operations["tile_open_api_tiles__tile_id__get"];
+        put?: never;
+        post?: never;
+        /**
+         * Tile Remove
+         * @description Take a tile off your boards: your own question is deleted with its shares; a
+         *     default or shared one is hidden for you.
+         */
+        delete: operations["tile_remove_api_tiles__tile_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tiles/{tile_id}/again": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Tile Again
+         * @description Ask this tile again now (in the background), whether or not its data moved.
+         */
+        post: operations["tile_again_api_tiles__tile_id__again_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tiles/{tile_id}/share": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Tile Share
+         * @description Share one of your own tiles' question with a colleague: their answer is asked as
+         *     them, through their own access, never yours.
+         */
+        post: operations["tile_share_api_tiles__tile_id__share_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tiles/{tile_id}/share/{recipient_key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Tile Unshare
+         * @description Stop sharing one of your tiles with a colleague.
+         */
+        delete: operations["tile_unshare_api_tiles__tile_id__share__recipient_key__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tiles/{tile_id}/shares": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Tile Shares
+         * @description Who you shared one of your own tiles with.
+         */
+        get: operations["tile_shares_api_tiles__tile_id__shares_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tiles/{tile_id}/show": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Tile Show
+         * @description Put back a default tile you took off.
+         */
+        post: operations["tile_show_api_tiles__tile_id__show_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5519,6 +5799,16 @@ export type components = {
              * @default 0
              */
             also_found_more: number;
+            /**
+             * Assumptions
+             * @description The choices the answer rests on, in plain words (what a term was taken to mean, the period and time zone, what was included or left out, currency handling, which source was trusted, what could not be verified).
+             */
+            assumptions?: string[];
+            /**
+             * Notes
+             * @description The data notebook's notes the session read, added or checked, as this reader may read them.
+             */
+            notes?: components["schemas"]["AnswerNote"][];
             /** Options */
             options?: components["schemas"]["AnswerOption"][];
             /**
@@ -5570,6 +5860,33 @@ export type components = {
              * @description Figures the answer worked out from two of its own figures the rows read hold (a sum or difference, a share for a percentage), each once with how ("91 = 150 − 59"); ``plain`` only counts them.
              */
             worked_out?: string[];
+        };
+        /**
+         * AnswerNote
+         * @description A data notebook note an answer's session read, added or checked (``notebook.shown``),
+         *     shown with the answer's working.
+         */
+        AnswerNote: {
+            /**
+             * Can Check
+             * @description The reader may say whether it holds (POST /api/notebook/{id}/check): not theirs, not yet confirmed.
+             * @default false
+             */
+            can_check: boolean;
+            /** Id */
+            id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "candidate" | "confirmed" | "unconfirmed" | "disputed";
+            /** Text */
+            text: string;
+            /**
+             * Used
+             * @enum {string}
+             */
+            used: "read" | "added" | "checked";
         };
         /**
          * AnswerOption
@@ -5632,6 +5949,11 @@ export type components = {
             access_label: string | null;
             /** Answer Id */
             answer_id: string;
+            /**
+             * Asked
+             * @description The questions the session asked the person while it worked and what they answered, in order (``plx.ask_person``).
+             */
+            asked?: components["schemas"]["AskPersonEvent"][];
             /**
              * Assistant Unavailable
              * @description Why the assistant could not work the question (its usage limit, its sign-in, its time limit or an error), in words; the answer then shows what the records read without it show. Null when it ran.
@@ -6034,6 +6356,11 @@ export type components = {
             aggregation?: string | null;
             /** As Of */
             as_of?: string | null;
+            /**
+             * Assumptions
+             * @description The choices the answer that drew it rests on (``AnswerExtras.assumptions``), shown with its working.
+             */
+            assumptions?: string[];
             /**
              * Currency
              * @description The one currency the rows are in.
@@ -6510,6 +6837,82 @@ export type components = {
              * @default
              */
             text: string;
+        };
+        /**
+         * AskPersonAnswered
+         * @description What became of the person's answer: ``answered`` (the run goes on from it), or why
+         *     not (``not_pending``: answered, stopped or ended already; ``unknown``: no such
+         *     question; ``bad_option``; ``no_other``: this question takes only its options;
+         *     ``empty``; ``no_person``: the run asks nobody).
+         */
+        AskPersonAnswered: {
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "answered" | "not_pending" | "unknown" | "bad_option" | "no_other" | "empty" | "no_person";
+            /** Question Id */
+            question_id: string;
+        };
+        /**
+         * AskPersonEvent
+         * @description A question the Ask's session asked the person while it works (``plx.ask_person``):
+         *     the run waits for the answer (``POST /api/ask/runs/{conversation_id}/answer``) and goes
+         *     on from it. Sent when asked (``state`` pending) and again when it is answered, stopped
+         *     or the session ended (``ended``).
+         */
+        AskPersonEvent: {
+            /**
+             * Allow Other
+             * @default true
+             */
+            allow_other: boolean;
+            /**
+             * Answer
+             * @description The person's answer: the option's label or their own words.
+             */
+            answer?: string | null;
+            /**
+             * Option
+             * @description The option's label when they picked one.
+             */
+            option?: string | null;
+            /** Options */
+            options?: components["schemas"]["AskPersonOption"][];
+            /** Question */
+            question: string;
+            /** Question Id */
+            question_id: string;
+            /**
+             * State
+             * @default pending
+             * @enum {string}
+             */
+            state: "pending" | "answered" | "stopped" | "ended";
+        };
+        /**
+         * AskPersonOption
+         * @description One option of a question the Ask asked the person mid-answer: a short label and,
+         *     when the model gave one, a one-line description.
+         */
+        AskPersonOption: {
+            /** Description */
+            description?: string | null;
+            /** Label */
+            label: string;
+        };
+        /**
+         * AskPersonReply
+         * @description The person's answer to a question their running Ask asked them: an option's index or
+         *     their own words.
+         */
+        AskPersonReply: {
+            /** Option */
+            option?: number | null;
+            /** Question Id */
+            question_id: string;
+            /** Text */
+            text?: string | null;
         };
         /** AskRequest */
         AskRequest: {
@@ -9268,6 +9671,26 @@ export type components = {
             /** Total */
             total?: number | null;
         };
+        /** Body_tile_add_api_tiles_post */
+        Body_tile_add_api_tiles_post: {
+            /**
+             * Place
+             * @default home
+             */
+            place: string;
+            /** Question */
+            question: string;
+        };
+        /** Body_tile_share_api_tiles__tile_id__share_post */
+        Body_tile_share_api_tiles__tile_id__share_post: {
+            /** To */
+            to: string;
+        };
+        /** Body_tiles_seen_api_tiles_seen_post */
+        Body_tiles_seen_api_tiles_seen_post: {
+            /** Ids */
+            ids: string[];
+        };
         /** BrandKitPayload */
         BrandKitPayload: {
             /**
@@ -10289,6 +10712,16 @@ export type components = {
              */
             query?: string | null;
             /**
+             * Read From
+             * @description Where the rows were read: the standby replica or the primary (with why, in read_note).
+             */
+            read_from?: ("standby" | "primary") | null;
+            /**
+             * Read Note
+             * @description Why the primary was read, when it was.
+             */
+            read_note?: string | null;
+            /**
              * Records
              * @description The rows or hits the result held (``rows`` may show fewer).
              */
@@ -10300,6 +10733,11 @@ export type components = {
             result?: string | null;
             /** Rows */
             rows: (string | null)[][];
+            /**
+             * Standby Lag Seconds
+             * @description How far behind the primary the standby was when the rows were read.
+             */
+            standby_lag_seconds?: number | null;
             /** @description The views the query reads and the filters it applies. */
             work?: components["schemas"]["QueryWork"] | null;
         };
@@ -11843,10 +12281,15 @@ export type components = {
         FeedbackResponse: {
             /** Feedback Id */
             feedback_id: string;
+            /**
+             * Note Id
+             * @description The data notebook's candidate note the correction became (``notebook.from_correction``).
+             */
+            note_id?: string | null;
             /** Ok */
             ok: boolean;
             /** Stored In */
-            stored_in: ("search.feedback" | "feedback_log" | "feedback_store")[];
+            stored_in: ("search.feedback" | "feedback_log" | "feedback_store" | "notebook")[];
         };
         /** FeedbackStatusRequest */
         FeedbackStatusRequest: {
@@ -15508,6 +15951,22 @@ export type components = {
             /** Why */
             why: string;
         };
+        /** NoteCheck */
+        NoteCheck: {
+            /** At */
+            at: string;
+            /** By */
+            by: string;
+            /** Holds */
+            holds: boolean;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "person" | "run";
+            /** Said */
+            said?: string | null;
+        };
         /**
          * NoteFeedbackRequest
          * @description A free note on a page, a record, a list, the app itself or anything else.
@@ -15537,6 +15996,84 @@ export type components = {
              * @description The app path the feedback was given on.
              */
             page?: string | null;
+        };
+        /**
+         * NotebookCheckRequest
+         * @description A person's word on a note: it holds (they agree) or it does not, and what they know.
+         */
+        NotebookCheckRequest: {
+            /** Holds */
+            holds: boolean;
+            /** Said */
+            said?: string | null;
+        };
+        /** NotebookList */
+        NotebookList: {
+            /** Notes */
+            notes: components["schemas"]["NotebookNote"][];
+            /** Total */
+            total: number;
+        };
+        /**
+         * NotebookNote
+         * @description One note of the company's data notebook (``operator_api.notebook``) as this reader may
+         *     read it: the fact, its evidence, who wrote and who confirmed it, and every check.
+         */
+        NotebookNote: {
+            /** About */
+            about?: string | null;
+            /** About Name */
+            about_name?: string | null;
+            /** At */
+            at: string;
+            /** By */
+            by: string;
+            /**
+             * Can Check
+             * @default false
+             */
+            can_check: boolean;
+            /** Checks */
+            checks?: components["schemas"]["NoteCheck"][];
+            /** Confirmed At */
+            confirmed_at?: string | null;
+            /** Confirmed By */
+            confirmed_by?: string | null;
+            /** Evidence */
+            evidence?: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Faded
+             * @default false
+             */
+            faded: boolean;
+            /** Id */
+            id: string;
+            /**
+             * Outranked
+             * @default false
+             */
+            outranked: boolean;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "ask" | "correction" | "seed" | "person" | "activity";
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "candidate" | "confirmed" | "unconfirmed" | "disputed";
+            /** Supported At */
+            supported_at?: string | null;
+            /** Text */
+            text: string;
+            /**
+             * Yours
+             * @default false
+             */
+            yours: boolean;
         };
         /** ObjectPage */
         ObjectPage: {
@@ -15814,6 +16351,17 @@ export type components = {
             sources?: components["schemas"]["Source"][];
         };
         /**
+         * PersonCorrectionRequest
+         * @description A person's correction of what was noted about them, in their words, and the notes of
+         *     theirs it replaces.
+         */
+        PersonCorrectionRequest: {
+            /** Replaces */
+            replaces?: string[];
+            /** Text */
+            text: string;
+        };
+        /**
          * PersonKnows
          * @description Who knows what (``plx.aggregate`` mode ``who_knows``): what one person of ours
          *     corresponds about most, counted over the messages the reader may read, and the open
@@ -15839,6 +16387,37 @@ export type components = {
              * @description Open threads waiting on this person's reply; omitted when unknown.
              */
             waiting_on_them?: number | null;
+        };
+        /**
+         * PersonNotes
+         * @description What the Workbench noted about one person from what they do, as this reader may read
+         *     it; ``hidden``: notes about them this reader may not read (counted, not shown).
+         */
+        PersonNotes: {
+            /** About */
+            about: string;
+            /**
+             * Hidden
+             * @default 0
+             */
+            hidden: number;
+            /** Name */
+            name?: string | null;
+            /** Notes */
+            notes: components["schemas"]["NotebookNote"][];
+            /** Questions */
+            questions?: components["schemas"]["PersonQuestion"][];
+            /** Read Through */
+            read_through?: string | null;
+        };
+        /** PersonQuestion */
+        PersonQuestion: {
+            /** Id */
+            id: string;
+            /** Question */
+            question: string;
+            /** Why */
+            why?: string | null;
         };
         /** PlaybookAddress */
         PlaybookAddress: {
@@ -22512,7 +23091,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Server-sent events. Each event's `event:` is its name and `data:` one JSON object: understanding (UnderstandingEvent), status (StatusEvent: a plain-words progress step), sources (SourcesEvent), verdict (VerdictEvent: the answer's first line once the answer gate accepts it), token (TokenEvent), answer (AnswerPayload, last), error (ErrorBody, last). */
+            /** @description Server-sent events. Each event's `event:` is its name and `data:` one JSON object: understanding (UnderstandingEvent), status (StatusEvent: a plain-words progress step), sources (SourcesEvent), verdict (VerdictEvent: the answer's first line once the answer gate accepts it), token (TokenEvent), ask_person (AskPersonEvent: a question the session asks you and waits on, again once it is answered), answer (AnswerPayload, last), error (ErrorBody, last). */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -22956,6 +23535,68 @@ export interface operations {
             };
         };
     };
+    ask_run_answer_api_ask_runs__conversation_id__answer_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                conversation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AskPersonReply"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AskPersonAnswered"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AskPersonAnswered"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     ask_run_stop_api_ask_runs__conversation_id__stop_post: {
         parameters: {
             query?: never;
@@ -23007,7 +23648,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Server-sent events. Each event's `event:` is its name and `data:` one JSON object: understanding (UnderstandingEvent), status (StatusEvent: a plain-words progress step), sources (SourcesEvent), verdict (VerdictEvent: the answer's first line once the answer gate accepts it), token (TokenEvent), answer (AnswerPayload, last), error (ErrorBody, last). */
+            /** @description Server-sent events. Each event's `event:` is its name and `data:` one JSON object: understanding (UnderstandingEvent), status (StatusEvent: a plain-words progress step), sources (SourcesEvent), verdict (VerdictEvent: the answer's first line once the answer gate accepts it), token (TokenEvent), ask_person (AskPersonEvent: a question the session asks you and waits on, again once it is answered), answer (AnswerPayload, last), error (ErrorBody, last). */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -30373,6 +31014,108 @@ export interface operations {
             };
         };
     };
+    notebook_list_api_notebook_get: {
+        parameters: {
+            query?: {
+                query?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotebookList"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    notebook_check_api_notebook__note_id__check_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                note_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NotebookCheckRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotebookNote"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     object_impact_api_object_impact__mode___object_type___object_id__get: {
         parameters: {
             query?: {
@@ -30642,6 +31385,106 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    person_notes_api_people_notes_get: {
+        parameters: {
+            query?: {
+                about?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PersonNotes"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    person_correct_api_people_notes_correct_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PersonCorrectionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotebookNote"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
         };
     };
@@ -33503,6 +34346,503 @@ export interface operations {
             };
             /** @description Service Unavailable */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    tiles_board_api_tiles_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    tile_add_api_tiles_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Body_tile_add_api_tiles_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    tiles_seen_api_tiles_seen_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Body_tiles_seen_api_tiles_seen_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    tile_open_api_tiles__tile_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tile_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    tile_remove_api_tiles__tile_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tile_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    tile_again_api_tiles__tile_id__again_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tile_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    tile_share_api_tiles__tile_id__share_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tile_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Body_tile_share_api_tiles__tile_id__share_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    tile_unshare_api_tiles__tile_id__share__recipient_key__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                recipient_key: string;
+                tile_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    tile_shares_api_tiles__tile_id__shares_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tile_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    tile_show_api_tiles__tile_id__show_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tile_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

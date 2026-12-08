@@ -36,9 +36,10 @@ FIND_K = 30
 # FIND_K pass): the ranking runs beside the tool's own word-index search
 # (``prefetch``), and the per-item gate runs in the tool call, as every gate does.
 POOL_K = 2 * FIND_K
-# The longest a tool call waits for the ranking it started (``prefetch``); past it the
-# word index answers alone and says so (``search_fallback``).
-RANK_WAIT_S = 20.0
+# The longest a tool call waits for the ranking it started (``prefetch``): the one safety
+# ceiling (``operating.runaway``), so a hung ranking cannot hold the call; past it the word
+# index answers alone and says so (``search_fallback``).
+from operating.runaway import RUNAWAY_SECONDS as RANK_WAIT_S  # noqa: E402
 # The search chunks kept per hit, best first (``chunk_handles``: the citations of the
 # fields they were cut from): plx.find quotes a hit from those fields of its store text
 # alone, never from every chunk of the object (AUD-11: 205 s a free-text find).

@@ -411,6 +411,10 @@
     "plx-tls-files.timer": {
      "late_h": 28,
      "why": "daily 3:40 AM ET"
+    },
+    "plx-people-map.timer": {
+     "late_h": 26,
+     "why": "nightly (03:47 ET); a person whose model call failed is read again the next night"
     }
    },
    "user": {

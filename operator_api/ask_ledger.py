@@ -48,26 +48,14 @@ from .ask_inspect import _count
 from .ask_refs_figures import _NUMBER
 
 PROMPT_LINE = (
-    "- Before the answer, write one ```ledger block (the host reads it; the person never "
-    "sees it): {\"asked\":[{\"part\":\"...\",\"found\":[\"...\"],\"limits\":[\"...\"],"
-    "\"not_found\":\"...\"}],"
-    "\"form\":{\"says\":\"...\"}}. \"asked\": each thing the question asks for, in your "
-    "words and in order: every part, and every entity or set it names. \"found\": the facts "
-    "from your reads that answer it, each a {{...}} reference or the value as you will "
-    "state it; when there are none, \"not_found\" says why. \"limits\": what the data could "
-    "not tell or what a figure rests on, for that part, each as you will state it: empty "
-    "fields its figures or verdicts depend on (the host's \"empty_cells\" line counts them), "
-    "sources not captured or not searched, conclusions the records cannot support, and the "
-    "basis (header or line total, currency, date basis, which records count). \"form\": only "
-    "a form or length "
-    "the person set: \"says\" in their words, and the measure you take it to mean "
-    "(\"most_words\": a number, \"table\": true, \"file\": true). Then write the answer from "
-    "the ledger: state each fact in it or say why you leave it out, state each limit in plain "
-    "words where it matters, and keep the form it records. Only when the person asks what "
-    "to do or choose, add \"decision\":{\"basis\":[\"fact or {{ref}}\"],\"options\":"
-    "[{\"option\":\"...\",\"tradeoff\":\"...\",\"figures\":[\"{{ref}}\"]}]}; any "
-    "number in it is a {{...}} reference, and each option is named as the answer will name "
-    "it.")
+    "- Working panel: a ```ledger block anywhere in the reply (the host takes it out and "
+    "shows it under the answer): {\"asked\":[{\"part\":\"...\",\"found\":[\"...\"],"
+    "\"limits\":[\"...\"],\"not_found\":\"...\"}],\"form\":{\"says\":\"...\"},"
+    "\"decision\":{\"basis\":[\"...\"],\"options\":[{\"option\":\"...\",\"tradeoff\":\"...\","
+    "\"figures\":[\"...\"]}]}}: the parts of the question, what was found for each "
+    "({{...}} references or values), what the data could not tell, why nothing was found; a "
+    "form or length the person set (\"most_words\", \"table\", \"file\"); options when a "
+    "choice was asked for.")
 
 RECORDED, NOT_RECORDED, UNREADABLE = "recorded", "not_recorded", "unreadable"
 UNCHECKED = "unchecked"   # read, but the check itself broke (logged): said, never silent

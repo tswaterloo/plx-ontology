@@ -95,8 +95,9 @@ SAME_NAME_ROWS = 20   # records of one name a customer page looks through
 LATE_LABEL_LIMIT = 500   # "show all" names this many late orders once per reader
 MAX_SOURCES_PER_FACT = 4
 MAX_ANSWERS_KEPT = 2000
-# an Ask's wait ends only for a hung session
-ASK_TIMEOUT_SECONDS = 6 * 3600
+# the API's wait for one Ask: just past the session's own runaway ceiling (``operating.runaway``)
+from operating.runaway import session_seconds as _session_seconds  # noqa: E402
+ASK_TIMEOUT_SECONDS = _session_seconds() + 300
 ASK_WORKERS = 2
 # An Ask worker at its peak: its runtime, its session's host and helpers
 # (``agent_session.HOST_HELPERS``) and the model CLI; more workers than the memory

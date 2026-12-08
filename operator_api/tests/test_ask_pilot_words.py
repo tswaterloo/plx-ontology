@@ -24,19 +24,12 @@ class PilotRecordsSaidAsTheyAre(unittest.TestCase):
         # said PO 106001 (source_systems bc,portal: its Portal copy a never-sent draft) was
         # held only in BC. A pilot record is what the rule knows (issued by no other system),
         # and where a row is held is its source_systems, never inferred from pilot
-        self.assertIn("pilot = true: a Business Central pilot record (BC issued it, no other "
-                      "system did)", prompt)
-        self.assertIn("Where a row is held is only its source_systems, every system named, "
-                      "never inferred", prompt)
-        self.assertIn("a named or linked record is reported in full whatever its flags", prompt)
-        # one default for every measure and list (988c024dc9, conventions record_class): real
-        # records only; pilot and test records are left out, said with their count, and
-        # counted in only when asked; a record asked for by name is reported whatever its class
-        self.assertIn("Every measure and list has one default: real records only. Pilot "
-                      "records and test records are left out and said with their count", prompt)
-        self.assertIn("counted in only when the reader asks", prompt)
-        self.assertIn("A record asked for by name or number is reported in full whatever its "
-                      "class", prompt)
+        # owner 12-08: the prompt carries no rule or default about pilot or test records
+        # (no "one default", no "left out unless asked"): what a pilot row is comes from the
+        # column's own meaning (describe) and the model decides what the question needs
+        for rule in ("Every measure and list has one default", "counted in only when the "
+                     "reader asks", "reported in full whatever its", "never inferred"):
+            self.assertNotIn(rule, prompt)
         from operating.po_pilot import PILOT_WORDS
         po_says = [PILOT_WORDS]
         for mid, entry in measures.measures().items():
@@ -53,15 +46,14 @@ class PilotRecordsSaidAsTheyAre(unittest.TestCase):
         # sends where it is held to source_systems and claims no "only in"
         from operating import ontology_tools_sql_governed as gov, measure_exclusions
         import inspect
-        rules = re.split(r"(?<=\.) ", prompt[prompt.index("pilot = true"):])
         notes = [inspect.getsource(measure_exclusions.excluded), inspect.getsource(gov.governed)]
         from operating import ontology_tools_sql as sqlt
         notes.append(sqlt._dictionary()["purchase_orders"]["columns"]["pilot"])
         self.assertNotIn("held in BC", notes[-1])
-        for said in [*po_says, " ".join(rules[:2]), *notes]:
+        for said in [*po_says, *notes]:
             self.assertIsNone(re.search(r"(?i)held only in|(exists?|held) only in|only in "
                                         r"(BC|Business Central)", said), said[:200])
-        for said in [*po_says, " ".join(rules[:2]), *notes]:
+        for said in [*po_says, *notes]:
             self.assertIn("source_systems" if "Portal copy" not in said else "Portal copy",
                           said, said[:200])
 

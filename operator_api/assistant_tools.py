@@ -2,6 +2,8 @@
 and the documents it makes for them. Each is bound to one reader (``agent_session.
 LocalTool``) beside the write tools (``simple_ask.write_tools``):
 
+* ``plx.notes``: the company's data notebook (``operator_api.notebook``): what people and
+  earlier sessions learned about the data, read, added to and checked with evidence.
 * ``plx.remember``: the person's own memory (``operator_api.memory``): keep, correct,
   forget or list items, Autopilot rules included (``operating.learning.autopilot_rules``:
   no draft for a sender, domain or side; who their email drafts copy or never copy). Each
@@ -499,16 +501,19 @@ class AssistantToolsMixin:
     (``InstructMixin``)."""
 
     def assistant_tools(self, reader: Any) -> list[Any]:
-        """The reader's assistant tools (``plx.remember``, ``plx.template``,
+        """The reader's assistant tools (``plx.notes``, ``plx.remember``, ``plx.template``,
         ``plx.make_document``, ``plx.read_document``, ``plx.read_web_link``, ...) for the
         Ask; none that cannot be made, and none for a session that is not the person's own
         (viewing as someone, the Ask canary): it keeps nothing and makes nothing in their
         name."""
         from operating.agent_session import LocalTool
+        from . import notebook
         session = getattr(reader, "session", None)
         if getattr(session, "view_as", False) or getattr(session, "canary", False):
             return []
-        out = [LocalTool(spec=REMEMBER_SPEC, call=lambda a: self._remember_call(reader, a))]
+        # the company's data notebook (one per company; what the reader may read of it)
+        out = [notebook.tool(self, reader),
+               LocalTool(spec=REMEMBER_SPEC, call=lambda a: self._remember_call(reader, a))]
         if callable(getattr(self, "template_store", None)) \
                 or callable(getattr(self, "style_store", None)):
             out.append(LocalTool(spec=TEMPLATE_SPEC,

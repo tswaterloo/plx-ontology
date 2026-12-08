@@ -7,7 +7,7 @@ reading them there."""
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Iterable
 
 from operating.ontology_tools_identity import ToolError
 from operating.pg import business_views as bv
@@ -77,14 +77,6 @@ start show copy load release set call transaction security import prepare lock r
 """.split())
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _LOCKING = re.compile(r"\bfor\s+(update|share|no\s+key|key\s+share)\b")
-# Dynamic LIKE/ILIKE join on a handle column (e.g. ``e.handle LIKE '%' || a.message_ref || '%'``)
-# forces an unindexed nested-loop scan across millions of rows (368 s live).
-_HANDLE_DYNAMIC_LIKE = re.compile(
-    r"\bhandle\s+(?:not\s+)?i?like\s+(?:'[^']*'\s*\|\||[A-Za-z_][\w.]*\s*\|\||concat\s*\()",
-    re.I,
-)
-
-
 def _bad(message: str, hint: str | None = None) -> ToolError:
     return ToolError("invalid_sql", message, hint)
 
@@ -323,9 +315,13 @@ def check_where(clause: Any, view: str = "t") -> str:
     return text
 
 
-def check(sql: Any, *, schemas: frozenset[str] = frozenset(), allowed_schema: str = "",
-          bare_views: bool = False) -> str:
-    """The statement as it will run (one trailing ``;`` dropped), or ``invalid_sql``."""
+def check(sql: Any, *, schemas: frozenset[str] = frozenset(),
+          allowed_schema: "str | Iterable[str]" = "", bare_views: bool = False) -> str:
+    """The statement as it will run (one trailing ``;`` dropped), or ``invalid_sql``.
+    ``allowed_schema``: the schema (or schemas) a name may be qualified with; Postgres's
+    grants decide what the role reads in any of them. No statement is refused for how slow
+    it may be (owner 12-08): a runaway is stopped by the safety ceiling (``operating.runaway``)."""
+    allowed = {allowed_schema} if isinstance(allowed_schema, str) else set(allowed_schema)
     if not isinstance(sql, str) or not sql.strip():
         raise _bad("sql is one SELECT statement as text")
     if "\x00" in sql:
@@ -339,12 +335,6 @@ def check(sql: Any, *, schemas: frozenset[str] = frozenset(), allowed_schema: st
     flat = " ".join(t.lower() for k, t in tokens if k == "word")
     if _LOCKING.search(flat):
         raise _bad("locking clauses (FOR UPDATE / SHARE) are not allowed")
-    if _HANDLE_DYNAMIC_LIKE.search(text):
-        raise _bad(
-            "dynamic LIKE/ILIKE pattern matching on 'handle' forces a full-table scan",
-            "join attachments to emails with exact indexed equality: "
-            "e.handle = split_part(a.handle, '#attachment=', 1)",
-        )
     if bare_views and _has_qualified_table(tokens):
         raise _bad("schema-qualified names are not allowed: read the views by their bare names",
                    "plx.sql {\"describe\": true} lists them")
@@ -390,7 +380,7 @@ def check(sql: Any, *, schemas: frozenset[str] = frozenset(), allowed_schema: st
                 gb_stack[-1] = 1
             elif low in gb_ends and gb_stack[-1] == 1:
                 gb_stack[-1] = 0
-        if nxt == ("punct", ".") and low in schemas and low != allowed_schema:
+        if nxt == ("punct", ".") and low in schemas and low not in allowed:
             raise _bad(f"schema '{tok}' is not readable: read the views by their bare names",
                        "plx.sql {\"describe\": true} lists them")
         if nxt == ("punct", "(") and prev != ("punct", "::") and \
