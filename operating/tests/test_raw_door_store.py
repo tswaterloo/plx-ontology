@@ -1,20 +1,26 @@
-"""Contract census C9, the door's store half: no model-facing or saved path's role reads a
-raw relation (``sql_views.RAW``), derived from the grants an ephemeral store holds after
-``sql_views.install`` (the ``test_generic_views`` fixture); the static half (tiles, measures,
-catalog, grant functions) is ``operator_api.tests.test_raw_door``. Evidence label:
-isolated-fixture (a throwaway Postgres)."""
+"""Contract census C9 as the owner set it on 12-08, the door's store half: the AI's reader
+(``sql_views.ROLE``) reads the raw relations (``sql_views.RAW``: generic records, links, type
+catalog, build stamps; migration 0118_model_reads_all) as itself, through the same door: a
+staff reader reads no finance-marked cell and no finance-marked record, a reader with no grant
+reads no row, an excluded person's record is nobody's. A person's saved page statements
+(``sql_views.PAGE_ROLE``) still read none of them. Derived from the grants an ephemeral store
+holds after ``sql_views.install`` (the ``test_generic_views`` fixture); the static half is
+``operator_api.tests.test_raw_door``. Evidence label: isolated-fixture (a throwaway Postgres)."""
 from __future__ import annotations
 
 import unittest
 
-from operating.tests.test_generic_views import FULL, OPS, Fixture
+from unittest import mock
+
+from operating import ontology_tools_sql as ts
+from operating.tests.test_generic_views import (FULL, NEVER, NOBODY, OPS, OPS_SECRET, TAG,
+                                              Fixture)
 
 
-class RawRelationsInternalOnly(Fixture, unittest.TestCase):
-    """Contract census C9: no model-facing or saved path's role reads a raw relation
-    (``sql_views.RAW``), derived from the grants the store holds (every relation of the
-    guarded schemas a path's role may select), never from a list of views; the internal
-    roles the repository's fixed statements read as hold each raw relation of their side."""
+class RawRelationsThroughTheDoor(Fixture, unittest.TestCase):
+    """Who may select a raw relation, derived from the grants the store holds (every relation
+    of the guarded schemas a role may select), never from a list of views; then what the AI's
+    reader role itself reads of them through the door."""
 
     @staticmethod
     def _readable(c, role):
@@ -27,7 +33,26 @@ class RawRelationsInternalOnly(Fixture, unittest.TestCase):
             "'p', 'f') AND has_table_privilege(%s, c.oid, 'SELECT')",
             (schemas, role)).fetchall())
 
-    def test_no_path_role_reads_a_raw_relation(self):
+    def as_model_role(self, sql, actor):
+        """``sql`` read as the AI's reader role itself (``scoped_read`` with ``raw`` False: the
+        role every model and saved statement reads as), with ``actor``'s door settings; no
+        statement check of the tool in between, so the grant and the door alone decide."""
+        from operating.pg import sql_views
+        full = (lambda base, a: TAG if a is FULL else "")
+        tool = ts.SqlTool(self.base())
+        seen = []
+
+        def work(pg):
+            seen.append(pg.execute("SELECT current_user").fetchone()[0])
+            return [list(r) for r in pg.execute(sql).fetchall()]
+        with mock.patch("operating.pg.people_excluded.full_reader", full):
+            conn, scope = tool._reader(actor)
+            door = ts.Door(ts.reader_grant(scope, full=tool._full(actor)))
+            got = tool._scoped(conn, door, work, full=True, seconds=0.0, raw=False)
+        self.assertEqual(seen, [sql_views.ROLE])
+        return got
+
+    def test_the_model_reader_holds_each_raw_relation_the_page_reader_none(self):
         import psycopg
         from operating.pg import sql_views
         paths = sorted({*sql_views.INTERNAL_OF, *sql_views.COMMS_READERS,
@@ -36,40 +61,82 @@ class RawRelationsInternalOnly(Fixture, unittest.TestCase):
             present = {r for (r,) in c.execute(
                 "SELECT rolname FROM pg_roles WHERE rolname = ANY(%s)", (paths,))}
             self.assertLessEqual(set(sql_views.INTERNAL_OF), present)
-            for role in sorted(present):
-                got = self._readable(c, role)
-                self.assertEqual({n for _s, n in got} & set(sql_views.RAW), set(), role)
-            for reader, internal in sql_views.INTERNAL_OF.items():
-                schema = sql_views.guarded_schema() if reader == sql_views.ROLE \
-                    else sql_views.page_schema()
-                held = {n for (n,) in c.execute(
-                    "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = "
-                    "c.relnamespace WHERE n.nspname = %s AND c.relname = ANY(%s)",
-                    (schema, list(sql_views.RAW)))}
-                self.assertIn("records", held, schema)
-                mine = {n for s, n in self._readable(c, internal) if s == schema}
-                self.assertLessEqual(held, mine, internal)
-                # the internal role reads what its reader reads besides (a member of it)
-                self.assertLessEqual({n for s, n in self._readable(c, reader) if s == schema},
-                                     mine, internal)
+            guarded, page = sql_views.guarded_schema(), sql_views.page_schema()
+            held = {n for (n,) in c.execute(
+                "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = "
+                "c.relnamespace WHERE n.nspname = %s AND c.relname = ANY(%s)",
+                (guarded, list(sql_views.RAW)))}
+            self.assertIn("records", held)
+            self.assertIn("record_links", held)
+            model = {n for s, n in self._readable(c, sql_views.ROLE) if s == guarded}
+            self.assertLessEqual(held, model)
+            # the AI's reader reads nothing of the person-only or page schemas
+            self.assertEqual({s for s, _n in self._readable(c, sql_views.ROLE)}, {guarded})
+            # every other path role (a person's saved page statements, the comms readers):
+            # still no raw relation
+            for role in sorted(present - {sql_views.ROLE}):
+                got = {n for _s, n in self._readable(c, role)}
+                self.assertEqual(got & set(sql_views.RAW), set(), role)
+            page_raw = {n for (n,) in c.execute(
+                "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = "
+                "c.relnamespace WHERE n.nspname = %s AND c.relname = ANY(%s)",
+                (page, list(sql_views.RAW)))}
+            self.assertIn("records", page_raw)
+            self.assertLessEqual(page_raw, {n for s, n in self._readable(
+                c, sql_views.PAGE_INTERNAL_ROLE) if s == page})
+            # an install run again (``ensure`` re-applies 0116, then 0118) keeps both sides
+            sql_views.install(self.dsn)
+            self.assertLessEqual(held, {n for s, n in self._readable(c, sql_views.ROLE)
+                                        if s == guarded})
+            self.assertEqual({n for s, n in self._readable(c, sql_views.PAGE_ROLE)
+                              if s == page} & set(sql_views.RAW), set())
 
-    def test_the_model_and_a_saved_statement_are_refused_each_raw_relation(self):
+    def test_a_staff_model_reader_reads_no_finance_cell_or_record(self):
+        sql = ("SELECT label, fields->>'total_amount', fields::text FROM records "
+               "WHERE type = 'SalesInvoice' ORDER BY label")
+        full = self.as_model_role(sql, FULL)
+        self.assertEqual([r[:2] for r in full], [["IN-1", "4444.44"], ["IN-2", "12.50"]])
+        ops = self.as_model_role(sql, OPS)
+        self.assertEqual([r[:2] for r in ops], [["IN-1", None], ["IN-2", "12.50"]])
+        self.assertNotIn("4444", repr(ops))
+        for probe in ("SELECT fields::text FROM records",
+                      "SELECT jsonb_object_keys(fields) FROM records WHERE label = 'IN-1'",
+                      "SELECT count(*) FROM records WHERE (fields->>'total_amount')::numeric"
+                      " > 4000",
+                      "SELECT r.label, l.* FROM record_links l JOIN records r "
+                      "ON r.handle = l.from_handle"):
+            self.assertNotIn("4444", repr(self.as_model_role(probe, OPS)), probe)
+        self.assertEqual(self.as_model_role(
+            "SELECT count(*) FROM records WHERE (fields->>'total_amount')::numeric > 4000",
+            OPS), [[0]])
+        # the finance-marked customer is marked as a whole record: FULL's only
+        self.assertEqual(self.as_model_role(
+            "SELECT count(*) FROM records WHERE label = 'Hidden Co'", OPS), [[0]])
+        self.assertEqual(self.as_model_role(
+            "SELECT count(*) FROM records WHERE label = 'Hidden Co'", FULL), [[1]])
+        # no grant: no row of either (fail closed)
+        for view in ("records", "record_links"):
+            self.assertEqual(self.as_model_role(f"SELECT count(*) FROM {view}", NOBODY),
+                             [[0]])
+        # an excluded person's record and a source-deleted one are nobody's
+        for actor in (FULL, OPS):
+            dump = repr(self.as_model_role("SELECT * FROM records", actor)) + repr(
+                self.as_model_role("SELECT * FROM record_links", actor))
+            for secret in NEVER:
+                self.assertNotIn(secret, dump, actor)
+        for secret in OPS_SECRET[:2]:
+            self.assertNotIn(secret, repr(self.as_model_role("SELECT * FROM records", OPS)))
+
+    def test_the_page_reader_role_is_refused_each_raw_relation(self):
         import psycopg
         from operating.pg import sql_views
-        for name in sql_views.RAW:
-            out = self.call({"sql": f"SELECT count(*) FROM {name}"}, FULL, model=True)
-            self.assertEqual(out["error"]["code"], "not_readable", (name, out))
-            out = self.call({"sql": f"SELECT 1 FROM sales_invoices s JOIN {name} r ON true "
-                                    "LIMIT 1"}, FULL, model=True)
-            self.assertEqual(out["error"]["code"], "not_readable", (name, out))
-        # past the statement check, the grant itself refuses the reader role
         with psycopg.connect(self.dsn) as c:
-            c.execute(f"SET LOCAL ROLE {sql_views.ROLE}")
-            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
-                c.execute(f"SELECT count(*) FROM {sql_views.guarded_schema()}.records")
-        # the same statement read by an internal reader still goes through the door
-        self.assertEqual(self.rows("SELECT count(*) FROM records WHERE type = 'MCTask'",
-                                   OPS), [["71"]])
+            c.execute(f"GRANT {sql_views.PAGE_ROLE} TO CURRENT_USER")
+        for name in sql_views.RAW:
+            with psycopg.connect(self.dsn) as c:
+                c.execute(f"SET LOCAL ROLE {sql_views.PAGE_ROLE}")
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege, msg=name):
+                    c.execute(f"SELECT count(*) FROM {sql_views.page_schema()}.{name}")
 
 
 if __name__ == "__main__":

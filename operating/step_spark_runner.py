@@ -495,6 +495,40 @@ def _open_sources_stack(state_dir: Path, stack: contextlib.ExitStack) -> dict[st
     return sources
 
 
+def _require_full_blobs(state_dir: Path) -> None:
+    """Refuse running ``mentions`` against a sparse Spark state copy that lacks captured
+    binary blobs (e.g. synced with ``--text-blobs`` only). Set
+    ``PLX_ALLOW_SPARSE_BLOBS=1`` only for synthetic tests."""
+    if os.environ.get("PLX_ALLOW_SPARSE_BLOBS") == "1":
+        return
+    mail_db = state_dir / "mail-capture" / "capture.db"
+    if not mail_db.is_file():
+        return
+    from integrations import blob_pack
+    conn = sqlite3.connect(mail_db.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+    try:
+        rows = conn.execute(
+            "SELECT body_sha256 FROM messages WHERE body_status = 'captured' "
+            "AND body_sha256 IS NOT NULL LIMIT 30"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return
+    finally:
+        conn.close()
+    shas = [r[0] for r in rows if isinstance(r[0], str) and r[0]]
+    if len(shas) < 10:
+        return
+    blobs_root = state_dir / "mail-capture" / "blobs" / "sha256"
+    found = sum(
+        1 for sha in shas
+        if blob_pack.exists(blobs_root, sha, "") or blob_pack.exists(blobs_root, sha, ".z")
+    )
+    if found < max(1, len(shas) // 2):
+        raise RuntimeError(
+            f"mentions_missing_binary_blobs:mail_capture_blobs_found={found}/{len(shas)}"
+        )
+
+
 def run_mentions_shard(input_db: Path, state_dir: Path, shard_idx: int, num_shards: int,
                        out_db: Path, *, from_types: Sequence[str] | None = None,
                        workers: int | None = None, mention_cache: Path | None = None
@@ -508,6 +542,7 @@ def run_mentions_shard(input_db: Path, state_dir: Path, shard_idx: int, num_shar
     from operating import build_steps
 
     _check_people_guard()
+    _require_full_blobs(state_dir)
     started = time.monotonic()
     out_db.parent.mkdir(parents=True, exist_ok=True)
     for p in (out_db, Path(f"{out_db}-journal"), out_db.with_suffix(".meta.pickle")):
@@ -1211,15 +1246,23 @@ def sanity_check_layer(layer_path: Path, report: Mapping[str, Any], dsn: str) ->
             pg_counts[p] = int(cur.fetchone()[0])
             if pg_counts[p] >= 100 and layer_counts[p] == 0:
                 errors.append(f"prefix_wiped_to_zero:{p}:pg={pg_counts[p]}")
-            elif pg_counts[p] >= 100:
+                continue
+            if pg_counts[p] >= 1000 and layer_counts[p] < pg_counts[p] * 0.50:
+                errors.append(f"prefix_partial_drop:{p}:layer={layer_counts[p]}:pg={pg_counts[p]}")
+            if pg_counts[p] >= 100:
                 cur.execute(
                     f"SELECT link_type, count(*) FROM ontology.link_rows WHERE link_id{c} >= %s "
                     f"AND link_id{c} < %s AND (%s::text[] IS NULL OR EXISTS (SELECT 1 "
                     "FROM unnest(%s::text[]) f WHERE starts_with(from_object, f))) "
                     "GROUP BY link_type", (p, end, froms, froms))
                 for lt, pg_lt in cur.fetchall():
-                    if int(pg_lt) >= 100 and layer_by_type[p].get(lt, 0) == 0:
-                        errors.append(f"link_type_wiped_to_zero:{p}{lt}:pg={int(pg_lt)}")
+                    pg_n = int(pg_lt)
+                    layer_n = layer_by_type[p].get(lt, 0)
+                    if pg_n >= 100 and layer_n == 0:
+                        errors.append(f"link_type_wiped_to_zero:{p}{lt}:pg={pg_n}")
+                    elif pg_n >= 1000 and layer_n < pg_n * 0.50:
+                        errors.append(
+                            f"link_type_partial_drop:{p}{lt}:layer={layer_n}:pg={pg_n}")
 
     out = {"ok": not errors, "errors": errors, "layer_counts": layer_counts,
            "pg_counts": pg_counts}

@@ -384,6 +384,119 @@ def diff(served: Any, new: Any, *, force: Any = (), present: Any = None,
     return out
 
 
+def step_read_properties(new: Any, specs: Mapping[str, Any] | None = None,
+                         root: str | Path | None = None) -> set[str]:
+    """Every property name a build step may read under ``new``, by name, store-wide (any
+    holder type): an ``identifier_kind`` property (mentions and twins resolve those
+    generically: ``mentions``, ``identity_scoring``), a property a ``same_record`` link
+    pair joins on (``identity_scoring._key_properties``), a step's ``Spec.properties``,
+    and any name the text of a step's code files (``Spec.code``: modules and their JSON
+    data, ``pegging.json``, ``document_fields.json``, ``identifiers.json``) carries as a
+    whole word. Wider than what steps read, never narrower (the early cutoff's read set)."""
+    import re
+    from ontology import step_migrate
+    specs = step_migrate.STEPS if specs is None else specs
+    root = Path(step_migrate.ROOT if root is None else root)
+    types = dict(_get(new, "object_types") or {})
+    out: set[str] = set()
+    for t in types.values():
+        for p in t.get("properties", ()):
+            if isinstance(p, Mapping) and p.get("identifier_kind"):
+                out.add(p["name"])
+    for link in (_get(new, "link_types") or {}).values():
+        for binding in link.get("bindings", ()):
+            if binding.get("kind") != "same_record":
+                continue
+            ends = {binding.get("from_binding"): "from", binding.get("to_binding"): "to"}
+            for t in types.values():
+                for p in t.get("properties", ()):
+                    for s in p.get("sources", ()) if isinstance(p, Mapping) else ():
+                        side = ends.get(s.get("binding"))
+                        if side and any(item.get(side) == s.get("path")
+                                        for item in binding.get("pairs", ())):
+                            out.add(p["name"])
+    for spec in specs.values():
+        out |= set(spec.properties())
+    names = {p["name"] for t in types.values() for p in t.get("properties", ())
+             if isinstance(p, Mapping)} - out
+    text = []
+    for rel in sorted({f for spec in specs.values() for f in spec.code}):
+        path = root / rel
+        if not path.is_file():   # a code file not held: every name counts as read
+            return out | names
+        text.append(path.read_text(encoding="utf-8", errors="replace"))
+    blob = "\n".join(text)
+    words = set(re.findall(r"[A-Za-z0-9_]+", blob))
+    out |= {n for n in names if n in words}
+    # a name that is not one word (a dot, a dash): searched as it stands
+    out |= {n for n in names if not re.fullmatch(r"[A-Za-z0-9_]+", n) and re.search(
+        rf"(?<![A-Za-z0-9_]){re.escape(n)}(?![A-Za-z0-9_])", blob)}
+    return out
+
+
+def cutoff_plan(record: Mapping[str, Any], new: Any,
+                specs: Mapping[str, Any] | None = None,
+                root: str | Path | None = None) -> dict[str, Any]:
+    """The early cutoff's plan for a unit layer's ``record`` (:func:`build_layer`) whose
+    ``steps_required`` is not empty: the touched object types whose served rows the apply
+    may prove unchanged for every step (``operating.pg.ontology_migrate._cutoff_compare``)
+    and, per type, the properties whose value cells may differ: those this migration
+    added (``changes``) that no step reads (:func:`step_read_properties`). Every other row
+    of the type (objects, versions, removals, identifiers, events, the other values, the
+    rewritten link units' links) must equal the served one, else the steps stay required.
+
+    Like ``units.remarked``, it is conservative: ``refused`` (no cutoff at all) on a
+    schema other than the layer's ``to``, a dropped unit, a re-parsed identifier, a
+    re-zoned timestamp, a changed identifier kind, a changed link or event type, a
+    document binding or changed text paths; a type with any change but added
+    properties is not a candidate (its steps stay required)."""
+    out: dict[str, Any] = {"types": {}, "refused": [], "not_candidates": {}}
+    if _get(new, "digest") != record.get("to"):
+        out["refused"].append("cutoff_schema_unknown")
+        return out
+    for key, why in (("dropped", "cutoff_dropped_units"),):
+        if (record.get("units") or {}).get(key):
+            out["refused"].append(why)
+    for key in ("identifier_reparse", "identifier_kinds_changed"):
+        if record.get(key):
+            out["refused"].append(f"cutoff_{key}")
+    rezone = record.get("timestamp_rezone") or {}
+    if any(rezone.values()) if isinstance(rezone, Mapping) else bool(rezone):
+        out["refused"].append("cutoff_timestamp_rezone")
+    changes = record.get("changes") or {}
+    for kind in sorted(set(changes) - {"types"}):
+        out["refused"].append(f"cutoff_{kind}_changed")
+    if record.get("document_bindings"):
+        out["refused"].append("cutoff_document_bindings")
+    bindings = (record.get("delete") or {}).get("bindings") or {}
+    for bid, spec in sorted(bindings.items()):
+        # a marking newly at a path is not refused here: the rows it marks (versions,
+        # identifiers, events, value kinds, the text index's fields) are compared whole
+        if spec.get("text_paths_changed"):
+            out["refused"].append(f"cutoff_text_paths:{bid}")
+    if out["refused"]:
+        return out
+    read = step_read_properties(new, specs, root)
+    typed = changes.get("types") or {}
+    held = {spec["type"] for spec in bindings.values()}
+    for tid in sorted(set(record.get("touched_types") or ())):
+        entry = typed.get(tid, {})
+        if tid not in held:   # rows the apply does not rewrite by binding: unknown
+            out["not_candidates"][tid] = "no_rewritten_binding"
+            continue
+        if not isinstance(entry, Mapping) or set(entry) - {"properties"}:
+            out["not_candidates"][tid] = "type_changed"
+            continue
+        props = entry.get("properties") or {}
+        other = sorted(n for n, how in props.items() if how != "added")
+        if other:
+            out["not_candidates"][tid] = "properties_changed:" + ",".join(other)
+            continue
+        out["types"][tid] = {"ignore": sorted(n for n in props if n not in read),
+                             "read_added": sorted(n for n in props if n in read)}
+    return out
+
+
 def content_digest(conn: sqlite3.Connection, tables: Sequence[str]) -> str:
     """A digest of every row of ``tables`` of a layer, in row order (its content)."""
     h = hashlib.sha256()

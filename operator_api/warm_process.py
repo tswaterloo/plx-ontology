@@ -546,6 +546,11 @@ def child(conn: Any, argv: list[str], settings: dict[str, Any], mode: str,
         # its Postgres logins named as the warm-up's (its read workers inherit it), so their
         # backends run below the API's own (deploy/ops/pg_priority.py)
         os.environ["PGAPPNAME"] = warm_app_name(os.environ.get("PGAPPNAME"))
+        # the Ask's standby is the Ask's alone (``standby_route.ASK_DSN_ENV``): a read-ahead
+        # through the plx.sql pool stays where ``standby_reads`` put it (12-04: the warm-up's
+        # query parameters to a Spark standby were 6.3 TB of box egress)
+        from operating.standby_route import ASK_DSN_ENV
+        os.environ.pop(ASK_DSN_ENV, None)
     if on_standby:
         settings = {**settings, "pg_dsn": dsn}
         os.environ["PLX_PG_DSN"] = dsn

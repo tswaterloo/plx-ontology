@@ -149,7 +149,8 @@ class StepMigrateGuardrailsTests(unittest.TestCase):
 
             with mock.patch("ontology.pg_byte_order.key_collate", return_value=""):
                 with self.assertRaises(om.Refused) as ctx:
-                    om._check_apply_step_wipe(_FakeCur(), layer, owned)
+                    om._wipe_guard(om._check_apply_step_wipe(_FakeCur(), layer, owned),
+                                   False, {})
             msg = str(ctx.exception)
             self.assertIn("prefix:formula::pg=30642", msg)
             self.assertIn("link_type:owner:SalesOrder.sales_rep:pg=22977", msg)
@@ -158,6 +159,205 @@ class StepMigrateGuardrailsTests(unittest.TestCase):
         src = Path(runner.__file__).read_text("utf-8")
         self.assertIn("build_steps._CleanProjector(sm._projector(new, srcs, None))", src)
         self.assertIn('formula_texts="with_formula_lines" in run', src)
+
+    def test_check_apply_step_wipe_catches_partial_drops_past_the_margin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            layer = Path(tmp) / "layer.sqlite"
+            conn = sqlite3.connect(layer)
+            conn.execute("CREATE TABLE link_rows (link_id TEXT, link_type TEXT, from_object TEXT)")
+            # mention: has 800 Email + 100 Attachment (900 total vs 5000 PG = 18% < 50%)
+            rows = [(f"mention:e:{i}", "Email.mentions_sales_order", f"Email:{i}") for i in range(800)]
+            rows += [(f"mention:a:{i}", "Attachment.mentions_sales_order", f"Attachment:{i}") for i in range(100)]
+            conn.executemany("INSERT INTO link_rows VALUES (?, ?, ?)", rows)
+            conn.commit()
+            conn.close()
+
+            owned = [{"prefix": "mention:", "end": sm.prefix_end("mention:"), "from": None}]
+
+            class _FakeCur:
+                def __init__(self):
+                    self._last = None
+
+                def execute(self, sql, params=()):
+                    if "GROUP BY link_type" in sql:
+                        self._last = [("Email.mentions_sales_order", 1000),
+                                      ("Attachment.mentions_sales_order", 4000)]
+                    else:
+                        self._last = (5000,)
+
+                def fetchone(self):
+                    return self._last
+
+                def fetchall(self):
+                    return self._last
+
+            with mock.patch("ontology.pg_byte_order.key_collate", return_value=""):
+                with self.assertRaises(om.Refused) as ctx:
+                    om._wipe_guard(om._check_apply_step_wipe(_FakeCur(), layer, owned),
+                                   False, {})
+            msg = str(ctx.exception)
+            self.assertIn("prefix_drop:mention::layer=900:pg=5000", msg)
+            self.assertIn("link_type_drop:mention:Attachment.mentions_sales_order:layer=100:pg=4000", msg)
+            # 800 of 1000 (20% lost) passed the old 50% bar: past the 2% / 100-row margin
+            self.assertIn("link_type_drop:mention:Email.mentions_sales_order:layer=800:pg=1000",
+                          msg)
+
+    def test_the_drop_margin_is_two_percent_and_a_hundred_rows(self):
+        # the 12-08 near-wipe: 5.37M of 6.16M mention links would have gone (13%)
+        self.assertTrue(sm.drop_findings("mention:", 6_160_000, 6_160_000 - 5_370_000))
+        self.assertEqual(sm.drop_findings("mention:", 6_160_000, 6_160_000 - 123_000), [])
+        self.assertTrue(sm.drop_findings("mention:", 6_160_000, 6_160_000 - 123_300))
+        self.assertEqual(sm.drop_findings("small:", 1_000, 900), [])    # 100 rows: within
+        self.assertTrue(sm.drop_findings("small:", 1_000, 899))
+        self.assertEqual(sm.drop_findings("tiny:", 99, 0), [])         # under the floor
+        self.assertEqual(sm.drop_findings("tiny:", 100, 0), ["prefix:tiny::pg=100"])
+        self.assertEqual(sm.drop_findings("grow:", 5_000, 9_000), [])
+
+    def _staged_cur(self, served, gone, written):
+        class _Cur:
+            def __init__(self):
+                self.rows = []
+
+            def execute(self, sql, params=()):
+                if ".gone g JOIN" in sql:
+                    self.rows = list(gone.items())
+                elif ".links WHERE step" in sql:
+                    self.rows = list(written.items())
+                elif "FROM ontology.link_rows WHERE" in sql:
+                    self.rows = list(served.items()) if params[0] == "mention:" else []
+                else:
+                    raise AssertionError(sql)
+
+            def fetchall(self):
+                return self.rows
+        return _Cur()
+
+    def test_a_staged_step_wiping_links_is_refused_unless_a_reason_is_given(self):
+        # an in-place run's difference: 5.37M of 6.16M mention links gone, 0.1M written
+        cur = self._staged_cur({"Email.mentions_purchase_order": 6_160_000},
+                               {"Email.mentions_purchase_order": 5_370_000},
+                               {"Email.mentions_purchase_order": 100_000})
+        record = {"staged": {"mentions": {"parts": 1}}, "scope": [], "delta_mark": 0,
+                  "id": "x", "to": "steps:x"}
+        with mock.patch("ontology.pg_byte_order.key_collate", return_value=""):
+            with self.assertRaises(om.Refused) as ctx:
+                om._apply_steps(cur, Path("unused"), record, {"steps": {}})
+            self.assertIn("prefix_drop:mentions:mention::layer=890000:pg=6160000",
+                          str(ctx.exception))
+            self.assertIn("link_type_drop:mentions:mention:Email.mentions_purchase_order",
+                          str(ctx.exception))
+            # with a reason: let through, the reason and what it let through recorded
+            out: dict = {}
+            om._wipe_guard(om._check_staged_step_wipe(cur, ["mentions"]),
+                           "owner: purge of retracted mentions", out)
+            self.assertEqual(out["prefix_drop_allowed"]["reason"],
+                             "owner: purge of retracted mentions")
+            self.assertTrue(out["prefix_drop_allowed"]["findings"])
+            # a replacement (gone and written alike) is no drop
+            same = self._staged_cur({"Email.mentions_purchase_order": 6_160_000},
+                                    {"Email.mentions_purchase_order": 2_000_000},
+                                    {"Email.mentions_purchase_order": 2_000_000})
+            self.assertEqual(om._check_staged_step_wipe(same, ["mentions"]), [])
+            # a staged step this code owns no prefixes of: unknown, refused
+            self.assertEqual(om._check_staged_step_wipe(same, ["no_such_step"]),
+                             ["staged_step_unknown:no_such_step"])
+
+    def test_require_full_blobs_refuses_sparse_mail_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            mail_dir = state / "mail-capture"
+            blobs = mail_dir / "blobs" / "sha256"
+            blobs.mkdir(parents=True)
+            db = mail_dir / "capture.db"
+            conn = sqlite3.connect(db)
+            conn.execute("CREATE TABLE messages (body_status TEXT, body_sha256 TEXT)")
+            shas = [f"{i:064x}" for i in range(20)]
+            conn.executemany("INSERT INTO messages VALUES ('captured', ?)", [(s,) for s in shas])
+            conn.commit()
+            conn.close()
+
+            with self.assertRaisesRegex(RuntimeError, "mentions_missing_binary_blobs"):
+                runner._require_full_blobs(state)
+
+            # With PLX_ALLOW_SPARSE_BLOBS=1, override passes
+            with mock.patch.dict(os.environ, {"PLX_ALLOW_SPARSE_BLOBS": "1"}):
+                runner._require_full_blobs(state)
+
+            # With >= 50% blobs present on disk (plain or .z compressed), preflight passes
+            for i, sha in enumerate(shas[:12]):
+                suffix = ".z" if i % 2 == 0 else ""
+                p = blobs / sha[:2] / f"{sha}{suffix}"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"hello")
+            runner._require_full_blobs(state)
+
+
+def _probe(types, name):
+    """A money property added to the fixture's order line, as contract-purchasing added
+    ``outstanding_cost`` (the line's ``unit_cost`` under another name)."""
+    import copy
+    unit_cost = next(p for p in types["PurchaseOrderLine"]["properties"]
+                     if p["name"] == "unit_cost")
+    return {**copy.deepcopy(unit_cost), "name": name}
+
+
+class EarlyCutoffPlanTests(unittest.TestCase):
+    """``schema_migrate.cutoff_plan``: which touched types the apply may cut off."""
+
+    def _diff(self, edit):
+        import copy
+        from ontology.schema_migrate import diff
+        from ontology.tests.test_projection import DOMAIN, compiled_schema
+        doc = copy.deepcopy(DOMAIN)
+        edit({t["id"]: t for t in doc["object_types"]})
+        old, new = compiled_schema(copy.deepcopy(DOMAIN)), compiled_schema(doc)
+        return diff(old, new, present=["supply_pegging"]), new
+
+    def test_an_added_property_no_step_reads_is_a_candidate(self):
+        def edit(types):
+            types["PurchaseOrderLine"]["properties"].append(_probe(types, "open_cost_probe"))
+        record, new = self._diff(edit)
+        self.assertIn("supply_pegging", record["steps_required"])
+        from ontology.schema_migrate import cutoff_plan
+        plan = cutoff_plan(record, new)
+        self.assertEqual(plan["refused"], [])
+        self.assertEqual(plan["types"]["PurchaseOrderLine"]["ignore"], ["open_cost_probe"])
+        # another schema than the layer's: unknown, no cutoff
+        self.assertEqual(cutoff_plan(record, load_schema())["refused"],
+                         ["cutoff_schema_unknown"])
+
+    def test_a_changed_identifier_property_keeps_its_steps_required(self):
+        def edit(types):
+            po = types["PurchaseOrder"]["properties"]
+            prop = next(p for p in po if p["name"] == "po_number")
+            # the order number read from another column of the gold order
+            next(s for s in prop["sources"] if s["binding"] == "t.gold_po")["path"] = "status"
+        record, new = self._diff(edit)
+        from ontology.schema_migrate import cutoff_plan
+        plan = cutoff_plan(record, new)
+        self.assertNotIn("PurchaseOrder", plan["types"])
+        self.assertTrue(plan["refused"] or "PurchaseOrder" in plan["not_candidates"], plan)
+
+    def test_an_added_property_a_step_names_is_never_ignored(self):
+        def edit(types):
+            types["PurchaseOrderLine"]["properties"].append(_probe(types, "evidence"))
+        record, new = self._diff(edit)
+        from ontology.schema_migrate import cutoff_plan, step_read_properties
+        self.assertIn("evidence", step_read_properties(new))   # document_fields names it
+        plan = cutoff_plan(record, new)
+        self.assertEqual(plan["types"]["PurchaseOrderLine"],
+                         {"ignore": [], "read_added": ["evidence"]})
+
+    def test_a_dropped_unit_or_reparse_refuses_the_cutoff(self):
+        from ontology.schema_migrate import cutoff_plan
+        record, new = self._diff(lambda types: types["PurchaseOrderLine"]["properties"].append(
+            _probe(types, "p")))
+        for key, value, why in (("units", {**record["units"], "dropped": ["l:x"]},
+                                 "cutoff_dropped_units"),
+                                ("identifier_reparse", [{"x": 1}], "cutoff_identifier_reparse"),
+                                ("timestamp_rezone", {"events": ["e"]}, "cutoff_timestamp_rezone"),
+                                ("document_bindings", ["t.gold_line"], "cutoff_document_bindings")):
+            self.assertIn(why, cutoff_plan({**record, key: value}, new)["refused"])
 
 
 if __name__ == "__main__":

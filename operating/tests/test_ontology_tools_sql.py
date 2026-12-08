@@ -1662,7 +1662,8 @@ class SqlDoor(unittest.TestCase):
                 c.rollback()
 
     def test_view_state_says_when_never_how_many(self):
-        # the build stamps are a raw relation (C9): the internal role's, never the reader's
+        # the build stamps (a raw relation): the AI's reader reads them too (owner 12-08,
+        # migration 0118), the same rows the internal role reads
         internal = sql_views.INTERNAL_ROLE
         self.assertEqual(self.raw("SELECT * FROM view_state LIMIT 1", self.scope(),
                                   role=internal)[0][1:],
@@ -1671,8 +1672,11 @@ class SqlDoor(unittest.TestCase):
         import psycopg
         with self.assertRaises(psycopg.errors.UndefinedColumn):
             self.raw("SELECT rows FROM view_state", self.scope(), role=internal)
-        with self.assertRaises(psycopg.errors.InsufficientPrivilege):
-            self.raw("SELECT built_at FROM view_state LIMIT 1", self.scope())
+        self.assertEqual(self.raw("SELECT built_at FROM view_state ORDER BY 1", self.scope()),
+                         self.raw("SELECT built_at FROM view_state ORDER BY 1", self.scope(),
+                                  role=internal))
+        with self.assertRaises(psycopg.errors.UndefinedColumn):
+            self.raw("SELECT rows FROM view_state", self.scope())
 
 
 class SqlDoorV2(SqlDoor):

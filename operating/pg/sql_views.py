@@ -27,13 +27,18 @@ A PERSON's pages (``plx.page``, never a model tool) read a second set of views,
 holds no grant on that schema, so no statement of the model's can read a Freightcom row.
 ``create`` and ``drop`` keep both sets in step.
 
-Neither reader role reads the raw relations (``RAW``: the generic records, links and type
-catalog, the build stamps; migration 0116_internal_readers, contract census C9): every
-statement a model or a person writes or saves reads as one of them. Each raw relation is
-granted to the side's internal role instead (``INTERNAL_ROLE``, ``PAGE_INTERNAL_ROLE``: a
-member of its reader, so it reads the curated views too), which only this repository's fixed
-statements set (``ontology_tools_sql.scoped_read(..., raw=True)``). ``grant_select`` is the one
-place a guarded view is granted, so no caller can grant a raw relation to a reader role.
+The AI's reader (``ROLE``) reads every guarded relation of its schema, the generic records,
+links and type catalog and the build stamps included (``RAW``; owner 12-08: the model reasons
+over all the data at question time, never over curated views only; migration
+0118_model_reads_all reverses 0116 for it). Those relations are DOOR v2 views like every other
+(``generic_views``: row ``access_class`` ranges, ``ai_ok``, a field marked beyond its record
+withholds the record, ``fields`` masked to ``fields_open``), so the permission door is the same
+one. A person's pages reader (``PAGE_ROLE``) still reads the raw relations only through its
+internal role (``PAGE_INTERNAL_ROLE``, migration 0116), which only this repository's fixed
+statements set; ``INTERNAL_ROLE`` stays (a member of ``ROLE``) for the fixed statements that
+ask for it (``ontology_tools_sql.scoped_read(..., raw=True)``). ``grant_select`` is the one
+place a guarded view is granted (``RAW_INTERNAL_ONLY``: the readers that never hold a raw
+relation themselves).
 
 ``python3 -m operating.pg.sql_views install`` (re)creates the schemas, the roles' grants
 and every view over the tables built so far (after migrations 0042 and 0043, or for a
@@ -78,6 +83,10 @@ RAW = ("records", "record_links", "record_types", "view_state")
 INTERNAL_ROLE = "plx_sql_internal"
 PAGE_INTERNAL_ROLE = "plx_page_internal"
 INTERNAL_OF = {ROLE: INTERNAL_ROLE, PAGE_ROLE: PAGE_INTERNAL_ROLE}
+# the readers a raw relation is never granted to (their side's internal role holds it): a
+# person's saved page statements only. The AI's reader reads them through the door
+# (migration 0118_model_reads_all).
+RAW_INTERNAL_ONLY = frozenset({PAGE_ROLE})
 # a raw relation named after FROM or JOIN, bare or schema-qualified (``reads_raw``)
 _RAW_READ = re.compile(r'\b(?:FROM|JOIN)\s+(?:[\w"{}]+\.)?"?(?:' + "|".join(RAW) + r')"?\b',
                        re.IGNORECASE)
@@ -119,8 +128,9 @@ def _literal(text: str) -> str:
 
 def _grant(write: Any, roles: Sequence[str], what: str) -> None:
     """``GRANT <what> TO`` each of ``roles`` that exists (idempotent). A ``SELECT ON`` a raw
-    relation (``RAW``) meant for a reader role goes to that side's internal role instead
-    (``reader_of``): no grant path of any module can hand a reader role a raw relation."""
+    relation (``RAW``) meant for a reader of ``RAW_INTERNAL_ONLY`` goes to that side's
+    internal role instead (``reader_of``): no grant path of any module can hand a person's
+    page reader a raw relation."""
     target = what[len("SELECT ON "):] if what.startswith("SELECT ON ") else None
     for role in roles:
         if target is not None:
@@ -131,9 +141,10 @@ def _grant(write: Any, roles: Sequence[str], what: str) -> None:
 
 def reader_of(role: str, name: str) -> str:
     """The role a guarded view ``name`` (``[schema.]view``) of reader ``role``'s schema is
-    granted to: the side's internal role for a raw relation (``RAW``), else ``role``."""
+    granted to: the side's internal role for a raw relation (``RAW``) of a reader in
+    ``RAW_INTERNAL_ONLY``, else ``role`` (the AI's reader reads every guarded view)."""
     leaf = name.rsplit(".", 1)[-1].strip('"')
-    return INTERNAL_OF.get(role, role) if leaf in RAW else role
+    return INTERNAL_OF.get(role, role) if leaf in RAW and role in RAW_INTERNAL_ONLY else role
 
 
 def reads_raw(sql: str) -> bool:
@@ -145,8 +156,9 @@ def reads_raw(sql: str) -> bool:
 
 def grant_select(write: Any, role: str, name: str) -> None:
     """``GRANT SELECT ON name`` to the role that may read it (``reader_of``): the one place
-    a guarded view of a reader's schema is granted. A raw relation's grant to the reader role
-    itself is revoked (the view kept from before 0116 holds it until made again)."""
+    a guarded view of a reader's schema is granted. A raw relation's grant to a reader of
+    ``RAW_INTERNAL_ONLY`` itself is revoked (the view kept from before 0116 holds it until
+    made again); the AI's internal role reads what its reader reads (a member of it)."""
     to = reader_of(role, name)
     _grant(write, (to,), f"SELECT ON {name}")
     if to != role:
@@ -467,10 +479,12 @@ def ensure(write: Any, schema: str | None = None) -> None:
     _grant(write, PERSON_READERS, f"USAGE ON SCHEMA {person}")
     ddl = (MIGRATIONS_DIR / "0043_page_reader.sql").read_text(encoding="utf-8")
     write.execute(ddl.replace("biz_page", page_schema(schema)))
-    # the internal roles that alone read the raw relations (``RAW``)
-    ddl = (MIGRATIONS_DIR / "0116_internal_readers.sql").read_text(encoding="utf-8")
-    write.execute(ddl.replace("biz_sql", guarded_schema(schema))
-                  .replace("biz_page", page_schema(schema)))
+    # the internal roles (0116), then the AI's reader reads the raw relations again (0118:
+    # the page reader still does not)
+    for name in ("0116_internal_readers.sql", "0118_model_reads_all.sql"):
+        ddl = (MIGRATIONS_DIR / name).read_text(encoding="utf-8")
+        write.execute(ddl.replace("biz_sql", guarded_schema(schema))
+                      .replace("biz_page", page_schema(schema)))
 
 
 class InstallFailed(RuntimeError):

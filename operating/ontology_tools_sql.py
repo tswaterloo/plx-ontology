@@ -282,12 +282,13 @@ class _lent:
                     self._cm = _pool(target).connection()
                     got = self._cm.__enter__()
                     _ROUTE.last = ("standby", None)
+                    _ROUTE.lag = standby_route.lag_of(target)
                     return got
                 except Exception as exc:  # noqa: BLE001 - the primary reads, and says so
                     self._cm = None
                     standby_route.failed(target, type(exc).__name__)
                     why = f"the standby could not be reached ({type(exc).__name__})"
-            _ROUTE.last = ("primary", why)
+            _ROUTE.last, _ROUTE.lag = ("primary", why), None
             self._cm = _pool(dsn).connection()
             return self._cm.__enter__()
         _ROUTE.last = ("primary", "no database address for this store")
@@ -316,6 +317,9 @@ def data_as_of(pg: Any) -> dict[str, Any]:
     at = replayed if recovering and replayed is not None else now
     out: dict[str, Any] = {"read_from": "standby" if recovering else "primary",
                            "as_of": at.isoformat(timespec="seconds")}
+    lag = getattr(_ROUTE, "lag", None) if recovering else None
+    if lag:   # how far behind the primary the standby was at its last probe (``standby_route``)
+        out["standby_lag_seconds"] = lag.get("seconds")
     if not recovering and why:
         out["note"] = f"read on the primary: {why}"
     return out

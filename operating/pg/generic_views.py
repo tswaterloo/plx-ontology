@@ -1,9 +1,9 @@
 """Every captured type through the one door (ARCH addendum 9): ``record_types``, ``records``
 and ``record_links`` in the guarded schemas (``<biz schema>_sql`` for the AI, ``_page`` for a
 person's pages) beside the curated views, read by the repository's own fixed statements
-(record search by label, the chain of links, the dictionary, a page's labels and links) as
-the internal roles only: no statement a model or a person writes or saves reads them (contract
-census C9; ``sql_views.RAW``).
+(record search by label, the chain of links, the dictionary, a page's labels and links) and
+by the model's own statements (``plx.sql``, migration 0118); a person's saved page statements
+do not read them (``sql_views.RAW_INTERNAL_ONLY``).
 
 * ``<biz schema>.record_types`` (a small table, ``build_catalog``): one row per type the
   served store holds records of, generated from the compiled schema and the store itself:
@@ -26,11 +26,10 @@ census C9; ``sql_views.RAW``).
 * The catalog's view never shows how many records a type holds or when the newest came
   (count through ``records``, which the door scopes); a type whose own words name
   Freightcom is not listed.
-* None of the three is readable by the AI's or a person's reader role (``sql_views.RAW``,
-  migration 0116, contract census C9): no statement a model or a person writes or saves reads
-  them. They are granted to the internal roles the repository's own fixed statements read as
-  (``sql_views.INTERNAL_ROLE`` / ``PAGE_INTERNAL_ROLE``: the records search leg, plx.chain,
-  plx.dict, the packages' links, the pages' labels and links).
+* The AI's reader reads all three through the door (owner 12-08, migration 0118_model_reads_all:
+  the model reasons over every record, not only the curated views). A person's page reader
+  does not (``sql_views.RAW_INTERNAL_ONLY``, migration 0116): the pages' own fixed statements
+  read them as ``sql_views.PAGE_INTERNAL_ROLE``.
 
 A read of ``records``/``record_links`` is costed by ``plx.sql`` before it runs (``guard``): a
 plan reading more than ``MAX_RECORDS`` rows of the tables (a whole-table scan) is refused

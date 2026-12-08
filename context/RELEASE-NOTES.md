@@ -377,6 +377,10 @@ Changed:
 - Contract C5: blank Sage OE misc-charge (line_type=2) zero quantities and shipped_amount on sales_order_lines (v8)
 - Step migration guardrails: fix RelSageArSalesperson & formula texts, skip unread held_keys, session timeouts, preflight & prefix/link-type wipe gates
 
+## Update 2026-12-08
+Changed:
+- Tighten step wipe guardrails: refuse <50% partial drops on >=1000-row prefixes/link_types and refuse mentions on sparse blob state
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

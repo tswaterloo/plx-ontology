@@ -221,7 +221,8 @@ _TABLES = ("value_cells", "packed_sources", "value_sources", "identifiers",
 def apply_migration(layer: str | Path | None, dsn: str, *,
                     steps: str | Path | None = None,
                     rehearse: float | None = None,
-                    allow_prefix_drop: bool = False) -> dict[str, Any]:
+                    allow_prefix_drop: bool | str = False,
+                    schema: Any = None) -> dict[str, Any]:
     """Apply the migration layer (module docstring) and the step migration layer
     ``steps`` (``ontology.step_migrate.build_layer``, or the staged layer of an in-place
     run: ``ontology.pg_step_inplace layer``, its ``from`` marked
@@ -229,7 +230,14 @@ def apply_migration(layer: str | Path | None, dsn: str, *,
     ``rehearse`` (a share, 0 < F <= 1): every check and the unit part as the apply runs
     them, each staged step's first share written (``step_staging.rehearse_step``), timed,
     then the transaction rolled back: nothing of it stays (``rehearsed``, and
-    ``projected_seconds``: the unit part plus each step's time over the share)."""
+    ``projected_seconds``: the unit part plus each step's time over the share).
+
+    A unit layer naming ``steps_required`` without a step layer is applied only when the
+    early cutoff proves, in this transaction, that no step input changed
+    (:func:`_cutoff_compare`; ``schema``: the layer's ``to`` schema, None: this code's):
+    the report's ``cutoff`` says why each type was cut off or not, else it is refused
+    ``step_migration_required``. ``allow_prefix_drop`` (a reason): a step layer losing
+    links past the wipe guard's margin applies, the reason and findings recorded."""
     import psycopg
 
     record = None
@@ -255,7 +263,16 @@ def apply_migration(layer: str | Path | None, dsn: str, *,
     if step_record is not None and step_record.get("unit") != unit_id:
         return {**report, "applied": False, "reason": "steps_of_another_unit_layer"}
     required = sorted((record or {}).get("steps_required") or ())
-    if required and (step_record is None or set(required) - set(step_record["steps"])):
+    cut_plan = None
+    if required and step_record is None:
+        # the early cutoff: the apply may prove every touched input unchanged for the
+        # steps (:func:`_cutoff_compare`), else it refuses as below
+        cut_plan = _cutoff_plan(record, schema)
+        report["cutoff"] = {"plan": cut_plan, "steps_required_before": required}
+        if cut_plan["refused"] or not cut_plan["types"]:
+            return {**report, "applied": False, "reason": "step_migration_required",
+                    "steps": required}
+    elif required and set(required) - set(step_record["steps"]):
         return {**report, "applied": False, "reason": "step_migration_required",
                 "steps": required}
     try:
@@ -298,8 +315,17 @@ def apply_migration(layer: str | Path | None, dsn: str, *,
                 if why:   # a step not occurrence-safe on a store the collapse folded
                     return {**report, "applied": False, "reason": why}
             cur.execute("SET LOCAL jit = off")
+            if cut_plan is not None:
+                newer = _newer(cur, record["scope"], record.get("delta_mark") or 0)
+                _cutoff_rows(cur, "served", record, cut_plan, newer, Path(layer))
             if record is not None:
                 _apply_units(cur, Path(layer), record, report)
+            if cut_plan is not None:
+                _cutoff_rows(cur, "layer", record, cut_plan, newer, Path(layer))
+                left = _cutoff_compare(cur, record, cut_plan, report["cutoff"])
+                report["cutoff"]["excluded_newer"] = len(newer)
+                if left:
+                    raise Refused("step_migration_required:" + ",".join(left))
             if step_record is not None:
                 _apply_steps(cur, Path(steps), step_record, report, rehearse=rehearse,
                              allow_prefix_drop=allow_prefix_drop)
@@ -344,6 +370,242 @@ class _Rehearsed(Exception):
     """A rehearsal's end: its transaction rolls back."""
 
 
+def _cutoff_plan(record: Mapping[str, Any], schema: Any = None) -> dict[str, Any]:
+    """``schema_migrate.cutoff_plan`` of ``record`` under ``schema`` (None: this code's;
+    a schema other than the layer's ``to`` is refused there)."""
+    from ontology.schema_migrate import cutoff_plan
+    if schema is None:
+        from ontology.schema import load_schema
+        schema = load_schema()
+    return cutoff_plan(record, schema)
+
+
+# What a build step can read of a cut type's objects, each row without the numbers the
+# apply gives anew (rows, versions, sources, interned fields and kinds: joined to what
+# they name). ``{s}``: the side's scope table (object_id, object_type). Values of an
+# (object type, property) in ``cut_ignore`` are left out: the added properties no step
+# reads. A value cell with no field (a packed record) is kept, so it never compares equal
+# by accident; a link's text is compared rendered (``ontology.links``).
+_CUT_ROWS = {
+    "objects": "SELECT s.object_type, o.object_id, o.binding_id, o.native_key, "
+               "o.audience_key, o.first_recorded_at, o.missing_from_source_since "
+               "FROM ontology.objects o JOIN {s} s USING (object_id)",
+    "object_versions": "SELECT s.object_type, v.object_id, v.l1_handle, v.digest, "
+                       "v.lineage, v.markings, v.recorded_at, v.superseded_at "
+                       "FROM ontology.object_versions v JOIN {s} s USING (object_id)",
+    "object_removals": "SELECT s.object_type, r.* FROM ontology.object_removals r "
+                       "JOIN {s} s USING (object_id)",
+    "identifiers": "SELECT s.object_type, i.* FROM ontology.identifiers i "
+                   "JOIN {s} s USING (object_id)",
+    # the value sources of the scope with their numbers (``{src}``), read first: a join
+    # from the scope through versions to the cells is planned as a walk of every cell
+    "value_sources": "SELECT object_type, object_id, l1_handle, binding_id, digest, "
+                     "lineage, recorded_at, superseded_at FROM {src}",
+    "value_cells": "SELECT x.object_type, x.object_id, x.l1_handle, x.binding_id, "
+                   "x.digest, f.property, f.field_path, k.value_type, k.unit, "
+                   "k.quantity_role, k.tax_basis, k.parser, k.authority_rank, k.markings, "
+                   "c.value, c.value_num, c.currency, c.currency_citation "
+                   "FROM {src} x JOIN ontology.value_cells c ON c.src = x.src "
+                   "LEFT JOIN ontology.value_fields f ON f.field = c.field "
+                   "LEFT JOIN ontology.value_kinds k ON k.kind = c.kind "
+                   "WHERE c.field IS NULL OR NOT EXISTS (SELECT 1 FROM cut_ignore g "
+                   "WHERE g.object_type = x.object_type AND g.property = f.property)",
+    "events": "SELECT s.object_type, eo.object_id, eo.qualifier, e.* "
+              "FROM ontology.event_objects eo JOIN {s} s USING (object_id) "
+              "JOIN ontology.events e USING (event_id)",
+    "text_fields": "SELECT s.object_type, t.object_id, t.version_handle, t.citation, "
+                   "t.field_path, t.document_kind, t.sender_class, t.markings, "
+                   "t.text_digest FROM ontology.text_fields t JOIN {s} s USING (object_id)",
+}
+
+
+def _cutoff_rows(cur: Any, side: str, record: Mapping[str, Any],
+                 plan: Mapping[str, Any], newer: Sequence[str], layer: Path) -> None:
+    """Snapshot, in this transaction, the rows of the cut candidates' objects (the
+    record's bindings of those types, less ``newer``: the objects a delta replaced since
+    the layer's mark, queued again by the apply) as ``side`` ("served" before the unit
+    part, "layer" after it) into temp tables ``cut_<side>_<table>``, and the links of the
+    rewritten link units (the layer's links outside them counted: none may be)."""
+    if side == "served":
+        cur.execute("CREATE TEMP TABLE cut_ignore (object_type text, property text) "
+                    "ON COMMIT DROP")
+        cur.executemany("INSERT INTO cut_ignore VALUES (%s, %s)",
+                        [(t, p) for t, spec in sorted(plan["types"].items())
+                         for p in spec["ignore"]])
+        cur.execute("CREATE TEMP TABLE cut_newer (object_id text PRIMARY KEY) ON COMMIT DROP")
+        cur.executemany("INSERT INTO cut_newer VALUES (%s) ON CONFLICT DO NOTHING",
+                        [(o,) for o in newer])
+        units = record["delete"]["links"]
+        where = " OR ".join("(link_type = ? AND binding_kind = ? AND substr(from_object, 1, "
+                            "?) = ? AND substr(to_object, 1, ?) = ?)" for _ in units)
+        conn = sqlite3.connect(f"file:{layer}?mode=ro", uri=True)
+        try:
+            (outside,) = conn.execute(
+                "SELECT count(*) FROM link_rows" + (f" WHERE NOT ({where})" if where else ""),
+                [x for u in units for x in (u["link_type"], u["kind"], len(u["from"]),
+                                            u["from"], len(u["to"]), u["to"])]).fetchone()
+        finally:
+            conn.close()
+        cur.execute("CREATE TEMP TABLE cut_layer_outside ON COMMIT DROP AS SELECT "
+                    "%s::bigint AS n", (int(outside),))
+    scope = f"cut_{side}_scope"
+    cur.execute(f"CREATE TEMP TABLE {scope} (object_id text PRIMARY KEY, "
+                "object_type text NOT NULL) ON COMMIT DROP")
+    for spec in record["delete"]["bindings"].values():
+        if spec["type"] in plan["types"]:
+            cur.execute(f"INSERT INTO {scope} SELECT object_id, object_type FROM "
+                        "ontology.objects o WHERE object_type = %s AND "
+                        "starts_with(object_id, %s) AND NOT EXISTS (SELECT 1 FROM "
+                        "cut_newer n WHERE n.object_id = o.object_id) "
+                        "ON CONFLICT DO NOTHING", (spec["type"], spec["prefix"]))
+    cur.execute(f"ANALYZE {scope}")
+    # every read driven from the scope by the tables' object indexes: a hash join would
+    # scan a whole table (text_fields, value_cells) while the apply holds the delta lock
+    held = {}
+    for knob in ("enable_hashjoin", "enable_mergejoin", "enable_seqscan"):
+        cur.execute("SELECT current_setting(%s)", (knob,))
+        held[knob] = cur.fetchone()[0]
+        cur.execute(f"SET LOCAL {knob} = off")
+    try:
+        src = f"cut_{side}_src"
+        cur.execute(f"CREATE TEMP TABLE {src} ON COMMIT DROP AS SELECT s.object_type, "
+                    "v.object_id, v.l1_handle, vs.binding_id, vs.digest, vs.lineage, "
+                    "vs.recorded_at, vs.superseded_at, vs.src FROM "
+                    f"{scope} s JOIN ontology.object_versions v USING (object_id) "
+                    "JOIN ontology.value_sources vs ON vs.ver = v.ver")
+        cur.execute(f"CREATE INDEX ON {src} (src)")
+        cur.execute(f"ANALYZE {src}")
+        for table, sql in _CUT_ROWS.items():
+            cur.execute(f"CREATE TEMP TABLE cut_{side}_{table} ON COMMIT DROP AS "
+                        + sql.format(s=scope, src=src))
+    finally:
+        for knob, value in held.items():
+            cur.execute(f"SET LOCAL {knob} = {'on' if value == 'on' else 'off'}")
+    # each rewritten link unit by its link type (one OR over them scans every link); the
+    # apply copies every link the layer holds, so a layer link outside those units is
+    # not compared: the links count as moved (:func:`_cutoff_compare`)
+    parts: list[str] = []
+    params: list[Any] = []
+    for u in record["delete"]["links"]:
+        parts.append("SELECT l.* FROM ontology.links l WHERE l.link_type = %s AND "
+                     "l.binding_kind = %s AND starts_with(l.from_object, %s) AND "
+                     "starts_with(l.to_object, %s)")
+        params += [u["link_type"], u["kind"], u["from"], u["to"]]
+    cur.execute(f"CREATE TEMP TABLE cut_{side}_links ON COMMIT DROP AS "
+                + (" UNION ALL ".join(parts) if parts else
+                   "SELECT * FROM ontology.links WHERE false"), params)
+
+
+def _cutoff_compare(cur: Any, record: Mapping[str, Any], plan: Mapping[str, Any],
+                    out: dict[str, Any]) -> list[str]:
+    """Compare the two snapshots of :func:`_cutoff_rows` (both directions, every row,
+    duplicates counted) and record in ``out`` why each type was cut off or not. Returns
+    the steps still required (sorted): a step whose types are not all cut off, or that
+    reads a rewritten link unit's type pair when those links moved."""
+    diffs: dict[str, dict[str, Any]] = {}
+    counts: dict[str, int] = {}
+    for table in (*_CUT_ROWS, "links"):
+        cur.execute(f"SELECT count(*) FROM cut_served_{table}")
+        counts[table] = int(cur.fetchone()[0])
+        for name, a, b in (("served_only", "served", "layer"),
+                           ("layer_only", "layer", "served")):
+            # the sample names rows (ids), never their values (a marked cell's value
+            # must not reach a report readers of other markings see)
+            key, ident = ("NULL::text", "link_id") if table == "links" \
+                else ("object_type", "object_id")
+            cur.execute(f"SELECT {key}, count(*), (array_agg(DISTINCT {ident}))[1:3] "
+                        f"FROM (SELECT * FROM cut_{a}_{table} EXCEPT ALL "
+                        f"SELECT * FROM cut_{b}_{table}) x GROUP BY 1")
+            for tid, n, sample in cur.fetchall():
+                at = diffs.setdefault(tid or "links", {}).setdefault(table, {})
+                at[name] = int(n)
+                at.setdefault("sample", []).extend(sample or ())
+    cur.execute("SELECT n FROM cut_layer_outside")
+    outside = int(cur.fetchone()[0])
+    if outside:
+        diffs.setdefault("links", {})["layer_outside_units"] = outside
+    source = _source_only(cur, out) if diffs else {}
+    # a type differing only on objects whose difference is newer captured data: those
+    # objects are queued for the delta (as the objects newer than the mark), not refused
+    cut = sorted(t for t in plan["types"]
+                 if t not in diffs or (t in source and not source[t]["schema"]))
+    out["types"] = {t: {"why": "rows equal served outside the added properties no step "
+                               "reads" + (" and the re-queued objects' newer source data"
+                                          if t in diffs else ""),
+                        "ignored": plan["types"][t]["ignore"]} for t in cut}
+    out["not_cut"] = {t: diffs[t] for t in sorted(diffs)
+                      if t != "links" and t not in cut}
+    links_moved = "links" in diffs and (outside or out.get("links_unexplained"))
+    out["links"] = diffs.get("links") or "equal"
+    out["compared"] = counts
+    moved_ends = {t for pair in (record.get("touched_links") or ()) for t in pair} \
+        if links_moved else set()
+    left = []
+    for step, spec in sorted((record.get("steps_required") or {}).items()):
+        types = set(spec.get("types") or ())
+        if (types - set(cut)) or (types & moved_ends) or not types:
+            left.append(step)
+    out["steps_required_after"] = left
+    if not left:
+        ids = sorted(o for t in cut for o in (source.get(t) or {}).get("ids", ()))
+        out["requeued"] = {"count": reproject(cur, ids, record["id"]), "object_ids": ids}
+    return left
+
+
+def _source_only(cur: Any, out: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Classify every object whose rows differ between the two snapshots of
+    :func:`_cutoff_rows`, by type: ``ids`` the objects whose difference is newer captured
+    data (the object is new, or its versions' (handle, digest) differ: a version the
+    served store never received), ``schema`` the count of the others (same versions,
+    other rows: a difference the schema made, or one this check cannot explain; and an
+    object served but not in the layer: unknown). A differing link whose ends are none of
+    the source objects nor the objects queued since the mark is counted
+    ``links_unexplained`` in ``out``."""
+    parts = []
+    for table in _CUT_ROWS:
+        for a, b in (("served", "layer"), ("layer", "served")):
+            parts.append(f"SELECT object_type, object_id FROM (SELECT * FROM "
+                         f"cut_{a}_{table} EXCEPT ALL SELECT * FROM cut_{b}_{table}) x")
+    cur.execute("CREATE TEMP TABLE cut_diff ON COMMIT DROP AS SELECT DISTINCT * FROM ("
+                + " UNION ALL ".join(parts) + ") d")
+    cur.execute(
+        "SELECT d.object_type, d.object_id, "
+        "NOT EXISTS (SELECT 1 FROM cut_served_objects o WHERE o.object_id = d.object_id) "
+        "AS fresh, "
+        "NOT EXISTS (SELECT 1 FROM cut_layer_objects o WHERE o.object_id = d.object_id) "
+        "AS gone, "
+        "EXISTS ((SELECT l1_handle, digest FROM cut_served_object_versions v "
+        "WHERE v.object_id = d.object_id EXCEPT SELECT l1_handle, digest FROM "
+        "cut_layer_object_versions v WHERE v.object_id = d.object_id) UNION ALL "
+        "(SELECT l1_handle, digest FROM cut_layer_object_versions v WHERE v.object_id = "
+        "d.object_id EXCEPT SELECT l1_handle, digest FROM cut_served_object_versions v "
+        "WHERE v.object_id = d.object_id)) AS new_version FROM cut_diff d")
+    by: dict[str, dict[str, Any]] = {}
+    source: list[str] = []
+    for tid, oid, fresh, gone, new_version in cur.fetchall():
+        at = by.setdefault(tid, {"ids": [], "schema": 0, "schema_sample": []})
+        if not gone and (fresh or new_version):
+            at["ids"].append(oid)
+            source.append(oid)
+        else:
+            at["schema"] += 1
+            at["schema_sample"] = (at["schema_sample"] + [oid])[:3]
+    cur.execute("CREATE TEMP TABLE cut_source (object_id text PRIMARY KEY) ON COMMIT DROP")
+    cur.executemany("INSERT INTO cut_source VALUES (%s)", [(o,) for o in source])
+    cur.execute(
+        "SELECT count(*) FROM ((SELECT * FROM cut_served_links EXCEPT ALL SELECT * FROM "
+        "cut_layer_links) UNION ALL (SELECT * FROM cut_layer_links EXCEPT ALL SELECT * "
+        "FROM cut_served_links)) l WHERE NOT EXISTS (SELECT 1 FROM cut_source s WHERE "
+        "s.object_id IN (l.from_object, l.to_object)) AND NOT EXISTS (SELECT 1 FROM "
+        "cut_newer n WHERE n.object_id IN (l.from_object, l.to_object))")
+    unexplained = int(cur.fetchone()[0])
+    if unexplained:
+        out["links_unexplained"] = unexplained
+    out["source_only"] = {t: {"objects": len(v["ids"]), "schema_or_unknown": v["schema"],
+                              "schema_sample": v["schema_sample"]} for t, v in by.items()}
+    return by
+
+
 def _steps_from(step_record: Mapping[str, Any]) -> str:
     """The served step code a step layer applies over: a staged layer's ``from`` with its
     marker taken off. A scoped layer (``migrate_chunks.SCOPED``: owned entries naming
@@ -367,65 +629,73 @@ def _newer(cur: Any, scope: Sequence[str], mark: int) -> list[str]:
     return [r[0] for r in cur.fetchall()]
 
 
-def _check_apply_step_wipe(cur: Any, layer: Path, owned: Sequence[Mapping[str, Any]],
-                           *, min_served: int = 100) -> None:
-    """Refuse to apply a step layer that would wipe any served prefix or (prefix,
-    link_type) with >= ``min_served`` Postgres rows down to 0."""
+def _check_apply_step_wipe(cur: Any, layer: Path,
+                           owned: Sequence[Mapping[str, Any]]) -> list[str]:
+    """The step wipe guard's findings for a step layer (``step_migrate.drop_findings``:
+    an owned prefix or (prefix, link type) losing links past the declared margin)."""
     if not owned:
-        return
+        return []
     from ontology.pg_byte_order import key_collate
+    from ontology.step_migrate import _owned_findings
     c = key_collate(cur)
-    wiped: list[str] = []
     conn = sqlite3.connect(f"file:{layer}?mode=ro", uri=True)
     try:
-        for o in owned:
-            p, end, froms = o["prefix"], o["end"], o.get("from")
-            if froms:
-                from_sql = " AND (" + " OR ".join(
-                    "substr(from_object, 1, ?) = ?" for _ in froms) + ")"
-                from_params = [x for f in froms for x in (len(f), f)]
-            else:
-                from_sql = ""
-                from_params = []
-            (layer_total,) = conn.execute(
-                f"SELECT count(*) FROM link_rows WHERE link_id >= ? AND link_id < ?{from_sql}",
-                [p, end, *from_params],
-            ).fetchone()
-            layer_by_type = dict(conn.execute(
-                f"SELECT link_type, count(*) FROM link_rows WHERE link_id >= ? AND link_id < ?"
-                f"{from_sql} GROUP BY link_type",
-                [p, end, *from_params],
-            ).fetchall())
-            cur.execute(
-                f"SELECT count(*) FROM ontology.link_rows WHERE link_id{c} >= %s AND "
-                f"link_id{c} < %s AND (%s::text[] IS NULL OR EXISTS (SELECT 1 "
-                "FROM unnest(%s::text[]) f WHERE starts_with(from_object, f)))",
-                (p, end, froms, froms),
-            )
-            pg_total = int(cur.fetchone()[0])
-            if pg_total >= min_served and int(layer_total) == 0:
-                wiped.append(f"prefix:{p}:pg={pg_total}")
-                continue
-            if pg_total >= min_served:
-                cur.execute(
-                    f"SELECT link_type, count(*) FROM ontology.link_rows WHERE link_id{c} >= %s "
-                    f"AND link_id{c} < %s AND (%s::text[] IS NULL OR EXISTS (SELECT 1 "
-                    "FROM unnest(%s::text[]) f WHERE starts_with(from_object, f))) "
-                    "GROUP BY link_type",
-                    (p, end, froms, froms),
-                )
-                for lt, pg_cnt in cur.fetchall():
-                    if int(pg_cnt) >= min_served and int(layer_by_type.get(lt, 0)) == 0:
-                        wiped.append(f"link_type:{p}{lt}:pg={int(pg_cnt)}")
+        return [f for o in owned for f in _owned_findings(cur, c, conn, o)]
     finally:
         conn.close()
-    if wiped:
-        raise Refused("step_layer_wipes_links:" + ",".join(wiped))
+
+
+def _check_staged_step_wipe(cur: Any, steps: Iterable[str]) -> list[str]:
+    """The same guard for a staged layer (an in-place run's difference held in
+    ``step_staging``'s schema): for each owned prefix of each staged step
+    (``step_migrate.STEPS``), what Postgres serves against what it serves after the
+    apply (served less the step's ``gone`` plus its ``links``), in total and by link type.
+    A staged step this code does not own prefixes for is refused (unknown)."""
+    from ontology.pg_byte_order import key_collate
+    from ontology.step_migrate import STEPS, drop_findings, prefix_end
+    from operating.pg import step_staging
+    s = step_staging.schema()
+    c = key_collate(cur)
+    out: list[str] = []
+    for step in sorted(steps):
+        spec = STEPS.get(step)
+        if spec is None or not spec.prefixes:
+            out.append(f"staged_step_unknown:{step}")
+            continue
+        for p in spec.prefixes:
+            end = prefix_end(p)
+            cur.execute(f"SELECT link_type, count(*) FROM ontology.link_rows WHERE "
+                        f"link_id{c} >= %s AND link_id{c} < %s GROUP BY link_type", (p, end))
+            served = {lt: int(n) for lt, n in cur.fetchall()}
+            cur.execute(f"SELECT l.link_type, count(*) FROM {s}.gone g JOIN "
+                        "ontology.link_rows l ON l.link_id = g.link_id WHERE g.step = %s "
+                        "AND starts_with(g.link_id, %s) GROUP BY 1", (step, p))
+            gone = {lt: int(n) for lt, n in cur.fetchall()}
+            cur.execute(f"SELECT link_type, count(*) FROM {s}.links WHERE step = %s AND "
+                        "starts_with(link_id, %s) GROUP BY 1", (step, p))
+            written = {lt: int(n) for lt, n in cur.fetchall()}
+            kept = {lt: served.get(lt, 0) - gone.get(lt, 0) + written.get(lt, 0)
+                    for lt in set(served) | set(written)}
+            out.extend(drop_findings(f"{step}:{p}", sum(served.values()),
+                                     sum(kept.values()), served, kept))
+    return out
+
+
+def _wipe_guard(findings: list[str], allow_prefix_drop: Any, out: dict[str, Any]) -> None:
+    """Refuse on the wipe guard's ``findings`` unless the operator allowed the drop
+    (``--allow-prefix-drop REASON``): then the reason and what it let through are
+    recorded in the apply report."""
+    if not findings:
+        return
+    if not allow_prefix_drop:
+        raise Refused("step_layer_wipes_links:" + ",".join(findings))
+    reason = allow_prefix_drop if isinstance(allow_prefix_drop, str) else "no reason given"
+    out["prefix_drop_allowed"] = {"reason": reason, "findings": findings}
 
 
 def _apply_steps(cur: Any, layer: Path, record: Mapping[str, Any],
                  report: dict[str, Any], *, rehearse: float | None = None,
-                 allow_prefix_drop: bool = False) -> None:
+                 allow_prefix_drop: bool | str = False) -> None:
     """The step migration part: each step's served links (its prefixes, from its from
     types) deleted, the layer's copied in, the served step code switched. A staged layer
     (``record["staged"]``): each step's staged difference applied in this transaction
@@ -439,6 +709,7 @@ def _apply_steps(cur: Any, layer: Path, record: Mapping[str, Any],
         from operating.pg import step_staging
         if record.get("owned"):
             raise Refused("staged_layer_with_owned_links")
+        _wipe_guard(_check_staged_step_wipe(cur, record["staged"]), allow_prefix_drop, out)
         bits: dict[str, Any] = {}
         for step in sorted(record["staged"]):
             if rehearse is not None:
@@ -463,8 +734,7 @@ def _apply_steps(cur: Any, layer: Path, record: Mapping[str, Any],
         return
     if rehearse is not None:
         raise Refused("rehearse_needs_staged_steps")
-    if not allow_prefix_drop:
-        _check_apply_step_wipe(cur, layer, record["owned"])
+    _wipe_guard(_check_apply_step_wipe(cur, layer, record["owned"]), allow_prefix_drop, out)
     deleted = 0
     from ontology.pg_byte_order import key_collate
     c = key_collate(cur)
@@ -947,8 +1217,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     a.add_argument("--steps", default=None, help="the step migration layer (same transaction)")
     a.add_argument("--rehearse", type=float, default=None,
                    help="a share of each staged step written, timed, then rolled back")
-    a.add_argument("--allow-prefix-drop", action="store_true",
-                   help="permit applying a step layer that drops a >=100-row prefix/link_type to 0")
+    a.add_argument("--allow-prefix-drop", default=None, metavar="REASON",
+                   help="apply a step layer (built or staged) losing links past the wipe "
+                        "guard's margin (step_migrate.drop_findings); REASON is recorded")
     c = sub.add_parser("check")
     c.add_argument("--digest", default=None)
     sd = sub.add_parser("seed-steps", help="record the step code of the loaded generation")
@@ -958,7 +1229,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "apply":
         out: Mapping[str, Any] = apply_migration(args.layer, dsn, steps=args.steps,
                                                  rehearse=args.rehearse,
-                                                 allow_prefix_drop=bool(args.allow_prefix_drop))
+                                                 allow_prefix_drop=args.allow_prefix_drop or False)
         if out.get("applied"):   # a rehearsal reports applied False: no marks refresh
             from operating.pg import link_marks
             link_marks.after_apply(dsn, "steps" if args.steps and not args.layer else "train")

@@ -1,6 +1,7 @@
-"""Contract census C9, the door's static half: no model-facing or saved path names a raw
-relation (``sql_views.RAW``: the generic records, their links and type catalog, the build
-stamps), and no grant path can hand one to a reader role. Derived from the declarations
+"""Contract census C9, the door's static half: no built-in tile, measure or catalog line names
+a raw relation (``sql_views.RAW``: the generic records, their links and type catalog, the build
+stamps); the AI's reader is granted them itself (owner 12-08, migration 0118) and no grant path
+can hand one to a person's page reader. Derived from the declarations
 themselves (the built-in tiles, the measures catalogue, the catalog the model is shown, the
 grant functions); no relation is named here beyond the raw ones. The store's half (each
 path role's grants as Postgres holds them) is ``operating.tests.test_raw_door_store``.
@@ -100,11 +101,16 @@ class RawRelationsStayInternal(unittest.TestCase):
                         f"SELECT 1 FROM {name} r JOIN {name} o ON true"):
                 self.assertTrue(_refused(sql), sql)
 
-    def test_no_grant_path_hands_a_reader_a_raw_relation(self):
+    def test_no_grant_path_hands_the_page_reader_a_raw_relation(self):
+        # owner 12-08 (migration 0118): the AI's reader reads every guarded relation itself;
+        # a person's saved page statements still read the raw ones only through the internal
+        # role
+        self.assertEqual(sql_views.RAW_INTERNAL_ONLY, frozenset({sql_views.PAGE_ROLE}))
         for reader, internal in sql_views.INTERNAL_OF.items():
             self.assertNotEqual(reader, internal)
             schema = sql_views.guarded_schema() if reader == sql_views.ROLE \
                 else sql_views.page_schema()
+            to = internal if reader in sql_views.RAW_INTERNAL_ONLY else reader
             for name in sql_views.RAW:
                 rel = f"{schema}.{name}"
                 for grant in (lambda w: sql_views.grant_select(w, reader, rel),
@@ -115,8 +121,9 @@ class RawRelationsStayInternal(unittest.TestCase):
                     granted = [s for s in w.sent if "GRANT SELECT" in s]
                     self.assertTrue(granted, rel)
                     for s in granted:
-                        self.assertIn(f"TO {internal}", s, s)
-                        self.assertNotIn(f"TO {reader}'", s, s)
+                        self.assertIn(f"TO {to}'", s, s)
+                    if to == reader:
+                        self.assertFalse(any("REVOKE" in s for s in w.sent), w.sent)
             # a curated view is still the reader's own
             w = _Write()
             sql_views.grant_select(w, reader, f"{schema}.sales_orders_probe")

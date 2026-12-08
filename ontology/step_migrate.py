@@ -1536,7 +1536,45 @@ def _input_filter(types: Sequence[str] | None) -> str:
 
 
 _TEMP_FILE_LIMIT_RE = re.compile(r"^-1$|^\d+(?:[kMGT]?B)?$")
-_WIPE_MIN_SERVED = 100
+# The step wipe guard (one definition: the step build, the step apply and the staged
+# apply read it through :func:`drop_findings`). A served prefix or (prefix, link type) of
+# at least WIPE_MIN_SERVED links re-derived to none is a wipe; one losing more than
+# WIPE_MAX_DROP_SHARE of its served links AND more than WIPE_MAX_DROP_ROWS links is a
+# drop. Either refuses unless the operator allows it with a recorded reason
+# (``--allow-prefix-drop REASON``). Before 12-08 a drop was refused only under 50% of
+# served on >= 1000-row prefixes: a 5.37M-of-6.16M mention loss (13%) passed it.
+WIPE_MIN_SERVED = 100
+WIPE_MAX_DROP_SHARE = 0.02
+WIPE_MAX_DROP_ROWS = 100
+_WIPE_MIN_SERVED = WIPE_MIN_SERVED
+
+
+def drop_findings(prefix: str, served: int, kept: int,
+                  served_by_type: Mapping[str, int] | None = None,
+                  kept_by_type: Mapping[str, int] | None = None) -> list[str]:
+    """The wipe guard's findings for one owned prefix: ``served`` links Postgres holds,
+    ``kept`` the links it holds after the step's change (the layer's, or served less gone
+    plus written), and the same by link type (a link type absent from ``kept_by_type``
+    keeps none). Empty: within the declared margin."""
+    out: list[str] = []
+    served, kept = int(served), int(kept)
+    if served >= WIPE_MIN_SERVED and kept <= 0:
+        return [f"prefix:{prefix}:pg={served}"]
+    if _dropped_past_margin(served, kept):
+        out.append(f"prefix_drop:{prefix}:layer={kept}:pg={served}")
+    if served >= WIPE_MIN_SERVED:
+        for lt, pg_n in sorted((served_by_type or {}).items()):
+            pg_n, layer_n = int(pg_n), int((kept_by_type or {}).get(lt, 0))
+            if pg_n >= WIPE_MIN_SERVED and layer_n <= 0:
+                out.append(f"link_type:{prefix}{lt}:pg={pg_n}")
+            elif _dropped_past_margin(pg_n, layer_n):
+                out.append(f"link_type_drop:{prefix}{lt}:layer={layer_n}:pg={pg_n}")
+    return out
+
+
+def _dropped_past_margin(served: int, kept: int) -> bool:
+    drop = served - kept
+    return drop > WIPE_MAX_DROP_ROWS and drop > served * WIPE_MAX_DROP_SHARE
 _MIN_TEMP_FREE_BYTES = 100 * 1024**3
 _MIN_OUT_FREE_BYTES = 150 * 1024**3
 _MIN_PG_FREE_BYTES = 60 * 1024**3
@@ -1627,10 +1665,9 @@ def _copy_formula_texts(pg: Any, conn: sqlite3.Connection) -> tuple[int, int]:
 
 
 def _check_no_prefix_wipe(layer_conn: sqlite3.Connection, dsn: str,
-                          owned: Sequence[Mapping[str, Any]], *,
-                          min_served: int = _WIPE_MIN_SERVED) -> list[str]:
-    """Refuse a step layer that drops any served prefix or (prefix, link_type) with at
-    least ``min_served`` Postgres rows down to 0."""
+                          owned: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Refuse a step layer whose owned prefixes or (prefix, link type)s lose links past
+    the declared margin (:func:`drop_findings`) against what Postgres serves."""
     if not owned:
         return []
     import psycopg
@@ -1639,47 +1676,45 @@ def _check_no_prefix_wipe(layer_conn: sqlite3.Connection, dsn: str,
     with psycopg.connect(dsn) as pg, pg.cursor() as cur:
         c = key_collate(cur)
         for o in owned:
-            p, end, froms = o["prefix"], o["end"], o.get("from")
-            if froms:
-                from_sql = " AND (" + " OR ".join(
-                    "substr(from_object, 1, ?) = ?" for _ in froms) + ")"
-                from_params = [x for f in froms for x in (len(f), f)]
-            else:
-                from_sql = ""
-                from_params = []
-            (layer_total,) = layer_conn.execute(
-                f"SELECT count(*) FROM link_rows WHERE link_id >= ? AND link_id < ?{from_sql}",
-                [p, end, *from_params],
-            ).fetchone()
-            layer_by_type = dict(layer_conn.execute(
-                f"SELECT link_type, count(*) FROM link_rows WHERE link_id >= ? AND link_id < ?"
-                f"{from_sql} GROUP BY link_type",
-                [p, end, *from_params],
-            ).fetchall())
-            cur.execute(
-                f"SELECT count(*) FROM ontology.link_rows WHERE link_id{c} >= %s AND "
-                f"link_id{c} < %s AND (%s::text[] IS NULL OR EXISTS (SELECT 1 "
-                "FROM unnest(%s::text[]) f WHERE starts_with(from_object, f)))",
-                (p, end, froms, froms),
-            )
-            pg_total = int(cur.fetchone()[0])
-            if pg_total >= min_served and int(layer_total) == 0:
-                wiped.append(f"prefix:{p}:pg={pg_total}")
-                continue
-            if pg_total >= min_served:
-                cur.execute(
-                    f"SELECT link_type, count(*) FROM ontology.link_rows WHERE link_id{c} >= %s "
-                    f"AND link_id{c} < %s AND (%s::text[] IS NULL OR EXISTS (SELECT 1 "
-                    "FROM unnest(%s::text[]) f WHERE starts_with(from_object, f))) "
-                    "GROUP BY link_type",
-                    (p, end, froms, froms),
-                )
-                for lt, pg_cnt in cur.fetchall():
-                    if int(pg_cnt) >= min_served and int(layer_by_type.get(lt, 0)) == 0:
-                        wiped.append(f"link_type:{p}{lt}:pg={int(pg_cnt)}")
+            wiped.extend(_owned_findings(cur, c, layer_conn, o))
     if wiped:
         raise RuntimeError("step_layer_wipes_links:" + ",".join(wiped))
     return wiped
+
+
+def _owned_findings(cur: Any, c: str, layer_conn: sqlite3.Connection,
+                    o: Mapping[str, Any]) -> list[str]:
+    """:func:`drop_findings` of one owned entry: the layer's links of its prefix (from its
+    from types) against Postgres's (``c``: the key collation)."""
+    p, end, froms = o["prefix"], o["end"], o.get("from")
+    if froms:
+        from_sql = " AND (" + " OR ".join(
+            "substr(from_object, 1, ?) = ?" for _ in froms) + ")"
+        from_params = [x for f in froms for x in (len(f), f)]
+    else:
+        from_sql = ""
+        from_params = []
+    (layer_total,) = layer_conn.execute(
+        f"SELECT count(*) FROM link_rows WHERE link_id >= ? AND link_id < ?{from_sql}",
+        [p, end, *from_params]).fetchone()
+    layer_by_type = dict(layer_conn.execute(
+        f"SELECT link_type, count(*) FROM link_rows WHERE link_id >= ? AND link_id < ?"
+        f"{from_sql} GROUP BY link_type", [p, end, *from_params]).fetchall())
+    cur.execute(
+        f"SELECT count(*) FROM ontology.link_rows WHERE link_id{c} >= %s AND "
+        f"link_id{c} < %s AND (%s::text[] IS NULL OR EXISTS (SELECT 1 "
+        "FROM unnest(%s::text[]) f WHERE starts_with(from_object, f)))",
+        (p, end, froms, froms))
+    pg_total = int(cur.fetchone()[0])
+    pg_by_type: dict[str, int] = {}
+    if pg_total >= WIPE_MIN_SERVED and int(layer_total) > 0:
+        cur.execute(
+            f"SELECT link_type, count(*) FROM ontology.link_rows WHERE link_id{c} >= %s "
+            f"AND link_id{c} < %s AND (%s::text[] IS NULL OR EXISTS (SELECT 1 "
+            "FROM unnest(%s::text[]) f WHERE starts_with(from_object, f))) "
+            "GROUP BY link_type", (p, end, froms, froms))
+        pg_by_type = {lt: int(n) for lt, n in cur.fetchall()}
+    return drop_findings(p, pg_total, int(layer_total), pg_by_type, layer_by_type)
 
 
 def _mem_available_bytes(meminfo: Path = Path("/proc/meminfo")) -> int | None:

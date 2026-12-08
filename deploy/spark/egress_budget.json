@@ -177,6 +177,11 @@
       "kill": true,
       "what": "host-only: second box read path to the s7d3d standby"
     },
+    "plx-ask-standby-tunnel.service": {
+      "budget_gb_day": 1.0,
+      "kill": true,
+      "what": "the Ask's reads on the s7d3d standby (operating/standby_route.py): query text and door settings out, results back in (ingress). The warm-up never reads it (warm_process drops PLX_ASK_STANDBY_DSN). A kill sends the Ask to the box primary (said in each result), so it may be killed"
+    },
     "plx-spark-otel-tunnel@.service": {
       "budget_gb_day": 0.05,
       "kill": false,

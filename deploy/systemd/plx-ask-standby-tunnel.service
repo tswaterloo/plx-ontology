@@ -1,0 +1,27 @@
+# The Ask's reads on the s7d3d hot standby (operating/standby_route.py): a box unix socket,
+# /run/plx-ask-standby-pg/.s.PGSQL.5432, that is the standby's own socket over ssh -L. The API
+# reads it with PLX_ASK_STANDBY_DSN (deploy/systemd/host/plx-api.service.d/zz-ask-standby.conf);
+# while it is down, behind past PLX_ASK_STANDBY_MAX_LAG_SECONDS or promoted, the Ask reads the
+# box primary and its result says why. Egress budget: deploy/spark/egress_budget.json.
+# Undo: systemctl disable --now plx-ask-standby-tunnel; remove zz-ask-standby.conf; plx-release
+# restart.
+[Unit]
+Description=PLX Ask standby reads: a box unix socket to the s7d3d hot standby's Postgres (ssh -L)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@PLX_USER@
+Group=plx-workbench
+# the API (plx-workbench) connects to the socket: the directory and socket are the group's
+RuntimeDirectory=plx-ask-standby-pg
+RuntimeDirectoryMode=2750
+ExecStart=@PLX_CURRENT@/deploy/spark/ask_standby_tunnel.sh
+Restart=always
+RestartSec=5
+MemoryMax=128M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

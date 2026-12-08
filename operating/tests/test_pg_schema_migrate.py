@@ -160,6 +160,76 @@ class SchemaMigrationTests(unittest.TestCase):
         self.assertTrue(all(v["equal"] for v in equal.values()), equal)
         self.assertNotEqual(logical_rows(str(base))["links"], logical_rows(str(full))["links"])
 
+    def _cutoff_case(self):
+        """A money property added to the order line (as contract-purchasing added
+        ``outstanding_cost``): a step input (supply_pegging reads the lines), so the plan
+        names steps; the unit layer is built as the whole plan builds it (its
+        ``step_input_changed`` refusals the step part's to cover)."""
+        from ontology.schema_migrate import diff
+        from ontology.tests.test_projection import DOMAIN, T1, compiled_schema
+        from operating.pg import ontology_load
+        document = copy.deepcopy(DOMAIN)
+        line = next(t for t in document["object_types"] if t["id"] == "PurchaseOrderLine")
+        cost = next(p for p in line["properties"] if p["name"] == "unit_cost")
+        line["properties"].append({**copy.deepcopy(cost), "name": "open_cost_probe"})
+        self.new = compiled_schema(document)
+        self.fixture.capture(T1)
+        base = self.full(self.old, "old.sqlite")
+        ontology_load.load(base, self.dsn, workers=1, replace=True, log=io.StringIO())
+        plan = diff(self.old, self.new, present=["supply_pegging"])
+        self.assertIn("supply_pegging", plan["steps_required"])
+        plan["refused"] = [r for r in plan["refused"]
+                           if not r.startswith("step_input_changed:")]
+        self.assertEqual(plan["refused"], [])
+        return base, plan
+
+    def test_an_added_property_no_step_reads_applies_without_a_step_layer(self):
+        """The early cutoff: the line's rows equal served outside the added cells, so no
+        step runs again, and the store equals a full build of the new schema, steps and
+        all: with and without the added cells no link moved."""
+        from operating.pg import ontology_migrate
+        from scripts.schema_migration_proof import compare, logical_rows
+        base, plan = self._cutoff_case()
+        applied = ontology_migrate.apply_migration(self.layer(plan), self.dsn,
+                                                   schema=self.new)
+        self.assertTrue(applied["applied"], applied)
+        cut = applied["cutoff"]
+        self.assertEqual(cut["steps_required_after"], [])
+        self.assertEqual(cut["types"]["PurchaseOrderLine"]["ignored"], ["open_cost_probe"])
+        self.assertEqual(cut["links"], "equal")
+        full = self.full(self.new, "new.sqlite")
+        equal = compare(logical_rows(dsn=self.dsn), logical_rows(str(full)))
+        self.assertTrue(all(v["equal"] for v in equal.values()), equal)
+        # the full builds run every build step: the added cells move no link
+        self.assertEqual(logical_rows(str(base))["links"], logical_rows(str(full))["links"])
+        self.assertNotEqual(logical_rows(str(base))["object_values"],
+                            logical_rows(str(full))["object_values"])
+
+    def test_an_added_property_a_step_reads_keeps_the_steps_required(self):
+        """The same change with the property in the steps' read set: its cells differ
+        from served, so the apply refuses, rolled back (the served schema stays)."""
+        from unittest import mock
+        from ontology import schema_migrate
+        from operating.pg import ontology_migrate
+        base, plan = self._cutoff_case()
+        with mock.patch.object(schema_migrate, "step_read_properties",
+                               return_value={"open_cost_probe"}):
+            out = ontology_migrate.apply_migration(self.layer(plan), self.dsn,
+                                                   schema=self.new)
+        self.assertFalse(out["applied"])
+        self.assertEqual(out["reason"], "step_migration_required:supply_pegging")
+        self.assertEqual(out["cutoff"]["steps_required_after"], ["supply_pegging"])
+        self.assertGreater(
+            out["cutoff"]["not_cut"]["PurchaseOrderLine"]["value_cells"]["layer_only"], 0)
+        import psycopg
+        with psycopg.connect(self.dsn) as pg, pg.cursor() as cur:
+            self.assertEqual(ontology_migrate.served_schema(cur), self.old.digest)
+        # another schema than the layer's: no cutoff at all, refused before any write
+        out = ontology_migrate.apply_migration(self.layer(plan, "again.sqlite"), self.dsn,
+                                               schema=self.old)
+        self.assertEqual((out["applied"], out["reason"]), (False, "step_migration_required"))
+        self.assertEqual(out["cutoff"]["plan"]["refused"], ["cutoff_schema_unknown"])
+
     def test_deltas_during_and_after_a_migration_are_never_lost(self):
         from ontology.schema_migrate import diff
         from ontology.tests.test_projection import T1, T2

@@ -80,8 +80,9 @@ class NoCutOffs(unittest.TestCase):
 
 
 class StandbyRoute(unittest.TestCase):
-    """Ask's reads run on the standby when it answers as a replica; no
-    lag threshold refuses or cuts; the primary (said, with why) when it cannot be used."""
+    """Ask's reads run on the standby when it answers as a
+    replica; nothing refuses or cuts; the primary (said, with why) when it cannot be used or
+    has fallen behind past the bound (WAL shipping stalled)."""
 
     def setUp(self):
         from operating import standby_route
@@ -103,11 +104,66 @@ class StandbyRoute(unittest.TestCase):
         self.assertEqual(dsn, "postgresql:///plx")
         self.assertIn("no standby", why)
 
-    def test_there_is_no_lag_threshold_in_the_route(self):
-        import inspect
-        src = inspect.getsource(self.route)
-        for word in ("lag", "behind", "STALE", "MAX_BEHIND"):
-            self.assertNotIn(word, src.replace("no lag threshold", ""), word)
+    def test_the_asks_own_standby_is_read_before_the_warm_ups(self):
+        env = {self.route.DSN_ENV: "host=/run/warm", self.route.ASK_DSN_ENV: "host=/run/ask"}
+        self.assertEqual(self.route.route("host=/run/primary", env, probe=lambda d: None),
+                         ("host=/run/ask", None))
+        self.route.reset()
+        self.assertEqual(self.route.route("host=/run/primary", {self.route.DSN_ENV: "host=/w"},
+                                          probe=lambda d: None), ("host=/w", None))
+
+    def test_a_standby_behind_past_the_bound_is_the_primary_said_never_a_refusal(self):
+        # owner 12-08: the standby takes the exploration load; a stalled one (WAL shipping
+        # stopped) is not read stale: the primary reads it all, and the result says why
+        sb = "host=/run/ask"
+        self.assertIsNone(self.route.judge(sb, {"recovering": True, "seconds": 87.0,
+                                                "bytes": 2_000_000}, {}))
+        self.assertEqual(self.route.lag_of(sb)["seconds"], 87.0)
+        why = self.route.judge(sb, {"recovering": True, "seconds": 900.0, "bytes": 9}, {})
+        self.assertIn("900 s behind", why)
+        self.assertEqual(self.route.lag_of(sb)["seconds"], 900.0)
+        self.assertIn("promoted", self.route.judge(sb, {"recovering": False}, {}))
+        # the bound is a setting; a value that is no positive number is the default, logged
+        env = {self.route.ASK_MAX_LAG_ENV: "60"}
+        self.assertIn("behind", self.route.judge(sb, {"recovering": True, "seconds": 87.0}, env))
+        for bad in ("0", "-5", "soon", "nan-ish"):
+            with self.assertLogs("operating.standby_route", "WARNING"):
+                self.assertEqual(self.route.max_lag_seconds({self.route.ASK_MAX_LAG_ENV: bad}),
+                                 self.route.MAX_LAG_SECONDS)
+        # the route itself: behind -> the primary with that reason
+        env = {self.route.ASK_DSN_ENV: sb}
+        dsn, why = self.route.route("host=/run/primary", env,
+                                    probe=lambda d: self.route.judge(
+                                        d, {"recovering": True, "seconds": 999.0}, {}))
+        self.assertEqual(dsn, "host=/run/primary")
+        self.assertIn("999 s behind", why)
+
+    def test_the_lag_is_measured_against_the_primarys_wal_and_clock(self):
+        class Conn:
+            def __init__(self, row):
+                self.row, self.sent = row, []
+
+            def execute(self, sql, params=None):
+                self.sent.append((sql, params))
+                row = self.row
+
+                class R:
+                    def fetchone(_):
+                        return row
+                return R()
+        standby = Conn((True, "987/E000000", "2026-12-08T21:00:00+00:00"))
+        caught_up = Conn((0, 87.6))
+        self.assertEqual(self.route.measure_lag(standby, caught_up),
+                         {"recovering": True, "bytes": 0, "seconds": 0.0})
+        self.assertEqual(caught_up.sent[0][1], ("987/E000000", "2026-12-08T21:00:00+00:00"))
+        self.assertEqual(self.route.measure_lag(standby, Conn((2149688, 87.6))),
+                         {"recovering": True, "bytes": 2149688, "seconds": 87.6})
+        # behind with no replayed commit yet: as far behind as can be (never "current")
+        never = Conn((True, "0/0", None))
+        self.assertEqual(self.route.measure_lag(never, Conn((5, None)))["seconds"],
+                         float("inf"))
+        self.assertEqual(self.route.measure_lag(Conn((False, None, None)), Conn((0, 0))),
+                         {"recovering": False})
 
     def test_a_standby_that_fails_to_connect_is_the_primary_until_the_next_probe(self):
         env = {self.route.DSN_ENV: "postgresql://standby/plx"}
@@ -131,9 +187,14 @@ class StandbyRoute(unittest.TestCase):
                     def fetchone(_):
                         return (self.recovering, at if self.recovering else None, now)
                 return R()
-        sql._ROUTE.last = ("standby", None)
+        sql._ROUTE.last, sql._ROUTE.lag = ("standby", None), None
         self.assertEqual(sql.data_as_of(Pg(True)),
                          {"read_from": "standby", "as_of": "2026-11-23T22:30:05+00:00"})
+        # the standby's lag at its last probe goes into the working
+        sql._ROUTE.lag = {"seconds": 87.6, "bytes": 2149688, "checked_at": 0}
+        self.assertEqual(sql.data_as_of(Pg(True))["standby_lag_seconds"], 87.6)
+        self.assertNotIn("standby_lag_seconds", sql.data_as_of(Pg(False)))
+        sql._ROUTE.lag = None
         sql._ROUTE.last = ("primary", "the standby could not be reached (OSError)")
         got = sql.data_as_of(Pg(False))
         self.assertEqual((got["read_from"], got["as_of"]), ("primary", "2026-11-23T22:31:00+00:00"))
